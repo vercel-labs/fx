@@ -15,6 +15,8 @@ const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tool_names = @import("../mcp/tool_names.zig");
+const control_names = @import("../tooling/control_names.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -3000,6 +3002,7 @@ pub const StatusSnapshot = struct {
 
     pub const native_acp_commands = [_]SessionCommand{
         .{ .name = "compact", .description = capitalized(command_specs.compact_description) },
+        .{ .name = "rename", .description = capitalized(command_specs.rename_description) },
     };
 
     fn capitalized(comptime text: []const u8) []const u8 {
@@ -3286,6 +3289,13 @@ pub const PermissionsSnapshot = struct {
     /// The names exact allow rules give that are an MCP tool's permission
     /// name and not its alias, so the allow no longer runs it and fx asks.
     mcp_permission_only_names: []const []const u8 = &.{},
+    /// fx's tools, so a rule that names none of them gets a warning
+    /// (`control_names.writeRuleWarning`); null warns only of a name fx no
+    /// longer uses.
+    tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, so the advice for an open rule
+    /// written for a server names the other servers its tool rule covers.
+    mcp_servers: []const []const u8 = &.{},
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -3294,6 +3304,10 @@ pub const PermissionsSnapshot = struct {
         /// The tool and arguments the rule matches, as it was remembered.
         identity: []const u8,
     };
+
+    fn known(self: PermissionsSnapshot) control_names.Known {
+        return .{ .tools = self.tools, .mcp_servers = self.mcp_servers };
+    }
 
     pub fn render(self: PermissionsSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -3311,8 +3325,14 @@ pub const PermissionsSnapshot = struct {
         try w.writeAll(permissions.permissionModeDisplayLabel(self.mode));
         try w.writeByte('\n');
         try writePermissionRulesText(w, self.rules);
-        for (self.rules.rules) |rule| {
-            if (self.namesOlderAlias(rule)) {
+        for (self.rules.rules, 0..) |rule, index| {
+            var named: std.Io.Writer.Allocating = .init(alloc);
+            defer named.deinit();
+            if (try control_names.writeRuleWarning(&named.writer, "the", rule, self.rules.rules[0..index], self.known())) {
+                try w.writeAll("[permissions] warning: ");
+                try w.writeAll(named.written());
+                try w.writeByte('\n');
+            } else if (self.namesOlderAlias(rule)) {
                 try w.writeAll("[permissions] warning: ");
                 try writeOlderAliasWarning(w, "the", rule);
                 try w.writeByte('\n');
@@ -3357,9 +3377,11 @@ pub const PermissionsSnapshot = struct {
             "{s} {s} → {s}",
             .{ @tagName(rule.action), rule.permission, rule.pattern },
         )) });
-        for (self.rules.rules) |rule| {
+        for (self.rules.rules, 0..) |rule, index| {
             var warning: std.Io.Writer.Allocating = .init(alloc);
-            if (self.namesOlderAlias(rule)) {
+            if (try control_names.writeRuleWarning(&warning.writer, "The", rule, self.rules.rules[0..index], self.known())) {
+                // Said by `control_names`.
+            } else if (self.namesOlderAlias(rule)) {
                 try writeOlderAliasWarning(&warning.writer, "The", rule);
             } else if (self.allowsByPermissionOnly(rule)) {
                 try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);
@@ -5014,14 +5036,20 @@ fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: typ
     });
 }
 
+/// Where a person can read the name the agent calls an MCP tool by, the name
+/// an allow must use: the rows name the tool in words, and `fx mcp show` and
+/// `/mcp` give its own name, so only the agent's search results, which Ctrl+O
+/// shows, and `fx mcp call list` in a command fx's shell tool runs, give it.
+const where_agent_name = "Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
+
 /// What `/permissions` and `fx permissions` say of an exact allow of a
 /// permission name more than one MCP tool could have. Terminal-safe.
 fn writePermissionOnlyAllowWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.", .{ article, text_utils.terminalSafe(rule.permission) });
+    try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. " ++ where_agent_name, .{ article, text_utils.terminalSafe(rule.permission) });
 }
 
 fn writeLongWildcardWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule allow {f} has more than {d} characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first {d} characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.", .{ article, text_utils.terminalSafe(rule.permission), tool_names.hashed_start_bytes, tool_names.hashed_start_bytes });
+    try writer.print("{s} rule allow {f} has more than {d} characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first {d} characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. " ++ where_agent_name, .{ article, text_utils.terminalSafe(rule.permission), tool_names.hashed_start_bytes, tool_names.hashed_start_bytes });
 }
 
 fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
@@ -5100,8 +5128,8 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
     defer encoded.deinit(alloc);
     var rest = display_width.trimBreakWhitespace(encoded.bytes);
     // Rows of only zero-width characters go with the break next to them
-    // (`display_width.zeroWidthRowsLen`).
-    rest = rest[display_width.zeroWidthRowsLen(rest, width - indent, true)..];
+    // (`display_width.zeroWidthRowsLenAtLineStart`).
+    rest = rest[display_width.zeroWidthRowsLenAtLineStart(rest, width - indent)..];
     var first = true;
     while (rest.len > 0) {
         var line = display_width.wrapCutIgnoringAnsi(rest, width - indent);
@@ -5113,7 +5141,7 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
         }
         try w.writeAll(std.mem.trimEnd(u8, line, " \t"));
         rest = display_width.trimBreakWhitespace(rest[line.len..]);
-        rest = rest[display_width.zeroWidthRowsLen(rest, width - indent, false)..];
+        rest = rest[display_width.zeroWidthRowsLenAfterBreak(rest, width - indent)..];
         first = false;
     }
 }
@@ -5774,18 +5802,18 @@ test "status JSON lists ACP slash commands when present and omits them when empt
     try std.testing.expect(std.mem.find(
         u8,
         json,
-        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
+        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":",
     ) != null);
 
     try std.testing.expectEqualStrings(
-        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"},{"name":"rename","description":"Rename the session, or name it again from recent messages"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
     , json);
 
     snapshot.commands = &.{};
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
-    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],", plain);
+    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],", plain);
 }
 
 test "config entries from the environment name their variable" {
@@ -6046,8 +6074,8 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule ask mcp_a_b_c_3" ++ older ++ "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean," ++ in_full) != null);
     // A short numbered name holds only the tool whose permission name is what it kept, so no word claims more.
     try std.testing.expect(std.mem.find(u8, text, "starts the same way") == null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
     try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;

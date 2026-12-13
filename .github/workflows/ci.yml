@@ -85,12 +85,10 @@ jobs:
       # where Ubuntu's global zshrc runs compinit, and on this runner compinit
       # aborts and writes an error to stderr, so the job turns it off. The
       # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too. The tmux door's test in src/ui/tmux_command.zig starts a
-      # server of its own on a private socket, and skips without tmux.
+      # zsh too.
       - name: Install zsh
         run: |
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
-          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Test
@@ -840,6 +838,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-tools.mjs
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
@@ -1549,6 +1548,7 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep
+          tests/tla/turn_cancel/check.sh design-a design-b
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
 
   tla-subagent-drivers:
@@ -2016,6 +2016,7 @@ jobs:
             tests/tla/terminal_hangup/check.sh
             tests/tla/transcript_window/check.sh
             tests/tla/tui_close/check.sh
+            tests/tla/turn_cancel/check.sh
             tests/tla/web_fetch_dns/check.sh
           )
           # bash -n parses only its first argument, so check each script.

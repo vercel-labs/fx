@@ -1523,6 +1523,10 @@ pub fn sessionGrantAllowed(grants: []const types.PermissionGrant, tool_name: []c
     return sessionGrantMatch(grants, tool_name, target_path) != null;
 }
 
+/// The grant domain of one reminder (`tool_admission.reminderGrantToolName`).
+/// It matches exactly, as command grants do, but no shell refresh retires it.
+pub const reminder_grant_prefix = "monitor:reminder:";
+
 /// Whether a session grant permission name belongs to a shell command or a
 /// command monitor (`bash`, `monitor:stream`, `monitor:scheduled:<every>`).
 /// Each lives in its own tool-name domain so grants never cross between single
@@ -1567,11 +1571,11 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const is_command_grant = isCommandGrantPermission(permission);
+    const exact = isCommandGrantPermission(permission) or std.mem.startsWith(u8, permission, reminder_grant_prefix);
     for (grants) |grant| {
-        if (is_command_grant) {
-            // Command and monitor command grants match exact permission domain
-            // and exact target identity, never wildcards or other monitor kinds.
+        if (exact) {
+            // Command, monitor command, and reminder grants match exact permission
+            // domain and exact target identity, never wildcards or other monitor kinds.
             if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
             if (!std.mem.eql(u8, grant.target_path, pattern)) continue;
         } else {
@@ -1791,15 +1795,9 @@ fn appendOwnedGrant(
     pattern: []const u8,
     shell_epoch: u64,
 ) !void {
-    const owned_permission = try alloc.dupe(u8, permission_name);
-    errdefer alloc.free(owned_permission);
-
-    const owned_pattern = try alloc.dupe(u8, pattern);
-    errdefer alloc.free(owned_pattern);
-
-    try grants.append(alloc, .{
-        .tool_name = owned_permission,
-        .target_path = owned_pattern,
+    try types.appendPermissionGrantCopy(alloc, grants, .{
+        .tool_name = @constCast(permission_name),
+        .target_path = @constCast(pattern),
         .shell_epoch = shell_epoch,
     });
 }
@@ -2953,6 +2951,18 @@ test "a deny or ask written with an alias an older fx cut short or numbered stil
         .{ .permission = @constCast("mcp_select_tool"), .pattern = @constCast(long[0..64]), .action = .deny },
     };
     try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
+}
+
+test "a deny of an older name holds its tool whatever other servers list, beside a broader allow (#120)" {
+    // docs and docs_prod overlap, so docs_prod's `delete` has a hashed alias. Whatever docs lists, such as a
+    // `prod_delete_2` whose permission name is `mcp_docs_prod_delete_2`, the rule decides from this tool's own names.
+    const delete: McpNames = .{ .alias = "mcp_docs_prod_delete_0123456789abcdef", .permission = "mcp_docs_prod_delete" };
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_docs_prod_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_docs_prod_delete_2"), .pattern = @constCast("*"), .action = .deny },
+    };
+    try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &rules }, null, delete));
+    try std.testing.expect(mcpRulesHide(.{ .rules = &rules }, delete));
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {

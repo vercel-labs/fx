@@ -2702,6 +2702,8 @@ test "a long open tail never enters native history and its line commits once" {
     try h.shell.initViewport(&h.metrics, 1);
     _ = try h.shell.appendRawTranscriptEntry(alloc, early);
     try h.renderTranscriptFrame();
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try h.renderTranscriptFrame();
     try h.flush();
     const history_before = h.shell.transcriptCommitDiagnostic().history_visual_offset;
     try std.testing.expect(history_before > 0);
@@ -4674,6 +4676,8 @@ test "settled cancel projection keeps the retained transcript aligned with the f
     try input.textReplacementState().replace(h.alloc, "/");
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
     _ = try h.shell.appendRawTranscriptEntryClassified(
@@ -5212,7 +5216,14 @@ test "structured command-output rewrite materializes committed transcript scroll
     try expectGridContains(&h, "assistant table row 17");
     try expectGridContains(&h, "assistant table row 24");
     try std.testing.expectEqualStrings("", probe.history.items);
-    const observed_before = try captureTrimmedGrid(&h, h.alloc);
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try h.renderTranscriptFrame();
+    try captureRetentionFrame(&h, &probe);
+    // What the terminal shows before the mutation: its history, which the
+    // catch-up wrote, and its screen.
+    const grid_before = try captureTrimmedGrid(&h, h.alloc);
+    defer h.alloc.free(grid_before);
+    const observed_before = try std.mem.concat(h.alloc, u8, &.{ probe.history.items, grid_before });
     defer h.alloc.free(observed_before);
     var observed_old: [24]bool = undefined;
     for (&observed_old, 1..) |*observed, index| {
@@ -5226,6 +5237,10 @@ test "structured command-output rewrite materializes committed transcript scroll
     defer old_committed.deinit(h.alloc);
     const old_boundary = old_committed.byteAtVisualOffset(h.shell.transcriptCommitDiagnostic().history_visual_offset);
     const bytes_before_mutation = try h.file.length(std.testing.io);
+    // The rows the catch-up after the first frame exported; the counts below
+    // start from here.
+    const caught_up_rows = std.mem.count(u8, probe.history.items, "\n");
+    const history_before_mutation = probe.history.items.len;
 
     var follow_up: std.Io.Writer.Allocating = .init(h.alloc);
     defer follow_up.deinit();
@@ -5267,7 +5282,8 @@ test "structured command-output rewrite materializes committed transcript scroll
     defer held_source.deinit(h.alloc);
     try std.testing.expectEqualStrings(old_committed.bytes[old_boundary..], held_source.bytes[held_source.byteAtVisualOffset(rebased.history_visual_offset)..]);
     try std.testing.expectEqual(bytes_before_mutation, try h.file.length(std.testing.io));
-    try std.testing.expectEqualStrings("", probe.history.items);
+    // The mutation writes no byte, so no row reaches terminal history.
+    try std.testing.expectEqual(history_before_mutation, probe.history.items.len);
 
     var seen_follow_up: [60]bool = @splat(false);
     var accepted_rows: usize = 0;
@@ -5318,9 +5334,16 @@ test "structured command-output rewrite materializes committed transcript scroll
         if (std.mem.findScalar(bool, &seen_follow_up, false) == null and h.shell.transcript_commit_state == .stable and
             !h.shell.transcript_commit_state.stable.normal_buffer_recovery_pending and !h.shell.transcript_commit_state.stable.history_catchup_pending) break;
     }
-    const old_row_count = std.mem.count(bool, &observed_old, &.{true});
+    // The old rows still on the screen at the mutation: the rows in history
+    // were exported before it, and the counts start there.
+    var old_row_count: usize = 0;
+    for (1..25) |index| {
+        var buffer: [48]u8 = undefined;
+        const marker = try std.mem.print(&buffer, "assistant table row {d}\n", .{index});
+        old_row_count += @intFromBool(std.mem.find(u8, grid_before, marker) != null);
+    }
     try std.testing.expect(accepted_rows >= old_row_count + seen_follow_up.len - h.shell.layout.content_bottom);
-    try std.testing.expectEqual(accepted_rows, std.mem.count(u8, probe.history.items, "\n"));
+    try std.testing.expectEqual(accepted_rows, std.mem.count(u8, probe.history.items, "\n") - caught_up_rows);
     try std.testing.expect(std.mem.findScalar(bool, &seen_follow_up, false) == null);
     try expectGridContains(&h, "follow-up retained row 60");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "const retained_boundary = true;"));
@@ -5556,6 +5579,8 @@ test "hidden auto approval lifecycle reposition adds no compact scroll rows" {
         .subagent_status,
     );
     try h.renderTranscriptFrame();
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try h.renderTranscriptFrame();
     try h.flush();
     try std.testing.expectEqual(
         transcript_runtime.TranscriptCommitDiagnosticState.stable,
@@ -7454,7 +7479,7 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
-test "the MCP status line that counts the servers fx connects goes from a full screen and leaves the composer on the bottom row" {
+test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
     defer h.deinit();
@@ -7471,11 +7496,11 @@ test "the MCP status line that counts the servers fx connects goes from a full s
     try h.flush();
     try expectFooterBottomRow(&h, 20);
 
-    // The launch's count, then a server that keeps failing, then nothing: the
-    // hint row says each, and the footer keeps its rows. Before, an activity
-    // row above the composer said the count, and its removal left the footer
-    // two rows up with blank rows under it.
-    for ([_][]const u8{ "MCP: connecting 1", "broken keeps failing · /mcp", "" }) |status| {
+    // A server that needs a login, then one that keeps failing, then nothing:
+    // the hint row says each, and the footer keeps its rows. Before, an
+    // activity row above the composer said the servers fx connected, and its
+    // removal left the footer two rows up with blank rows under it.
+    for ([_][]const u8{ "plain needs login · /mcp", "broken keeps failing · /mcp", "" }) |status| {
         var ctx = defaultFooterContext(&input);
         ctx.transcript_depth = h.shell.transcriptPresentationDepth();
         ctx.mcp_status = status;
@@ -7698,6 +7723,8 @@ test "a footer close reset of a transcript with background colors leaves the sha
     };
     try h.shell.writeTranscript(alloc, &h.metrics, transcript.items, true);
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
     try input.edit_state.input.appendSlice(alloc, "/");
@@ -8628,6 +8655,8 @@ test "compact command completion keeps restored history footer stable" {
     ctx.stream.active = true;
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
     approval.clear(alloc);
     h.frame_redraw = true;
@@ -8860,6 +8889,8 @@ test "inline approval footer reflow preserves concurrent transcript progress" {
         approval_scrollback_transcript,
     );
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
     const idle_footer_top = h.shell.committed_frame_layout.footer_area.top;
@@ -11077,6 +11108,8 @@ test "a dropped soft wrapped entry preserves the next physical rows" {
     const retired_id = try h.shell.appendRawTranscriptEntry(alloc, text_utils.repeat("abcdefghijkl", 10));
     _ = try h.shell.appendRawTranscriptEntry(alloc, "KEEP00000001KEEP00000002KEEP00000003");
     try h.renderTranscriptFrame();
+    // The first frame owes the rows above its view; later frames write them.
+    while (h.shell.historyCatchupPending()) try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
     const old_history = h.shell.transcriptCommitDiagnostic().history_visual_offset;
     try std.testing.expect(old_history > 0 and old_history < 10);
@@ -12859,7 +12892,7 @@ test "a tall resumed transcript holds pending restore until its first frame comm
         }
         try projection.finalize();
         projection.install(&h.shell);
-        try std.testing.expect(h.shell.installed_flow_unwritten);
+        try std.testing.expect(h.shell.flow_unwritten);
 
         const reopened = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, ws, .app);
         var vt_app = VtRestoreApp{
@@ -12900,7 +12933,7 @@ test "a tall resumed transcript holds pending restore until its first frame comm
             transcript_runtime.TranscriptCommitDiagnosticState.stable,
             vt_app.shell.transcriptCommitDiagnostic().state,
         );
-        try std.testing.expect(!vt_app.shell.installed_flow_unwritten);
+        try std.testing.expect(!vt_app.shell.flow_unwritten);
 
         var settled = false;
         var frame: usize = 0;
@@ -12912,7 +12945,7 @@ test "a tall resumed transcript holds pending restore until its first frame comm
             try render_result;
             try h.flush();
 
-            const handoff_pending = vt_app.shell.installed_flow_unwritten or
+            const handoff_pending = vt_app.shell.flow_unwritten or
                 vt_app.shell.transcriptCommitDiagnostic().state == .recovering;
             if (handoff_pending) {
                 try std.testing.expectEqualStrings("", vt_app.input_runtime.edit_state.input.items);
@@ -15685,6 +15718,8 @@ test "a busy terminal that takes at most 1024, 7, or 1 bytes per write finishes 
             );
         }
         try fillFrame(&h, &screen, &input, &approval);
+        // The first frame owes the rows above its view; later frames write them.
+        while (h.shell.historyCatchupPending()) try fillFrame(&h, &screen, &input, &approval);
         try std.testing.expect(try fillWritten(&h));
 
         // Now resize while the terminal takes at most `per_write` bytes per write.
@@ -16127,6 +16162,11 @@ test "a reset that the terminal takes no byte of, then part of, leaves the histo
     try expectResetLeavesHistoryAtView(&.{ .none, .part });
 }
 
+const chain_resize_sizes = [_][2]u16{ .{ 30, 12 }, .{ 40, 12 }, .{ 50, 12 }, .{ 40, 10 }, .{ 40, 14 }, .{ 34, 11 }, .{ 46, 13 } };
+/// Short screens, where an append's rows scroll into history before a paint
+/// can draw them again.
+const small_chain_resize_sizes = [_][2]u16{ .{ 40, 5 }, .{ 40, 6 }, .{ 30, 7 }, .{ 50, 8 }, .{ 40, 9 }, .{ 25, 6 }, .{ 60, 5 }, .{ 40, 12 }, .{ 20, 10 }, .{ 33, 11 } };
+
 /// One step of a random chain. `depth` does nothing; it stays so that a
 /// seed keeps the chain it names.
 const ChainOp = enum { rows, long_row, cut, cut_zero, cut_cleanup_refused, resize, rewrite, footer_grow, footer_clear, busy, idle, depth };
@@ -16146,6 +16186,8 @@ const Chain = struct {
     notice: u32 = 0,
     pinned: bool = true,
     cols: u16 = 40,
+    /// The sizes a `resize` step picks from.
+    resize_sizes: []const [2]u16 = &chain_resize_sizes,
 
     fn start(self: *Chain, rnd: std.Random) !void {
         const h = self.h;
@@ -16234,8 +16276,7 @@ const Chain = struct {
                 try self.frame();
             },
             .resize => {
-                const sizes = [_][2]u16{ .{ 30, 12 }, .{ 40, 12 }, .{ 50, 12 }, .{ 40, 10 }, .{ 40, 14 }, .{ 34, 11 }, .{ 46, 13 } };
-                const size = sizes[rnd.uintLessThan(usize, sizes.len)];
+                const size = self.resize_sizes[rnd.uintLessThan(usize, self.resize_sizes.len)];
                 try self.resize(size[0], size[1]);
             },
             // Rows in scrollback cannot change, so a rewrite comes only while
@@ -16388,4 +16429,137 @@ test "random chains over command output shown in full keep every row once across
     for (0..200) |index| replays += try expectChainKeepsEveryRowOnce(10_000 + index, 16, true);
     errdefer std.debug.print("replays ending on the area's last row: {d}\n", .{replays});
     try std.testing.expect(replays >= 20);
+}
+
+/// A chain that starts on a `cols` x `rows` terminal: its first frame comes
+/// when the flow is already taller than the transcript area. Then, with
+/// `grow`, the draft grows, three rows land one frame each, and the chain
+/// settles.
+fn expectSmallStartKeepsEveryRowOnce(cols: u16, rows: u16, with_output: bool, grow: bool) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, cols, rows, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(cols, rows);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output, .cols = cols };
+    try chain.start(prng.random());
+    // The rows fx counts above the screen are the rows the terminal holds
+    // there: the first frame wrote none above its view.
+    try std.testing.expectEqual(@as(usize, h.shell.transcriptCommitDiagnostic().history_visual_offset), screen.rows.items.len);
+    if (grow) try chain.step(prng.random(), .footer_grow);
+    for (0..3) |_| {
+        try chain.row(prng.random(), false);
+        try chain.frame();
+    }
+    try chain.settleAndCheck();
+}
+
+test "a first frame on a 60x5 terminal with command output shown in full keeps every row once after the draft grows" {
+    // The flow is taller than the transcript area at the first frame, whose
+    // view starts below its top. That frame wrote no row above the view but
+    // counted them all as in scrollback, so five rows were never written
+    // (FXC-4058).
+    try expectSmallStartKeepsEveryRowOnce(60, 5, true, true);
+}
+
+test "a first frame on a 60x5 terminal with plain rows writes every row above its view later" {
+    try expectSmallStartKeepsEveryRowOnce(60, 5, false, false);
+}
+
+test "a first frame on a 40x9 terminal with command output shown in full keeps every row once" {
+    try expectSmallStartKeepsEveryRowOnce(40, 9, true, true);
+}
+
+test "a reset before the first stable commit owes the rows above the view, and later frames write each row once" {
+    // A theme change or a job-control resume at startup resets the terminal
+    // before any frame wrote a row. Nothing of the flow is on the terminal,
+    // so the reset frame paints the live view and owes the rows above it,
+    // as a first frame does, and later frames write them.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 9, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 9);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = false };
+    try h.shell.initViewport(&h.metrics, 1);
+    chain.notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+    for (0..12) |_| try chain.row(prng.random(), false);
+    try h.shell.requestTerminalReset(&h.metrics);
+    try chain.frame();
+    try std.testing.expect(h.shell.historyCatchupPending());
+    try std.testing.expectEqual(@as(usize, h.shell.transcriptCommitDiagnostic().history_visual_offset), screen.rows.items.len);
+    try chain.settleAndCheck();
+}
+
+/// A chain at 40x12 with command output shown in full, resized to `size`,
+/// then `rows` rows that land in one frame, then its settle and check.
+fn expectRowsInOneFrameAfterResizeLandOnce(size: [2]u16, rows: usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true };
+    try chain.start(prng.random());
+    try chain.resize(size[0], size[1]);
+    for (0..rows) |_| try chain.row(prng.random(), false);
+    try chain.frame();
+    try chain.settleAndCheck();
+}
+
+test "rows that land in one frame after a resize to 60x5 keep their blank rows and land once" {
+    // The view's last row is the area's last and ends with a line feed, so
+    // the cursor stays at the end of its text and still owes that line end.
+    // The append started after it, one line feed short: every row it wrote
+    // landed a row high, and on a 3-row area they scrolled into history that way
+    // (FXC-4077).
+    try expectRowsInOneFrameAfterResizeLandOnce(.{ 60, 5 }, 3);
+}
+
+test "four rows that land in one frame after a resize to 40x9 land once" {
+    try expectRowsInOneFrameAfterResizeLandOnce(.{ 40, 9 }, 4);
+}
+
+/// The chain `seed` names with the short screens in its resize list: its
+/// start, 24 random steps, a resize, then its settle and check.
+fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true, .resize_sizes = &small_chain_resize_sizes };
+    defer h.shell.test_tty = null;
+    errdefer std.debug.print("small-screen chain seed {d}\n", .{seed});
+    try chain.start(rnd);
+    for (0..24) |_| try chain.step(rnd, rnd.enumValue(ChainOp));
+    try chain.step(rnd, .resize);
+    try chain.settleAndCheck();
+}
+
+test "the small-screen chains that wrote a row twice keep every row once" {
+    // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
+    // with a row shown twice (FXC-4077).
+    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
 }

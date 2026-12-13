@@ -1711,10 +1711,25 @@ rewriting a cached prompt prefix):
     and p6-note-openai.cfg).
   - **Delivered rules:** a turn counts each file a saved note delivered as
     delivered while its stamp still matches, so a tool call that reaches it
-    again does not deliver it again. The next delivery of a changed file
-    says it replaces the earlier copy. A deleted file's rules stay in the
-    conversation until compaction. fx no longer rebuilds rules from earlier
+    again does not deliver it again. fx no longer rebuilds rules from earlier
     tool calls into the instructions.
+  - **Changed rules** (revised 2026-12-13): the instructions keep the
+    project rules the conversation first sent in its process, so an edited
+    rule file never rewrites the cached prefix. Each turn starts by checking
+    every rule file the model holds a copy of: the session-start files, a
+    session-start file that appeared since, and each file a saved note
+    delivered (`src/core/agent/runtime/orchestrator.zig` queueRuleUpdates).
+    A changed file goes in a note on the turn's own message: its changed
+    lines when they are shorter than half the file, or else the whole file,
+    which says it replaces the earlier copy
+    (`src/core/rule_updates/rule_updates.zig`). A deleted file gets a note
+    that its rules no longer apply. The note saves each file with its
+    stamp, so the gate does not deliver the file again. The copies live in
+    memory only: a resume, `/resume`, and a compaction gather the
+    instructions again, and a file that a saved note covers and that
+    changed since goes whole, so no older note contradicts the
+    instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
+    p6-mutant-edit-in-instructions.cfg).
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -2950,6 +2965,85 @@ not drop the cached prompt):
   from line 1 and kept them all in memory. **Alternative:** fold the owed
   reports into the snapshot, which needs the host's report rules in the
   manager and a new record an older fx reads as damage.
+- **D116 Decision:** a fork takes the saved permission rules its source
+  has when it forks, allows and denies, not the ones it had at the fork
+  point. `/permissions remember` and `/permissions revoke` save the whole
+  rule set as one `permissions` setting, at any time, so a fork that
+  copied lines 2..S (D5) kept only what was saved by the end of turn S: a
+  deny saved later was missing, and an allow revoked later came back.
+  - **Write:** when the source saved its rules after S, the fork's first
+    batch ends, after the copies' registrations (D97), with one more
+    `permissions` line holding the source's newest value, read from the
+    source's lines after S up to the first damaged line. The source is
+    not written. Every fork goes through the manager's fork: `/fork` in
+    the app, `fx session fork`, and `fx session recover`.
+  - **Ids:** each rule keeps its id and the value keeps its next id, as
+    the rules saved before S always did. The fork has its own setting, so
+    a revoke by id changes only the session it runs in, and its later
+    rules get ids after the copied ones.
+  - **Session approvals:** `always` answers live only in the process
+    that gave them and are not saved rules, so a fork does not take them.
+  - **Model:** `Fork.tla` `ForkTakesNewestRules`, checked by
+    `Fork.mutants.cfg`.
+
+  **Why:** the person saved a rule for this conversation's work, and a
+  fork goes on with that work, so a deny must hold there as in the
+  source. **Alternative:** new ids in the fork, which keep nothing apart
+  that the fork's own setting does not already, and change the ids of the
+  rules before S; or copy the source's rules in each host that forks,
+  which every new fork path would have to repeat.
+
+- **D116 Decision:** a question that a stop left open is asked again when
+  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
+  direct or through `toolbox`, whose result was not recorded when fx
+  stopped, so a resume answers it as one that may have partly run (D28).
+  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  - **When:** a continued turn asks each such call of its newest step
+    before its first model request, on every host that continues a stopped
+    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
+    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
+    control dir answer that waits for the call (the Mac app) answers it
+    first, and then nothing is asked.
+  - **What:** the same call, under the id and arguments the model gave it,
+    goes through the host's own question path, so it gets the answer a live
+    call gets: the terminal's box with the same questions and options in
+    the same order, laid out for the terminal's size now; on ACP and libfx,
+    which ask no one, the answer that no question can be shown. Drafts are
+    not saved, so the box starts empty.
+  - **Once:** no model request goes out before the answer. The answer takes
+    the place of the may-have-partly-run result, and the save before the
+    first request holds it, so a later stop keeps it and asks nothing. A
+    stop while the question shows again leaves the call open, and the next
+    resume asks again.
+  - **Count:** before the question shows again, the continuation writes the
+    turn as it stands, so its count of abrupt deaths reaches the log first,
+    and with it every answer the step already holds, such as a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`).
+  - **Cancel:** Esc on the question cancels the turn, as it does live: the
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
+  - **Subagents:** a subagent's question goes to its parent as a message,
+    which is not safe to send twice, so a subagent's open call keeps the
+    may-have-partly-run result. When the parent asks the person for it,
+    that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
+
+  **Why:** the box closed with the window, and the resumed turn told the
+  model the question may have partly run, so the turn went on without the
+  person's answer. **Alternative:** show the box from the app before the
+  turn is queued, which needs a second question path beside the worker's.
 
 ## Design Risks And Failure Behavior
 

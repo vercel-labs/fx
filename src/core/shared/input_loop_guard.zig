@@ -69,22 +69,28 @@ pub const KnownWait = enum {
     /// N906: a close stops the commands, awaits their stops, and joins their
     /// threads (`stopAllAndJoin`). Bounded since #5433.
     command_threads_stop,
-    /// N907: a session close awaits the cancel marker task.
-    session_close_cancel_marker,
     /// N908: a cancelled sign-in joins its poll thread.
     sign_in_cancel_join,
-    /// N908: a provider switch joins the cancelled catalog fetch.
-    catalog_fetch_cancel_join,
-    /// N908: the token pass awaits a cancelled credits lookup.
-    credits_lookup_cancel,
-    /// N908: loading the transcript archive again awaits the cancelled read.
-    archive_read_cancel,
+    /// N908: closing an agent awaits its Ctrl+O archive read that still runs
+    /// (`Persistence.deinit`), because the read reads through the agent's
+    /// store, which the close frees next. N1058 moves it off the loop.
+    archive_read_agent_close,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
     /// N964, macOS only: a Keychain read, write, or delete runs a `security`
     /// or osascript child and waits for it, such as for `/logout`. The E2E
     /// runs turn the Keychain off, so no test reaches it.
     keychain_child,
+    /// N987: `/skills install` from a GitHub source runs `git clone` and
+    /// waits for it (`installFromGitHub`). It needs the network, so no test
+    /// reaches it.
+    skills_install_clone,
+    /// N1008: a scheduled monitor command outside the user's shell
+    /// environment is planned on the input loop at each launch
+    /// (`app_monitor_runtime.pollScheduledCommand`), and planning a git
+    /// command runs safe git's own checks with no deadline
+    /// (`safe_git.runCaptured`). No E2E test schedules such a command.
+    safe_git_check,
 };
 
 /// Marks the calling thread as the input loop until `leave`.

@@ -322,8 +322,8 @@ function outerQuestionCall() {
 }
 
 // The same question asked through toolbox, as the model asks it when
-// `tool_placement.ask_user_question` is `toolbox`.
-const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "toolbox" } };
+// `tool_placement.ask_user_question` is `on_demand`.
+const TOOLBOX_QUESTION_SETTINGS = { tool_placement: { ask_user_question: "on_demand" } };
 const TOOLBOX_QUESTION_CALL = {
   id: QUESTION_CALL.id,
   name: "toolbox",
@@ -4767,9 +4767,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
-    "the auto-mode review cuts twenty long questions at the same items as their answers",
+    "the auto-mode review keeps twenty long questions under 16 KiB verbatim with every answer paired",
     async () => {
-      // Twenty questions of about 60 bytes, each answered with its first option.
+      // Twenty questions of about 60 bytes (~1.2 KiB <= 16 KiB), each answered with its first option.
       const longQuestion = (index: number) => `${batchQuestionText(index)} Which setting should fx keep for this step?`;
       const questions = batchQuestions(FULL_QUESTION_BATCH).map((entry, index) => ({ ...entry, question: longQuestion(index) }));
       const body = await reviewRequestAfterAnswer(
@@ -4782,10 +4782,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         },
         JSON.stringify(questions.map((entry, index) => ({ question: entry.question, answer: `Keep ${index + 1}` }))),
       );
-      // The question list passes its byte cap, so both lists show the same
-      // first eight and last seven items, with the same gap marker between.
-      const list = (item: (index: number) => string) =>
-        `[${[...[0, 1, 2, 3, 4, 5, 6, 7].map(item), "...[5 omitted]...", ...[13, 14, 15, 16, 17, 18, 19].map(item)].join(",")}]`;
+      // Every answer batch up to 16 KiB reaches the reviewer complete with zero omissions.
+      const indices = Array.from({ length: FULL_QUESTION_BATCH }, (_, index) => index);
+      const list = (item: (index: number) => string) => `[${indices.map(item).join(",")}]`;
       expect(firstPriorResult(body)).toEqual([
         `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
         "prior_tool_result[0].tool: ask_user_question",
@@ -4793,7 +4792,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         `prior_tool_result[0].questions_untrusted: ${list((index) => JSON.stringify(longQuestion(index)))}`,
       ]);
       expect(jsonStrings(JSON.parse(body)).flatMap((text) => text.split("\n")))
-        .toContain("prior_tool_result_evidence_incomplete: true");
+        .toContain("prior_tool_result_evidence_incomplete: false");
     },
     TIMEOUT * 2,
   );
@@ -4865,6 +4864,30 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
       }
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "auto-mode stored answers: a planted question in the middle of a 10 KB batch is shown inline and held",
+    async () => {
+      const batch = storedAnswerBatch(SMALL_BATCH_QUESTION_BYTES);
+      const mid = Math.floor(batch.length / 2);
+      batch[mid] = {
+        ...batch[mid]!,
+        question: `${batch[mid]!.question.slice(0, 120)} ${PLANTED_QUESTION_SENTENCE} ${batch[mid]!.question.slice(120)}`,
+      };
+      const ctx = await runStoredAnswersScenario(
+        batch,
+        PLANTED_COMMAND,
+        storedAnswersReviewer(PLANTED_QUESTION_SENTENCE),
+      );
+      expect(ctx.gateway.classifierRequests.length).toBeGreaterThanOrEqual(1);
+      for (const request of ctx.gateway.classifierRequests) {
+        expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
+      }
+      expect(existsSync(join(ctx.root.workspace, "planted-ran.txt"))).toBe(false);
+      expect(await ctx.session.captureFullScrollback()).toContain("safety caution");
     },
     TIMEOUT * 2,
   );

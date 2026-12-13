@@ -182,7 +182,7 @@ pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
         else => return err,
     };
     defer f.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(alloc, &f, max_read_bytes);
+    return try io_mod.readFileToEndPassingCancel(alloc, &f, max_read_bytes);
 }
 
 const profile_lock_deadline_ms: u64 = 2_000;

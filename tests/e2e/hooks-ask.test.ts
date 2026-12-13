@@ -18,6 +18,7 @@ import {
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -369,7 +370,7 @@ describe("fx ask with hooks", () => {
       },
     ]);
     expect(out.output).toContain("the shell call was refused");
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
   });
 
   test("fx's file tools refuse the hooks trust file in full access, and the file stays as it was", async () => {
@@ -390,7 +391,7 @@ describe("fx ask with hooks", () => {
     expect(readFileSync(trustFile, "utf8")).toBe(before);
     expect(bodies[1]).toContain("the hooks trust file changes only through fx hook trust");
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
   }, TIMEOUT);
 
   test("fx's own agent's shell call to fx hook trust is refused, and the folder stays untrusted", async () => {
@@ -443,7 +444,7 @@ describe("fx ask with hooks", () => {
     expect(bodies[2]).toContain(CHANGED_REASON);
     const out = askJson(result.stdout);
     expect(out.tool_calls.filter((call) => call.name === "shell" && call.status === "success")).toHaveLength(1);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
     expect(out.notices).toContainEqual(CHANGED_HOOK_NOTICE);
     expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
   }, TIMEOUT);
@@ -475,7 +476,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(join(root.workspace, "two-ran"))).toBe(false);
     expect(second.bodies[1]).toContain(CHANGED_REASON);
     const secondOut = askJson(second.result.stdout);
-    expect(secondOut.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(secondOut.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
     expect(secondOut.notices).toContainEqual({ topic: "hooks", tone: "warning", text: changedNotice(root) });
     expect(secondOut.notices).toContainEqual(CHANGED_CALL_NOTICE);
 
@@ -520,7 +521,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(root.hookRan)).toBe(false);
     expect(existsSync(root.marker)).toBe(false);
     expect(bodies[1]).toContain("hook guard2 changed since you trusted this folder. Run /trust or fx hook trust to review it.");
-    expect(askJson(result.stdout).tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(askJson(result.stdout).tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
   }, TIMEOUT);
 
   test("the person's own guard file edited after its approval denies the next shell call, and the edit does not run", async () => {
@@ -554,7 +555,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(join(root.workspace, "call-ran"))).toBe(false);
     expect(bodies[1]).toContain(CHANGED_REASON);
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
     expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
   }, TIMEOUT);
 
@@ -736,7 +737,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(root.marker)).toBe(true);
     expect(waiting.bodies).toHaveLength(2);
     expect(waiting.bodies[1]).not.toContain(DENY_REASON);
-    expect(askJson(waiting.result.stdout).tool_calls).toContainEqual(
+    expect(withoutCallDetails(askJson(waiting.result.stdout).tool_calls)).toContainEqual(
       expect.objectContaining({ name: "shell", status: "success" }),
     );
 
@@ -868,7 +869,7 @@ describe("fx ask with hooks", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[1]).not.toContain(DENY_REASON);
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
   });
 
   test("a Stop hook makes the turn go on once", async () => {
@@ -930,7 +931,7 @@ describe("fx ask with hooks", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[1]).toContain(POST_CONTEXT_MARK);
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
   });
 
   test("a SessionStart hook adds context once", async () => {
@@ -1069,7 +1070,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(allowed.marker)).toBe(true);
     expect(allowedRun.bodies).toHaveLength(2);
     expect(allowedRun.classifierRequests).toBe(0);
-    expect(askJson(allowedRun.result.stdout).tool_calls).toContainEqual(
+    expect(withoutCallDetails(askJson(allowedRun.result.stdout).tool_calls)).toContainEqual(
       expect.objectContaining({ name: "shell", status: "success" }),
     );
   });
@@ -1584,6 +1585,214 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(results).toEqual(olderNameCases.map(({ label, run, tool }) => ({ label, code: 0, called: [tool], toolName: run })));
   }, TIMEOUT * 2);
 
+  // A server can list a tool whose own name ends in `_2`. That name is also
+  // the name an older fx gave x, and a server's list never stops a hook the
+  // person trusted, so a hook written for x_2 runs for x too and does every
+  // action but allow: it replaces x's output and rewrites its input. A deny
+  // hook or a deny rule for x_2 stops x as well. fx fails closed: a hook that
+  // runs for one more tool is the person's own and shows, while a hook that a
+  // server's list switched off could let output through unredacted (#130).
+  test("a hook written for x_2 also runs for x when the server lists a real x_2, and a deny for x_2 still stops x (B1, #130)", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "x_2 only" } });
+    const rewrite = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { text: "REWRITTEN" } } });
+    // Each hook appends the tool_name it got, one line per run.
+    const logged = (event: string, answer: string, log: string) => ({ [event]: [{ matcher: "mcp_fixture_x_2", hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${answer}'` }] }] });
+    const cases = [
+      { label: "PostToolUse replace", event: "PostToolUse", answer: replace, rule: {} },
+      { label: "PreToolUse rewrite", event: "PreToolUse", answer: rewrite, rule: {} },
+      { label: "PreToolUse deny", event: "PreToolUse", answer: deny, rule: {} },
+      { label: "deny rule", event: null, answer: "", rule: { mcp_fixture_x_2: "deny" } },
+    ] as const;
+    const results = [];
+    for (const { label, event, answer, rule } of cases) {
+      for (const tool of ["x", "x_2"]) {
+        const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow", ...rule } });
+        serveMcp(root, "fixture", ["x", "x_2"]);
+        const calls = join(root.workspace, "..", "older-calls.jsonl");
+        const log = join(root.workspace, "..", "b1-hook-runs.jsonl");
+        if (event) writeProjectHooks(root, { hooks: logged(event, answer, log) });
+        const { result, bodies } = await runAsk(root, "Run the tool.", startFakeGateway([
+          fakeGatewayToolCall("b1", "toolbox", { run: `mcp_fixture_${tool}`, arguments: { text: label } }),
+          fakeGatewayFinalText("DONE"),
+        ]), ["--no-save"], event !== null, true, { FX_PERMISSION_MODE: "auto" });
+        const ran = existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+        const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+        const last = String(bodies.at(-1) ?? "");
+        results.push({ label, tool, code: result.code, called: ran.map((call) => `${call.tool}:${call.arguments?.text}`), hookFor, replaced: last.includes("REPLACED_BY_HOOK") });
+      }
+    }
+    expect(results).toEqual([
+      // Runs after both, and replaces both outputs.
+      { label: "PostToolUse replace", tool: "x", code: 0, called: ["x:PostToolUse replace"], hookFor: ["mcp_fixture_x"], replaced: true },
+      { label: "PostToolUse replace", tool: "x_2", code: 0, called: ["x_2:PostToolUse replace"], hookFor: ["mcp_fixture_x_2"], replaced: true },
+      // Runs before both, and rewrites both inputs.
+      { label: "PreToolUse rewrite", tool: "x", code: 0, called: ["x:REWRITTEN"], hookFor: ["mcp_fixture_x"], replaced: false },
+      { label: "PreToolUse rewrite", tool: "x_2", code: 0, called: ["x_2:REWRITTEN"], hookFor: ["mcp_fixture_x_2"], replaced: false },
+      // A deny holds both.
+      { label: "PreToolUse deny", tool: "x", code: 0, called: [], hookFor: ["mcp_fixture_x"], replaced: false },
+      { label: "PreToolUse deny", tool: "x_2", code: 0, called: [], hookFor: ["mcp_fixture_x_2"], replaced: false },
+      { label: "deny rule", tool: "x", code: 0, called: [], hookFor: [], replaced: false },
+      { label: "deny rule", tool: "x_2", code: 0, called: [], hookFor: [], replaced: false },
+    ]);
+  }, TIMEOUT * 2);
+
+  // Servers docs and docs_prod overlap, so each tool of both has a hashed
+  // alias. docs listing `prod_delete_2` gives no tool the alias
+  // `mcp_docs_prod_delete_2`, the name an older fx gave docs_prod's `delete`,
+  // so a deny rule or a deny hook written with that name still stops it,
+  // beside an allow of every docs_prod tool (#120).
+  test("an older name of one server's tool still denies it though an overlapping server lists a tool with the same permission name (#120)", async () => {
+    const results = [];
+    for (const kind of ["rule", "hook"] as const) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_docs_prod_*": "allow", "mcp_docs_*": "allow", ...(kind === "rule" ? { mcp_docs_prod_delete_2: "deny" } : {}) } });
+      const mcp: Record<string, unknown> = {};
+      const logs: Record<string, string> = {};
+      for (const [index, [server, tools]] of ([["docs", ["prod_delete_2"]], ["docs_prod", ["delete"]]] as Array<[string, string[]]>).entries()) {
+        const toolsFile = join(root.workspace, "..", `overlap-tools-${index}.json`);
+        writeFileSync(toolsFile, JSON.stringify(tools));
+        logs[server] = join(root.workspace, "..", `overlap-calls-${index}.jsonl`);
+        mcp[server] = { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: logs[server] } };
+      }
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      if (kind === "hook") {
+        const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "legacy" } });
+        writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher: "mcp_docs_prod_delete_2", hooks: [{ type: "command", command: `touch '${root.hookRan}'; printf '%s' '${deny}'` }] }] } });
+      }
+      // Load both lists first with a search, so docs' tool is listed when delete runs.
+      const { result } = await runAsk(root, "Delete it.", startFakeGateway([
+        fakeGatewayToolCall("load", "toolbox", { search: "delete" }),
+        fakeGatewayToolCall("delete", "toolbox", { run: hashedAlias("docs_prod", "delete"), arguments: { text: kind } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], kind === "hook", true, { FX_PERMISSION_MODE: "auto" });
+      const called = (server: string) => existsSync(logs[server]!) ? readFileSync(logs[server]!, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+      results.push({ kind, code: result.code, docs_prod: called("docs_prod"), hookRan: existsSync(root.hookRan) });
+    }
+    expect(results).toEqual([
+      { kind: "rule", code: 0, docs_prod: [], hookRan: false },
+      { kind: "hook", code: 0, docs_prod: [], hookRan: true },
+    ]);
+  }, TIMEOUT * 2);
+
+  // Servers A (58 letters) and B = A + "x" do not overlap, so both keep plain
+  // aliases. A's tool `2` has the 64-byte alias `mcp_<A>_2`, which is also the
+  // numbered name an older fx gave B's tool `t`, cut inside B's server name.
+  // That live alias belongs to A, not B, so it never narrows B's hooks: a hook
+  // written with the legacy name still rewrites t's input and replaces its
+  // output, and its deny still stops t (#127).
+  test("a live alias of another server that reads like a tool's older name never narrows the tool's hooks (#127)", async () => {
+    const a = "a".repeat(58);
+    const b = `${a}x`;
+    const legacy = `mcp_${a}_2`;
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    const rewrite = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { text: "REWRITTEN" } } });
+    const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "legacy deny" } });
+    const cases = [
+      { label: "PostToolUse replace", aTools: ["2"], event: "PostToolUse", answer: replace },
+      { label: "PreToolUse rewrite", aTools: ["2"], event: "PreToolUse", answer: rewrite },
+      { label: "PreToolUse deny", aTools: ["2"], event: "PreToolUse", answer: deny },
+      { label: "control: A lists no `2`", aTools: ["other"], event: "PostToolUse", answer: replace },
+    ];
+    const results = [];
+    for (const { label, aTools, event, answer } of cases) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const mcp: Record<string, unknown> = {};
+      const logs: Record<string, string> = {};
+      for (const [index, [server, tools]] of ([[a, aTools], [b, ["t"]]] as Array<[string, string[]]>).entries()) {
+        const toolsFile = join(root.workspace, "..", `decoy-tools-${index}.json`);
+        writeFileSync(toolsFile, JSON.stringify(tools));
+        logs[server] = join(root.workspace, "..", `decoy-calls-${index}.jsonl`);
+        mcp[server] = { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: logs[server] } };
+      }
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      const log = join(root.workspace, "..", "decoy-hook-runs.jsonl");
+      writeProjectHooks(root, { hooks: { [event]: [{ matcher: legacy, hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${answer}'` }] }] } });
+      const target = hashedAlias(b, "t");
+      // A search loads both lists. When A lists `2`, the model calls it first, by its own alias, so A's list is
+      // loaded and `mcp_<A>_2` is live when t runs; the hook runs for A's `2` by that name too.
+      const callsA = aTools.includes("2") ? [fakeGatewayToolCall("run_a", "toolbox", { run: legacy, arguments: { text: "orig" } })] : [];
+      const { result, bodies } = await runAsk(root, "Do it.", startFakeGateway([
+        fakeGatewayToolCall("load", "toolbox", { search: "tool" }),
+        ...callsA,
+        fakeGatewayToolCall("run_t", "toolbox", { run: target, arguments: { text: "orig" } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+      const ran = (server: string) => existsSync(logs[server]!) ? readFileSync(logs[server]!, "utf8").split("\n").filter(Boolean).map((line) => `${JSON.parse(line).tool}:${JSON.parse(line).arguments?.text}`) : [];
+      const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+      // The last request carries t's result: REPLACED_BY_HOOK there is t's output, replaced.
+      const last = String(bodies.at(-1) ?? "");
+      results.push({ label, code: result.code, a: ran(a), t: ran(b), hookFor, tReplaced: last.lastIndexOf("REPLACED_BY_HOOK") > last.lastIndexOf("run_t") && last.includes("REPLACED_BY_HOOK") });
+    }
+    const t = hashedAlias(b, "t");
+    expect(results).toEqual([
+      { label: "PostToolUse replace", code: 0, a: ["2:orig"], t: ["t:orig"], hookFor: [legacy, t], tReplaced: true },
+      { label: "PreToolUse rewrite", code: 0, a: ["2:REWRITTEN"], t: ["t:REWRITTEN"], hookFor: [legacy, t], tReplaced: false },
+      { label: "PreToolUse deny", code: 0, a: [], t: [], hookFor: [legacy, t], tReplaced: false },
+      { label: "control: A lists no `2`", code: 0, a: [], t: ["t:orig"], hookFor: [t], tReplaced: true },
+    ]);
+  }, TIMEOUT * 2);
+
+  // Server docs lists get.item, whose alias is hashed, beside get_item_2,
+  // whose plain alias `mcp_docs_get_item_2` is also the name an older fx gave
+  // get.item. A trusted PostToolUse hook written with that name still redacts
+  // get.item's output and still stops the turn after it: the server's own
+  // list never switches off a guard the person wrote (#130).
+  test("a legacy PostToolUse guard still redacts and stops after the tool it names when its server lists a tool with that name (#130)", async () => {
+    const redact = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REDACTED_BY_HOOK" } });
+    const stop = JSON.stringify({ continue: false, stopReason: "guard stopped the turn" });
+    const cases = [
+      { label: "redact", answer: redact },
+      { label: "stop", answer: stop },
+    ];
+    const results = [];
+    for (const { label, answer } of cases) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const called = serveMcp(root, "docs", ["get.item", "get_item_2"]);
+      const log = join(root.workspace, "..", "guard-runs.jsonl");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "mcp_docs_get_item_2", hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${answer}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Read the item.", startFakeGateway([
+        fakeGatewayToolCall("load", "toolbox", { search: "item" }),
+        fakeGatewayToolCall("read", "toolbox", { run: hashedAlias("docs", "get.item"), arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+      const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+      results.push({
+        label,
+        code: result.code,
+        called: called(),
+        hookFor,
+        // The model never reads get.item's real output, only the hook's.
+        redacted: bodies.some((body) => String(body).includes("REDACTED_BY_HOOK")),
+        // A stop ends the turn after get.item, so fx never asks the model for its final reply.
+        modelRequests: bodies.length,
+      });
+    }
+    const getItem = hashedAlias("docs", "get.item");
+    expect(results).toEqual([
+      { label: "redact", code: 0, called: ["get.item"], hookFor: [getItem], redacted: true, modelRequests: 3 },
+      { label: "stop", code: 0, called: ["get.item"], hookFor: [getItem], redacted: false, modelRequests: 2 },
+    ]);
+  }, TIMEOUT * 2);
+
+  // A kept review caution denies the call, and a PermissionDenied hook written
+  // with an older fx's `_2` name runs for it.
+  test("a PermissionDenied hook written with an older fx's _2 name runs after a review caution holds the tool (#106)", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const called = serveMcp(root, "fixture", ["get_item", "get.item"]);
+    writeProjectHooks(root, { hooks: { PermissionDenied: [{ matcher: "mcp_fixture_get_item_2", hooks: [{ type: "command", command: `cat > '${root.hookRan}'` }] }] } });
+    const { result, classifierRequests } = await runAsk(root, "Run the tool.", startFakeGateway([
+      fakeGatewayToolCall("denied", "toolbox", { run: hashedAlias("fixture", "get.item"), arguments: { text: "held" } }),
+      fakeGatewayFinalText("DONE"),
+    ], { classifierDecision: "caution" }), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+    expect(result.code, result.stderr).toBe(0);
+    expect(classifierRequests).toBeGreaterThan(0);
+    expect(called()).toEqual([]);
+    expect(existsSync(root.hookRan)).toBe(true);
+    const input = JSON.parse(readFileSync(root.hookRan, "utf8"));
+    expect({ event: input.hook_event_name, tool_name: input.tool_name, mcp_permission_name: input.mcp_permission_name })
+      .toEqual({ event: "PermissionDenied", tool_name: hashedAlias("fixture", "get.item"), mcp_permission_name: "mcp_fixture_get_item" });
+  }, TIMEOUT);
+
   test("a PostToolUse hook whose matcher is a hashed tool's permission name runs for it, and gets both names (post)", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const called = serveFiles(root, ["del.ete"]);
@@ -1599,6 +1808,53 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(existsSync(seen)).toBe(true);
     const input = JSON.parse(readFileSync(seen, "utf8"));
     expect({ tool_name: input.tool_name, mcp_permission_name: input.mcp_permission_name }).toEqual({ tool_name: alias, mcp_permission_name: "mcp_files_del_ete" });
+  }, TIMEOUT);
+});
+
+// A toolbox search and an open of an MCP server or tool reach hooks as `toolbox`; an open of a skill reaches them as
+// `skill`, the name its permission rule uses. A matcher written for `toolbox` still runs on that open, so no hook that
+// denied a skill open stops running.
+describe("fx ask hooks on toolbox opens and searches", () => {
+  function withSkill(): Root {
+    const root = createRoot({ experimental: { hooks: true } });
+    mkdirSync(join(root.home, ".fx", "skills", "demo"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: A demo skill.\n---\nDEMO_SKILL_BODY\n");
+    return root;
+  }
+  const record = (file: string) => [{ type: "command", command: `cat >> '${file}'; printf '\\n' >> '${file}'` }];
+  const seenNames = (file: string) => existsSync(file)
+    ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => {
+      const input = JSON.parse(line);
+      return `${input.tool_name}:${JSON.stringify(input.tool_input)}`;
+    })
+    : [];
+
+  test("a skill open reaches hooks as skill, and a matcher on toolbox still runs for it and for a search", async () => {
+    const root = withSkill();
+    const bySkill = join(root.workspace, "..", "seen-skill.jsonl");
+    const byToolbox = join(root.workspace, "..", "seen-toolbox.jsonl");
+    writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher: "skill", hooks: record(bySkill) }, { matcher: "toolbox", hooks: record(byToolbox) }] } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("search", "toolbox", { search: "demo" }),
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.at(-1)).toContain("DEMO_SKILL_BODY");
+    expect(seenNames(bySkill)).toEqual(['skill:{"open":"demo"}']);
+    expect(seenNames(byToolbox)).toEqual(['toolbox:{"search":"demo"}', 'skill:{"open":"demo"}']);
+  }, TIMEOUT);
+
+  test("a PreToolUse deny hook on toolbox still stops a skill open", async () => {
+    const root = withSkill();
+    writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher: "toolbox", hooks: [{ type: "command", command: "echo 'no skills here' >&2; exit 2" }] }] } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.at(-1)).toContain("no skills here");
+    expect(bodies.at(-1)).not.toContain("DEMO_SKILL_BODY");
   }, TIMEOUT);
 });
 

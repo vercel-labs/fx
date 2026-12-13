@@ -21,6 +21,7 @@ const worker_runtime = @import("../worker_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
+const continuation = @import("../../continuation/continuation.zig");
 const result_store = @import("../../session/result_store.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
@@ -80,6 +81,7 @@ const runtime_execution_memory = @import("execution_memory.zig");
 const request_image_budget = @import("request_image_budget.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const runtime_agent = @import("agent.zig");
+const sent_rules = @import("sent_rules.zig");
 const runtime_tool_admission = @import("tool_admission.zig");
 const runtime_interruption = @import("interruption.zig");
 const recovery_rules = @import("../../recovery/recovery.zig");
@@ -1227,6 +1229,232 @@ fn endBeforeFirstStep(
             return error.CrashLoop;
         },
     }
+}
+
+/// How asking a resumed turn's open questions again went.
+const AskedAgain = enum { none, answered, cancelled };
+
+/// Asks again each question the stop left open in a resumed turn's newest
+/// step, before the turn's first request (D116), and puts each answer in the
+/// place of the one that says it may have partly run, in `within_turn_suffix`.
+/// The question goes through the host's own question path, as a live call
+/// does: the terminal's box, or the answer a host that asks no one gives.
+/// First the turn is written as it stands, so the continuation's count of
+/// abrupt deaths and every answer the step holds are in the log before
+/// anything shows (`tests/tla/recovery/Resume.tla` `Rerun`); the next save
+/// writes the new answer, as a fresh copy of the continuation. A turn
+/// cancelled before this asks nothing and writes nothing, and a cancel while
+/// one shows stops there, with the answer its cancel gave.
+fn askStoppedQuestionsAgain(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    config: Config,
+    job: QueuedPrompt,
+    turn_id: u64,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+) !AskedAgain {
+    const checkpoint = job.resumed.checkpoint orelse return .none;
+    const asker: continuation.Asker = if (config.origin == .subagent) .parent else .person;
+    if (continuation.openQuestion(asker) == .keep_answer) return .none;
+    const steps = checkpoint.execution.tool_steps;
+    if (steps.len == 0) return .none;
+    const step = steps[steps.len - 1];
+    for (step.tool_calls) |call| {
+        if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
+    } else return .none;
+    // A turn cancelled before it got here asks nothing and writes nothing:
+    // its first cancel check ends it (RULES.md R2.4).
+    if (config.cancel_flag.load(.seq_cst)) return .cancelled;
+    const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
+        debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
+        return .none;
+    };
+    // The turn as it stands, with every answer it holds, such as one the
+    // control dir gave before the turn was queued, so none is lost when fx
+    // stops while a question shows again.
+    try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
+    for (step.tool_calls) |call| {
+        const question = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
+        debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
+        const execution = deps.executeToolCall(.{
+            .call_allocator = arena,
+            .result_allocator = arena,
+            .call = question,
+            .authority = .ordinary,
+            .credential = activeCredentialLease(job.api_key, job),
+            .permission_mode = job.permission_mode,
+            .authorized_image_catalog = job.authorized_image_catalog,
+            .current_turn_messages = within_turn_suffix.items,
+            .session_grants = &.{},
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = job.agent_settings,
+            .toolbox_behind = config.toolbox_behind,
+            .toolbox_mcp_servers = config.toolbox_mcp_servers,
+            .lifecycle_id = .{ .turn_id = turn_id, .call_id = call.id },
+        }) catch |err| blk: {
+            if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
+            // A cancel keeps the answer that the question may have partly run.
+            if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) return .cancelled;
+            break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, question.name, err) };
+        };
+        if (execution.result_commit) |commit| try commit.commit();
+        // The answer's size limit, stored body, and the user's words, as a
+        // live call's result gets them.
+        var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, question, execution, null);
+        runtime_execution_memory.applyToolResultMemory(&prepared.memory, execution.tool_result_memory);
+        const status: types.PersistedToolStatus = if (execution.status == .success) .success else .failure;
+        for (within_turn_suffix.items[issuing + 1 ..]) |*message| {
+            if (message.role != .tool) continue;
+            if (!std.mem.eql(u8, message.tool_call_id orelse continue, call.id)) continue;
+            message.* = try runtime_tool_batch.toolResultMessage(arena, question, prepared.model_output, prepared.memory, status);
+            break;
+        }
+        if (execution.cancelled or config.cancel_flag.load(.seq_cst)) return .cancelled;
+    }
+    return .answered;
+}
+
+/// The question to ask again for `call`, when one of `results` answers it as
+/// a question a stop left open (`session_codec.isStoppedQuestion`) and it
+/// runs fx's own question tool: `call` itself, or the question a `toolbox`
+/// run carries, which runs as the live loop runs it (`toolboxRunSubject`).
+/// A host's tool with that name may have effects outside fx, so it keeps its
+/// host's rule for running again. Allocates in `arena`.
+fn stoppedBuiltinQuestion(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    call: ToolCall,
+    results: []const types.PersistedToolResult,
+) Allocator.Error!?ToolCall {
+    for (results) |result| {
+        if (try session_codec.isStoppedQuestion(arena, call, result)) break;
+    } else return null;
+    var question = call;
+    if (try toolbox.carriedCall(arena, call.name, call.arguments_json)) |run| {
+        question.name = run.name;
+        question.arguments_json = run.arguments_json;
+        question.carried_by = call.name;
+    }
+    const tool = registry.lookup(question.name) orelse return null;
+    return if (tool.executor_kind == .ask_user_question) question else null;
+}
+
+test "only fx's own question tool is asked again, never a host's tool with its name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const question_tool = tool_dispatch.Tool{
+        .name = "ask_user_question",
+        .description = "ask",
+        .model_schema = .{ .name = "ask_user_question", .description = "ask" },
+        .executor_kind = .ask_user_question,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var host_tool = question_tool;
+    host_tool.executor_kind = .host;
+    const direct: ToolCall = .{ .id = "q1", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" };
+    const carried: ToolCall = .{ .id = "q1", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" };
+    const results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", null)};
+    const own = tool_dispatch.Registry{ .tools = &.{question_tool} };
+    const hosted = tool_dispatch.Registry{ .tools = &.{host_tool} };
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &results) != null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, carried, &results) != null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, hosted, direct, &results) == null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, hosted, carried, &results) == null);
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, .{}, direct, &results) == null);
+    // A recorded answer is no open question.
+    const answered = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })};
+    try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &answered) == null);
+}
+
+test "a resumed turn asks its open question as the question tool itself, and a cancelled one asks and writes nothing" {
+    const support = @import("tests/support.zig");
+    const Sink = struct {
+        appends: usize = 0,
+        ran: std.ArrayList([]u8) = .empty,
+
+        fn append(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.appends += 1;
+        }
+
+        fn execute(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.ran.append(std.testing.allocator, try std.testing.allocator.dupe(u8, request.call.name));
+            return .{ .model_output = "[{\"question\":\"Which?\",\"answer\":\"A\"}]" };
+        }
+    };
+    const question_tool = tool_dispatch.Tool{
+        .name = "ask_user_question",
+        .description = "ask",
+        .model_schema = .{ .name = "ask_user_question", .description = "ask" },
+        .executor_kind = .ask_user_question,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var calls = [_]ToolCall{.{ .id = "q1", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" }};
+    var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+
+    for ([_]bool{ true, false }) |cancelled| {
+        var sink: Sink = .{};
+        defer {
+            for (sink.ran.items) |name| std.testing.allocator.free(name);
+            sink.ran.deinit(std.testing.allocator);
+        }
+        var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+        defer fake.deinit();
+        var deps = fake.deps();
+        deps.ctx = &sink;
+        deps.append_turn_piece = Sink.append;
+        deps.execute_tool_call = Sink.execute;
+        deps.tool_registry = .{ .tools = &.{question_tool} };
+        var fixture: support.PromptFixture = .{};
+        fixture.cancel_flag.store(cancelled, .seq_cst);
+        var job = fixture.job();
+        job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
+        defer finalization.deinit();
+        var suffix: std.ArrayList(ChatMessage) = .empty;
+        try session_runtime.appendExecutionMemoryChatMessages(arena, &suffix, job.resumed.checkpoint.?.execution);
+
+        const asked = try askStoppedQuestionsAgain(&deps, &finalization, arena, fixture.config(), job, 1, &suffix);
+        if (cancelled) {
+            try std.testing.expectEqual(AskedAgain.cancelled, asked);
+            try std.testing.expectEqual(@as(usize, 0), sink.appends);
+            try std.testing.expectEqual(@as(usize, 0), sink.ran.items.len);
+        } else {
+            try std.testing.expectEqual(AskedAgain.answered, asked);
+            try std.testing.expectEqual(@as(usize, 1), sink.appends);
+            try std.testing.expectEqual(@as(usize, 1), sink.ran.items.len);
+            try std.testing.expectEqualStrings("ask_user_question", sink.ran.items[0]);
+            const answer = suffix.items[suffix.items.len - 1];
+            try std.testing.expectEqualStrings("toolbox", answer.tool_name.?);
+            try std.testing.expect(answer.user_answer);
+        }
+    }
+}
+
+/// The index in `messages` of the assistant message that issued `calls`.
+fn issuingMessageIndex(messages: []const ChatMessage, calls: []const ToolCall) ?usize {
+    if (calls.len == 0) return null;
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        const message = messages[index];
+        if (message.role != .assistant or message.tool_calls.len != calls.len) continue;
+        if (std.mem.eql(u8, message.tool_calls[0].id, calls[0].id)) return index;
+    }
+    return null;
 }
 
 /// Shows `text`, a resumed turn's text from its earlier run, on a host that
@@ -4410,7 +4638,9 @@ const replaced_rules_preface = "The rules below replace the earlier copy from th
 /// delivered follow in a note of their own, without sources, and leave
 /// `remind_sources` for this turn.
 fn commitContextNote(
+    owner: Allocator,
     arena: Allocator,
+    rules: *sent_rules.SentRules,
     pending_notes: *std.ArrayList(ChatMessage),
     context_delivery_state: *context_contract.DeliveryState,
     instruction_files: context_contract.InstructionFiles,
@@ -4421,6 +4651,9 @@ fn commitContextNote(
     if (comptime builtin.is_test) {
         if (TestHooks.context_gate_commit) |hook| try hook();
     }
+    // What the note sends becomes the model's copy of each file, which a
+    // later turn checks for changes (`queueRuleUpdates`).
+    for (selected.delivered_rules) |copy| try rules.put(owner, copy.path, copy.stamp, copy.text);
     if (selected.content != null) {
         try commitRulesNote(arena, pending_notes, context_delivery_state, instruction_files, selected, replaced_sources);
     } else {
@@ -4445,7 +4678,7 @@ fn commitRulesNote(
     const sources = try arena.alloc(types.ContextNoteSource, selected.delivered_sources.len);
     var replaces = false;
     for (selected.delivered_sources, sources) |source, *dest| {
-        dest.* = .{ .path = try arena.dupe(u8, source), .stamp = instruction_files.sourceStamp(arena, source) };
+        dest.* = .{ .path = try arena.dupe(u8, source), .stamp = deliveredRuleStamp(arena, instruction_files, selected.delivered_rules, source) };
         if (containsString(replaced_sources, source)) replaces = true;
     }
     const text = if (replaces) try std.mem.concat(arena, u8, &.{ replaced_rules_preface, content }) else content;
@@ -4460,6 +4693,21 @@ fn commitRulesNote(
     selected.content = null;
 }
 
+/// The stamp the selection took before it read `source`, so the saved note
+/// and the model's copy agree; one taken now when the selection has none, as
+/// for a host file.
+fn deliveredRuleStamp(
+    arena: Allocator,
+    instruction_files: context_contract.InstructionFiles,
+    delivered: []const context_contract.RuleCopy,
+    source: []const u8,
+) u64 {
+    for (delivered) |copy| {
+        if (std.mem.eql(u8, copy.path, source) and copy.stamp != 0) return copy.stamp;
+    }
+    return instruction_files.sourceStamp(arena, source);
+}
+
 /// Queues the rules of the folders the turn's attachments come from as a note
 /// on the turn's own message, after the user's text, the way a tool call that
 /// reaches a folder delivers its rules (D93). `images` are the images the host
@@ -4469,7 +4717,9 @@ fn commitRulesNote(
 /// matches. Rules an earlier note delivered are not sent again: a reminder line
 /// stands in for them, as for a tool call.
 fn queueAttachedFolderRules(
+    owner: Allocator,
     arena: Allocator,
+    rules: *sent_rules.SentRules,
     deps: *const AgentRuntimeDeps,
     registry: context_contract.Registry,
     config: Config,
@@ -4503,13 +4753,121 @@ fn queueAttachedFolderRules(
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
     const queued_before = pending_notes.items.len;
-    try commitContextNote(arena, pending_notes, context_delivery_state, registry.instruction_files, &selected, replaced_sources, remind_sources);
+    try commitContextNote(owner, arena, rules, pending_notes, context_delivery_state, registry.instruction_files, &selected, replaced_sources, remind_sources);
     debug_trace.logf("context", "attached folder rules images={d} files={d} omitted={d} notes_queued={d}", .{
         images.len,
         attached.targets.len,
         attached.omissions.len,
         pending_notes.items.len - queued_before,
     });
+}
+
+/// Tells the model, on the turn's own message, about each rule file that
+/// changed since it got its copy: the changed lines, the whole file, or that
+/// the file is gone (`src/core/rule_updates/rule_updates.zig`). The copies are
+/// the rules the conversation kept (`appendProjectRules`), a session-start
+/// file that appeared since, and each file a saved note delivered. A file that
+/// a saved note covers and that changed while fx had no text for it, as after
+/// a resume, goes whole, so no older note contradicts the instructions. The
+/// note keeps each file's stamp, so a later turn and a resume can tell.
+fn queueRuleUpdates(
+    owner: Allocator,
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    registry: context_contract.Registry,
+    config: Config,
+    agent: *runtime_agent.Agent,
+    session_start_stamps: []const context_contract.RuleStamp,
+    note_stamps: []const types.ContextNoteSource,
+    context_delivery_state: *context_contract.DeliveryState,
+    replaced_sources: *std.ArrayList([]const u8),
+    pending_notes: *std.ArrayList(ChatMessage),
+    instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
+) !void {
+    const check = try checkRuleFiles(owner, arena, deps, registry, config, agent, session_start_stamps, note_stamps, context_delivery_state, replaced_sources, pending_notes, instructions, read_check);
+    debug_trace.logf("context", "rule updates checked files={d} notes={d}", .{ check.files, check.notes });
+}
+
+const RuleCheck = struct {
+    files: usize = 0,
+    notes: usize = 0,
+};
+
+fn checkRuleFiles(
+    owner: Allocator,
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    registry: context_contract.Registry,
+    config: Config,
+    agent: *runtime_agent.Agent,
+    session_start_stamps: []const context_contract.RuleStamp,
+    note_stamps: []const types.ContextNoteSource,
+    context_delivery_state: *context_contract.DeliveryState,
+    replaced_sources: *std.ArrayList([]const u8),
+    pending_notes: *std.ArrayList(ChatMessage),
+    instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
+) !RuleCheck {
+    const rules = &agent.sent_rules;
+    if (rules.instructions == null) return .{};
+    var held: std.ArrayList(context_contract.HeldRule) = .empty;
+    for (try rules.held(arena)) |copy| {
+        const stale_note = copy.text == null and containsString(replaced_sources.items, copy.path);
+        try held.append(arena, if (stale_note) .{ .path = copy.path, .stamp = noteStamp(note_stamps, copy.path), .text = null } else copy);
+    }
+    for (session_start_stamps) |entry| {
+        if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
+    }
+    for (note_stamps) |entry| {
+        if (!rules.holds(entry.path) and !heldContains(held.items, entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = entry.stamp, .text = null });
+    }
+    if (held.items.len == 0) return .{};
+
+    var updates = try registry.selectDefaultRuleUpdates(arena, .{
+        .workspace_root = config.workspace_root,
+        .held = held.items,
+        .context_limits = config.context_limits,
+        .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
+    });
+    defer updates.deinit(arena);
+    for (updates.notices) |notice| try deps.pushContextNotice(notice);
+    for (updates.copies) |copy| try rules.put(owner, copy.path, copy.stamp, copy.text);
+    for (updates.removed) |path| rules.remove(owner, path);
+    const content = updates.content orelse return .{ .files = held.items.len };
+
+    const sources = try arena.alloc(types.ContextNoteSource, updates.note_sources.len);
+    for (updates.note_sources, sources) |entry, *source| {
+        source.* = .{ .path = try arena.dupe(u8, entry.path), .stamp = entry.stamp };
+        // The gate does not deliver a file this note already sent.
+        removeString(replaced_sources, entry.path);
+        if (entry.stamp != 0 and !containsString(context_delivery_state.delivered_sources.items, entry.path)) {
+            try context_delivery_state.delivered_sources.append(arena, try arena.dupe(u8, entry.path));
+        }
+    }
+    try pending_notes.append(arena, .{
+        .role = .system,
+        .content = try arena.dupe(u8, content),
+        .context_note = true,
+        .context_note_sources = sources,
+    });
+    debug_trace.logf("context", "rule updates queued files={d} bytes={d}", .{ sources.len, content.len });
+    return .{ .files = held.items.len, .notes = sources.len };
+}
+
+fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
+    for (note_stamps) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) return entry.stamp;
+    }
+    return 0;
+}
+
+fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool {
+    for (held) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) return true;
+    }
+    return false;
 }
 
 /// Counts each instruction file a saved note delivered as delivered when the
@@ -4524,6 +4882,7 @@ fn seedNoteDeliveredSources(
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: *std.ArrayList([]const u8),
+    note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
     history: []const types.HistoryTurn,
     recovery: ?types.ExecutionMemory,
@@ -4534,9 +4893,9 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, instruction_files, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, instruction_files, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, execution.context_notes);
 }
 
 fn seedNoteSources(
@@ -4544,10 +4903,12 @@ fn seedNoteSources(
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: ?*std.ArrayList([]const u8),
+    note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
     for (notes) |note| for (note.sources) |source| {
+        try putNoteStamp(arena, note_stamps, source);
         const current = instruction_files.sourceStamp(arena, source.path);
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
@@ -4565,6 +4926,16 @@ fn seedNoteSources(
         const list = remindable orelse continue;
         if (!containsString(list.items, source.path)) try list.append(arena, try arena.dupe(u8, source.path));
     };
+}
+
+/// Keeps the newest saved note's stamp for each file; notes come oldest first.
+fn putNoteStamp(arena: Allocator, note_stamps: *std.ArrayList(types.ContextNoteSource), source: types.ContextNoteSource) Allocator.Error!void {
+    for (note_stamps.items) |*entry| {
+        if (!std.mem.eql(u8, entry.path, source.path)) continue;
+        entry.stamp = source.stamp;
+        return;
+    }
+    try note_stamps.append(arena, .{ .path = try arena.dupe(u8, source.path), .stamp = source.stamp });
 }
 
 fn candidateHasApplicableContextDelta(
@@ -5650,21 +6021,28 @@ fn persistPromptAtStart(
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
+    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err|
+        debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(err)});
+}
+
+/// Hands the turn as `current_turn_messages` hold it to `append_turn_piece`:
+/// the user's message and every finished step.
+fn persistTurnSoFar(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+) !void {
     if (deps.append_turn_piece == null) return;
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(scratch);
     const arena = scratch.allocator();
-    const saved = saved: {
-        const execution = runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages) catch |err| break :saved err;
-        const projected = finalization.persistedExecution(arena, execution) catch |err| break :saved err;
-        appendTurnPiece(deps, finalization, .{
-            .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-            .execution = projected,
-            .saved_execution = finalization.savedExecution(execution),
-        }) catch |err| break :saved err;
-        return;
-    };
-    debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(saved)});
+    const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
+    try appendTurnPiece(deps, finalization, .{
+        .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .execution = try finalization.persistedExecution(arena, execution),
+        .saved_execution = finalization.savedExecution(execution),
+    });
 }
 
 /// Hands the model's tool calls to `append_turn_piece` before any of them
@@ -6991,6 +7369,7 @@ fn pushWaitingHttpFailureReason(
             .body = notice.body,
             .detail = notice.codes,
             .detail_visibility = .full_only,
+            .gateway_no_active_token_pass = job.provider == .gateway and notice.denied == .no_active_pass,
         });
     } else {
         const message = try gateway_error_format.formatHttpErrorMessage(arena, failureStatus(failure), detail);
@@ -9160,6 +9539,15 @@ fn processQueuedPromptInner(
         }
     };
 
+    // A question the stop left open is asked again before anything goes to
+    // the model (D116); the crash-loop guard above came first.
+    if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+            return;
+        }
+    }
+
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
 
@@ -9268,7 +9656,7 @@ fn processQueuedPromptInner(
     }
     agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
-    try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
+    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
     // session, so each turn of the session puts it in its stable instructions.
     if (turn_hooks.sessionContext(arena)) |session_context| {
@@ -9950,9 +10338,12 @@ fn commitContextCompaction(
 }
 
 fn appendStablePromptContext(
+    owner: Allocator,
     alloc: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
+    agent: *runtime_agent.Agent,
+    rule_stamps: []const context_contract.RuleStamp,
     skill_catalog_text: ?[]const u8,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
@@ -9972,12 +10363,42 @@ fn appendStablePromptContext(
     }
     // The session-start project rules; rules a tool call reaches later ride
     // on its tool result instead (D93).
-    if (deps.append_static_context) |append| try append(deps.ctx, alloc, messages);
+    try appendProjectRules(owner, alloc, deps, agent, rule_stamps, messages);
     // The skill catalog and project rules name workspace paths. A breakpoint
     // at the end of the stable instructions keeps them cached when only the
     // per-step turn context after them changes (PromptCache.tla
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
+}
+
+/// The instructions' project rules as this conversation first sent them in
+/// this process, so an edited rule file does not rewrite the cached prefix;
+/// the edit reaches the model as a note on a later turn's message
+/// (`queueRuleUpdates`, `tests/tla/prompt_context/PromptCache.tla`
+/// MidSessionKeepsHistory). `owner` holds the agent's copy.
+fn appendProjectRules(
+    owner: Allocator,
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    agent: *runtime_agent.Agent,
+    rule_stamps: []const context_contract.RuleStamp,
+    messages: *std.ArrayList(ChatMessage),
+) !void {
+    const append = deps.append_static_context orelse return;
+    if (!deps.context_enabled or deps.context_registry == null) return append(deps.ctx, arena, messages);
+    if (agent.sent_rules.instructions == null) {
+        var fresh: std.ArrayList(ChatMessage) = .empty;
+        try append(deps.ctx, arena, &fresh);
+        if (fresh.items.len > 1) {
+            debug_trace.logf("context", "project rules not kept: the host gave {d} messages", .{fresh.items.len});
+            return messages.appendSlice(arena, fresh.items);
+        }
+        const text = if (fresh.items.len == 1) fresh.items[0].content orelse "" else "";
+        try agent.sent_rules.take(owner, text, rule_stamps);
+        debug_trace.logf("context", "project rules kept bytes={d} files={d}", .{ text.len, rule_stamps.len });
+    }
+    const text = agent.sent_rules.instructions.?;
+    if (text.len > 0) try messages.append(arena, .{ .role = .system, .content = try arena.dupe(u8, text) });
 }
 
 fn markCacheBreakpoint(stable: []ChatMessage) void {
@@ -11016,12 +11437,15 @@ fn processQueuedPromptLoop(
     // Files an earlier turn's notes delivered: the first tool call this turn
     // that reaches one again gets a reminder line in place of the rules.
     var remind_sources: std.ArrayList([]const u8) = .empty;
+    // The newest saved note's stamp for each file a note delivered.
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
     // Without a registry the gate never runs, so nothing is seeded.
     if (deps.context_enabled) if (deps.context_registry) |registry| try seedNoteDeliveredSources(
         arena,
         &context_delivery_state,
         &replaced_note_sources,
         &remind_sources,
+        &note_stamps,
         registry.instruction_files,
         job.history,
         if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
@@ -11042,7 +11466,9 @@ fn processQueuedPromptLoop(
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
+        lifecycle.outcome_allocator,
         arena,
+        &agent.sent_rules,
         deps,
         registry,
         config,
@@ -11051,6 +11477,23 @@ fn processQueuedPromptLoop(
         &context_delivery_state,
         replaced_note_sources.items,
         &remind_sources,
+        &pending_context_notes,
+        &instruction_filter_state,
+        &instruction_read_check,
+    );
+    // Rule files edited since the model got its copy join the turn's own
+    // message after the attachments' rules.
+    if (deps.context_enabled) if (deps.context_registry) |registry| try queueRuleUpdates(
+        lifecycle.outcome_allocator,
+        arena,
+        deps,
+        registry,
+        config,
+        agent,
+        job.context_snapshot.rule_stamps,
+        note_stamps.items,
+        &context_delivery_state,
+        &replaced_note_sources,
         &pending_context_notes,
         &instruction_filter_state,
         &instruction_read_check,
@@ -14439,6 +14882,11 @@ fn processQueuedPromptLoop(
             }
         }
 
+        // The step works on its tool calls from here, also ones the model
+        // sent whole, with no streamed arguments to publish this phase, so a
+        // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
+
         // A direct call of an MCP tool fx didn't send fails and points the
         // model at toolbox run: listing the tool now would change the tools
         // every earlier request sent (`Toolbox.tla` ToolsFixed).
@@ -14802,7 +15250,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
-            commitContextNote(arena, &pending_context_notes, &context_delivery_state, context_registry.instruction_files, &selected, replaced_note_sources.items, &remind_sources) catch |err| {
+            commitContextNote(lifecycle.outcome_allocator, arena, &agent.sent_rules, &pending_context_notes, &context_delivery_state, context_registry.instruction_files, &selected, replaced_note_sources.items, &remind_sources) catch |err| {
                 return settleFailedContextGate(
                     deps,
                     &stream_ctx.provisional_statuses,
@@ -15257,6 +15705,7 @@ fn processQueuedPromptLoop(
                             .format_ctx = &parallel_exec_ctx,
                             .format_error = runtime_parallel_execution.parallelHookFormatError,
                             .cancel_flag = config.cancel_flag,
+                            .cooperative_pulse = deps.cooperative_transport_pulse,
                             .attempt_observer = attempt_observer,
                         });
                     } else {
@@ -16139,10 +16588,12 @@ fn processQueuedPromptLoop(
                         config.workspace_root,
                         step_ctx,
                     )) catch |err| blk: {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    // A one-thread host learns of a cancel that came during
+                    // the wait only in its pulse.
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     break :blk null;
                 };
-            if (maybe_permission == null or config.cancel_flag.load(.seq_cst)) {
+            if (maybe_permission == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                     status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
@@ -16268,10 +16719,10 @@ fn processQueuedPromptLoop(
                     config.workspace_root,
                     step_ctx,
                 ) catch |err| blk: {
-                    if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     break :blk null;
                 };
-                if (maybe_revalidated == null or config.cancel_flag.load(.seq_cst)) {
+                if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                         status_started = try runtime_tool_presentation.startToolVisibleLifecycle(

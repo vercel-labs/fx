@@ -125,6 +125,8 @@ VERIFICATION_E2E_TESTS = (
     "agent-profile-escalation.test.ts",
     "tui-slow-terminal.test.ts",
     "gateway-endpoint.test.ts",
+    "tui-theme-hold.test.ts",
+    "tui-terminal-replies-composer.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

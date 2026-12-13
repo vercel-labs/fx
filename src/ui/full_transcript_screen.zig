@@ -3139,6 +3139,181 @@ test "bounded command source rejects a truncated absolute record range" {
     );
 }
 
+// From #5705's deep review (FXC-4040): the bounded command source rendered
+// each record with no checkpoint, so a key pressed while the wrap dropped a
+// long run of marks after a `?` stopped nothing (R2.1).
+test "a pending key stops a bounded command source while it renders a record's marks after a ?" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        std.Io.File.Permissions.fromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    // A wide character, then more marks than the checkpoint's work between
+    // two polls. At 1 column the record draws the character as `?` and drops
+    // its marks, so it draws almost nothing.
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    try content.appendSlice(alloc, "\u{65e5}");
+    for (0..2 * 4096) |_| try content.appendSlice(alloc, "\u{301}");
+    try content.appendSlice(alloc, "x\n");
+    const handle = "fx-command-artifact-marks-after-wide.bin";
+    var artifact = try capability.createExclusiveFile(alloc, .command_artifacts, handle);
+    defer artifact.deinit();
+    try artifact.writeAll(content.items);
+    try artifact.sync();
+    defer capability.delete(.command_artifacts, handle) catch {};
+
+    var probe = PendingInputProbe{};
+    var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+    var walker = ProjectionRowWalker.initMeasure(1, &checkpoint);
+    try std.testing.expectError(
+        error.InputPending,
+        appendCommandStoredResultContent(
+            alloc,
+            &walker,
+            &capability,
+            .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" },
+            .{
+                .kind = .command_artifact,
+                .handle = handle,
+                .preview = null,
+                .start_record = 0,
+                .end_record = 1,
+            },
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), probe.polls);
+}
+
+/// A saved command result with a body in each stream, which the merged
+/// command source reads with one reader for each stream.
+const MergedCommandResultFixture = struct {
+    tmp: std.testing.TmpDir,
+    result_dir: []u8,
+    capability: session_child_store.SessionChildCapability,
+    handle: []u8,
+
+    fn init(alloc: Allocator) !MergedCommandResultFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "results");
+        const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+        errdefer alloc.free(result_dir);
+        var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+            alloc,
+            result_dir,
+            .tool_results,
+            .writable,
+        );
+        errdefer capability.deinit();
+
+        // Each body is longer than the checkpoint's work between two polls,
+        // so each reader's open polls while it finds the streams' ranges.
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(alloc);
+        try content.appendSlice(alloc, "exit_code=0\n");
+        for ([_][]const u8{ "stdout", "stderr" }) |stream| {
+            try content.print(alloc, "<{s}>\n", .{stream});
+            for (0..400) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
+            try content.print(alloc, "</{s}>\n", .{stream});
+        }
+        const handle = try result_store.storeLargeResultManaged(
+            alloc,
+            &capability,
+            "merged-command-result",
+            "shell",
+            content.items,
+        );
+        return .{ .tmp = tmp, .result_dir = result_dir, .capability = capability, .handle = handle };
+    }
+
+    fn deinit(self: *MergedCommandResultFixture, alloc: Allocator) void {
+        result_store.deleteManaged(&self.capability, self.handle) catch {};
+        alloc.free(self.handle);
+        self.capability.deinit();
+        alloc.free(self.result_dir);
+        self.tmp.cleanup();
+    }
+
+    fn stored(self: *const MergedCommandResultFixture) StoredResult {
+        return .{ .kind = .command_result, .handle = self.handle, .preview = null };
+    }
+
+    fn append(alloc: Allocator, self: *MergedCommandResultFixture, checkpoint: ?*BuildCheckpoint) !bool {
+        var walker = ProjectionRowWalker.initMeasure(80, checkpoint);
+        return appendMergedCommandSource(alloc, &walker, &self.capability, .{}, self.stored());
+    }
+
+    fn appendDiscardingResult(alloc: Allocator, self: *MergedCommandResultFixture) !void {
+        _ = try append(alloc, self, null);
+    }
+};
+
+/// A probe that reports a pending key at its `at`-th poll only.
+const PendingAtPollProbe = struct {
+    at: usize,
+    polls: usize = 0,
+
+    fn pending(context: *anyopaque) bool {
+        const self: *PendingAtPollProbe = @ptrCast(@alignCast(context));
+        self.polls += 1;
+        return self.polls == self.at;
+    }
+};
+
+// From #5835's deep review (FXC-4151): appendMergedCommandSource opened its
+// stdout and stderr readers in one array literal and took the defer that
+// closes them after it, so when the stderr reader's open failed, the stdout
+// reader kept its file open and its memory held.
+test "the merged command source frees each reader it opened when a later open fails for memory" {
+    const alloc = std.testing.allocator;
+    var fixture = try MergedCommandResultFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try std.testing.expect(try MergedCommandResultFixture.append(alloc, &fixture, null));
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        MergedCommandResultFixture.appendDiscardingResult,
+        .{&fixture},
+    );
+}
+
+test "the merged command source frees each reader it opened when a key is pending at any poll" {
+    const alloc = std.testing.allocator;
+    var fixture = try MergedCommandResultFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var at: usize = 1;
+    while (true) : (at += 1) {
+        var probe = PendingAtPollProbe{ .at = at };
+        var checkpoint = BuildCheckpoint.init(&probe, PendingAtPollProbe.pending);
+        if (MergedCommandResultFixture.append(alloc, &fixture, &checkpoint)) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.InputPending, err);
+        }
+    }
+    // Five readers each poll while they find the ranges.
+    try std.testing.expect(at > 5);
+}
+
 test "oversized newline-free replay stays paged through measurement and tail rendering" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5125,11 +5300,13 @@ fn appendBoundedCommandSource(
     }
     for (output.records.items[stored.start_record..end_record], stored.start_record..) |record, record_ordinal| {
         try walker.recordCommandLine(stored.owner_entry_id, record_ordinal);
-        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+        // A record can hold up to the scratch budget, so its wrap polls too.
+        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             alloc,
             styles,
             record.text.items,
             walker.cols,
+            walker.build_checkpoint,
         );
         defer alloc.free(rendered);
         if (!try walker.append(rendered)) return false;
@@ -5190,6 +5367,9 @@ const PagedLiteralCommandRecord = struct {
         if (self.drops_marks) {
             offset = display_width.marksRunEnd(text, 0);
             self.drops_marks = display_width.marksRunGoesOn(text, offset);
+            // The marks go in one step, so their bytes count as work, as the
+            // rows count them (R2.1).
+            try build_checkpoint.consume(self.walker.build_checkpoint, offset);
         }
         while (offset < text.len) {
             const byte = text[offset];
@@ -5228,9 +5408,12 @@ const PagedLiteralCommandRecord = struct {
                 const width: u16 = @intCast(width_usize);
                 try self.appendVisibleUnit(alloc, text[offset .. offset + unit.byte_len], width);
                 if (width > self.contentCols()) {
-                    // The row draws it as `?`, and its marks go with it.
-                    offset = display_width.marksRunEnd(text, offset + unit.byte_len);
+                    // The row draws it as `?`, and its marks go with it. Their
+                    // bytes count as work.
+                    const marks_start = offset + unit.byte_len;
+                    offset = display_width.marksRunEnd(text, marks_start);
                     self.drops_marks = display_width.marksRunGoesOn(text, offset);
+                    try build_checkpoint.consume(self.walker.build_checkpoint, offset - marks_start);
                     continue;
                 }
             }
@@ -5240,11 +5423,12 @@ const PagedLiteralCommandRecord = struct {
 
     fn finish(self: *PagedLiteralCommandRecord, alloc: Allocator) !void {
         if (!self.streaming) {
-            const rendered = try command_output_runtime.renderFullDetailCommandOutputRecord(
+            const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
                 alloc,
                 self.styles,
                 self.exact.items,
                 self.walker.cols,
+                self.walker.build_checkpoint,
             );
             defer alloc.free(rendered);
             if (!try self.walker.append(rendered)) return error.WindowFilled;
@@ -5628,6 +5812,75 @@ test "a paged command record keeps the marks a line starts with after a line tha
     }
 }
 
+// From #5705's deep review (FXC-4040): a paged command record dropped the
+// marks after a `?` with no work counted for them, and rendered the text it
+// held whole with no checkpoint, so a key pressed while it did stopped
+// nothing (R2.1), as the rows count them (FXC-3805).
+test "a pending key stops a paged command record while it drops the marks after a ?" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        pending: bool = true,
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (!self.pending) return false;
+            self.polls += 1;
+            return true;
+        }
+    };
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More marks than the checkpoint's work between two polls.
+    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    defer alloc.free(marks);
+    for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
+    const Case = enum { one_piece, next_piece, exact_record };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var probe = Probe{};
+        var checkpoint = BuildCheckpoint.init(&probe, Probe.inputPending);
+        // At 1 column the record draws a wide character as `?`.
+        var walker = ProjectionRowWalker.initMeasure(1, &checkpoint);
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        const result = switch (case) {
+            // Past the exact limit, the record walks the text itself, and
+            // the marks come in the piece of the `?`.
+            .one_piece => blk: {
+                const text = try std.mem.concat(alloc, u8, &.{ "\u{65e5}", marks, "x" });
+                defer alloc.free(text);
+                break :blk projector.append(alloc, text);
+            },
+            // The marks start the piece after the `?` and its tab.
+            .next_piece => blk: {
+                probe.pending = false;
+                const lead = try alloc.alloc(u8, command_record_exact_bytes + 1);
+                defer alloc.free(lead);
+                @memset(lead, 'a');
+                try projector.append(alloc, lead);
+                try projector.append(alloc, "\u{65e5}\t");
+                probe.pending = true;
+                break :blk projector.append(alloc, marks);
+            },
+            // Within the exact limit, the record's end renders it whole.
+            .exact_record => blk: {
+                try projector.append(alloc, "\u{65e5}");
+                try projector.append(alloc, marks[0 .. command_record_exact_bytes - "\u{65e5}x".len]);
+                try projector.append(alloc, "x");
+                break :blk projector.finish(alloc);
+            },
+        };
+        try std.testing.expectError(error.InputPending, result);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
 const TaggedCommandByte = struct {
     stream: command_output_content.Stream,
     byte: u8,
@@ -5980,16 +6233,18 @@ fn appendMergedCommandSource(
 ) !bool {
     var order = try RecordOrderReader.init(alloc, capability, stored, walker.build_checkpoint);
     defer order.deinit(alloc);
-    var generations = [2]StreamGenerationReader{
-        try .init(alloc, capability, stored, .stdout, walker.build_checkpoint),
-        try .init(alloc, capability, stored, .stderr, walker.build_checkpoint),
-    };
-    defer for (&generations) |*reader| reader.deinit(alloc);
-    var projections = [2]StreamProjectionReader{
-        try .init(alloc, capability, stored, .stdout, walker, styles),
-        try .init(alloc, capability, stored, .stderr, walker, styles),
-    };
-    defer for (&projections) |*reader| reader.deinit(alloc);
+    // Each reader holds an open file, and the next one's open can fail, so
+    // each takes its own defer as soon as it opens (FXC-4151).
+    var stdout_generation = try StreamGenerationReader.init(alloc, capability, stored, .stdout, walker.build_checkpoint);
+    defer stdout_generation.deinit(alloc);
+    var stderr_generation = try StreamGenerationReader.init(alloc, capability, stored, .stderr, walker.build_checkpoint);
+    defer stderr_generation.deinit(alloc);
+    const generations = [2]*StreamGenerationReader{ &stdout_generation, &stderr_generation };
+    var stdout_projection = try StreamProjectionReader.init(alloc, capability, stored, .stdout, walker, styles);
+    defer stdout_projection.deinit(alloc);
+    var stderr_projection = try StreamProjectionReader.init(alloc, capability, stored, .stderr, walker, styles);
+    defer stderr_projection.deinit(alloc);
+    const projections = [2]*StreamProjectionReader{ &stdout_projection, &stderr_projection };
 
     var record_ordinal: usize = 0;
     while (try order.nextRecord(alloc)) |stream| {

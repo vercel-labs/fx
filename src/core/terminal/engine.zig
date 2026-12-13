@@ -3792,31 +3792,95 @@ fn emitSgrTransition(out: *std.Io.Writer, next: Style) !void {
     try emitColor(out, next.bg, .bg);
 }
 
-/// Whether SGR colors land on cells. The interactive session turns it off once
-/// at startup, before any other thread runs, when `NO_COLOR` is set.
-/// Cells then keep bold, dim, italic, underline, reverse, and strikethrough but
-/// never take a color, so every grid, and every diff between grids, agrees on
-/// colorless cells.
+/// Whether SGR colors land on cells. Rule: the TUI under `NO_COLOR` drops colors and keeps emphasis.
+/// The interactive session turns it off once at startup, before any other
+/// thread runs, when `NO_COLOR` is set. Cells then keep bold, dim, italic,
+/// underline, reverse, and strikethrough but never take a color, so every
+/// grid, and every diff between grids, agrees on colorless cells.
 pub var colors_enabled: bool = true;
+
+/// Which styles raw transcript bytes keep on their way to the terminal.
+pub const RawStyles = enum {
+    /// Every byte unchanged.
+    all,
+    /// SGR sequences without their color parameters (`colors_enabled` off).
+    no_colors,
+    /// No SGR sequence and no OSC 8 hyperlink at all.
+    none,
+};
+
+/// Writes `bytes` with `styles` kept, and returns how many bytes it wrote for
+/// `bytes[0..mark]`, so the output splits where the input does. When `styles`
+/// filters and `mark` falls inside an SGR or OSC 8 sequence, the split moves
+/// to the sequence's start. Text and other sequences pass unchanged, and an
+/// SGR left with no parameter is dropped.
+pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8, mark: usize) !usize {
+    if (styles == .all) {
+        try out.writeAll(bytes);
+        return @min(mark, bytes.len);
+    }
+    var written: usize = 0;
+    var marked: ?usize = null;
+    var index: usize = 0;
+    while (index < bytes.len) {
+        const escape = std.mem.findScalarPos(u8, bytes, index, 0x1b) orelse bytes.len;
+        if (marked == null and mark < escape) marked = written + (mark -| index);
+        try out.writeAll(bytes[index..escape]);
+        written += escape - index;
+        if (escape == bytes.len) break;
+        if (marked == null and mark == escape) marked = written;
+        const sequence = rawStyleSequence(bytes, escape) orelse {
+            try out.writeByte(0x1b);
+            written += 1;
+            index = escape + 1;
+            continue;
+        };
+        if (marked == null and mark < sequence.end) marked = written;
+        switch (sequence.kind) {
+            .sgr => if (styles == .no_colors) {
+                written += try writeSgrWithoutColors(out, bytes[escape + 2 .. sequence.end - 1]);
+            },
+            .hyperlink => if (styles == .no_colors) {
+                try out.writeAll(bytes[escape..sequence.end]);
+                written += sequence.end - escape;
+            },
+        }
+        index = sequence.end;
+    }
+    return marked orelse written;
+}
 
 /// Writes `bytes` with the color parameters of each SGR sequence left out.
 /// Raw transcript bytes reach the terminal without passing a grid when a frame
 /// appends or replays the document, so with `colors_enabled` off they go
-/// through here and carry no color either. Text and other sequences pass
-/// unchanged, and an SGR left with no parameter is dropped.
+/// through here and carry no color either.
 pub fn writeWithoutColors(out: *std.Io.Writer, bytes: []const u8) !void {
-    var index: usize = 0;
-    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| {
-        try out.writeAll(bytes[index..escape]);
-        const params_end = sgrParamsEnd(bytes, escape) orelse {
-            try out.writeByte(0x1b);
-            index = escape + 1;
-            continue;
-        };
-        try writeSgrWithoutColors(out, bytes[escape + 2 .. params_end]);
-        index = params_end + 1;
+    _ = try writeRawStyles(out, .no_colors, bytes, bytes.len);
+}
+
+const RawStyleSequence = struct {
+    kind: enum { sgr, hyperlink },
+    /// One past the sequence's last byte.
+    end: usize,
+};
+
+/// The SGR or OSC 8 sequence that starts at `start`, or null when the bytes
+/// there are neither or the sequence does not end in `bytes`.
+fn rawStyleSequence(bytes: []const u8, start: usize) ?RawStyleSequence {
+    if (sgrParamsEnd(bytes, start)) |params_end| return .{ .kind = .sgr, .end = params_end + 1 };
+    if (!std.mem.startsWith(u8, bytes[start..], "\x1b]8;")) return null;
+    var index = start + 4;
+    while (index < bytes.len) : (index += 1) {
+        switch (bytes[index]) {
+            0x07 => return .{ .kind = .hyperlink, .end = index + 1 },
+            0x1b => {
+                if (index + 1 < bytes.len and bytes[index + 1] == '\\') return .{ .kind = .hyperlink, .end = index + 2 };
+                return null;
+            },
+            else => {},
+        }
     }
-    try out.writeAll(bytes[index..]);
+    return null;
 }
 
 /// Where the `m` of an SGR sequence starting at `start` is, or null when the
@@ -3834,8 +3898,13 @@ fn sgrParamsEnd(bytes: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
-    if (params.len == 0) return out.writeAll("\x1b[m");
+/// Returns how many bytes it wrote.
+fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !usize {
+    if (params.len == 0) {
+        try out.writeAll("\x1b[m");
+        return 3;
+    }
+    var written: usize = 0;
     var kept: usize = 0;
     // Parameters that belong to the 38, 48, or 58 before them.
     var color_operands: usize = 0;
@@ -3865,11 +3934,15 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
             },
             else => {},
         }
-        try out.writeAll(if (kept == 0) "\x1b[" else ";");
+        const lead: []const u8 = if (kept == 0) "\x1b[" else ";";
+        try out.writeAll(lead);
         try out.writeAll(group);
+        written += lead.len + group.len;
         kept += 1;
     }
-    if (kept > 0) try out.writeByte('m');
+    if (kept == 0) return 0;
+    try out.writeByte('m');
+    return written + 1;
 }
 
 test "with colors off, raw bytes keep their text and emphasis and lose every color" {
