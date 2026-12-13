@@ -5534,18 +5534,23 @@ const PagedLiteralCommandRecord = struct {
                 const absolute_col = self.gutterWidth() + self.row_width + 1;
                 const next_col = display_width.nextTabStopColumn(absolute_col, self.walker.cols);
                 const spaces = next_col -| absolute_col;
-                self.zero_width_run_bytes = 0;
                 if (spaces == 0) {
                     // At the row's last column a tab writes nothing and starts
                     // no row, and so does each tab after it, as the tabs after
                     // a `?` at one column do, so the record steps over the run
-                    // at once. Its bytes still count as work (R2.1).
+                    // at once. Its bytes still count as work (R2.1). It draws
+                    // no cell, so the zero-width run goes on past it, and a row
+                    // of such tabs and zero-width characters still ends at
+                    // `literal_command_zero_width_row_byte_limit`. The shared
+                    // wrap starts a new run at each tab, so its row has no
+                    // bound there (FXC-4327).
                     const run_end = std.mem.findNonePos(u8, text, offset, "\t") orelse text.len;
                     try build_checkpoint.consume(self.walker.build_checkpoint, run_end - offset);
                     try self.keepTabRun(alloc, &self.row, run_end - offset);
                     offset = run_end;
                     continue;
                 }
+                self.zero_width_run_bytes = 0;
                 try self.row_tabs.append(alloc, .{ .start = self.row.items.len, .len = spaces, .count = 1 });
                 try self.row.appendNTimes(alloc, ' ', spaces);
                 self.row_width += spaces;
@@ -5563,7 +5568,12 @@ const PagedLiteralCommandRecord = struct {
                     try self.row.appendSlice(alloc, text[offset .. offset + unit.byte_len]);
                     self.zero_width_run_bytes += unit.byte_len;
                 } else {
+                    // No reflow crosses this break, so the row goes out at
+                    // once rather than with the held rows, which the shared
+                    // renderer would join again across the tabs that draw
+                    // nothing (FXC-4327).
                     try self.emitCurrentRow(alloc, "");
+                    try self.emitPendingRow();
                     try self.row.appendSlice(alloc, text[offset .. offset + unit.byte_len]);
                     self.zero_width_run_bytes = unit.byte_len;
                 }
@@ -6284,6 +6294,22 @@ test "a paged command record draws tabs among escapes as the shared wrap draws t
     }
 }
 
+/// Hands a paged record the text that `command_output_content.Decoder`
+/// decodes from a stored record, one codepoint at a time, as Ctrl+O's
+/// readers do.
+const PagedRecordDecodedSink = struct {
+    alloc: Allocator,
+    projector: *PagedLiteralCommandRecord,
+
+    pub fn appendText(self: *@This(), bytes: []const u8) !void {
+        try self.projector.append(self.alloc, bytes);
+    }
+
+    pub fn finishLine(_: *@This()) !void {}
+
+    pub fn replaceLine(_: *@This()) !void {}
+};
+
 // The command decoder hands a record its text one codepoint at a time, so
 // past the exact limit a run of tabs at the row's last column came one tab
 // at a time, and the row kept an entry for each tab: a long line of tabs
@@ -6292,47 +6318,30 @@ test "a paged command record draws tabs among escapes as the shared wrap draws t
 // own, 24 bytes for a tab byte.
 test "a paged command record keeps no entry for the tabs past a row's end, alone or among zero-width characters" {
     const alloc = std.testing.allocator;
-    const shapes = [_]struct { unit: []const u8, count: usize }{
-        .{ .unit = "\t", .count = 1024 * 1024 },
-        .{ .unit = "\t\u{200b}", .count = 16 * 1024 },
-        .{ .unit = "\t\u{301}", .count = 16 * 1024 },
-        .{ .unit = "\t\t\t\u{fe0f}", .count = 16 * 1024 },
-        .{ .unit = "\t\u{200d}\t", .count = 16 * 1024 },
+    // Each shape comes after `abc`, with the zero-width character it holds.
+    const shapes = [_]struct { unit: []const u8, count: usize, zero_width: []const u8 }{
+        .{ .unit = "\t", .count = 1024 * 1024, .zero_width = "" },
+        .{ .unit = "\t\u{200b}", .count = 16 * 1024, .zero_width = "\u{200b}" },
+        .{ .unit = "\t\u{301}", .count = 16 * 1024, .zero_width = "\u{301}" },
+        .{ .unit = "\t\t\t\u{fe0f}", .count = 16 * 1024, .zero_width = "\u{fe0f}" },
+        .{ .unit = "\t\u{200d}\t", .count = 16 * 1024, .zero_width = "\u{200d}" },
     };
-    for (shapes) |shape| {
-        errdefer std.debug.print("shape {any}\n", .{shape.unit});
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(alloc);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (shapes) |shape| for ([_]u16{ 1, 10, 80 }) |cols| {
+        errdefer std.debug.print("shape {any} at {d} columns\n", .{ shape.unit, cols });
+        text.clearRetainingCapacity();
         try text.appendSlice(alloc, "abc");
         for (0..shape.count) |_| try text.appendSlice(alloc, shape.unit);
-        try expectPagedRecordTabsBounded(alloc, text.items);
-    }
-}
-
-fn expectPagedRecordTabsBounded(alloc: Allocator, text: []const u8) !void {
-    const Forward = struct {
-        alloc: Allocator,
-        projector: *PagedLiteralCommandRecord,
-
-        pub fn appendText(self: *@This(), bytes: []const u8) !void {
-            try self.projector.append(self.alloc, bytes);
-        }
-
-        pub fn finishLine(_: *@This()) !void {}
-
-        pub fn replaceLine(_: *@This()) !void {}
-    };
-    for ([_]u16{ 1, 10, 80 }) |cols| {
-        errdefer std.debug.print("{d} columns\n", .{cols});
         var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
         defer walker.deinit();
         var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = test_plain_styles };
         defer projector.deinit(alloc);
         errdefer std.debug.print("{d} tab entries in the row\n", .{projector.row_tabs.items.len});
-        var sink = Forward{ .alloc = alloc, .projector = &projector };
-        // One byte at a time, as `StreamProjectionReader.projectNext` reads it.
+        var sink = PagedRecordDecodedSink{ .alloc = alloc, .projector = &projector };
+        // One byte at a time, as `StreamProjectionReader.projectNext` read it.
         var decoder: command_output_content.Decoder = .{};
-        for (text) |byte| try decoder.append(&.{byte}, &sink);
+        for (text.items) |byte| try decoder.append(&.{byte}, &sink);
         // Only the tabs that draw spaces have entries, at most one for each
         // tab stop of a row.
         try std.testing.expect(projector.row_tabs.items.len <= projector.tabRunLimit());
@@ -6346,13 +6355,90 @@ fn expectPagedRecordTabsBounded(alloc: Allocator, text: []const u8) !void {
         }
         try decoder.finish(&sink);
         try projector.finish(alloc);
-        // It draws what the shared wrap draws.
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
-        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text, cols);
-        defer alloc.free(expected);
-        try std.testing.expectEqualStrings(expected, actual);
+        if (shape.zero_width.len == 0) {
+            // It draws what the shared wrap draws.
+            const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
+            defer alloc.free(expected);
+            try std.testing.expectEqualStrings(expected, actual);
+            continue;
+        }
+        // The shared wrap starts a new zero-width run at each tab, so it draws
+        // the whole line on one row (FXC-4327). The record draws every
+        // zero-width character, and no run of them between two cells is
+        // longer than the zero-width limit. Each cell here is an ASCII byte.
+        try std.testing.expectEqual(shape.count, std.mem.count(u8, actual, shape.zero_width));
+        var run_bytes: usize = 0;
+        for (actual) |byte| {
+            run_bytes = if (byte >= 0x80) run_bytes + 1 else 0;
+            try std.testing.expect(run_bytes <= assistant_wrap.literal_command_zero_width_row_byte_limit);
+        }
+    };
+}
+
+// At its end a record hands the rows it holds to the shared renderer, which
+// keeps 56 bytes for each tab in them. With the tabs past a row's end in the
+// row's bytes, a line of tabs and zero-width characters was one held row as
+// long as the line, so its end took 20 to 27 bytes for each byte of it: 111 MB
+// for 4 MiB of tabs, each followed by U+0301.
+test "a paged command record takes no more memory through its end for 4 MiB of tabs among zero-width characters than for 1 MiB" {
+    const shapes = [_][]const u8{ "\t\u{200b}", "\t\u{301}", "\t\t\t\u{fe0f}", "\t\u{200d}\t" };
+    // As Ctrl+O's readers hand the decoder a stored record.
+    const piece_bytes = 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (shapes) |unit| {
+        errdefer std.debug.print("shape {any}\n", .{unit});
+        var peaks: [2]usize = undefined;
+        for ([_]usize{ 1, 4 }, &peaks) |mib, *peak| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(std.testing.allocator, "abc");
+            while (text.items.len < mib * 1024 * 1024) try text.appendSlice(std.testing.allocator, unit);
+            var counted: testing_allocator.LiveBytes = .{ .child = std.testing.allocator };
+            const alloc = counted.allocator();
+            var walker = ProjectionRowWalker.initMeasure(80, null);
+            var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = test_plain_styles };
+            defer projector.deinit(alloc);
+            var sink = PagedRecordDecodedSink{ .alloc = alloc, .projector = &projector };
+            var decoder: command_output_content.Decoder = .{};
+            var at: usize = 0;
+            while (at < text.items.len) : (at += piece_bytes) try decoder.append(text.items[at..@min(at + piece_bytes, text.items.len)], &sink);
+            try decoder.finish(&sink);
+            try projector.finish(alloc);
+            peak.* = counted.peak;
+        }
+        // The two rows it holds, its first 16 KiB, and the shared renderer's
+        // work on the rows: the same bound for any length of the line.
+        errdefer std.debug.print("peak {d} bytes for 1 MiB, {d} for 4 MiB\n", .{ peaks[0], peaks[1] });
+        for (peaks) |peak| try std.testing.expect(peak < 128 * 1024);
     }
+}
+
+test "a paged command record ends a row of zero-width characters where the shared wrap does" {
+    // A row that its zero-width limit ends now goes out at once, not with
+    // the rows the record holds (FXC-4327). With no tab that draws nothing
+    // in the run, the shared wrap ends it at the same place.
+    const alloc = std.testing.allocator;
+    const zero_width = text_utils.repeat("\u{200b}", 100);
+    const marks = text_utils.repeat("\u{301}", 200);
+    const tails = [_][]const u8{
+        "ab cd " ++ zero_width ++ " ef gh",
+        "\nab" ++ zero_width ++ zero_width ++ "cd ef",
+        "\nword " ++ marks ++ "\n" ++ zero_width,
+        "\nab\t" ++ zero_width ++ "cd",
+        "\n" ++ zero_width ++ " x " ++ marks ++ " y z",
+        "\nabc def" ++ marks ++ marks ++ marks,
+    };
+    for (tails) |tail| for (1..25) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("tail {any} at {d} columns\n", .{ tail, cols });
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, tail, cols);
+        defer alloc.free(expected);
+        const actual = try pagedRecordRowsForTest(alloc, tail, cols);
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    };
 }
 
 test "a paged command record measures a character that comes in pieces as one character" {
