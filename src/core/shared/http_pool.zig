@@ -534,6 +534,9 @@ test "a kept connection waits in the pool holding none of its last request or an
             var writer = stream.writer(zio, &write_buf);
             try writer.interface.writeAll(first_answer ++ second_answer);
             try writer.interface.flush();
+            // This read only holds the connection open. It ends when the pool
+            // closes the connection, by the end of the stream or by an error,
+            // and the test checks the pool, not how this read ends.
             _ = reader.interface.discardRemaining() catch {};
         }
     };

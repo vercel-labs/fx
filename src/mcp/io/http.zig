@@ -2332,6 +2332,9 @@ fn serveKeptBodies(server: *Io.net.Server, bodies: []const []const u8) !void {
         try w.interface.writeAll(body);
         try w.interface.flush();
     }
+    // This read only holds the connection open, unanswered. It ends with an
+    // error when the client closes the connection or the test ends, and the
+    // test checks the client, not how this read ends.
     readRequest(&r.interface) catch {};
 }
 
