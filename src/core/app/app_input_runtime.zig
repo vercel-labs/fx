@@ -404,7 +404,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     },
                     .busy => {
-                        try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }, true);
+                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" });
                         return;
                     },
                     .unsupported => {},
@@ -1392,7 +1392,7 @@ pub fn Runtime(comptime App: type) type {
             if (finished.requester != asked or !paste_rt.composerBorrowedAsQuery(app)) {
                 debug_trace.logf("input", "event=clipboard_text_dropped reason=search_closed outcome={s}", .{@tagName(finished.outcome)});
                 if (finished.outcome == .text) {
-                    try app.writeDomainNotice(.{ .topic = "input", .tone = .neutral, .body = "the search closed before the clipboard text came, so it was not pasted" }, true);
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .neutral, .body = "the search closed before the clipboard text came, so it was not pasted" });
                 }
                 return;
             }
