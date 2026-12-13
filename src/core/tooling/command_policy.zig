@@ -2340,6 +2340,26 @@ fn nestInSuScripts(gpa: std.mem.Allocator, depth: usize, opening: []const u8, in
     return text;
 }
 
+/// The size of this binary's static TLS block on Linux, and 0 elsewhere.
+/// glibc takes the block from the stack that a thread asks for, so the
+/// thread gets that much less, and when the block is larger than the stack,
+/// `pthread_create` fails with EINVAL, which `std.Thread.spawn` takes as
+/// unreachable. Each `threadlocal` of every test in the binary is in it.
+fn staticTlsBytes() usize {
+    if (@import("builtin").target.os.tag == .linux) {
+        for (std.posix.getSelfPhdrs()) |phdr| {
+            if (phdr.type == .TLS) return @intCast(phdr.memsz);
+        }
+    }
+    return 0;
+}
+
+/// The most static TLS that the 1 MiB thread below may lose to: the 256 KiB
+/// signal stack that Zig gives each thread (`std.options.signal_stack_size`),
+/// and 64 KiB for fx's own small `threadlocal` flags and counters. The
+/// parser keeps at least 704 KiB, over three times its own buffers.
+const max_static_tls_bytes = 320 * 1024;
+
 /// The notes of each command, read on a thread with the 1 MiB stack of
 /// fx-core.wasm (`build.zig`).
 const SmallStackNotes = struct {
@@ -2376,6 +2396,13 @@ test "command notes read a deep nest of su -c, sudo, and doas on a 1 MiB stack" 
     try wrappers.appendSlice(gpa, "rm -rf /tmp/x");
     commands.appendAssumeCapacity(try wrappers.toOwnedSlice(gpa));
 
+    // A large `threadlocal` of any test in this binary, such as a fuzz
+    // test's scratch buffers, would leave this thread less stack, or none.
+    const tls_bytes = staticTlsBytes();
+    if (tls_bytes > max_static_tls_bytes) {
+        std.debug.print("static TLS of {d} bytes leaves the 1 MiB thread too little stack; keep large buffers out of `threadlocal`\n", .{tls_bytes});
+        return error.StaticTlsTooLarge;
+    }
     var notes: SmallStackNotes = .{ .commands = commands.items };
     const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, SmallStackNotes.run, .{&notes});
     thread.join();
