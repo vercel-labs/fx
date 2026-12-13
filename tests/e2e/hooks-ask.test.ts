@@ -1811,6 +1811,53 @@ describe("fx ask with hooks on MCP tools", () => {
   }, TIMEOUT);
 });
 
+// A toolbox search and an open of an MCP server or tool reach hooks as `toolbox`; an open of a skill reaches them as
+// `skill`, the name its permission rule uses. A matcher written for `toolbox` still runs on that open, so no hook that
+// denied a skill open stops running.
+describe("fx ask hooks on toolbox opens and searches", () => {
+  function withSkill(): Root {
+    const root = createRoot({ experimental: { hooks: true } });
+    mkdirSync(join(root.home, ".fx", "skills", "demo"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: A demo skill.\n---\nDEMO_SKILL_BODY\n");
+    return root;
+  }
+  const record = (file: string) => [{ type: "command", command: `cat >> '${file}'; printf '\\n' >> '${file}'` }];
+  const seenNames = (file: string) => existsSync(file)
+    ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => {
+      const input = JSON.parse(line);
+      return `${input.tool_name}:${JSON.stringify(input.tool_input)}`;
+    })
+    : [];
+
+  test("a skill open reaches hooks as skill, and a matcher on toolbox still runs for it and for a search", async () => {
+    const root = withSkill();
+    const bySkill = join(root.workspace, "..", "seen-skill.jsonl");
+    const byToolbox = join(root.workspace, "..", "seen-toolbox.jsonl");
+    writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher: "skill", hooks: record(bySkill) }, { matcher: "toolbox", hooks: record(byToolbox) }] } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("search", "toolbox", { search: "demo" }),
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.at(-1)).toContain("DEMO_SKILL_BODY");
+    expect(seenNames(bySkill)).toEqual(['skill:{"open":"demo"}']);
+    expect(seenNames(byToolbox)).toEqual(['toolbox:{"search":"demo"}', 'skill:{"open":"demo"}']);
+  }, TIMEOUT);
+
+  test("a PreToolUse deny hook on toolbox still stops a skill open", async () => {
+    const root = withSkill();
+    writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher: "toolbox", hooks: [{ type: "command", command: "echo 'no skills here' >&2; exit 2" }] }] } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.at(-1)).toContain("no skills here");
+    expect(bodies.at(-1)).not.toContain("DEMO_SKILL_BODY");
+  }, TIMEOUT);
+});
+
 // Each hook event reports the permission mode the agent's actions run under at that moment, also the events no tool
 // step comes before: Stop, StopFailure, a compaction before the first request, and a child's SubagentStop.
 describe("fx ask hooks report the mode the turn runs under", () => {

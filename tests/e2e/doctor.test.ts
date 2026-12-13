@@ -655,6 +655,33 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
+  test("a rule, a profile, or a hook written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true },
+      permission: { capability_search: "deny", read_fil: "deny", read_file: "allow", mcp_select_tool: { a: "deny" } },
+    }));
+    // Two servers whose tools' names can start the same way, so the advice for `a` names `a_b` too.
+    const server = { type: "local", command: ["true"], enabled: true };
+    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server, a_b: server } }));
+    mkdirSync(join(r.home, ".fx", "agents", "worker"), { recursive: true });
+    writeFileSync(join(r.home, ".fx", "agents", "worker", "profile.json"), JSON.stringify({ description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool", "!capability_search", "exa_search"] }));
+    writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
+    const { stdout, code } = await doctor(r, env(r), ["config"]);
+    expect(code).toBe(0);
+    const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+    expect(warnings).toEqual([
+      "config: The rule deny capability_search still stops the agent from searching skills and tools. fx no longer uses the name capability_search, but the rule keeps working, since no newer rule stops a search. To keep one MCP tool out of search, deny it by its name, such as mcp_files_*.",
+      "config: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
+      "config: The rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b.",
+      "profiles: Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?",
+      "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.",
+      "profiles: Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent. To keep MCP tools out of search, leave their servers out of mcp_servers. To keep the agent from searching and opening skills and tools, write !toolbox: that also keeps the main agent from running tools that way, but a subagent can still run the MCP tools of the servers its profile allows.",
+      "profiles: Profile worker lists exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.",
+      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
+    ]);
+  });
+
   test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");

@@ -158,6 +158,17 @@ describe("fx hook", () => {
     expect(alias.stdout).toBe(listed.stdout);
   });
 
+  test("list says a matcher that names capability_search or mcp_select_tool never runs for it, in text and in JSON", async () => {
+    const root = createRoot({ hooks: { PreToolUse: [{ matcher: "capability_search|mcp_select_tool|shell", hooks: [{ type: "command", command: "true", id: "old_names" }] }] } });
+    const message = (name: string) => `Hook old_names matches ${name}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.`;
+    const text = await hook(root, ["hook", "list"]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain(`hooks.json: ${message("capability_search")}\n`);
+    expect(text.stdout).toContain(`hooks.json: ${message("mcp_select_tool")}\n`);
+    const listed = JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout);
+    expect(listed.problems.map((problem: { message: string }) => problem.message)).toEqual([message("capability_search"), message("mcp_select_tool")]);
+  });
+
   test("show gives one hook with its named files, and an unknown id fails", async () => {
     const root = createRoot();
 

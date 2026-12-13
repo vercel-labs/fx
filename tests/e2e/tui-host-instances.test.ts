@@ -1469,6 +1469,28 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "a --profile whose tools name a tool fx no longer uses or no tool at all says so when it starts",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-profile-names-")));
+      try {
+        writeProfile(home, "worker", { description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool"] });
+        await withHost(touchOrLetter, { args: "--profile worker", reuse: { home, workspace } }, async ({ session }) => {
+          const flat = (pane: string) => pane.replace(/\s+/g, " ");
+          const shown = await session.waitForPane((pane) => flat(pane).includes("Profile worker lists toolbx") && flat(pane).includes("Profile worker lists mcp_select_tool"), 15_000);
+          expect(flat(shown)).toContain("Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?");
+          expect(flat(shown)).toContain("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
+          expect(flat(shown)).not.toContain("lists read_file");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a group resumed with --ask comes back in ask, its instances' full-access profile narrowed",
     async () => {
       const home = createIsolatedTestHome();
