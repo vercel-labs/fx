@@ -4026,5 +4026,27 @@ class PeakHelperTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, "-O", "-B", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=600)
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
+
+class RulePathAsWrittenGapTests(unittest.TestCase):
+    """The two cases #6216's gate found untested: a folder named with a colon
+    in a list of sources, which git lists through the other branch of
+    Tree.sources, and a link that leads out of the repository, which has no
+    real path a rule may name, so it gets no hint."""
+
+    def test_git_lists_a_colon_folder_in_a_list_of_sources_as_written(self) -> None:
+        repo = Repo(self)
+        repo.write({":ui/a.zig": "", "b.zig": ""})
+        self.assertEqual([":ui/a.zig", "b.zig"], check_boundaries.Tree(repo.path).sources((":ui", "b.zig")))
+
+    def test_a_link_out_of_the_repository_fails_with_no_hint(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a.zig": ""})
+        outside = repo.path.parent / "outside"
+        outside.mkdir()
+        os.symlink(outside, repo.path / "out_link")
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^out_link is named in a boundary rule but leads through a link, so no path matches it as written$"):
+            check_boundaries.Tree(repo.path).need("out_link", folder=True)
+
+
 if __name__ == "__main__":
     unittest.main()
