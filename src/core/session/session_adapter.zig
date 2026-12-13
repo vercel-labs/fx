@@ -2962,13 +2962,35 @@ pub const Session = struct {
         defer arena.deinit();
         var batch: std.ArrayList(sm.Event) = .empty;
         defer batch.deinit(self.alloc);
-        try batch.append(self.alloc, .turn_started);
-        if (self.markedContinuation()) |continuation| try batch.append(self.alloc, try continuedItem(arena.allocator(), continuation.extends(), continuation.crashes));
-        try self.appendHeldStarts(self.alloc, &batch, opener);
-        const marked = self.openingMark();
-        if (marked) try batch.append(self.alloc, .turn_cancelling);
+        const marked = try self.openingLinesLocked(self.alloc, arena.allocator(), &batch, opener);
         _ = try self.write(batch.items);
         self.startedTurn(opener, marked);
+    }
+
+    /// The lines that open a log turn for `writing_for`, appended to
+    /// `batch`, and whether they carry that host turn's cancel mark. This is
+    /// the one step where the turn stops being final, before the batch is
+    /// written: a cancel that comes while it is written finds the turn not
+    /// final, or its mark in the batch, so the screen never says "Cancelled"
+    /// for a log turn a launch can resume. A marked batch keeps a final turn
+    /// final, since neither its landing nor its loss lets a launch resume
+    /// the turn (`tests/tla/turn_cancel/TurnCancel.tla` RewriteBegin,
+    /// ShownCancelKept). `a` holds the continued item.
+    fn openingLinesLocked(self: *Session, list_alloc: Allocator, a: Allocator, batch: *std.ArrayList(sm.Event), opener: u64) !bool {
+        try batch.append(list_alloc, .turn_started);
+        if (self.markedContinuation()) |continuation| try batch.append(list_alloc, try continuedItem(a, continuation.extends(), continuation.crashes));
+        // Held start captures go with the line that starts the turn (D98).
+        try self.appendHeldStarts(list_alloc, batch, opener);
+        const marks = if (self.writing_for != 0) self.turn_marks.load(.acquire) else null;
+        const was_final = if (marks) |m| m.isFinal(self.writing_for) else false;
+        if (marks) |m| m.clearFinal(self.writing_for);
+        // Read after the clear, so a cancel that came before it is in the batch.
+        const marked = self.openingMark();
+        if (marked) {
+            try batch.append(list_alloc, .turn_cancelling);
+            if (was_final) self.noteFinal(self.writing_for);
+        }
+        return marked;
     }
 
     /// Whether the write that opens a log turn for `writing_for` carries
@@ -3487,9 +3509,9 @@ pub const Session = struct {
     pub fn saveRecovery(self: *Session, record: types.RecoveryRecordWrite) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        // A failed turn left open is not the turn the record belongs to: the
-        // fresh turn's first write takes it (D98).
-        if (!self.turn_open or self.turn_stale) return false;
+        // A log turn another turn owns, or a failed turn left open, is not
+        // the turn the record belongs to: its own first write takes it.
+        if (!self.openTurnTakesLocked()) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3594,7 +3616,7 @@ pub const Session = struct {
         // Only the turn this token opened takes it now: a failed turn left
         // open waits for the fresh turn that replaces it, and a turn opened
         // for an earlier commit never takes it.
-        const now = place == .start and self.turn_open and !self.turn_stale and self.turn_token == token;
+        const now = place == .start and self.openTurnTakesLocked() and self.turn_token == token;
         if (now) _ = try self.write(&.{.{ .item = capturePiece(data) }});
         self.captures.appendAssumeCapacity(.{ .data = data, .place = place, .turn = token, .written = now });
         return now;
@@ -3681,7 +3703,7 @@ pub const Session = struct {
     pub fn saveBridgeCall(self: *Session, record: types.BridgeCallRecord) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open) return error.NoOpenTurn;
+        if (!self.openTurnTakesLocked()) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3696,7 +3718,7 @@ pub const Session = struct {
     pub fn markYielded(self: *Session) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open or self.turn_stale) return false;
+        if (!self.openTurnTakesLocked()) return false;
         _ = try self.write(&.{.{ .item = .{ .type = yielded_type, .data = "{}" } }});
         return true;
     }
@@ -3994,7 +4016,7 @@ pub const Session = struct {
     pub fn saveModelRecovery(self: *Session, status: types.RouteRecoveryStatus) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open) return error.NoOpenTurn;
+        if (!self.openTurnTakesLocked()) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -4557,12 +4579,7 @@ pub const Session = struct {
         const opens = !self.turn_open;
         var marked = false;
         if (opens) {
-            try batch.append(a, .turn_started);
-            if (self.markedContinuation()) |continuation| try batch.append(a, try continuedItem(a, continuation.extends(), continuation.crashes));
-            // Held start captures go with the line that starts the turn (D98).
-            try self.appendHeldStarts(a, &batch, opener);
-            marked = self.openingMark();
-            if (marked) try batch.append(a, .turn_cancelling);
+            marked = try self.openingLinesLocked(a, a, &batch, opener);
             const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
                 if (bytes.len > max_inline_piece_bytes) break true;
                 if (review) |data| if (data.len > max_inline_piece_bytes) break true;
@@ -4645,13 +4662,11 @@ pub const Session = struct {
         self.open_owner = self.writing_for;
         self.open_mark_asked = cancel_marked or self.markAskedFor(self.open_owner);
         registerOpenTurn(self);
+        // A turn whose last log turn another's write closed stopped being
+        // final before this batch was written (`openingLinesLocked`).
         if (cancel_marked) {
             debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d} host_turn={d} with=turn_start", .{ self.id(), self.last_turn, self.open_owner });
             self.noteFinal(self.open_owner);
-        } else if (self.turn_marks.load(.acquire)) |marks| {
-            // A turn whose last log turn another's write closed can resume
-            // again from this one, until its end or its mark is synced.
-            marks.clearFinal(self.open_owner);
         }
         // A cancel that came while the turn's first write ran found no open
         // turn to mark, and the marker went back to its wait: wake it now.
@@ -4861,6 +4876,23 @@ pub const Session = struct {
         _ = self.ownerMarkAskedLocked();
         self.writing_for = if (host_turn != 0) host_turn else self.writer_turn.load(.seq_cst);
         try self.leaveOthersTurnLocked();
+    }
+
+    /// Whether an item of the turn whose writes come now (`turnBegins`) may go
+    /// into the open log turn without a write that opens its own: one is
+    /// open, no failed turn left it open (D98), and no other host turn owns
+    /// it. The one gate for every writer that adds to the open log turn as it
+    /// is, such as the request's record, the yield marker, a model recovery
+    /// status, a bridge call, and a workspace capture, so one log turn never
+    /// holds two turns' content (F5 in `tests/tla/turn_cancel/design/DESIGN.md`,
+    /// `tests/tla/turn_cancel/TurnCancel.tla` SideWrite, MarkOnlyCancelled). A
+    /// log turn no host turn of this launch owns, and a writer that names no
+    /// host turn, keep today's rule, as `leaveOthersTurnLocked` does.
+    /// Caller holds `mutex`.
+    fn openTurnTakesLocked(self: *const Session) bool {
+        if (!self.turn_open or self.turn_stale) return false;
+        const writer = self.writer_turn.load(.seq_cst);
+        return self.open_owner == 0 or writer == 0 or self.open_owner == writer;
     }
 
     /// Closes the open log turn as superseded when another host turn owns it
@@ -13584,6 +13616,95 @@ test "a late commit of a turn that names it closes the next turn's log turn, nev
     try testing.expect(s.turn_open and s.open_owner == 2);
     try testing.expect(!marks.isFinal(2));
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+}
+
+/// Test only: cancels `turn` in the middle of the write whose batch opens a
+/// log turn, after the batch read whether it carries the mark and before it
+/// lands, and keeps what the screen would read then.
+const CancelInOpeningWrite = struct {
+    var marks: ?*TurnMarks = null;
+    var turn: u64 = 0;
+    var final_seen: ?bool = null;
+
+    fn onWrite(events_ptr: ?*const anyopaque, len: usize) void {
+        if (len == 0 or final_seen != null) return;
+        const events: [*]const sm.Event = @ptrCast(@alignCast(events_ptr.?));
+        for (events[0..len]) |event| if (event == .turn_started) {
+            marks.?.request(turn);
+            final_seen = marks.?.isFinal(turn);
+            return;
+        };
+    }
+};
+
+test "a cancel that comes while a turn's reopening write runs finds the turn not final, so the screen never says Cancelled for its unmarked log turn (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` RewriteBegin, ShownCancelKept.
+    if (!turn_marks.closed_by_another_turn_is_final) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    const first: types.UserTurn = .{ .text = @constCast("first") };
+    s.turnBegins(1);
+    try s.appendProgress(first, .{}, .{});
+    s.turnBegins(2);
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    // Turn 1's late commit closes turn 2's log turn, so turn 2 is final.
+    try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
+    try testing.expect(marks.isFinal(2));
+
+    // Turn 2 writes again, and the person cancels it while that write runs.
+    CancelInOpeningWrite.marks = &marks;
+    CancelInOpeningWrite.turn = 2;
+    CancelInOpeningWrite.final_seen = null;
+    write_test_controls.test_write_sink = CancelInOpeningWrite.onWrite;
+    defer write_test_controls.test_write_sink = null;
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    // The batch did not carry the mark, so a launch may resume its log
+    // turn until the marker writes it: nothing said the turn was final.
+    try testing.expectEqual(@as(?bool, false), CancelInOpeningWrite.final_seen);
+    try testing.expect(s.turn_open and s.open_owner == 2 and !s.turn_cancel_marked);
+    try testing.expect(!marks.isFinal(2));
+}
+
+test "a side write of a turn never lands in another turn's open log turn (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` SideWrite, MarkOnlyCancelled:
+    // the request's record, the yield marker, a model recovery status, a
+    // bridge call, and a start capture each go into the writer's own log
+    // turn or nowhere.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    s.turnBegins(1);
+    try s.appendProgress(.{ .text = @constCast("first") }, .{}, .{});
+    // Turn 1's log turn stays open, and turn 2 begins before it wrote.
+    s.turnBegins(2);
+    try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(0x22) } }));
+    try testing.expect(!try s.markYielded());
+    try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited }));
+    try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
+    // Turn 1's log turn opened before any capture token, so turn 2's token
+    // names it, yet turn 2's start capture still waits for its own turn.
+    const token = s.beginCaptureTurn();
+    try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
+    for ([_][]const u8{ recovery_type, yielded_type, model_recovery_type, bridge_call_type, workspace_capture_type }) |item_type| {
+        try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), item_type));
+    }
+    // Turn 1's own writes still land in its log turn.
+    s.turnBegins(1);
+    try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x11) } }));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), recovery_type));
 }
 
 test "a write that names no host turn keeps the content rule: a matching write continues the open log turn (D108)" {
