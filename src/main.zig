@@ -21696,6 +21696,37 @@ test "the hidden first instance's worker model picker changes the app's selectio
     try std.testing.expect(app.model_choice_target == null);
 }
 
+test "a hidden agent's worker model picker, opened as its events run in its visit, takes over the screen agent's Ctrl+P picker" {
+    const alloc = std.testing.allocator;
+    for ([_]agents.Role{ .subagent, .instance }) |role| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const hidden = try addTestChildAgent(&app, "hidden");
+        hidden.agent.role = role;
+        // The first instance is on screen, with its draft set aside by the
+        // Ctrl+P picker, which searches "pro".
+        try app.input_runtime.textReplacementState().replace(alloc, "typed draft");
+        app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+        try app.input_runtime.textReplacementState().replace(alloc, "pro");
+
+        // The hidden agent's worker asks for the picker, and the tick runs its
+        // events in its visit, which puts it in `screen_owner`.
+        try hidden.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+        try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
+
+        try std.testing.expect(app.screen_owner == null);
+        try std.testing.expect(app.model_choice_target == &hidden.agent);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+        try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+    }
+}
+
 test "closing the first instance while its worker model picker is open lets go of it and gives the draft back" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

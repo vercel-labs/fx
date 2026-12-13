@@ -1897,15 +1897,16 @@ pub fn Bindings(comptime App: type) type {
 
         /// Whether a picker that set the person's draft aside keeps the
         /// composer from a picker or key prompt `agent`'s worker asks for. A
-        /// Ctrl+P picker changes the model of the agent on screen, so it
-        /// already serves that agent's worker, and no other's.
+        /// Ctrl+P picker changes the model of the agent the person sees, so
+        /// it already serves that agent's worker, and no other's, also while
+        /// a hidden agent's events run in its visit.
         fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             return switch (picker) {
                 .agent_choice => true,
-                .ctrl_p => agent == agents.screenAgentOf(app),
+                .ctrl_p => agent == input_completion_runtime.CompletionRuntime(App).composerAgentOf(app),
                 .google_api_key => false,
             };
         }
