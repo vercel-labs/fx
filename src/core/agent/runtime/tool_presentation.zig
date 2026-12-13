@@ -1315,6 +1315,7 @@ pub noinline fn startToolVisibleLifecycle(
         .tool_name = call.name,
         .activity_kind = activity_kind,
         .arguments_json = redacted_arguments,
+        .argument_integrity = call.argument_integrity,
         .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
@@ -1983,8 +1984,7 @@ fn runningCommandDecisionIn(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const action = tool_args.optionalStringArg(args, "action") orelse "run";
-    if (!std.mem.eql(u8, action, "run")) return null;
+    if (!tool_args.shellActionIsRun(args)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2004,6 +2004,9 @@ test "a shell run that returns its command running reads Still running" {
 
     const no_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"command\":\"sleep 30\"}" };
     try std.testing.expect((try runningCommandDecision(no_action, running)) != null);
+    // The shell refuses an action that is not a string, so no command runs.
+    const null_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":null,\"command\":\"sleep 30\"}" };
+    try std.testing.expect((try runningCommandDecision(null_action, running)) == null);
 
     const finished = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"running\"}";
     try std.testing.expect((try runningCommandDecision(run, finished)) == null);

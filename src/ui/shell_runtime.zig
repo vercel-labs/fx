@@ -92,7 +92,7 @@ fn typeaheadFromQueue(found: cooked_typeahead.FoundMode, queued: error{QueueUnre
         debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={s}", .{@errorName(err)});
         return .{};
     };
-    if (count > 0) debug_trace.logf("input", "event=typeahead_cooked bytes={d}", .{count});
+    if (count > 0) debug_trace.logf("input", "event=typeahead_paste bytes={d}", .{count});
     return cooked_typeahead.Typeahead.start(found, count);
 }
 
@@ -519,13 +519,30 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
         }
-        const n = std.posix.read(self.stdin_fd, out) catch |err| {
+        // Cooked type-ahead goes on as one paste (`cooked_typeahead.zig`):
+        // its markers and first bytes wait in fx, the rest in the tty.
+        while (true) {
+            if (self.typeahead.waiting()) return self.typeahead.handOn(out);
+            if (self.typeahead.holding()) {
+                const n = try self.readTty(self.typeahead.holdSpace());
+                if (n == 0) return 0;
+                self.typeahead.took(n);
+                continue;
+            }
+            const n = try self.readTty(out[0..self.typeahead.readLimit(out.len)]);
+            if (n == 0) return 0;
+            const kept = self.typeahead.take(out[0..n]);
+            // Type-ahead that kept nothing, such as its final line feed,
+            // hands on nothing: its end marker or the next bytes follow.
+            if (kept > 0) return kept;
+        }
+    }
+
+    fn readTty(self: TerminalState, out: []u8) !usize {
+        return std.posix.read(self.stdin_fd, out) catch |err| {
             if (terminal_hangup.terminalGone(self.stdin_fd, err)) return 0;
             return err;
         };
-        const entered = self.typeahead.convert(out[0..n]);
-        if (entered > 0) debug_trace.logf("input", "event=typeahead_enter count={d}", .{entered});
-        return n;
     }
 
     /// Whether terminal bytes wait to be read now (`peekInput`).
@@ -539,6 +556,7 @@ pub const TerminalState = struct {
     /// loop's `pollInput`, and the loop still redraws after a resize.
     pub fn peekInput(self: TerminalState) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(0);
+        if (self.typeahead.waiting()) return .{ .readable = true };
         return self.pollStdin(0);
     }
 
@@ -547,6 +565,8 @@ pub const TerminalState = struct {
     /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        // Type-ahead bytes that wait in fx, not in the tty, are input too.
+        if (self.typeahead.waiting()) return .{ .readable = true };
         const wake_fd = self.resize_wake_pipe[0];
         if (wake_fd < 0) return self.pollStdin(timeout_ms);
 
@@ -576,6 +596,7 @@ pub const TerminalState = struct {
     /// writable, and a terminal that stays full leaves it asleep.
     pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        if (self.typeahead.waiting()) return .{ .readable = true };
         const wake_fd = self.resize_wake_pipe[0];
         var fds = [_]std.posix.pollfd{
             .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
@@ -688,9 +709,10 @@ pub fn presentActiveToolCancelling(alloc: Allocator, shell: anytype) !bool {
 
 pub const CancelQuestion = transcript_runtime.CancelQuestion;
 
-pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !void {
-    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
-    try shell.writeTurnCancelling(alloc, metrics, question);
+/// The entry id of the "Cancelling…" line, or 0 when the shell writes none.
+pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !u32 {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return 0;
+    return shell.writeTurnCancelling(alloc, metrics, question);
 }
 
 pub fn writeTurnCancellation(
@@ -973,7 +995,7 @@ fn waitTestInput(fd: std.posix.fd_t) !void {
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 5_000));
 }
 
-test "an Enter typed before raw mode reads as Enter, and a Ctrl+J or a paste typed after it stays as it came" {
+test "lines typed before raw mode read as one paste that sends nothing, and keys typed after it read as they came" {
     if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
     defer pty.close();
@@ -983,23 +1005,29 @@ test "an Enter typed before raw mode reads as Enter, and a Ctrl+J or a paste typ
     try std.testing.expect(terminal.original_termios.lflag.ICANON);
     try std.testing.expect(terminal.original_termios.iflag.ICRNL);
 
-    // Typed while fx starts: the cooked line waits as "/new\n".
-    try writeTestBytes(pty.master, "/new\r");
+    // Typed or pasted while fx starts: the cooked lines wait as
+    // "hello\n/new\n", where no line feed may become an Enter (vercel-labs/fx/153).
+    try writeTestBytes(pty.master, "hello\r/new\r");
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
-    try std.testing.expectEqual(@as(usize, 5), terminal.typeahead.left);
+    try std.testing.expectEqual(@as(usize, 11), terminal.typeahead.left);
 
-    // Typed after raw mode turned on: Ctrl+J, then a paste with a line feed.
-    const later = "\n\x1b[200~p\nq\x1b[201~";
+    // Typed after raw mode turned on: Enter, Ctrl+J, then a paste.
+    const later = "\r\n\x1b[200~p\nq\x1b[201~";
     try writeTestBytes(pty.master, later);
-    var got: [32]u8 = undefined;
+    // The inner line break stays text; the final one, the Enter that ended
+    // the typed line, is dropped.
+    const expected = "\x1b[200~hello\n/new\x1b[201~" ++ later;
+    // One byte a read, as the startup readers read: the paste's end marker
+    // waits in fx while the tty holds the later keys or nothing.
+    var got: [64]u8 = undefined;
     var len: usize = 0;
-    while (len < 5 + later.len) {
-        try waitTestInput(pty.slave);
-        len += try terminal.read(got[len..]);
+    while (len < expected.len) {
+        try std.testing.expect((try terminal.pollInput(5_000)).readable);
+        len += try terminal.read(got[len..][0..1]);
     }
-    try std.testing.expectEqualStrings("/new\r" ++ later, got[0..len]);
+    try std.testing.expectEqualStrings(expected, got[0..len]);
 }
 
 /// Queues "a\n" in a tty whose found mode `adjust` changed, turns raw mode

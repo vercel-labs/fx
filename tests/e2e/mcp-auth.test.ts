@@ -6127,7 +6127,9 @@ describe("MCP login", () => {
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       rmSync(root.openLog, { force: true });
       const login = runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
-      expect(await waitForFileText(root.openLog, "http", 10_000)).toBe(true);
+      // A read can see the start of the URL before the opener wrote all of
+      // its line, so wait for the whole line (FXC-4344).
+      expect(await waitForFileText(root.openLog, "\n", 10_000)).toBe(true);
       const authorization = await fetch(readFileSync(root.openLog, "utf8").trim(), { redirect: "manual" });
       const callback = authorization.headers.get("location");
       expect(callback).not.toBeNull();

@@ -21,7 +21,7 @@ pub fn doubleUntilStarted(
     var timeout_ms = first_ms;
     while (true) : (timeout_ms *= 2) {
         if (try attempt(context, timeout_ms)) return timeout_ms;
-        if (2 * timeout_ms > limit_ms) {
+        if (timeout_ms > limit_ms / 2) {
             std.debug.print("the command did not get as far as the test checks within a {d} ms timeout\n", .{timeout_ms});
             return error.TestUnexpectedResult;
         }
@@ -47,4 +47,21 @@ test "doubleUntilStarted doubles the timeout until a run gets far enough, within
     var late: Runs = .{ .started_at_ms = 5000 };
     try std.testing.expectError(error.TestUnexpectedResult, doubleUntilStarted(300, 2400, &late, Runs.attempt));
     try std.testing.expectEqualSlices(usize, &.{ 300, 600, 1200, 2400 }, late.timeouts[0..late.count]);
+}
+
+// FXC-4325: the limit check doubled the timeout first, which overflows for a
+// timeout above half of the largest `usize`.
+test "doubleUntilStarted stops at a limit near the largest usize without overflow" {
+    const NeverStarts = struct {
+        runs: usize = 0,
+
+        fn attempt(self: *@This(), _: usize) !bool {
+            self.runs += 1;
+            return false;
+        }
+    };
+    const max = std.math.maxInt(usize);
+    var never: NeverStarts = .{};
+    try std.testing.expectError(error.TestUnexpectedResult, doubleUntilStarted(max / 2 + 1, max, &never, NeverStarts.attempt));
+    try std.testing.expectEqual(@as(usize, 1), never.runs);
 }

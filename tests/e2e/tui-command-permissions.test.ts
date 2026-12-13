@@ -19,10 +19,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
-import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
@@ -477,22 +477,18 @@ print("TTY_SESSION_STDOUT_END", flush=True)
 }
 
 async function waitForTerminalFixture(path: string): Promise<TerminalFixtureState> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) {
-      try {
-        return JSON.parse(readFileSync(path, "utf8")) as TerminalFixtureState;
-      } catch {}
+  const whole = (state: string | null): boolean => {
+    if (state === null) return false;
+    try {
+      JSON.parse(state);
+      return true;
+    } catch {
+      // A write the fixture has not finished.
+      return false;
     }
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for terminal fixture state at ${path}`);
-}
-
-async function waitForPath(path: string): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), TIMEOUT, 20))) {
-    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
+  };
+  const state = await waitForFileState(path, whole, { timeoutMs: TIMEOUT, pollMs: 20, describe: "the terminal fixture's state" });
+  return JSON.parse(state!) as TerminalFixtureState;
 }
 
 async function waitForGatewayRequestCount(
@@ -3003,7 +2999,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText(rootPrompt);
       // The command is held open by the gate file, so the turn cannot end here.
       // Its row names its programs, not the token in its text.
-      await waitForPath(printed);
+      await waitForPath(printed, TIMEOUT, 20);
       await activeSession.waitForText("● Running echo", 120_000);
 
       await activeSession.sendText("/trace");

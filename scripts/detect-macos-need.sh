@@ -5,9 +5,10 @@
 #
 # macOS runs only when a change touches behavior that can differ on macOS: a
 # change to a Zig file's macOS, BSD, or Linux code before or after the change
-# (scripts/zig_platform_code.py decides, from the changed lines), build.zig, the macOS signing script, the native SDK addon, an E2E file listed
-# in tests/e2e/macos-platform-tests.json, a shared E2E helper that reads the
-# platform before or after the change, a TLA+ driver that only macOS runs (one
+# (scripts/zig_platform_code.py decides, from the changed lines), build.zig or
+# build.zig.zon, the macOS signing script, the native SDK addon, an E2E file
+# listed in tests/e2e/macos-platform-tests.json, a shared E2E helper that reads
+# the platform before or after the change, a TLA+ driver that only macOS runs (one
 # that macos.yml names) or a local file it imports or a model it checks, or
 # the macOS checks themselves. A Linux
 # branch counts because macOS takes its other path. A Windows-only branch does

@@ -9155,6 +9155,10 @@ describe("a subagent's wait shows in the view the person is on", () => {
           // text, so it closes nothing.
           await session.sendHexBytes(pasteHex("\x1b[200~ab\x1b[27u"));
           await session.waitForPane((pane) => pane.includes("The paste stopped before it finished"), 10_000);
+          // What the paste might still send is dropped until a second quiet
+          // stall, so the card's digit waits for that drop to end.
+          await until("the stalled paste's late drop to end", () =>
+            traceHas(switchTrace, "sign-in paste late input dropped bytes=0 reason=stalled"), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
             (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),

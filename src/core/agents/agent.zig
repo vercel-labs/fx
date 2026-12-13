@@ -62,6 +62,14 @@ pub const CancelNotice = struct {
     /// The line asks what fx can do differently. A cancel that stopped a
     /// request fx was retrying asks nothing.
     asks: bool = true,
+    /// The pinned "Cancelling…" entry of a `line` or `question` notice,
+    /// which the settle changes in place wherever later lines put it; 0
+    /// when the notice has none.
+    line: u32 = 0,
+    /// The later turn whose begin moved this notice below it, or 0 while it
+    /// has the slot. Once that turn ends, the notice releases its line's
+    /// pin, so no later output waits behind it for longer than one turn.
+    parked_after: u64 = 0,
 };
 
 test "a notice never names no turn" {

@@ -16,7 +16,20 @@ from scripts import pgso_size_estimate as estimator
 from scripts.pgso import linux, macos
 from scripts.pgso.model import MIB, PREFERRED_HEADROOM_MIB
 from scripts.pgso_size_estimate import EstimateError, Evidence, TARGETS_BY_NAME, estimate, parse_manifest
-from scripts.tests.workflow_text import has_line, step_index, workflow_step
+from scripts.tests.workflow_text import comment_out, has_line, step_index, step_start, workflow_jobs, workflow_step
+
+ESTIMATE_STEP = "      - name: Estimate the PGSO size\n"
+
+
+def estimate_job_reads_actions(workflow: str) -> bool:
+    """Whether the job that runs the PGSO size estimate may read Actions
+    artifacts: its own `permissions:` block holds `actions: read`, each read
+    as a whole line at its indent. A comment, or the permission of another
+    job or of the whole workflow, does not count."""
+    jobs = [body for body in workflow_jobs(workflow).values() if step_start(body, ESTIMATE_STEP) != -1]
+    if len(jobs) != 1:
+        raise AssertionError(f"expected one job with the estimate step, found {len(jobs)}")
+    return has_line(jobs[0], "permissions:", "    ") and has_line(jobs[0], "actions: read", "      ")
 
 REPO = "vercel-labs/fx"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -428,7 +441,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(self.step, "GH_TOKEN: ${{ github.token }}"))
         self.assertIn('--release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"', self.step)
         self.assertIn('--measured-target "$TARGET"', self.step)
-        self.assertIn("actions: read", self.workflow.split("  macos:\n")[0])
+        self.assertTrue(estimate_job_reads_actions(self.workflow))
+
+    def test_a_commented_out_permission_does_not_let_the_estimate_read_actions(self) -> None:
+        # The deep review of #6122: any `actions: read` before the macos job
+        # counted, a comment too.
+        broken = comment_out(self.workflow, "actions: read")
+        self.assertIn("actions: read", broken.split("  macos:\n")[0])
+        self.assertFalse(estimate_job_reads_actions(broken))
 
     def test_the_estimate_comes_after_the_measurement_and_leaves_it_unchanged(self) -> None:
         self.assertLess(

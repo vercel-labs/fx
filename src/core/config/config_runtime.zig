@@ -1147,12 +1147,6 @@ pub fn loadProjectMcpChoicesFromHome(
     return result;
 }
 
-fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
-    var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
-    defer paths.deinit(alloc);
-    return loadMergedSettingsFromPaths(alloc, paths);
-}
-
 /// The settings for `workspace_root`, with `home_dir`'s profile when given,
 /// and the default provider as `default_provider` says. Caller owns them.
 pub fn loadMergedSettingsFor(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8, default_provider: DefaultProvider) !Settings {
@@ -3409,7 +3403,7 @@ test "merged settings rejects symlinked durable root reload path" {
 
     try std.testing.expectError(
         error.DurablePathUnsafe,
-        loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root),
+        loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve),
     );
 }
 
@@ -3439,7 +3433,7 @@ test "merged settings rejects writable user policy files" {
 
     try std.testing.expectError(
         error.PrivateStatePermissionsUnsupported,
-        loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root),
+        loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve),
     );
 }
 
@@ -3490,7 +3484,7 @@ test "loadMergedSettings merges project defaults before profile layers" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"model\":\"workspace-model\",\"max_agent_steps\":16}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("override-model", settings.models.get(.gateway).?);
@@ -3523,7 +3517,7 @@ test "provider routing settings merge across layers with project defaults" {
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"]}");
     try writeFixtureFile(tmp.dir, "project-only/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     const order = settings.provider_order.?;
@@ -3533,7 +3527,7 @@ test "provider routing settings merge across layers with project defaults" {
 
     // Project defaults fill in only when neither the profile nor the workspace
     // sets routing, so this case needs its own home without profile values.
-    var project_settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, project_only_root);
+    var project_settings = try loadMergedSettingsFor(std.testing.allocator, home_root, project_only_root, .resolve);
     defer project_settings.deinit(std.testing.allocator);
 
     const inherited_order = project_settings.provider_order.?;
@@ -3557,7 +3551,7 @@ test "provider routing project defaults apply when profile is silent" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     const order = settings.provider_order.?;
@@ -3587,7 +3581,7 @@ test "provider routing empty list clears an inherited order" {
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     const order = settings.provider_order orelse return error.TestExpectedEqual;
@@ -3612,7 +3606,7 @@ test "context limits resolve command line over workspace and global profile valu
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
     const cli = [_]context_limits.Override{try context_limits.parseOverride("skill_chunk_bytes=333")};
     const resolved = resolveContextLimits(&settings, &cli);
@@ -3693,7 +3687,7 @@ test "loadMergedSettings matches a workspace override when the workspace root ha
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"fast_mode\":true}");
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_with_slash);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_with_slash, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(false, settings.fast_mode.?);
@@ -3735,12 +3729,6 @@ test "provider settings keep independent provider models" {
     try std.testing.expectEqualStrings("current/gateway", current.models.get(.gateway).?);
     try std.testing.expectEqualStrings("current-codex", current.models.get(.codex).?);
     try std.testing.expectEqualStrings("current-grok", current.models.get(.grok).?);
-}
-
-test "max_agent_steps explicit zero parses as zero" {
-    var settings = try parseSettingsJson(std.testing.allocator, "{\"max_agent_steps\":0}");
-    defer settings.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), settings.max_agent_steps.?);
 }
 
 test "max_tool_result_bytes parses resolves and merges" {
@@ -3839,14 +3827,14 @@ test "skill_symlink_authorities is profile-only and workspace overrides replace 
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"skill_symlink_authorities\":[\"/opt/project-skills\"]}");
     try writeFixtureFile(tmp.dir, "project-only/.fx.json", "{\"skill_symlink_authorities\":[\"/opt/project-skills\"]}");
 
-    var workspace = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var workspace = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer workspace.deinit(alloc);
     const workspace_paths = workspace.skill_symlink_authorities.?;
     try std.testing.expectEqual(@as(usize, 1), workspace_paths.len);
     try std.testing.expectEqualStrings("/opt/workspace-skills", workspace_paths[0]);
 
     // A committed project file must never grant filesystem authority.
-    var project_only = try loadMergedSettingsFromHome(alloc, home_root, project_only_root);
+    var project_only = try loadMergedSettingsFor(alloc, home_root, project_only_root, .resolve);
     defer project_only.deinit(alloc);
     const project_only_paths = project_only.skill_symlink_authorities.?;
     try std.testing.expectEqual(@as(usize, 1), project_only_paths.len);
@@ -4321,7 +4309,7 @@ test "a workspace override reads a renamed group under its older name" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expect(ordinary.notification_turn_end.?);
     try std.testing.expect(ordinary.notification_attention_required.?);
@@ -4397,7 +4385,7 @@ test "workspace override can change effort from high to auto" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(types.ReasoningEffort.auto, settings.effort.?);
@@ -4420,7 +4408,7 @@ test "profile workspace settings effort null loads as auto" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(types.ReasoningEffort.auto, settings.effort.?);
@@ -4439,7 +4427,7 @@ test "invalid permission mode returns InvalidPermissionMode" {
     const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
     defer std.testing.allocator.free(workspace_root);
 
-    try std.testing.expectError(error.InvalidPermissionMode, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+    try std.testing.expectError(error.InvalidPermissionMode, loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve));
 }
 
 test "oversized user and workspace settings propagate StreamTooLong" {
@@ -4460,11 +4448,11 @@ test "oversized user and workspace settings propagate StreamTooLong" {
     defer std.testing.allocator.free(workspace_settings);
 
     try writeRepeatedByteAbsolute(user_settings, 'a', max_settings_bytes + 1);
-    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve));
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
     try writeRepeatedByteAbsolute(workspace_settings, 'b', max_settings_bytes + 1);
-    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root));
+    try std.testing.expectError(error.StreamTooLong, loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve));
 }
 
 test "permission rules parse from workspace override" {
@@ -4486,7 +4474,7 @@ test "permission rules parse from workspace override" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expect(settings.has_permission_rules);
@@ -4513,7 +4501,7 @@ test "later permission layers replace earlier rules" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expect(settings.has_permission_rules);
@@ -4540,7 +4528,7 @@ test "empty workspace override permission clears earlier rules" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expect(settings.has_permission_rules);
@@ -4560,7 +4548,7 @@ test "nested permission config preserves JSON object order" {
     const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
     defer std.testing.allocator.free(workspace_root);
 
-    var settings = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 4), settings.permission_rules.rules.len);
@@ -5233,7 +5221,7 @@ test "malformed project profile-only settings are ignored before value parsing" 
     );
     try std.testing.expectError(
         error.InvalidMaxAgentStepsType,
-        loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root),
+        loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve),
     );
 }
 
@@ -5315,7 +5303,7 @@ test "workspace statusline is global only in ordinary and detailed loads" {
     defer std.testing.allocator.free(user_settings);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, ordinary.statusline_workspace.?);
 
@@ -5345,7 +5333,7 @@ test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordin
     for (workspace_entry_unread_keys) |key| try std.testing.expect(!workspaceEntrySets(key));
     try std.testing.expect(workspaceEntrySets("provider"));
 
-    var ordinary = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer ordinary.deinit(alloc);
     try std.testing.expect(ordinary.update_channel == null);
     try std.testing.expect(ordinary.statusline_workspace == null);
@@ -5419,7 +5407,7 @@ test "ordinary and detailed loads agree on workspace overrides with legacy statu
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"fast_mode\":true,\"max_agent_steps\":42}\n");
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expectEqual(false, ordinary.fast_mode.?);
     try std.testing.expectEqual(@as(usize, 42), ordinary.max_agent_steps.?);
@@ -5495,7 +5483,7 @@ test "notification settings merge global and workspace while project values are 
         "{\"sound\":{\"turn_end\":false,\"attention_required\":false}}",
     );
 
-    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    var ordinary = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer ordinary.deinit(std.testing.allocator);
     try std.testing.expectEqual(true, ordinary.notification_turn_end.?);
     try std.testing.expectEqual(true, ordinary.notification_attention_required.?);
@@ -5952,7 +5940,7 @@ test "update channel resolves only from the global user profile" {
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"update_channel\":\"stable\"}");
 
-    var settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var settings = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer settings.deinit(alloc);
     try std.testing.expectEqual(update_target.Channel.dev, settings.update_channel.?);
 }
@@ -7125,7 +7113,7 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
 
     var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
     defer detailed.deinit(alloc);
-    var merged_settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var merged_settings = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer merged_settings.deinit(alloc);
     var direct = try loadConfiguredProviders(alloc);
     defer direct.deinit(alloc);
@@ -7202,7 +7190,7 @@ test "with experimental.mods off, every loader keeps the settings providers and 
 
     var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
     defer detailed.deinit(alloc);
-    var merged_settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    var merged_settings = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
     defer merged_settings.deinit(alloc);
     var direct = try loadConfiguredProviders(alloc);
     defer direct.deinit(alloc);

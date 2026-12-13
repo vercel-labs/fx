@@ -17,8 +17,8 @@ import {
 } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { shownFileState } from "./fixtures/shared-helpers";
+import { join } from "node:path";
+import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -189,7 +189,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   try {
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the child task.");
-    await waitForPath(join(workspace, "starts"));
+    await waitForPath(join(workspace, "starts"), TIMEOUT);
     // The parent's turn ends with the receipt while its subagent works.
     await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
     const original = childState();
@@ -1274,13 +1274,16 @@ test("generated lifecycle wrapper uses POSIX sh syntax", () => {
 });
 
 function normalizedPaneText(pane: string): string {
-  return pane
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    // The links file names carry.
-    .replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+  return withoutEscapes(pane)
     .replace(/\s+/g, " ")
     .trim();
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("normalizedPaneText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(normalizedPaneText(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n  pa05`)).toBe("pa01pa02pa03pa04 pa05");
+});
 
 function countOccurrences(value: string, needle: string): number {
   if (needle.length === 0) throw new Error("needle must not be empty");
@@ -1584,14 +1587,6 @@ async function waitForOnlyChildPid(
   throw new Error(`timed out waiting for one child of wrapper ${parentPid}`);
 }
 
-async function waitForPath(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  try {
-    await waitForCondition(() => existsSync(path), `artifact ${path}`, timeoutMs);
-  } catch (error) {
-    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
-}
-
 async function waitForPaneOrDone(
   activeSession: TmuxSession,
   pattern: string,
@@ -1748,7 +1743,7 @@ async function runCanonicalLifecycleFixture(
   });
 
   await session.waitForComposer(TIMEOUT);
-  await waitForPath(join(artifacts, "wrapper.pid"));
+  await waitForPath(join(artifacts, "wrapper.pid"), TIMEOUT);
   const wrapperPid = Number.parseInt(
     readTrimmed(join(artifacts, "wrapper.pid")),
     10,
@@ -1802,7 +1797,7 @@ async function runCanonicalLifecycleFixture(
     }
   }
 
-  await waitForPath(donePath);
+  await waitForPath(donePath, TIMEOUT);
   const pane = await session.capturePane();
   const childStatus = Number.parseInt(
     readTrimmed(join(artifacts, "child.status")),
@@ -6883,11 +6878,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the prepared check.");
-        await waitForPath(startPath);
+        await waitForPath(startPath, TIMEOUT);
         // The yield's row change must rewrite a row a frame has committed, so
         // the yield waits for the test, and typing waits for the row: a key
         // cancels the frame fx is building.
-        await waitForPath(yieldHeldPath);
+        await waitForPath(yieldHeldPath, TIMEOUT);
         await session.waitForText("● Running sh check.sh", TIMEOUT);
         for (let index = 0; index < lines.length; index++) {
           if (index > 0) await session.sendKeys("M-Enter");
@@ -6912,7 +6907,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           "retained frame after steering adoption",
         );
         writeFileSync(releasePath, "go");
-        await waitForPath(effectPath);
+        // The shell's >> creates the file before printf writes in it, so wait
+        // for the text, not only for the file (FXC-4344).
+        await waitForFileState(effectPath, (state) => (state ?? "").includes("once"), {
+          timeoutMs: TIMEOUT,
+          describe: "the text once",
+        });
         finalHold.release?.();
         await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
         await session.waitForComposer(TIMEOUT);

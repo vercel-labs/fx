@@ -44,6 +44,7 @@ import {
 import { spawnFx } from "./fx-spawn";
 import { completion } from "./fixtures/chat-completions";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1844,11 +1845,7 @@ async function waitForCodexRevocations(count: number): Promise<void> {
 
 /** Waits until `path` is gone, as a kept sign-out's record is once revoked. */
 async function waitForRemoval(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (existsSync(path)) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${path} to be removed`);
-    await Bun.sleep(20);
-  }
+  await waitForFileState(path, (state) => state === null, { timeoutMs: TIMEOUT, pollMs: 20, describe: "its removal" });
 }
 
 /** Writes a record of kept sign-outs, as `pending_revocation.zig` keeps it. */
@@ -6336,10 +6333,14 @@ tmuxTest(
 // its own Codex login, not the fork's, so the turn sends the new token in its
 // own session whether the fork's switch to Codex fails on a model list that
 // answers 503 or applies after a delayed answer, and nothing needs the person
-// again.
-for (const mode of ["503", "200-delayed"] as const) {
+// again. The same holds when the fork runs on an fx login with no Gateway key
+// and signs out of it before the Codex sign-in, which leaves no selected
+// credential at all.
+for (const fork of ["gateway-key", "fx-login-signed-out"] as const) for (const mode of ["503", "200-delayed"] as const) {
   tmuxTest(
-    `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`,
+    fork === "gateway-key"
+      ? `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`
+      : `a Codex sign-in after the Gateway fork signed out of its fx login sends the hidden Codex turn again with the new token (models ${mode})`,
     async () => {
       home = mkdtempSync(join(tmpdir(), "fx-tui-fork-gateway-turn-codex-sign-in-"));
       stderrPath = join(home, "stderr.log");
@@ -6416,13 +6417,23 @@ for (const mode of ["503", "200-delayed"] as const) {
         },
       });
       writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+      const fxLogin = fork === "fx-login-signed-out";
+      if (fxLogin) {
+        oauth = startFakeOAuth("unused-token");
+        writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
+      }
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ provider: "gateway", models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }) + "\n",
+        JSON.stringify({
+          provider: "gateway",
+          ...(fxLogin ? { credential_source: "fx_login" } : {}),
+          models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+        }) + "\n",
         { mode: 0o600 },
       );
-      session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      session = await startFx(home, stderrPath, gateway, fxLogin ? oauth!.issuerUrl : undefined, tracePath, {
         ...chatgptOauth.env,
+        ...(fxLogin ? { AI_GATEWAY_API_KEY: undefined } : {}),
         FX_MODEL: undefined,
         FX_TRACE_SCOPES: "input,auth,host,recovery,provider,gateway",
       });
@@ -6458,6 +6469,13 @@ for (const mode of ["503", "200-delayed"] as const) {
       await session.sendText("ROTATED_FORK_TURN");
       await session.waitForText("ROTATED_FORK_TURN_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      if (fxLogin) {
+        // No Gateway key stands behind the fx login, so the sign-out leaves
+        // no selected credential.
+        await session.sendText("/logout vercel");
+        await session.waitForText("Signed out of fx.", TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+      }
 
       signedIn = true;
       await session.sendText("/login");
@@ -7195,11 +7213,7 @@ tmuxTest(
     await pickModelFromCard(card);
     // Main's working line names the subagents it waits on, so the hook's own
     // file shows that the check runs.
-    const deadline = Date.now() + TIMEOUT;
-    while (!existsSync(join(workspace, "hook-started"))) {
-      if (Date.now() > deadline) throw new Error("the PreModelSwitch hook never started");
-      await Bun.sleep(25);
-    }
+    await waitForPath(join(workspace, "hook-started"), TIMEOUT);
 
     // The held pick stands where alpha's picker stood: beta's card is not lent
     // beside it, the footer names beta, and the keys reach the composer.
