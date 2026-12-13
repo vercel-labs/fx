@@ -770,6 +770,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
             const pasted = pastedTextAtCursor(app);
             if (pasted.len == 0) {
+                // The paste was only the space the image's separator stands
+                // for, so the separator is the person's now, as when they
+                // type that space.
+                _ = app.input_runtime.entities.claimImageSeparator(
+                    app.input_runtime.edit_state.input.items,
+                    app.input_runtime.edit_state.cursor,
+                );
                 debug_trace.logf("input", "composer paste took the image separator bytes=1", .{});
                 app.input_runtime.paste.buffer.clearRetainingCapacity();
                 return;
@@ -803,7 +810,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     selection.start
                 else
                     app.input_runtime.edit_state.cursor;
-                switch (try app.input_runtime.replacementState(&agent.pending_images).replaceSelectionOrInsertSliceBounded(
+                switch (try app.input_runtime.replacementState(&agent.pending_images).replaceSelectionOrInsertPastedSliceBounded(
                     app.alloc,
                     text,
                     max_input_len,
@@ -836,7 +843,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 selection.start
             else
                 app.input_runtime.edit_state.cursor;
-            std.debug.assert(try replacement.replaceSelectionOrInsertSliceBounded(
+            std.debug.assert(try replacement.replaceSelectionOrInsertPastedSliceBounded(
                 app.alloc,
                 placeholder,
                 max_input_len,
@@ -951,7 +958,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             else
                 app.input_runtime.edit_state.cursor;
             if (image_count == 0) {
-                switch (try app.input_runtime.replacementState(&agent.pending_images).replaceSelectionOrInsertSliceBounded(
+                switch (try app.input_runtime.replacementState(&agent.pending_images).replaceSelectionOrInsertPastedSliceBounded(
                     app.alloc,
                     stage.replacement.items,
                     max_input_len,
@@ -1019,7 +1026,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
             }
             const structured_start: usize = if (consume_image_slash) 0 else start;
-            std.debug.assert(try replacement.replaceSelectionOrInsertSliceBounded(
+            std.debug.assert(try replacement.replaceSelectionOrInsertPastedSliceBounded(
                 app.alloc,
                 stage.replacement.items,
                 max_input_len,
