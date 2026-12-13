@@ -529,16 +529,30 @@ fn fieldValueAfter(text: []const u8, key_at: usize, value_at: usize) ?FieldValue
 /// closes masks its first line and the lines indented deeper than its key,
 /// as YAML continues a value, so it fails closed without taking the fields
 /// after it.
+/// Where the mask of a quoted value ends: at its closing quote, or, for one
+/// that never closes, past the lines indented deeper than its key at `key_at`.
+fn maskedQuoteEnd(text: []const u8, key_at: usize, close: QuoteEnd) usize {
+    if (close.closed) return close.end;
+    const block = indentedBlockAfter(text, key_at, close.end) orelse return close.end;
+    return @max(close.end, block.end);
+}
+
 fn fieldValueAt(text: []const u8, key_at: usize, at: usize) ?FieldValue {
     if (at >= text.len) return null;
     const quote_len = quoteLenAt(text, at);
     if (quote_len > 0) {
         const start = at + quote_len;
-        const close = quotedEnd(text, start, text[at..start], .at_value_end);
-        var end = close.end;
-        if (!close.closed) {
-            if (indentedBlockAfter(text, key_at, end)) |block| end = block.end;
-        }
+        const end = if (quote_len == 1 and text[at] == '\'')
+            // A single-quoted value's language is unknown: YAML and TOML read
+            // its backslash as a byte, Python and JavaScript as an escape. Each
+            // reading's whole mask is found, its fallback for a value that
+            // never closes included, and the later end is kept.
+            @max(
+                maskedQuoteEnd(text, key_at, quotedEndRead(text, start, '\'', .at_value_end, .byte)),
+                maskedQuoteEnd(text, key_at, quotedEndRead(text, start, '\'', .at_value_end, .escapes)),
+            )
+        else
+            maskedQuoteEnd(text, key_at, quotedEnd(text, start, text[at..start], .at_value_end));
         if (end == start) return null;
         return .{ .start = start, .end = end };
     }
@@ -570,22 +584,16 @@ const Closing = enum { at_value_end, at_any_quote };
 /// backslash, so the lines after are searched too, within `text_max_bytes`
 /// of the first line's end, and a value that closes there is one value
 /// whatever its lines read like. In `"` a backslash escapes the byte after
-/// it. In `'`, `''` is a quote, and a backslash is read both as a byte, as
-/// YAML and TOML read it, and as an escape, as Python and JavaScript do;
-/// the longer value wins.
+/// it. A `'` value is read by `quotedEndRead` for one reading of its
+/// backslash at a time, since its language is unknown; the callers combine
+/// the readings' whole masks.
 fn quotedEnd(text: []const u8, start: usize, quote: []const u8, closing: Closing) QuoteEnd {
     if (quote.len == 2) {
         const end = innerQuotedEnd(text, start);
         return .{ .end = end, .closed = std.mem.startsWith(u8, text[end..], quote) };
     }
-    const quote_byte = quote[0];
-    if (quote_byte == '"') return quotedEndRead(text, start, quote_byte, closing, .escapes);
-    // A single-quoted value's language is unknown: YAML and TOML read its
-    // backslash as a byte, Python and JavaScript as an escape. The longer of
-    // the two ends is kept, so the mask covers either reading.
-    const as_byte = quotedEndRead(text, start, quote_byte, closing, .byte);
-    const as_escape = quotedEndRead(text, start, quote_byte, closing, .escapes);
-    return if (as_escape.end > as_byte.end) as_escape else as_byte;
+    std.debug.assert(quote[0] == '"');
+    return quotedEndRead(text, start, '"', closing, .escapes);
 }
 
 /// How a backslash inside a quoted value reads.
@@ -1138,6 +1146,29 @@ test "boundArguments hides a single-quoted secret with an escaped apostrophe in 
     };
 }
 
+test "maskSecretFields keeps an unclosed single-quoted secret's indented lines masked when the escape reading claims a close" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "client_secret: 'part-one\n  part-two\\''\n  opaque-a\n  opaque-b\nname: demo\n",
+        "1\tclient_secret: 'part-one\n2\t  part-two\\''\n3\t  opaque-c\n4\tname: demo\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{masked});
+            return err;
+        };
+        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
+    }
+    const bound = (try boundArguments(alloc, "{\"content\":\"client_secret: 'part-one\\n  part-two\\\\''\\n  opaque-d\\nname: demo\\n\"}")).?;
+    defer alloc.free(bound);
+    std.testing.expect(std.mem.find(u8, bound, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{bound});
+        return err;
+    };
+}
+
 test "maskSecretFields hides a closed multi-line quoted secret whole, also when a line inside it reads like a field" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{
@@ -1345,6 +1376,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
             "client_secret = 'a\\', b'\nn = 'c'\n",
             "secrets: ['C:\\', 'x], y', z]\nn: 1\n",
+            "client_secret: 'a\n  b\\''\n  c\nn: 1\n",
             "client_secret = \"\"\"a\"\\nb\"\"\"\nn = 1\n",
             "{\"o\":\"api_key = 'a'\\nclient_secret = ',b'\\n\",\"t\":[{\"token\":7}]}",
             "{\"o\":\"{\\\"secrets\\\":{\\\"a\\\":\\\"b\\\"}}\"}",
