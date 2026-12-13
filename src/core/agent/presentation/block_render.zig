@@ -324,7 +324,9 @@ fn computeTablePayloadWidths(rows: []const payload.TableRow, widths: []usize) vo
     }
 }
 
-/// Writes a row as many lines as its tallest cell has.
+/// Writes a row as many lines as its tallest cell has. Each line of a cell
+/// stands on its own: the inline renderer closes a style before a line break
+/// and opens it again after (`writeTableCellInline`).
 fn writeTablePayloadRow(
     alloc: Allocator,
     cells: []const []u8,
@@ -333,62 +335,33 @@ fn writeTablePayloadRow(
     is_header: bool,
     out: *std.ArrayList(u8),
 ) !void {
+    const lines = try alloc.alloc(std.mem.SplitIterator(u8, .scalar), widths.len);
+    defer alloc.free(lines);
     var height: usize = 1;
-    for (cells) |cell| height = @max(height, std.mem.count(u8, cell, &.{payload.table_cell_line_break}) + 1);
-    for (0..height) |line_index| {
-        for (widths, 0..) |col_width, col| {
+    for (lines, 0..) |*cell_lines, col| {
+        const cell = if (col < cells.len) cells[col] else "";
+        cell_lines.* = std.mem.splitScalar(u8, cell, payload.table_cell_line_break);
+        height = @max(height, std.mem.count(u8, cell, &.{payload.table_cell_line_break}) + 1);
+    }
+    for (0..height) |_| {
+        for (widths, lines, 0..) |col_width, *cell_lines, col| {
             if (col > 0) try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.table_column_sep, .plain);
+            const line = cell_lines.next() orelse {
+                try out.appendNTimes(alloc, ' ', col_width);
+                continue;
+            };
             const col_align: payload.TableColumnAlign = if (is_header) .left else alignments[col];
-            const cell = if (col < cells.len) cells[col] else "";
-            try writeTablePayloadCellLine(alloc, out, cell, line_index, col_width, col_align, is_header);
+            const pad = col_width -| display_width.visibleWidthIgnoringAnsi(line);
+            const left_pad: usize = switch (col_align) {
+                .left => 0,
+                .right => pad,
+                .center => pad / 2,
+            };
+            try out.appendNTimes(alloc, ' ', left_pad);
+            try writeTableCell(alloc, out, line, is_header);
+            try out.appendNTimes(alloc, ' ', pad - left_pad);
         }
         try out.append(alloc, '\n');
-    }
-}
-
-/// Writes line `line_index` of `cell` padded to `col_width`, or blank space
-/// when the cell has fewer lines. A style open across a line break opens
-/// again on the next line and stays off the padding and the column rule.
-fn writeTablePayloadCellLine(
-    alloc: Allocator,
-    out: *std.ArrayList(u8),
-    cell: []const u8,
-    line_index: usize,
-    col_width: usize,
-    col_align: payload.TableColumnAlign,
-    is_header: bool,
-) !void {
-    var start: usize = 0;
-    for (0..line_index) |_| {
-        const line_break = std.mem.findScalarPos(u8, cell, start, payload.table_cell_line_break) orelse
-            return out.appendNTimes(alloc, ' ', col_width);
-        start = line_break + 1;
-    }
-    const end = std.mem.findScalarPos(u8, cell, start, payload.table_cell_line_break) orelse cell.len;
-    const line = cell[start..end];
-    const pad = col_width -| display_width.visibleWidthIgnoringAnsi(line);
-    const left_pad: usize = switch (col_align) {
-        .left => 0,
-        .right => pad,
-        .center => pad / 2,
-    };
-    try out.appendNTimes(alloc, ' ', left_pad);
-    try appendSgrSequences(alloc, out, cell[0..start]);
-    try writeTableCell(alloc, out, line, is_header);
-    if (end < cell.len and std.mem.findScalar(u8, cell[0..end], 0x1b) != null) try out.appendSlice(alloc, sgr_reset);
-    try out.appendNTimes(alloc, ' ', pad - left_pad);
-}
-
-const sgr_reset = "\x1b[0m";
-
-/// Appends the SGR sequences of `text` in order, which sets the style it ends with.
-fn appendSgrSequences(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
-    var index: usize = 0;
-    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
-        const end = display_width.ansiSequenceEnd(text, escape);
-        const sequence = text[escape..end];
-        if (sequence.len >= 3 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') try out.appendSlice(alloc, sequence);
-        index = @max(end, escape + 1);
     }
 }
 
@@ -665,14 +638,30 @@ test "a table row draws a cell's <br> as a new line of the cell, with its style 
         "a      │ b\n───────┼──\nx      │ p\nyy     │ q\nc<br>d │ z\n",
         plain.items,
     );
-    // The bold opens again on the cell's second line and closes before the rule on the first.
+    // The bold closes before the rule on the cell's first line and opens again on its second.
     var lines = std.mem.splitScalar(u8, out.items, '\n');
     _ = lines.next();
     _ = lines.next();
-    const first = lines.next().?;
-    const second = lines.next().?;
-    try std.testing.expect(std.mem.endsWith(u8, first, "p" ++ sgr_reset));
-    try std.testing.expect(std.mem.find(u8, second, ansi.bold_open ++ "q" ++ ansi.bold_close) != null);
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ansi.bold_open ++ "p" ++ ansi.bold_close));
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ansi.bold_open ++ "q" ++ ansi.bold_close));
+}
+
+// From #6272's security review: each line of a cell wrote again every style
+// before it, so a reply of many spans and breaks drew hundreds of megabytes.
+test "a table cell of many styled spans and line breaks draws in bytes linear in its source" {
+    const alloc = std.testing.allocator;
+    const spans = 2000;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try source.appendSlice(alloc, "| a | b |\n|---|---|\n| x | ");
+    for (0..spans) |_| try source.appendSlice(alloc, "**c**`d`<br>");
+    try source.appendSlice(alloc, "e |\n");
+    var link_id: u32 = 1;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try renderTable(alloc, source.items, &out, null, &link_id, .{});
+    try std.testing.expectEqual(@as(usize, spans + 3), std.mem.count(u8, out.items, "\n"));
+    try std.testing.expect(out.items.len < 64 * source.items.len);
 }
 
 test "a table payload cell closes the link it opens and drops a lone close and an opener after its text" {

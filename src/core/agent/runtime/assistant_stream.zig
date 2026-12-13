@@ -976,7 +976,6 @@ fn beginsFootnoteProjection(text: []const u8) bool {
 
 fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayList(u8)) !void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
 
     if (out.items.len > 0) {
         try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
@@ -984,9 +983,6 @@ fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayLis
         out.clearRetainingCapacity();
     }
 
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.renderTablePayload(alloc, table, &compatibility);
     const sink = stream_ctx.semantic_presentation orelse return error.MissingTableSink;
     try sink.table(sink.ctx, table);
     stream_ctx.recordSemanticBoundary();

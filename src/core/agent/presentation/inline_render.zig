@@ -1040,7 +1040,7 @@ fn emitTokens(
             .link_label, .image_description => try appendLinkText(alloc, out, item.link),
         },
         .footnote => |number| try writeFootnoteMarker(alloc, out, number),
-        .line_break => try out.append(alloc, payload.table_cell_line_break),
+        .line_break => try emitLineBreak(alloc, out, depth, options),
         .delimiter => |delimiter| {
             var close = delimiter.close_head;
             while (close) |index| : (close = matched.matches[index].next_close) {
@@ -1097,17 +1097,9 @@ fn hidesFinalRun(delimiter: Delimiter, end: usize, mode: Mode) bool {
 
 fn emitStyle(alloc: Allocator, out: *std.ArrayList(u8), style: Style, opening: bool, depth: *[3]usize, options: InlineOptions) !void {
     const slot = @backingInt(style);
-    const open_seq: []const u8 = switch (style) {
-        .bold => ansi.bold_open,
-        .italic => ansi.italic_open,
-        .strike => ansi.strike_open,
-    };
-    const close_seq: []const u8 = switch (style) {
-        .bold => ansi.bold_close,
-        .italic => ansi.italic_close,
-        .strike => ansi.strike_close,
-    };
-    const visible = options.nesting != .image_description and !(style == .bold and options.suppress_bold);
+    const open_seq = styleOpen(style);
+    const close_seq = styleClose(style);
+    const visible = styleVisible(style, options);
     if (opening) {
         depth[slot] += 1;
         if (visible) try out.appendSlice(alloc, open_seq);
@@ -1119,6 +1111,41 @@ fn emitStyle(alloc: Allocator, out: *std.ArrayList(u8), style: Style, opening: b
     // Closing an inner span must not switch off an enclosing span of the
     // same style.
     if (depth[slot] > 0) try out.appendSlice(alloc, open_seq);
+}
+
+fn styleOpen(style: Style) []const u8 {
+    return switch (style) {
+        .bold => ansi.bold_open,
+        .italic => ansi.italic_open,
+        .strike => ansi.strike_open,
+    };
+}
+
+fn styleClose(style: Style) []const u8 {
+    return switch (style) {
+        .bold => ansi.bold_close,
+        .italic => ansi.italic_close,
+        .strike => ansi.strike_close,
+    };
+}
+
+fn styleVisible(style: Style, options: InlineOptions) bool {
+    return options.nesting != .image_description and !(style == .bold and options.suppress_bold);
+}
+
+/// Writes a cell's line break with the styles open across it closed before it
+/// and opened again after it, so each line of the cell stands on its own and a
+/// drawer needs no style from earlier lines. That keeps the drawn table linear
+/// in the reply, however many spans and breaks it holds.
+fn emitLineBreak(alloc: Allocator, out: *std.ArrayList(u8), depth: [3]usize, options: InlineOptions) !void {
+    const styles = [_]Style{ .bold, .italic, .strike };
+    for (styles) |style| {
+        if (depth[@backingInt(style)] > 0 and styleVisible(style, options)) try out.appendSlice(alloc, styleClose(style));
+    }
+    try out.append(alloc, payload.table_cell_line_break);
+    for (styles) |style| {
+        if (depth[@backingInt(style)] > 0 and styleVisible(style, options)) try out.appendSlice(alloc, styleOpen(style));
+    }
 }
 
 const ParsedFootnoteReference = struct {
@@ -1878,7 +1905,8 @@ test "a table cell breaks its line at each form of <br> and keeps the rest liter
         .{ .in = "a<bra>b", .want = "a<bra>b" },
         .{ .in = "a &lt;br&gt; b", .want = "a <br> b" },
         .{ .in = "a<br", .want = "a<br" },
-        .{ .in = "**a<br>b**", .want = ansi.bold_open ++ "a\nb" ++ ansi.bold_close },
+        .{ .in = "**a<br>b**", .want = ansi.bold_open ++ "a" ++ ansi.bold_close ++ "\n" ++ ansi.bold_open ++ "b" ++ ansi.bold_close },
+        .{ .in = "***a<br>b***", .want = ansi.italic_open ++ ansi.bold_open ++ "a" ++ ansi.bold_close ++ ansi.italic_close ++ "\n" ++ ansi.bold_open ++ ansi.italic_open ++ "b" ++ ansi.bold_close ++ ansi.italic_close },
     };
     for (cases) |case| {
         const out = try renderCellMode(alloc, case.in, false);
