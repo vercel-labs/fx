@@ -165,16 +165,26 @@ fn maskTextFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
 /// Where a mask over `value` ends so that it leaves no secret bare: past the
 /// value of each secret field whose key starts inside it. A mask that took a
 /// field's key by mistake then takes its value too, so a wrong guess about
-/// where a value ends masks more, never less.
+/// where a value ends masks more, never less. A lookup reads at most its
+/// value and `text_max_bytes` past it, and the lookups together may read
+/// `coverage_budget_factor` times the mask's bytes and `text_max_bytes`
+/// each; past that, the mask runs to the text's end, so text built to make
+/// them read it again and again is masked, not read.
 fn coveredFieldsEnd(text: []const u8, value: FieldValue) usize {
+    var budget = coverage_budget_factor * (value.end - value.start + text_max_bytes);
     var end = value.end;
     var at = value.start + 1;
     while (at < end) : (at += 1) {
         const inner = secretFieldValueAt(text, at) orelse continue;
+        const cost = inner.end - at + text_max_bytes;
+        if (cost > budget) return text.len;
+        budget -= cost;
         end = @max(end, inner.end);
     }
     return end;
 }
+
+const coverage_budget_factor = 4;
 
 /// `text` masked by its JSON structure, or null when it is not one JSON
 /// object or array within `json_depth.max_depth`. A member whose key names a
@@ -645,8 +655,9 @@ fn innerQuotedEnd(text: []const u8, start: usize) usize {
 /// collection counts only where a value can end (`endsValueAt`), or, in
 /// JSON inside a JSON string, which writes its quotes as `\"`, before a
 /// `\n` escape. One inside a string that a wrong quote pairing left open
-/// is read as text, so a mistake masks more, never less. One that never
-/// closes runs to the text's end.
+/// is read as text, so a mistake masks more, never less. A collection that
+/// never closes, or holds a string that never closes, runs to the text's
+/// end, so no line is read twice.
 fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
     var depth: usize = 0;
     var end = at;
@@ -656,7 +667,8 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
         if (quote_len > 0) {
             if (quote_len == 2) in_json_string = true;
             const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len], .at_any_quote);
-            end = if (close.closed) @min(text.len, close.end + quote_len) else @max(close.end, end + quote_len);
+            if (!close.closed) break;
+            end = @min(text.len, close.end + quote_len);
             continue;
         }
         if (startsCommentAt(text, end)) {
@@ -1160,6 +1172,20 @@ test "maskSecretFields grows a mask over a secret field whose key it covers, so 
         std.debug.print("leaked: {s}\n", .{masked});
         return err;
     };
+}
+
+test "maskSecretFields stays linear on many nested secret collections, closed or not, and masks them" {
+    const alloc = std.testing.allocator;
+    const units = [_][]const u8{ "a_token: [ ", "a_token: [ 'x\n", "a_token: [ ]x\n", "{\"a_token\": [\"x\", " };
+    for (units) |unit| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        while (text.items.len < 256 * 1024) try text.appendSlice(alloc, unit);
+        try text.appendSlice(alloc, "opaque-tail");
+        const masked = try maskSecretFields(alloc, text.items);
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    }
 }
 
 test "maskSecretFields masks an unclosed quoted secret's first line and the lines indented under its key" {
