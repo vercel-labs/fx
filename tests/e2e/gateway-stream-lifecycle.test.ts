@@ -37,7 +37,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -6782,6 +6782,249 @@ describe("gateway stream lifecycle", () => {
       expect(shSaved.output).toContain("SH_TAIL");
       expect(shUnsaved.output).toContain("SH_HEAD");
       expect(shUnsaved.output).toContain("SH_TAIL");
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("resumed sessions rebuild exact truncated tool views across 8 KiB to 128 KiB caps and refuse malformed view cap items", async () => {
+    const root = createFixtureRoot("result-view-cap-restore");
+    try {
+      const mkLines = (head: string, mid: string, tail: string, total: number, pad = 980) => {
+        const half = Math.floor(total / 2);
+        const rows = [head];
+        for (let i = 1; i < half; i++) rows.push(`row-${String(i).padStart(5, "0")} ${"x".repeat(pad)}`);
+        rows.push(mid);
+        for (let i = half + 1; i < total; i++) rows.push(`row-${String(i).padStart(5, "0")} ${"y".repeat(pad)}`);
+        rows.push(tail);
+        return `${rows.join("\n")}\n`;
+      };
+      writeFileSync(join(root.workspace, "big-210k.txt"), mkLines("HEAD_210", "MID_210", "TAIL_210", 220, 980));
+      writeFileSync(join(root.workspace, "big-210k-b.txt"), mkLines("HEAD_210B", "MID_210B", "TAIL_210B", 220, 980));
+      writeFileSync(join(root.workspace, "inline-24k.txt"), mkLines("HEAD_24", "MID_24", "TAIL_24", 240, 88));
+
+      const runReadAndResume = async (file: string, cap: number) => {
+        writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: cap }));
+        const tracePath = join(root.root, `trace-${file}-${cap}.log`);
+        let phase = 0;
+        let liveOutput = "";
+        let resumedOutput = "";
+        let gw: GatewayFixture;
+        gw = startGateway(() => {
+          phase++;
+          if (phase === 1) return fakeGatewayToolCall("call_restore", "read_file", { path: file });
+          if (phase === 2) {
+            liveOutput = toolResultOutput(gw.requests[1]!.body, "call_restore");
+            return fakeGatewayFinalText("TURN_ONE_OK");
+          }
+          if (phase === 3) {
+            resumedOutput = toolResultOutput(gw.requests[2]!.body, "call_restore");
+            return fakeGatewayFinalText("RESUMED_OK");
+          }
+          return new Response("unexpected", { status: 500 });
+        });
+        try {
+          const r1 = await runFx(["ask", "--json", "--auto", `Read ${file}.`], {
+            cwd: root.workspace,
+            env: { ...fixtureEnv(root, gw, tracePath), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+            timeoutMs: 30_000,
+          });
+          expect(r1.code).toBe(0);
+          const sid = parseAskJson(r1.stdout).session_id as string;
+          expect(typeof sid).toBe("string");
+          const logPath = join(sessionDir(root.home, sid), "log.jsonl");
+          const logText = readFileSync(logPath, "utf8");
+          const r2 = await runFx(["ask", "--json", "--auto", "--resume", sid, "Confirm."], {
+            cwd: root.workspace,
+            env: { ...fixtureEnv(root, gw, tracePath), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+            timeoutMs: 30_000,
+          });
+          expect(r2.code).toBe(0);
+          return { sid, logPath, logText, liveOutput, resumedOutput };
+        } finally {
+          gw.stop();
+        }
+      };
+
+      // Exact live == resumed view across 8 KiB, 16 KiB, 64 KiB, and 128 KiB caps, with <= 4 KiB saved preview.
+      let cap8Session: { sid: string; logPath: string } | null = null;
+      for (const cap of [8 * 1024, 16 * 1024, 64 * 1024, 128 * 1024]) {
+        const res = await runReadAndResume("big-210k.txt", cap);
+        expect(res.resumedOutput).toBe(res.liveOutput);
+        expect(Buffer.byteLength(res.liveOutput)).toBeGreaterThan(cap - 1024);
+        expect(Buffer.byteLength(res.liveOutput)).toBeLessThanOrEqual(cap);
+        const capLines = res.logText.split("\n").filter((l) => l.includes('"type":"tool_result_view_cap"'));
+        expect(capLines.length).toBe(1);
+        const resultRec = parseEndedJsonlLines<any>(res.logText).find((r) => r.type === "tool_result");
+        expect(resultRec).toBeTruthy();
+        expect(Buffer.byteLength(resultRec.data.preview)).toBeLessThanOrEqual(4096);
+        if (cap === 8 * 1024) cap8Session = { sid: res.sid, logPath: res.logPath };
+      }
+
+      // Parallel read_file calls at an 8 KiB cap keep view_cap_bytes through dupeToolResultMemory and restore both exact live views.
+      writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 8 * 1024 }));
+      const parTrace = join(root.root, "trace-parallel.log");
+      let parPhase = 0;
+      let parLive1 = "";
+      let parLive2 = "";
+      let parResumed1 = "";
+      let parResumed2 = "";
+      let parGw: GatewayFixture;
+      parGw = startGateway(() => {
+        parPhase++;
+        if (parPhase === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_par_1", toolName: "read_file", input: { path: "big-210k.txt" } },
+            { type: "tool-call", toolCallId: "call_par_2", toolName: "read_file", input: { path: "big-210k-b.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (parPhase === 2) {
+          parLive1 = toolResultOutput(parGw.requests[1]!.body, "call_par_1");
+          parLive2 = toolResultOutput(parGw.requests[1]!.body, "call_par_2");
+          return fakeGatewayFinalText("PAR_TURN_ONE_OK");
+        }
+        if (parPhase === 3) {
+          parResumed1 = toolResultOutput(parGw.requests[2]!.body, "call_par_1");
+          parResumed2 = toolResultOutput(parGw.requests[2]!.body, "call_par_2");
+          return fakeGatewayFinalText("PAR_RESUMED_OK");
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+      try {
+        const pr1 = await runFx(["ask", "--json", "--auto", "Read both big files in parallel."], {
+          cwd: root.workspace,
+          env: { ...fixtureEnv(root, parGw, parTrace), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+          timeoutMs: 30_000,
+        });
+        expect(pr1.code).toBe(0);
+        const parSid = parseAskJson(pr1.stdout).session_id as string;
+        const parLog = readFileSync(join(sessionDir(root.home, parSid), "log.jsonl"), "utf8");
+        const parCapLines = parLog.split("\n").filter((l) => l.includes('"type":"tool_result_view_cap"'));
+        expect(parCapLines.length).toBe(2);
+        const pr2 = await runFx(["ask", "--json", "--auto", "--resume", parSid, "Confirm parallel."], {
+          cwd: root.workspace,
+          env: { ...fixtureEnv(root, parGw, parTrace), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+          timeoutMs: 30_000,
+        });
+        expect(pr2.code).toBe(0);
+        expect(Buffer.byteLength(parLive1)).toBeGreaterThan(7 * 1024);
+        expect(Buffer.byteLength(parLive1)).toBeLessThanOrEqual(8 * 1024);
+        expect(Buffer.byteLength(parLive2)).toBeGreaterThan(7 * 1024);
+        expect(Buffer.byteLength(parLive2)).toBeLessThanOrEqual(8 * 1024);
+        expect(parResumed1).toBe(parLive1);
+        expect(parResumed2).toBe(parLive2);
+      } finally {
+        parGw.stop();
+      }
+
+      // Inline read_file (not cut by the store) writes zero tool_result_view_cap items and restores whole.
+      const inlineRes = await runReadAndResume("inline-24k.txt", 64 * 1024);
+      expect(inlineRes.resumedOutput).toBe(inlineRes.liveOutput);
+      expect(inlineRes.logText).not.toContain('"type":"tool_result_view_cap"');
+
+      // Shell's own 16 KiB snapshot is not cut by the store and writes zero tool_result_view_cap items.
+      writeFileSync(join(root.workspace, ".fx.json"), "{}");
+      const shTrace = join(root.root, "trace-shell.log");
+      let shPhase = 0;
+      const shCmd =
+        "python3 -c 'print(\"SH_H\"); [print(\"z\"*95) for _ in range(1050)]; print(\"SH_T\")'";
+      const shGw = startGateway(() => {
+        shPhase++;
+        if (shPhase === 1) return fakeGatewayToolCall("call_sh", "shell", { action: "run", command: shCmd });
+        return fakeGatewayFinalText("SH_OK");
+      });
+      try {
+        const sr = await runFx(["ask", "--json", "--auto", "Run command."], {
+          cwd: root.workspace,
+          env: { ...fixtureEnv(root, shGw, shTrace), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+          timeoutMs: 30_000,
+        });
+        expect(sr.code).toBe(0);
+        const shSid = parseAskJson(sr.stdout).session_id as string;
+        const shLog = readFileSync(join(sessionDir(root.home, shSid), "log.jsonl"), "utf8");
+        expect(shLog).not.toContain('"type":"tool_result_view_cap"');
+      } finally {
+        shGw.stop();
+      }
+
+      // Malformed, unmatched, and duplicate tool_result_view_cap items emit a debug trace and fall back safely.
+      const origLogText = readFileSync(cap8Session!.logPath, "utf8");
+      const cases = [
+        { name: "string", data: JSON.stringify({ call_id: "call_restore", cap_bytes: "8192" }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "float", data: JSON.stringify({ call_id: "call_restore", cap_bytes: 8192.5 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "zero", data: JSON.stringify({ call_id: "call_restore", cap_bytes: 0 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "negative", data: JSON.stringify({ call_id: "call_restore", cap_bytes: -1 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "over-max", data: JSON.stringify({ call_id: "call_restore", cap_bytes: 8 * 1024 * 1024 + 1 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "missing-id", data: JSON.stringify({ cap_bytes: 8192 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "empty-id", data: JSON.stringify({ call_id: "", cap_bytes: 8192 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_invalid", duplicate: false },
+        { name: "unmatched", data: JSON.stringify({ call_id: "no-such-call", cap_bytes: 8192 }), expectMin: 0, expectMax: 4600, event: "sessions_v2_tool_result_view_cap_unmatched", duplicate: false },
+        { name: "duplicate", data: JSON.stringify({ call_id: "call_restore", cap_bytes: 16384 }), expectMin: 7000, expectMax: 8192, event: "sessions_v2_tool_result_view_cap_unmatched", duplicate: true },
+      ];
+      for (const c of cases) {
+        writeFileSync(cap8Session!.logPath, origLogText);
+        rebuildLog(root.home, cap8Session!.sid, (line) => {
+          if (line.type !== "tool_result_view_cap") return line;
+          const mutated = { ...line, data: JSON.parse(c.data) };
+          return c.duplicate ? [line, mutated] : mutated;
+        });
+        const tracePath = join(root.root, `trace-malformed-${c.name}.log`);
+        let gotOut = "";
+        let mgw: GatewayFixture;
+        mgw = startGateway(() => {
+          gotOut = toolResultOutput(mgw.requests[0]!.body, "call_restore");
+          return fakeGatewayFinalText("FALLBACK_OK");
+        });
+        try {
+          const mr = await runFx(["ask", "--json", "--auto", "--resume", cap8Session!.sid, "Check."], {
+            cwd: root.workspace,
+            env: {
+              ...fixtureEnv(root, mgw, tracePath),
+              FX_TRACE_SCOPES: "session,agent,core,gateway,stream",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_AUTO_UPGRADE: "0",
+            },
+            timeoutMs: 30_000,
+          });
+          expect(mr.code).toBe(0);
+          expect(Buffer.byteLength(gotOut)).toBeGreaterThanOrEqual(c.expectMin);
+          expect(Buffer.byteLength(gotOut)).toBeLessThanOrEqual(c.expectMax);
+          expect(readFileSync(tracePath, "utf8")).toContain(c.event);
+        } finally {
+          mgw.stop();
+        }
+      }
+
+      // An edited non-blob handle with a recorded view cap traces sessions_v2_tool_result_view_cap_skipped and falls back safely.
+      writeFileSync(cap8Session!.logPath, origLogText);
+      rebuildLog(root.home, cap8Session!.sid, (line) => {
+        if (line.type !== "tool_result") return line;
+        return { ...line, data: { ...line.data, artifact_ref: "../../../../etc/passwd" } };
+      });
+      const skipTracePath = join(root.root, "trace-edited-handle.log");
+      let skipOut = "";
+      let sgw: GatewayFixture;
+      sgw = startGateway(() => {
+        skipOut = toolResultOutput(sgw.requests[0]!.body, "call_restore");
+        return fakeGatewayFinalText("SKIP_OK");
+      });
+      try {
+        const sr = await runFx(["ask", "--json", "--auto", "--resume", cap8Session!.sid, "Check handle."], {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, sgw, skipTracePath),
+            FX_TRACE_SCOPES: "session,agent,core,gateway,stream",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+          },
+          timeoutMs: 30_000,
+        });
+        expect(sr.code).toBe(0);
+        expect(Buffer.byteLength(skipOut)).toBeLessThanOrEqual(4600);
+        expect(readFileSync(skipTracePath, "utf8")).toContain("sessions_v2_tool_result_view_cap_skipped");
+      } finally {
+        sgw.stop();
+      }
     } finally {
       rmSync(root.root, { recursive: true, force: true });
     }
