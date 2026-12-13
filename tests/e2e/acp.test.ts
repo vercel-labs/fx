@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
-import { shownFileState } from "./fixtures/shared-helpers";
+import { waitForPath } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -2944,14 +2944,6 @@ function createPromptPermissionBoundary(root: string) {
       FX_TEST_ACP_PERMISSION_RELEASE: release,
     },
   };
-}
-
-async function waitForPath(path: string, timeoutMs = 3_000): Promise<void> {
-  try {
-    await waitForCondition(path, () => existsSync(path), timeoutMs);
-  } catch (error) {
-    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 async function waitForCondition(
@@ -10592,7 +10584,7 @@ describe("acp: model-independent", () => {
         const promptId = 40;
         sendPrompt(client, promptId, "Create the marker with the shell tool.");
         // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
-        await waitForPath(pidFile, TIMEOUT);
+        await waitForPath(pidFile, TIMEOUT, 20);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         const childPid = Number(readFileSync(childPidFile, "utf8").trim());
         expect(processAlive(pid)).toBe(true);
@@ -10671,7 +10663,7 @@ describe("acp: model-independent", () => {
         const promptId = 40;
         sendPrompt(client, promptId, "Create the marker with the shell tool.");
         // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
-        await waitForPath(pidFile, TIMEOUT);
+        await waitForPath(pidFile, TIMEOUT, 20);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         expect(processAlive(pid)).toBe(true);
 
@@ -10743,7 +10735,7 @@ describe("acp: model-independent", () => {
 
         sendPrompt(client, 40, "Create the marker with the shell tool.");
         // The hook writes its pid before it sleeps: wait for that file, with a deadline.
-        await waitForPath(pidFile, TIMEOUT);
+        await waitForPath(pidFile, TIMEOUT, 20);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         expect(processGroupAlive(pid)).toBe(true);
 
@@ -13567,7 +13559,7 @@ describe("acp: model-independent", () => {
         await client.readLine();
         const prompt = await runPrompt(client, "Say hello.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(firstPid, 5_000);
+        await waitForPath(firstPid, 5_000, 20);
         expect(existsSync(secondPid)).toBe(false);
         expect(existsSync(projectPid)).toBe(false);
       } finally {
@@ -15519,7 +15511,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "ask" }, 4);
         sendPrompt(client, 5, "Write a file that requires permission.");
-        await waitForPath(boundary.permissionReady, 5_000);
+        await waitForPath(boundary.permissionReady, 5_000, 20);
 
         // The end of input while the prompt runs closes fx at once, before
         // the held permission request begins (`tests/tla/acp_eof/AcpEof.tla`
@@ -15568,7 +15560,7 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "ask" }, 4);
         sendPrompt(client, 5, "Write a file while session/close arrives.");
-        await waitForPath(boundary.permissionReady, 5_000);
+        await waitForPath(boundary.permissionReady, 5_000, 20);
 
         client.send({
           jsonrpc: "2.0",
@@ -15576,7 +15568,7 @@ describe("acp: model-independent", () => {
           method: "session/close",
           params: { sessionId },
         });
-        await waitForPath(boundary.reapReady, 5_000);
+        await waitForPath(boundary.reapReady, 5_000, 20);
         releasePromptBoundary(boundary);
 
         const closeResp = await readResponse(client, 6, 5_000);
@@ -16841,7 +16833,7 @@ describe("acp: model-independent", () => {
         // The first prompt loads the supplied server's tools, starting it.
         const started = await runPrompt(client, "Start the supplied server.", TIMEOUT);
         expect(started.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(suppliedPid, 5_000);
+        await waitForPath(suppliedPid, 5_000, 20);
         expect(existsSync(profilePid)).toBe(false);
         const suppliedProcess = Number(readFileSync(suppliedPid, "utf8").trim());
         expect(processAlive(suppliedProcess)).toBe(true);
@@ -18214,7 +18206,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const first = await runPrompt(client, "Complete the first prompt.", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         client.send({
           jsonrpc: "2.0",
@@ -18222,7 +18214,7 @@ describe("acp: model-independent", () => {
           method: "session/list",
           params: {},
         });
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const listed = await client.readLine() as any;
@@ -18260,10 +18252,10 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const first = await runPrompt(client, "Complete the first prompt.", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         sendPrompt(client, 91, "Complete the second prompt.");
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const second = await readResponse(client, 91);
@@ -18303,10 +18295,10 @@ describe("acp: model-independent", () => {
           code: -32602,
           message: "Empty prompt",
         });
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         sendPrompt(client, 93, "Complete the valid prompt.");
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const valid = await readResponse(client, 93);
@@ -18358,7 +18350,7 @@ describe("acp: model-independent", () => {
           code: -32603,
           message: "ModelError",
         });
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         client.send({
           jsonrpc: "2.0",
@@ -18366,7 +18358,7 @@ describe("acp: model-independent", () => {
           method: "session/list",
           params: {},
         });
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const listed = await readResponse(client, 95);
@@ -18642,10 +18634,10 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const prompt = await runPrompt(client, "Complete before shutdown.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         client.endStdin();
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         expect(client.closed).toBe(false);
         releasePromptBoundary(boundary);
 
@@ -24570,7 +24562,7 @@ describe("acp: model-independent", () => {
 
         sendPrompt(client, 7601, "Start the subagent that calls MCP tools.");
         // The subagent's call is out at the server, held.
-        await waitForPath(hold.started, TIMEOUT);
+        await waitForPath(hold.started, TIMEOUT, 20);
         pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
 
         client.send({ jsonrpc: "2.0", id: 7602, method: "session/load", params: { sessionId, mcpServers: [server] } });
@@ -24641,7 +24633,7 @@ describe("acp: model-independent", () => {
           await client.request("session/set_mode", { modeId: "auto" }, 3);
 
           sendPrompt(client, 7611, "Start the subagent that calls MCP tools.");
-          await waitForPath(hold.started, TIMEOUT);
+          await waitForPath(hold.started, TIMEOUT, 20);
           pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
 
           client.send({ jsonrpc: "2.0", id: 7612, method: "session/load", params: { sessionId, mcpServers: after } });
@@ -24719,7 +24711,7 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "auto" }, 3);
 
         sendPrompt(client, 7631, "Start the subagent that calls MCP tools.");
-        await waitForPath(hold.started, TIMEOUT);
+        await waitForPath(hold.started, TIMEOUT, 20);
         pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
         client.send({ jsonrpc: "2.0", id: 7632, method: "session/load", params: { sessionId, mcpServers: [changed] } });
         const reloaded = await readUntilResponses(client, [7631, 7632], TIMEOUT);
@@ -24766,7 +24758,7 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "full-access" }, 4);
         sendPrompt(client, 8301, "Start the subagent that runs the command.");
-        await waitForPath(started, TIMEOUT);
+        await waitForPath(started, TIMEOUT, 20);
         client.send({ jsonrpc: "2.0", id: 8302, method: "session/load", params: { sessionId, mcpServers: [] } });
         const ended = await readUntilResponses(client, [8301, 8302], TIMEOUT);
         expect(ended.responses.get(8301).result.stopReason).toBe("cancelled");
@@ -25726,7 +25718,7 @@ describe("acp: model-independent", () => {
           const sessionId = await startAutoSession(client);
           await client.request("session/set_mode", { modeId: "full-access" }, 4);
           sendPrompt(client, 8301, "Start the subagent that runs the command.");
-          await waitForPath(started, TIMEOUT);
+          await waitForPath(started, TIMEOUT, 20);
           if (after === "after session/cancel") {
             client.send({ jsonrpc: "2.0", id: 8302, method: "session/cancel", params: {} });
             const ended = await readUntilResponses(client, [8301, 8302], TIMEOUT);
@@ -25792,8 +25784,8 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "full-access" }, 4);
         sendPrompt(client, 8311, "Start the two subagents that run the commands.");
-        await waitForPath(startedOne, TIMEOUT);
-        await waitForPath(startedTwo, TIMEOUT);
+        await waitForPath(startedOne, TIMEOUT, 20);
+        await waitForPath(startedTwo, TIMEOUT, 20);
 
         const shellPids = [startedOne, startedTwo].map((path) => Number(readFileSync(path, "utf8").trim()));
         client.endStdin();
@@ -25925,8 +25917,8 @@ describe("acp: model-independent", () => {
           const firstId: string = first.result.sessionId;
           await client.request("session/set_mode", { modeId: "full-access" }, 4);
           sendPrompt(client, 8411, "Start the two subagents that run the commands.");
-          await waitForPath(startedOne, TIMEOUT);
-          await waitForPath(startedTwo, TIMEOUT);
+          await waitForPath(startedOne, TIMEOUT, 20);
+          await waitForPath(startedTwo, TIMEOUT, 20);
 
           // A crash ends the test at once, with its exit code, instead of at the read timeout.
           const died = client.waitForExit(TIMEOUT).then((code) => {
@@ -27580,7 +27572,7 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     const first = await readUntilResponses(client, [4]);
     expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
     const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
-    await waitForPath(marker, TIMEOUT);
+    await waitForPath(marker, TIMEOUT, 20);
     expect(client.isRunning()).toBe(true);
     expect(client.stderr).toBe("");
     sendPrompt(client, 5, "Second prompt.");

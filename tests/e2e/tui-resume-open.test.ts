@@ -9,11 +9,11 @@
 import { expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -47,12 +47,6 @@ function stripAnsi(text: string): string {
 
 function rowOf(pane: string, title: string): string {
   return stripAnsi(pane).split("\n").find((line) => line.includes(title)) ?? "";
-}
-
-async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), timeout, 10))) {
-    throw new Error(`Timed out after ${timeout} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT): Promise<string> {
@@ -168,7 +162,7 @@ test.skipIf(!tmuxAvailable())(
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
       // The worker holds the session open; the UI thread is free.
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       const opening = await active.waitForPane((pane) => rowOf(pane, NEWER).includes(MARKER_ON), TIMEOUT);
       expect(rowOf(opening, OLDER)).not.toContain("Opening");
       expect(rowOf(opening, OLDER)).toMatch(/\bturns?\b/);
@@ -226,7 +220,7 @@ test.skipIf(!tmuxAvailable())(
     try {
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       await active.sendKeys("Escape");
@@ -240,7 +234,7 @@ test.skipIf(!tmuxAvailable())(
       // The dropped open let the session's writer lock go: a new open
       // takes it and reaches the hold again.
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.2`);
+      await waitForPath(`${fixture.held}.2`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       writeFileSync(`${fixture.release}.2`, "");
       await waitForResumed(active, NEWER);
@@ -278,7 +272,7 @@ test.skipIf(!tmuxAvailable())(
       const leftOut = "converted without terminal/badlink";
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       await active.sendKeys("Escape");
       await active.waitForPane((pane) => {
@@ -290,7 +284,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.2`);
+      await waitForPath(`${fixture.held}.2`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, OLDER).includes(OPENING), TIMEOUT);
       writeFileSync(`${fixture.release}.2`, "");
       await waitForResumed(active, OLDER);
@@ -332,7 +326,7 @@ test.skipIf(!tmuxAvailable())(
       });
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       turnTerminalLight(active);
@@ -388,7 +382,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/resume");
       await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       // Esc gives the open up while its worker finalizes; a finalize does
       // not stop midway, so the worker runs on.
       await active.sendKeys("Escape");
@@ -456,7 +450,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/resume");
       await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
 
       // No Esc: the agents list opens over the picker, which closes and
@@ -585,7 +579,7 @@ async function withWaitCardOverOpeningRow(
       await active.waitForPane((pane) => pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
     }
     await active.sendKeys("Enter");
-    await waitForFile(`${finalizeHeld}.1`);
+    await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
     // The search box holds the query too, so look for the row itself.
     await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
 
@@ -709,7 +703,7 @@ test.skipIf(!tmuxAvailable())(
     try {
       active = await openPicker(fixture);
       await active.sendKeys("Enter");
-      await waitForFile(`${fixture.held}.1`);
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
       await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
       // The open holds the session's lock; Ctrl+C twice still exits at once.
       await active.sendKeys("C-c");
@@ -1784,7 +1778,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     height: 30,
     startupWaitMs: 0,
   });
-  if (options.rawEnter) await waitForFile(rawEnterSet);
+  if (options.rawEnter) await waitForPath(rawEnterSet, TIMEOUT, 10);
   await active.sendLiteral(keys);
   writeFileSync(gate, "");
   return active;

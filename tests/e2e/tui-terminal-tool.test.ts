@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
 import {
@@ -25,7 +25,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
-import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -246,12 +246,6 @@ function ttyRun(id: string, command: string, extra: Record<string, unknown> = {}
   return fakeGatewayToolCall(id, "shell", {
     request: { action: "run", command, profile: "clean", tty: true, ...extra },
   });
-}
-
-async function waitForFile(path: string): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
-    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 test.skipIf(!tmuxAvailable())(
@@ -582,7 +576,7 @@ test.skipIf(!tmuxAvailable())(
         // ignores TERM, so the stop must force it; a stop before the start is
         // "a force stop that lands before its command starts reports it
         // stopped" in src/core/execution/managed_execution.zig.
-        await waitForFile(pidPath);
+        await waitForPath(pidPath, TIMEOUT);
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",
@@ -617,7 +611,7 @@ test.skipIf(!tmuxAvailable())(
       gateway.requests[3]!.body,
       "shell_after_stop",
     )).toContain("AFTER_STOP");
-    await waitForFile(pidPath);
+    await waitForPath(pidPath, TIMEOUT);
     const pid = Number(readFileSync(pidPath, "utf8"));
     expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     const deadline = Date.now() + 3_000;
@@ -669,7 +663,7 @@ test.skipIf(!tmuxAvailable())(
     expect(firstSessionId).not.toBeNull();
     expect(secondSessionId).not.toBeNull();
     expect(firstSessionId).not.toBe(secondSessionId);
-    await Promise.all([waitForFile(firstMarker), waitForFile(secondMarker)]);
+    await Promise.all([waitForPath(firstMarker, TIMEOUT), waitForPath(secondMarker, TIMEOUT)]);
     expect(readFileSync(firstMarker, "utf8")).toBe("first");
     expect(readFileSync(secondMarker, "utf8")).toBe("second");
 
@@ -1479,7 +1473,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
     ),
     async (body) => {
       sessionId = findSessionId(JSON.parse(body)) ?? "";
-      await waitForFile(pidFile);
+      await waitForPath(pidFile, TIMEOUT);
       return fakeGatewayToolCall("shell_tty_signal_stop", "shell", {
         request: { action: "stop", session_id: sessionId, force: true },
       });

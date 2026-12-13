@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, type Stats } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { dirname, join } from "node:path";
 
 /** Whether this host can listen on the IPv6 loopback address, `[::1]` in a URL. A test that needs it skips without it. */
 export function ipv6LoopbackAvailable(): boolean {
@@ -86,7 +86,21 @@ export async function waitForFileState(
 ): Promise<string | null> {
   let state: string | null = null;
   if (await waitForCondition(() => ready((state = readFileState(path))), timeoutMs, pollMs, signal)) return state;
-  throw new Error(`${path} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(path)}`);
+  // With nothing there, its folder shows a file that went to another name.
+  const folder = pathState(path) === null ? `\nIts folder holds:\n${shownFileState(dirname(path))}` : "";
+  throw new Error(`${path} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(path)}${folder}`);
+}
+
+/**
+ * Waits until something is at `path`, looking every `stepMs`, and fails after
+ * `timeoutMs` with what its folder holds (`shownFileState`), so a file that
+ * went to another name, or a folder that never filled, shows in the failure.
+ * A `signal` that aborts ends the wait at its next look, as in
+ * `waitForCondition`.
+ */
+export async function waitForPath(path: string, timeoutMs: number, stepMs = 25, signal?: AbortSignal): Promise<void> {
+  if (await waitForCondition(() => existsSync(path), timeoutMs, stepMs, signal)) return;
+  throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
 }
 
 /** The error code of a failed file call, such as `ENOENT`. */

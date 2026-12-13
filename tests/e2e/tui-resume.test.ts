@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { shownFileState } from "./fixtures/shared-helpers";
+import { waitForPath } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -7213,7 +7213,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Main waits on the subagent while its shell loop runs.
       await active.sendText("UPGRADE_MAIN start app");
-      await waitForMarkerFile(loopStarted);
+      await waitForPath(loopStarted, TIMEOUT, 50);
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
@@ -11601,7 +11601,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Solo's message waits in the hand-off while main's request is out.
       await active.sendText("UPGRADE_MAIN start solo");
-      await Promise.all([mainAsked.fired, soloPosted.fired, waitForMarkerFile(`${deliveryHeld}.1`)]);
+      await Promise.all([mainAsked.fired, soloPosted.fired, waitForPath(`${deliveryHeld}.1`, TIMEOUT, 50)]);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
 
@@ -16372,14 +16372,6 @@ async function launchFxRecordingTty(
   return { session, stderrPath, ttyAfterPath, statusPath };
 }
 
-// Polls for the file rather than watch its folder: Bun can report a file's
-// creation and no event for a write right after it.
-async function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs).catch((error: Error) => {
-    throw new Error(`${error.message} Its folder holds:\n${shownFileState(dirname(path))}`);
-  });
-}
-
 function singleWrapperChildPid(session: TmuxSession): number {
   const wrapper = session.processPid();
   const children = execFileSync("pgrep", ["-P", String(wrapper)], { encoding: "utf8", timeout: 10_000 })
@@ -16513,7 +16505,7 @@ for (const [signal, expectedStatus] of [
         });
         active = run.session;
         await active.sendText("/exit");
-        await waitForMarkerFile(heldPath, TIMEOUT);
+        await waitForPath(heldPath, TIMEOUT, 50);
         process.kill(singleWrapperChildPid(active), signal);
         await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
         expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(expectedStatus);
@@ -16549,7 +16541,7 @@ test.skipIf(!tmuxAvailable())(
       await first.session.sendText(prompt);
       await heldAtLeast(1);
       await first.session.sendText("/exit");
-      await waitForMarkerFile(heldPath, TIMEOUT);
+      await waitForPath(heldPath, TIMEOUT, 50);
       process.kill(singleWrapperChildPid(first.session), "SIGTERM");
       await first.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
       expect(Number(readFileSync(first.statusPath, "utf8").trim())).toBe(143);
@@ -16596,7 +16588,7 @@ test.skipIf(!tmuxAvailable())(
         },
       });
       active = run.session;
-      await waitForMarkerFile(heldPath, TIMEOUT);
+      await waitForPath(heldPath, TIMEOUT, 50);
       process.kill(singleWrapperChildPid(active), "SIGTERM");
       await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
       expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(143);
@@ -16628,7 +16620,7 @@ test.skipIf(!tmuxAvailable())(
       });
       active = run.session;
       await active.sendText("/exit");
-      await waitForMarkerFile(heldPath, TIMEOUT);
+      await waitForPath(heldPath, TIMEOUT, 50);
       writeFileSync(releasePath, "go");
       await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
       expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(0);
@@ -16665,7 +16657,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/exit");
       // The exit holds while it gives the terminal back; the SIGINT then
       // cuts it, so the closer gives the terminal back and ends fx by it.
-      await waitForMarkerFile(heldPath, TIMEOUT);
+      await waitForPath(heldPath, TIMEOUT, 50);
       process.kill(singleWrapperChildPid(active), "SIGINT");
       await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
       writeFileSync(releasePath, "go");
@@ -16708,7 +16700,7 @@ async function cutHeldExit(
   cut: (typeof EXIT_CUTS)[number],
 ): Promise<string> {
   await run.session.sendText("/exit");
-  await waitForMarkerFile(heldPath, TIMEOUT);
+  await waitForPath(heldPath, TIMEOUT, 50);
   if (cut.signal) process.kill(singleWrapperChildPid(run.session), cut.signal);
   // With no signal, the hold outlasts the cut time, and the closer cuts the
   // exit at its deadline.
