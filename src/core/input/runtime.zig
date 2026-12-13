@@ -35,6 +35,7 @@ const text_scalar = @import("text_scalar.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const ImageBlocks = kill_ring.ImageBlocks;
 
 /// A model picker that borrows the composer as its query box: Ctrl+P, whose
@@ -482,6 +483,35 @@ test "the space after a pasted image counts as the first space typed after it, a
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
     try runtime.insertionState().insertByte(alloc, ' ');
     try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
+}
+
+/// Inserts `inserted` at `cursor` into `@AGENTS.md ` with a completion's
+/// pending separator and a remembered column, and checks that an insert that
+/// cannot allocate leaves all three as they were.
+fn insertChangesNothingWhenItCannotAllocate(alloc: Allocator, inserted: []const u8, cursor: usize) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    _ = runtime.edit_state.setCursor(cursor);
+    runtime.vertical_navigation.preferred_column = 4;
+
+    runtime.insertionState().insertSlice(alloc, inserted) catch |err| {
+        try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+        try std.testing.expect(runtime.entities.pending_auto_separator != null);
+        try std.testing.expectEqual(@as(?usize, 4), runtime.vertical_navigation.preferredColumn());
+        return err;
+    };
+}
+
+test "an insert that cannot allocate, at any allocation, changes nothing" {
+    // Longer than the draft buffer's first capacity, so the insert must grow it.
+    const long_text: [4096]u8 = @splat('x');
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ @as([]const u8, &long_text), "@AGENTS.md ".len });
+}
+
+test "a typed space away from a completion's separator that cannot allocate leaves the separator pending" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ " ", 0 });
 }
 
 test "an insert that fails to allocate leaves a completion's pending separator in place" {

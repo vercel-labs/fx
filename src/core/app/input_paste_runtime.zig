@@ -822,10 +822,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 // The paste was only the space the image's separator stands
                 // for, so the separator is the person's now, as when they
                 // type that space.
-                _ = app.input_runtime.entities.claimImageSeparator(
-                    app.input_runtime.edit_state.input.items,
-                    app.input_runtime.edit_state.cursor,
-                );
+                _ = app.input_runtime.insertionState().claimImageSeparator();
                 debug_trace.logf("input", "composer paste took the image separator bytes=1", .{});
                 app.input_runtime.paste.buffer.clearRetainingCapacity();
                 return;
