@@ -16011,7 +16011,7 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a"];
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b"];
       writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
       // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
       writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
@@ -16024,12 +16024,14 @@ describe("cli: ask stream events", () => {
       const commented = (first: string, second: string) => `secrets: [  # the team's keys\n  'abc]${first}',\n  ${second}\n]\nowner: demo\n`;
       writeFileSync(join(workspace, "comment.yaml"), commented(opaque[15], opaque[16]), "utf8");
       // A TOML triple-quoted secret with a quote inside it before a \n escape.
+      // Two spaced TOML assignments with single quotes, the second value starting with a comma, read by a command.
+      writeFileSync(join(workspace, "creds.toml"), `api_key = '${opaque[18]}'\nclient_secret = ',${opaque[19]}'\nowner = 'demo'\n`, "utf8");
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        const turn = step % 8;
+        const turn = step % 9;
         if (turn === 1) {
           return fakeGatewaySse([
             {
@@ -16077,6 +16079,12 @@ describe("cli: ask stream events", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
+        if (turn === 8) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_shell", toolName: "shell", input: { command: "cat creds.toml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
         return fakeGatewayFinalText("DONE_SECRET_FIELDS");
       });
 
@@ -16109,6 +16117,8 @@ describe("cli: ask stream events", () => {
           expect(byId("call_args").arguments.script).toContain("owner: demo");
           expect(byId("call_comment").result.text).toContain("owner: demo");
           expect(byId("call_toml").result.text).toContain('owner = "demo"');
+          expect(byId("call_shell").status).toBe("success");
+          expect(byId("call_shell").result.text).toContain("owner = 'demo'");
           if (mode === "--stream-events") {
             const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
             expect(start.arguments.api_token).toBe("[redacted]");

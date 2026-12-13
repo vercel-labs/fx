@@ -123,8 +123,26 @@ const field_key_max_bytes = 64;
 /// values and `KEY=value`; a file or a command's output can also hold an
 /// opaque value under such a key, and this JSON leaves fx for scripts and CI
 /// logs. A count, digits under a key that ends in `tokens`, such as
-/// `max_tokens: 1200`, stays. The caller owns the returned text.
+/// `max_tokens: 1200`, stays. Text that is one JSON object or array, such as
+/// a command's result, is masked by its structure (`maskJsonDocument`), so
+/// no guess about its escapes decides where a value ends. The caller owns
+/// the returned text.
 fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
+    return maskFieldsNested(alloc, text, 0);
+}
+
+/// Deepest JSON inside JSON strings that `maskSecretFields` reads by its
+/// structure; deeper text is masked as text.
+const json_mask_max_nesting = 8;
+
+fn maskFieldsNested(alloc: Allocator, text: []const u8, nesting: usize) Allocator.Error![]u8 {
+    if (nesting < json_mask_max_nesting) {
+        if (try maskJsonDocument(alloc, text, nesting)) |masked| return masked;
+    }
+    return maskTextFields(alloc, text);
+}
+
+fn maskTextFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var written: usize = 0;
@@ -134,13 +152,179 @@ fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
             at += 1;
             continue;
         };
+        const end = coveredFieldsEnd(text, value);
         try out.appendSlice(alloc, text[written..value.start]);
         try out.appendSlice(alloc, field_mask);
-        written = value.end;
-        at = value.end;
+        written = end;
+        at = end;
     }
     try out.appendSlice(alloc, text[written..]);
     return out.toOwnedSlice(alloc);
+}
+
+/// Where a mask over `value` ends so that it leaves no secret bare: past the
+/// value of each secret field whose key starts inside it. A mask that took a
+/// field's key by mistake then takes its value too, so a wrong guess about
+/// where a value ends masks more, never less.
+fn coveredFieldsEnd(text: []const u8, value: FieldValue) usize {
+    var end = value.end;
+    var at = value.start + 1;
+    while (at < end) : (at += 1) {
+        const inner = secretFieldValueAt(text, at) orelse continue;
+        end = @max(end, inner.end);
+    }
+    return end;
+}
+
+/// `text` masked by its JSON structure, or null when it is not one JSON
+/// object or array within `json_depth.max_depth`. A member whose key names a
+/// secret hides its whole value (`hidesMemberValue`), and every other string
+/// is masked as the text it holds (`maskFieldsNested`), so a `\n` in it is a
+/// line break and JSON in it is read the same way. Bytes outside a masked
+/// value stay as they are. The caller owns the returned text.
+fn maskJsonDocument(alloc: Allocator, text: []const u8, nesting: usize) Allocator.Error!?[]u8 {
+    const first = skipJsonSpace(text, 0);
+    if (first >= text.len or (text[first] != '{' and text[first] != '[')) return null;
+    if (json_depth.exceeds(text)) return null;
+    if (!try std.json.validate(alloc, text)) return null;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const masked = writeMaskedJson(alloc, &out.writer, text, first, nesting) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    if (!masked) {
+        out.deinit();
+        return null;
+    }
+    return try out.toOwnedSlice();
+}
+
+/// Writes `text`, valid JSON from `first`, as `maskJsonDocument` says, and
+/// whether it could read every string it met.
+fn writeMaskedJson(alloc: Allocator, writer: *std.Io.Writer, text: []const u8, first: usize, nesting: usize) !bool {
+    var written: usize = 0;
+    var at = first;
+    while (at < text.len) {
+        if (text[at] != '"') {
+            at += 1;
+            continue;
+        }
+        const string_end = jsonStringEnd(text, at);
+        const after = skipJsonSpace(text, string_end);
+        if (after < text.len and text[after] == ':') {
+            const value_start = skipJsonSpace(text, after + 1);
+            const value_end = jsonValueEnd(text, value_start);
+            const key = try decodeJsonString(alloc, text[at..string_end]) orelse return false;
+            defer alloc.free(key);
+            if (try hidesJsonMember(alloc, key, text[value_start..value_end])) {
+                try writer.writeAll(text[written..value_start]);
+                try text_utils.writeJsonCompact(field_mask, writer);
+                written = value_end;
+                at = value_end;
+            } else {
+                at = value_start;
+            }
+            continue;
+        }
+        const decoded = try decodeJsonString(alloc, text[at..string_end]) orelse return false;
+        defer alloc.free(decoded);
+        const masked = try maskFieldsNested(alloc, decoded, nesting + 1);
+        defer alloc.free(masked);
+        if (!std.mem.eql(u8, masked, decoded)) {
+            try writer.writeAll(text[written..at]);
+            try text_utils.writeJsonCompact(masked, writer);
+            written = string_end;
+        }
+        at = string_end;
+    }
+    try writer.writeAll(text[written..]);
+    return true;
+}
+
+/// Whether the member `key` hides `value_json`, by `hidesMemberValue`; a
+/// value fx cannot read under a secret key hides.
+fn hidesJsonMember(alloc: Allocator, key: []const u8, value_json: []const u8) Allocator.Error!bool {
+    if (!text_utils.isSecretKey(key)) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, value_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer parsed.deinit();
+    return hidesMemberValue(key, parsed.value);
+}
+
+/// The text a JSON string token holds, or null when it is no valid string.
+/// The caller owns the returned text.
+fn decodeJsonString(alloc: Allocator, token: []const u8) Allocator.Error!?[]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, token, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .string) return null;
+    return try alloc.dupe(u8, parsed.value.string);
+}
+
+fn skipJsonSpace(text: []const u8, start: usize) usize {
+    var at = start;
+    while (at < text.len) : (at += 1) {
+        switch (text[at]) {
+            ' ', '\t', '\r', '\n' => {},
+            else => break,
+        }
+    }
+    return at;
+}
+
+/// Past the closing quote of the JSON string whose opening quote is at `at`.
+fn jsonStringEnd(text: []const u8, at: usize) usize {
+    var end = at + 1;
+    while (end < text.len) {
+        switch (text[end]) {
+            '\\' => end += 2,
+            '"' => return end + 1,
+            else => end += 1,
+        }
+    }
+    return text.len;
+}
+
+/// Past the end of the JSON value that starts at `start`, in valid JSON.
+fn jsonValueEnd(text: []const u8, start: usize) usize {
+    if (start >= text.len) return text.len;
+    switch (text[start]) {
+        '"' => return jsonStringEnd(text, start),
+        '{', '[' => {
+            var depth: usize = 0;
+            var end = start;
+            while (end < text.len) {
+                switch (text[end]) {
+                    '"' => {
+                        end = jsonStringEnd(text, end);
+                        continue;
+                    },
+                    '{', '[' => depth += 1,
+                    '}', ']' => {
+                        depth -= 1;
+                        if (depth == 0) return end + 1;
+                    },
+                    else => {},
+                }
+                end += 1;
+            }
+            return text.len;
+        },
+        else => {
+            var end = start;
+            while (end < text.len) : (end += 1) {
+                switch (text[end]) {
+                    ',', '}', ']', ' ', '\t', '\r', '\n' => break,
+                    else => {},
+                }
+            }
+            return end;
+        },
+    }
 }
 
 const FieldValue = struct { start: usize, end: usize };
@@ -695,7 +879,7 @@ test "maskSecretFields masks opaque values under secret-named keys in YAML, TOML
 
     const json = try maskSecretFields(alloc, "{\"api_key\": \"opaque\", \"access_token\":\"x1\", \"max_tokens\": 1200, \"token\": 77, \"name\": \"demo\"}");
     defer alloc.free(json);
-    try std.testing.expectEqualStrings("{\"api_key\": \"[redacted]\", \"access_token\":\"[redacted]\", \"max_tokens\": 1200, \"token\": [redacted], \"name\": \"demo\"}", json);
+    try std.testing.expectEqualStrings("{\"api_key\": \"[redacted]\", \"access_token\":\"[redacted]\", \"max_tokens\": 1200, \"token\": \"[redacted]\", \"name\": \"demo\"}", json);
 }
 
 test "maskSecretFields masks fields inside a JSON string and leaves it valid JSON" {
@@ -947,6 +1131,37 @@ test "maskSecretFields hides a TOML triple-quoted secret whole when a quote insi
     }
 }
 
+test "maskSecretFields masks a JSON result by its structure, each string as the text it holds" {
+    const alloc = std.testing.allocator;
+    const shell_result = "{\"output_delta\":\"api_key = 'opaque-a'\\nclient_secret = ',opaque-b'\\nname = 'demo'\\n\",\"exit_code\":0}";
+    const masked = try maskSecretFields(alloc, shell_result);
+    defer alloc.free(masked);
+    std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{masked});
+        return err;
+    };
+    try std.testing.expect(std.mem.find(u8, masked, "name = 'demo'") != null);
+    try std.testing.expect(std.mem.endsWith(u8, masked, ",\"exit_code\":0}"));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, masked, .{});
+    parsed.deinit();
+
+    const pretty = "{\n  \"client_secrets\": {\"a\": [\"opaque-c\", {\"b\": \"opaque-d\"}]},\n  \"max_tokens\": 12,\n  \"name\": \"demo\"\n}";
+    const masked_pretty = try maskSecretFields(alloc, pretty);
+    defer alloc.free(masked_pretty);
+    try std.testing.expectEqualStrings("{\n  \"client_secrets\": \"[redacted]\",\n  \"max_tokens\": 12,\n  \"name\": \"demo\"\n}", masked_pretty);
+}
+
+test "maskSecretFields grows a mask over a secret field whose key it covers, so no secret value is left bare" {
+    const alloc = std.testing.allocator;
+    const cut_result = "{\"output_delta\":\"api_key = 'opaque-a'\\nclient_secret = ',opaque-b'\\nname = 'demo'\\n";
+    const masked = try maskSecretFields(alloc, cut_result);
+    defer alloc.free(masked);
+    std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{masked});
+        return err;
+    };
+}
+
 test "maskSecretFields masks an unclosed quoted secret's first line and the lines indented under its key" {
     const alloc = std.testing.allocator;
     const masked = try maskSecretFields(alloc, "client_secret: \"opaque-g\n  opaque-h\nname: demo\n");
@@ -1022,6 +1237,8 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
             "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
             "client_secret = \"\"\"a\"\\nb\"\"\"\nn = 1\n",
+            "{\"o\":\"api_key = 'a'\\nclient_secret = ',b'\\n\",\"t\":[{\"token\":7}]}",
+            "{\"o\":\"{\\\"secrets\\\":{\\\"a\\\":\\\"b\\\"}}\"}",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
