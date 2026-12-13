@@ -602,6 +602,10 @@ pub const ServerState = struct {
                 .{@errorName(err)},
             );
         };
+        // The commands' ends and the session's end above can end the
+        // `fx mcp call` bridge's last command, whose own task then stops it:
+        // the server's end collects that task, and the socket goes with it.
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();

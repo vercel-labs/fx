@@ -27,6 +27,20 @@
 (*                                                                         *)
 (* Each Bug value is one old behavior, from the review that found it. A    *)
 (* config with that value must break the rule named for it in check.sh.   *)
+(*                                                                         *)
+(* A full disk (`design/SPACE.md`). With Full, the disk can fill at any    *)
+(* step, and from then on it refuses every write that needs a new block.   *)
+(* Space "today": a refused write marks the session failed (D40), so the  *)
+(* cancel's mark never lands. Space "reserved": the log keeps a reserve   *)
+(* of allocated blocks past its end; a write that cannot first extend the *)
+(* reserve is refused before it touches the file, and the mark of the     *)
+(* open log turn still lands, in the reserve.                             *)
+(*                                                                         *)
+(* #5620's deep review found three places where fx did not do what this    *)
+(* model assumed, so the model now has them: the screen's notice writes   *)
+(* "Cancelled" on rows (Settle, ext.on), a turn's reopening write is two  *)
+(* steps with a cancel between them (RewriteBegin, RewriteLand), and side *)
+(* writers put items into the open log turn (SideWrite).                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -35,6 +49,8 @@ CONSTANTS
   MaxTurns,  \* how many turns the worker is given at most
   Design,    \* "a" or "b"
   Faults,    \* whether a write can fail (out of memory, a full disk)
+  Full,      \* whether the disk can fill and stay full
+  Space,     \* "today", or "reserved": the log keeps a reserve for the mark
   Bug        \* "none", or one old behavior
 
 Bugs == {"none",
@@ -57,9 +73,17 @@ Bugs == {"none",
   "mark_before_own_write",   \* the marker marks the open log turn for a turn that has not written yet
   "adopt_before_write",      \* the open log turn takes the later turn's name before its write landed
   \* found while building design a
-  "final_kept_at_reopen"}    \* a turn whose log turn a late commit closed stays final as it opens a new one
+  "final_kept_at_reopen",    \* a turn whose log turn a late commit closed stays final as it opens a new one
+  \* design/SPACE.md, ways the reserve can go wrong
+  "poison_on_refusal",       \* a write refused before it touched the file still marks the session failed
+  "reserve_after_write",     \* a write lands in the reserve, and the new reserve after it is refused
+  \* #5620's deep review
+  "notice_final_first",      \* the notice asks "final?" before "a later turn began?", and writes on its rows
+  "clear_final_after_write", \* a reopened turn stops being final only once its opening write landed
+  "side_write_any_owner"}    \* a side writer puts its turn's item into another turn's open log turn
 
-ASSUME Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
+ASSUME /\ Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
+       /\ Full \in BOOLEAN /\ Space \in {"today", "reserved"}
 
 \* What a write can come to.
 Outcomes == IF Faults THEN BOOLEAN ELSE {TRUE}
@@ -84,13 +108,21 @@ VARIABLES
   ended, saved,                 \* the turns that ended, and those whose end was reported saved
   owed,                         \* design a: ended turns whose end the loop saves later
   notice, shownOn, scr,         \* the screen's notices, where each showed "Cancelled", the session on screen
-  crashed, resumed
+  crashed, resumed,
+  disk,   \* full: it refuses new blocks; poisoned: D40 marked the session
+          \* failed; reserve: the log's reserve is whole; triedFull: the
+          \* turns whose mark the full disk refused
+  ext     \* lastBegun: the turn that began last; on: where each "Cancelled" was
+          \* written; opening, openingMark: a reopening write in flight, and
+          \* whether it carries its turn's mark
 
-vars == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+core == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
           running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
           sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
           logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
           saved, notice, shownOn, scr, crashed, resumed, owed>>
+
+vars == <<core, disk, ext>>
 
 TypeOK ==
   /\ next \in 1..(MaxTurns + 1)
@@ -99,6 +131,9 @@ TypeOK ==
   /\ logOwner \in 0..MaxTurns
   /\ logHolds \subseteq Ids
   /\ notice \in [Ids -> {"none", "cancelling", "cancelled"}]
+  /\ disk \in [full : BOOLEAN, poisoned : BOOLEAN, reserve : BOOLEAN, triedFull : SUBSET Ids]
+  /\ ext \in [lastBegun : 0..MaxTurns, on : [Ids -> {"none", "own", "below", "later"}],
+             opening : 0..MaxTurns, openingMark : BOOLEAN]
 
 Init ==
   /\ next = 1 /\ owner = [t \in Ids |-> None] /\ sessOf = [t \in Ids |-> 0]
@@ -115,6 +150,8 @@ Init ==
   /\ ended = {} /\ saved = {}
   /\ notice = [t \in Ids |-> "none"] /\ shownOn = [t \in Ids |-> 0] /\ scr = 0
   /\ crashed = FALSE /\ resumed = {} /\ owed = {}
+  /\ disk = [full |-> FALSE, poisoned |-> FALSE, reserve |-> FALSE, triedFull |-> {}]
+  /\ ext = [lastBegun |-> 0, on |-> [t \in Ids |-> "none"], opening |-> 0, openingMark |-> FALSE]
 
 Fresh == next <= MaxTurns
 
@@ -336,11 +373,30 @@ Save(t, ok) ==
 \* Design a: the running turn writes again after another turn's write closed
 \* its log turn, and opens a new one, with its mark when one was asked for.
 \* Unmarked, a launch can resume it again, so it is not final any more,
-\* unless final_kept_at_reopen.
-Rewrite(ok) ==
-  /\ Design = "a" /\ running /= 0 /\ wrote /\ ~logOpen
-  /\ LET t == running
-         m == t \in markReq
+\* unless final_kept_at_reopen. The write is two steps, as in the code: the
+\* opening batch reads whether the mark was asked for, then lands, and a
+\* cancel can come between them. So the turn stops being final in the first
+\* step, before the batch is written, unless clear_final_after_write; a
+\* batch that carries the mark keeps it final, since neither its landing nor
+\* its loss lets a launch resume the turn. The code clears the flag, then
+\* reads the mark, then sets the flag again for a marked batch: a cancel in
+\* between finds the turn not final, or its mark in the batch.
+RewriteBegin ==
+  /\ Design = "a" /\ running /= 0 /\ wrote /\ ~logOpen /\ ext.opening = 0
+  /\ LET m == running \in markReq IN
+     /\ ext' = [ext EXCEPT !.opening = running, !.openingMark = m]
+     /\ final' = IF Bug \in {"clear_final_after_write", "final_kept_at_reopen"} \/ m THEN final
+                 ELSE final \ {running}
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
+                 sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
+                 logOwner, logHolds, logMarked, marked, ack, flagAck, ended, saved,
+                 notice, shownOn, scr, crashed, resumed, owed>>
+
+RewriteLand(ok) ==
+  /\ ext.opening /= 0 /\ running = ext.opening
+  /\ LET t == ext.opening
+         m == ext.openingMark
      IN IF ~ok
         THEN UNCHANGED <<logOpen, logOwner, logHolds, logMarked, final, marked, ack>>
         ELSE /\ logOpen' = TRUE
@@ -352,10 +408,27 @@ Rewrite(ok) ==
              /\ final' = IF m THEN final \cup {t}
                           ELSE IF Bug = "final_kept_at_reopen" THEN final
                           ELSE final \ {t}
+  /\ ext' = [ext EXCEPT !.opening = 0, !.openingMark = FALSE]
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, ended,
                  saved, flagAck, notice, shownOn, scr, crashed, resumed, owed>>
+
+\* A side writer of the running turn, such as its request's recovery record,
+\* a bridge call, the yield marker, or a model recovery status, writes an item
+\* into the open log turn. The owner gate lets it in only when the running
+\* turn owns that log turn, where its content already is; side_write_any_owner
+\* lets it into another turn's. A failed write (ok FALSE) leaves the log as it
+\* was.
+SideWrite(ok) ==
+  /\ running /= 0 /\ logOpen /\ ext.opening = 0
+  /\ logOwner = running \/ Bug = "side_write_any_owner"
+  /\ logHolds' = IF ok THEN logHolds \cup {running} ELSE logHolds
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
+                 sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
+                 logOwner, logMarked, final, marked, ack, flagAck, ended, saved,
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 (***************************************************************************)
 (* Cancels                                                                 *)
@@ -513,18 +586,89 @@ Crash ==
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
                  saved, notice, shownOn, scr, owed>>
 
+(***************************************************************************)
+(* The disk (design/SPACE.md)                                              *)
+(***************************************************************************)
+
+\* The disk fills, and stays full: the worst case, every new block refused.
+DiskFills ==
+  /\ Full /\ ~disk.full
+  /\ disk' = [disk EXCEPT !.full = TRUE]
+  /\ UNCHANGED core
+
+\* Whether a write other than the mark lands, when its fault outcome is ok.
+\* On a full disk it needs a new block. reserve_after_write: it lands in
+\* the reserve and asks for the next reserve only after.
+Lands(ok) ==
+  /\ ok /\ ~disk.poisoned
+  /\ (~disk.full \/ (Bug = "reserve_after_write" /\ disk.reserve))
+
+\* Whether the mark lands. On a full disk only a whole reserve takes it.
+MarkLands(ok) ==
+  /\ ok /\ ~disk.poisoned
+  /\ (~disk.full \/ (Space = "reserved" /\ disk.reserve))
+
+\* A refused write marks the session failed: today, because the refused
+\* write may have left torn bytes (D40). Reserved: the write was refused
+\* before it touched the file, so the session stays able to write the mark.
+Poisons(lands) ==
+  disk.full /\ ~lands /\ (Space = "today" \/ Bug = "poison_on_refusal")
+
+\* The disk after a write other than the mark. Reserved: a write that lands
+\* first made sure of the reserve past its own end.
+WriteDisk(ok) ==
+  disk' = [disk EXCEPT
+             !.poisoned = @ \/ Poisons(Lands(ok)),
+             !.reserve = CASE Space /= "reserved" -> @
+                           [] Lands(ok) /\ disk.full -> FALSE
+                           [] Lands(ok) -> TRUE
+                           [] OTHER -> @]
+
+\* The disk after the mark's write. On a full disk a mark that lands used
+\* the reserve; one the full disk refused names the turns it would keep.
+MarkDisk(ok) ==
+  disk' = [disk EXCEPT
+             !.poisoned = @ \/ Poisons(MarkLands(ok)),
+             !.reserve = IF disk.full /\ MarkLands(ok) THEN FALSE ELSE @,
+             !.triedFull = IF ok /\ disk.full /\ ~MarkLands(ok)
+                           THEN @ \cup logHolds ELSE @]
+
+\* Where the screen writes "Cancelled" for turn t: on t's own rows while t is
+\* the turn that began last, and below a later turn's lines once one began.
+\* notice_final_first: a turn final at the notice's tick gets its rows
+\* rewritten, which are the later turn's when one began.
+NoticeRows(t) ==
+  IF ext.lastBegun \in {0, t} THEN "own"
+  ELSE IF Bug = "notice_final_first" THEN "later"
+  ELSE "below"
+
+\* Steps of the session's writers and of the turn that writes: none runs while
+\* the running turn's reopening write is in flight, which holds the session.
+\* Every write but the mark lands only as Lands allows, and the mark as
+\* MarkLands allows (design/SPACE.md).
+SessionStep ==
+  \/ Take /\ ext' = [ext EXCEPT !.lastBegun = running'] /\ UNCHANGED disk
+  \/ (Send \/ End) /\ UNCHANGED <<disk, ext>>
+  \/ \E ok \in Outcomes, continues \in BOOLEAN :
+       FirstWrite(Lands(ok), continues) /\ WriteDisk(ok) /\ UNCHANGED ext
+  \/ \E ok \in Outcomes : Finish(Lands(ok)) /\ WriteDisk(ok) /\ UNCHANGED ext
+  \/ \E ok \in Outcomes : MarkSync(MarkLands(ok)) /\ MarkDisk(ok) /\ UNCHANGED ext
+  \/ \E t \in Ids, ok \in Outcomes : Save(t, Lands(ok)) /\ WriteDisk(ok) /\ UNCHANGED ext
+  \/ RewriteBegin /\ UNCHANGED disk
+  \/ \E ok \in Outcomes : SideWrite(Lands(ok)) /\ WriteDisk(ok) /\ UNCHANGED ext
+
 Next ==
   /\ ~crashed
-  /\ \/ Crash
+  /\ \/ Crash /\ UNCHANGED <<disk, ext>>
      \/ /\ UNCHANGED crashed
-        /\ \/ \E w \in Works : Begin(w) \/ Name(w) \/ Enqueue(w) \/ Fail(w)
-                               \/ Stop(w) \/ StopAct(w) \/ Poll(w)
-           \/ Other \/ Take \/ Reapply \/ Send \/ Close \/ Esc \/ Switch
-           \/ \E ok \in Outcomes, continues \in BOOLEAN : FirstWrite(ok, continues)
-           \/ \E ok \in Outcomes : Finish(ok) \/ MarkSync(ok) \/ Rewrite(ok)
-           \/ End
-           \/ \E t \in Ids, ok \in Outcomes : Save(t, ok)
-           \/ \E t \in Ids : Settle(t)
+        /\ \/ /\ UNCHANGED <<disk, ext>>
+              /\ \/ \E w \in Works : Begin(w) \/ Name(w) \/ Enqueue(w) \/ Fail(w)
+                                     \/ Stop(w) \/ StopAct(w) \/ Poll(w)
+                 \/ Other \/ Reapply \/ Close \/ Esc \/ Switch
+           \/ DiskFills /\ UNCHANGED ext
+           \/ ext.opening = 0 /\ SessionStep
+           \/ \E ok \in Outcomes : RewriteLand(Lands(ok)) /\ WriteDisk(ok)
+           \/ \E t \in Ids : Settle(t) /\ ext' = [ext EXCEPT !.on[t] = NoticeRows(t)] /\ UNCHANGED disk
 
 Spec == Init /\ [][Next]_vars
 
@@ -560,5 +704,15 @@ UncancelledResumes ==
 
 \* F5: a turn the screen said "Cancelled" for never resumes.
 CancelledNeverResumes == \A t \in resumed : notice[t] /= "cancelled"
+
+\* F6 (SPACE.md): a cancel whose mark the marker tried to write once the
+\* disk was full never resumes: the full disk does not lose it.
+FullDiskCancelKept == \A t \in resumed : t \notin disk.triedFull
+
+\* SPACE.md: an open log turn with no mark always has its whole reserve.
+ReserveWhole == (logOpen /\ ~logMarked) => disk.reserve
+
+\* F7: "Cancelled" never lands on a later turn's rows or lines.
+NoticeOffLaterRows == \A t \in Ids : ext.on[t] /= "later"
 
 =============================================================================

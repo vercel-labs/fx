@@ -25,6 +25,7 @@ import {
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
@@ -647,6 +648,8 @@ async function withFx(
   gatewayOptions: Parameters<typeof startDynamicFakeGateway>[1] = {},
   launchArgs = "",
   keepStderr = false,
+  // Keeps each pane after fx ends, so a test can read what fx printed last and its status.
+  remainOnExit = false,
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
   const sessions: TmuxSession[] = [];
@@ -690,6 +693,7 @@ async function withFx(
         },
         width: 120,
         height: 40,
+        remainOnExit,
       });
       sessions.push(session);
       await session.waitForComposer(30_000);
@@ -2056,6 +2060,63 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "/quit on a subagent's screen says the prompt queued behind its running turn was not sent",
+    async () => {
+      // The subagent's turn runs a command that waits until the test ends, so the prompt typed on its screen waits
+      // in its queue behind the turn. The exit says that prompt was not sent, once, before the resume line, and
+      // promises nothing more (R3.8).
+      let mainCalls = 0;
+      let childCalls = 0;
+      const child = held();
+      const childStarted = held();
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) {
+            childStarted.release();
+            return toolCall("child_wait", "shell", {
+              request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: "while [ ! -f never ]; do sleep 0.2; done" },
+            });
+          }
+          await child.promise;
+          return text("child_answer", "SWITCH_CHILD_LATE");
+        }
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "worker", message: "SWITCH_QUEUE_TASK work slowly" },
+          });
+        }
+        return text("main_done", "SWITCH_MAIN_DONE");
+      }, async (session, { requests }) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForReplyAndTurnEnd("SWITCH_MAIN_DONE", 30_000);
+        await childStarted.promise;
+        await showAgent(session, "worker");
+        await session.waitForComposer(15_000);
+        session.sendLiteralImmediate("SWITCH_QUEUED on the subagent");
+        session.sendKeysImmediate(["Enter"]);
+        await session.waitForPane(
+          (pane) => pane.split("\n").some((line) => line.includes("SWITCH_QUEUED on the subagent") && line.trimStart().startsWith("┋")),
+          15_000,
+        );
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        child.release();
+        const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(printed.split("1 queued subagent prompt was not sent.").length - 1).toBe(1);
+        expect(printed).toMatch(/1 queued subagent prompt was not sent\.\nResume this session with:\nfx --resume \S+/);
+        expect(printed).not.toContain("had not started");
+        expect(printed).not.toContain("It was not saved");
+        // The model never got it.
+        expect(requests.some((request) => request.body.includes("SWITCH_QUEUED"))).toBe(false);
+      }, () => {}, false, { FX_PERMISSION_MODE: "full-access" }, {}, "", false, true);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a turn typed on a subagent's screen reports to main when the subagent reports every turn",
     async () => {
       let mainCalls = 0;
@@ -2665,6 +2726,49 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // The helper's report wakes lead, and lead's row goes once
           // nothing it started still works.
           await session.waitForPane((pane) => pane.includes("WAIT_LEAD_SAW_HELPER") && !pane.includes("waiting on"), 30_000);
+        });
+      } finally {
+        helper.release();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a warning status note shows on an 80-column screen while a subagent works: the subagents' count gives way",
+    async () => {
+      const helper = held();
+      let helperAsked = false;
+      // The pane's last row with text: the footer's status line.
+      const statusRow = (pane: string) => pane.trimEnd().split("\n").at(-1) ?? "";
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            helperAsked = true;
+            await helper.promise;
+            return text("helper", "NOTE_HELPER_DONE");
+          }
+          if (body.includes("NOTE_HELPER_DONE")) return text("main_after", "NOTE_MAIN_SAW_HELPER");
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", {
+              request: { action: "message", agent: "helper", message: "NOTE_HELPER_TASK" },
+            });
+          }
+          return text("main_idle", "NOTE_MAIN_IDLE");
+        }, async (session) => {
+          await session.sendText("SWITCH_USER note");
+          await session.waitForReplyAndTurnEnd("NOTE_MAIN_IDLE", 30_000);
+          await until("the helper's request", () => helperAsked);
+          await session.resizeWindow(80, 40);
+          await session.waitForPane((pane) => statusRow(pane).includes("1 subagent working"), 15_000);
+          // A copy target that does not exist: a warning note, which shows for 8 seconds.
+          await session.sendText("/copy missing");
+          const shown = await session.waitForPane((pane) => statusRow(pane).includes("Copy target not found"), 5_000);
+          expect(statusRow(shown)).toContain("main \u2193");
+          expect(statusRow(shown)).not.toContain("subagent working");
+          expect(shown.trimEnd().split("\n").slice(0, -1).join("\n")).not.toContain("Copy target not found");
+          helper.release();
+          await session.waitForText("NOTE_MAIN_SAW_HELPER", 30_000);
         });
       } finally {
         helper.release();

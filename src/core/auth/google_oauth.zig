@@ -1626,7 +1626,9 @@ fn splitScopesAlloc(alloc: Allocator, granted: []const u8) ![][]u8 {
     var tokens = std.mem.tokenizeScalar(u8, granted, ' ');
     while (tokens.next()) |scope| {
         if (list.items.len >= max_granted_scopes) break;
-        try list.append(alloc, try alloc.dupe(u8, scope));
+        const copy = try alloc.dupe(u8, scope);
+        errdefer alloc.free(copy);
+        try list.append(alloc, copy);
     }
     return list.toOwnedSlice(alloc);
 }
@@ -2248,6 +2250,20 @@ test "Google token response checks required scope and id_token claims" {
     const bad_nonce = try buildTestIdToken(alloc, accepted_issuer_https, "cid", now_s + 3600, "wrong-nonce", "sub1", "a@b.com");
     defer alloc.free(bad_nonce);
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
+}
+
+fn splitThreeScopes(alloc: Allocator, granted: []const u8) !void {
+    const scopes = try splitScopesAlloc(alloc, granted);
+    defer {
+        for (scopes) |scope| alloc.free(scope);
+        alloc.free(scopes);
+    }
+    try testing.expectEqual(@as(usize, 3), scopes.len);
+}
+
+test "a granted scope copied before its list could grow is freed when the growth runs out of memory" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, splitThreeScopes, .{"openid email https://www.googleapis.com/auth/cloud-platform"});
 }
 
 test "checking a Google ID token gives back no block that still holds its claims" {

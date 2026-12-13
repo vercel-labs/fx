@@ -1046,6 +1046,10 @@ const AskContext = struct {
         self.v2_children = null;
         self.managed_executions.deinit();
         self.terminal_client.deinit();
+        // The ends above, the agent's, its subagents', and its commands', can
+        // end the bridge's last command, whose own task then stops it: the
+        // run's end collects that task, and the socket goes with it.
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
@@ -7082,6 +7086,30 @@ test "completeAskTitleTask drops a pending title at exit without waiting" {
     const started = io_mod.milliTimestamp();
     completeAskTitleTask(&ctx, task);
     try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+}
+
+test "fx ask's end collects the fx mcp call bridge's stop, so no task of the bridge's is left" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    // The run's command still runs after its shell call returned, as a
+    // background command's does, so the run's end ends the bridge's last
+    // registration (`agentEnded`).
+    const registration = mcp_call_bridge.register(ctx.mcpCallAgent(), null, "", null) catch |err| {
+        ctx.deinit();
+        return err;
+    };
+    mcp_call_bridge.unfollow(registration);
+
+    ctx.deinit();
+    const left = mcp_call_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
 }
 
 test "fx ask deps validate malformed registered calls" {

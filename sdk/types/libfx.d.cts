@@ -658,7 +658,10 @@ export interface FxEngineTurn {
   readonly result: Promise<FxEngineTurnResult>;
   /** Stops the turn. `{ reason: "handoff" }` stores nothing more, so the next agent continues it; it needs persistence. */
   cancel(options?: { reason?: "handoff" }): void;
-  /** Appends guidance at the next safe model boundary. */
+  /**
+   * Appends guidance at the next safe model boundary. While a steer with the same `id` is still open, another rejects
+   * at once with "Invalid or repeated input id", and once the first settles, its id is free again.
+   */
   steer(input: FxSteeringInput, id?: string): FxSteer;
   /** Takes a steer back before the model sees it. */
   withdraw(id: string): Promise<"withdrawn" | "already_placed">;

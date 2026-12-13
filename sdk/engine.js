@@ -1782,6 +1782,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     closing = true;
     const error = runtime.error ?? new Error(`fx-core exited with code ${code} before completing the ACP request`);
     coreExitError = error;
+    // No turn starts after an exit, so a queued follow-up never runs.
+    for (const entry of followUps.splice(0)) entry.rejectTurn?.(error);
     const turn = activeTurn;
     turn?.failImagePrep(error);
     for (const waiter of pending.values()) waiter.reject(error);
@@ -2321,7 +2323,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return Promise.reject(new Error("no prompt is running"));
       }
       if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
-      const local = { sent: false, withdrawn: false, taken: false, calls: 0 };
+      // One open steer per id, as the native core queues them (`src/acp/libfx_steering.zig`).
+      const previous = steers.get(id);
+      if (previous?.open) return Promise.reject(new Error("Invalid or repeated input id"));
+      if (previous) forgetSteer(id);
+      const local = { sent: false, withdrawn: false, taken: false, calls: 0, open: true };
       steers.set(id, local);
       const apply = () => {
         if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
@@ -2342,17 +2348,22 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           return Promise.reject(error);
         }
       };
-      if (!resolvePromptStart) return apply();
-      const bytes = encoder.encode(text).length;
-      if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-        return Promise.reject(new Error("steering queue is full"));
-      }
-      pendingSteeringCount++;
-      pendingSteeringBytes += bytes;
-      return promptStarted.then((started) => {
-        if (coreExitError && !cancelled) throw coreExitError;
-        return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
-      }).finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
+      const enqueue = () => {
+        if (!resolvePromptStart) return apply();
+        const bytes = encoder.encode(text).length;
+        if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
+          return Promise.reject(new Error("steering queue is full"));
+        }
+        pendingSteeringCount++;
+        pendingSteeringBytes += bytes;
+        return promptStarted.then((started) => {
+          // Withdrawn during image preparation: it never reached the core.
+          if (local.withdrawn) return { id, withdrawn: true };
+          if (coreExitError && !cancelled) throw coreExitError;
+          return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
+        }).finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
+      };
+      return enqueue().finally(() => { local.open = false; });
     };
     const toolControllers = new Set();
     let finished = false;

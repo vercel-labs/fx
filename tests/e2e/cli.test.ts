@@ -1001,9 +1001,14 @@ describe("cli: closed terminal", () => {
   // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
   // that never ends reaches this, not a runner that stalls fx for a few
   // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
-  // 15 s TIMEOUT after the helper's 8 s needle deadline, less 2 s to start and
-  // clean up, so a real hang fails here with fx killed and its wait printed.
+  // 15 s TIMEOUT after NEEDLE_BOUND_S, less 2 s to start and clean up, so a
+  // real hang fails here with fx killed and its wait printed.
   const CHILD_EXIT_BOUND_S = 5;
+  // How long the helper waits for a needle, or for `closeWhen`, before it
+  // closes the terminal anyway. fx shows each needle here within about a
+  // second, so a test whose close should follow an event names that event
+  // with `closeWhen` and does not wait this long.
+  const NEEDLE_BOUND_S = 8;
   const PTY_HELPER = [
     "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "flags = sys.argv[1].split('+')[1:]",
@@ -1083,7 +1088,7 @@ describe("cli: closed terminal", () => {
     "    buf = bytearray()",
     "    sent_11 = False",
     "    sent_6n = False",
-    "    deadline = time.monotonic() + 8.0",
+    `    deadline = time.monotonic() + ${NEEDLE_BOUND_S}`,
     "    while time.monotonic() < deadline:",
     "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
     "        if close_on_stdin and 0 in r:",
@@ -1154,7 +1159,7 @@ describe("cli: closed terminal", () => {
     controllingTerminal?: boolean;
     /** Gives fx /dev/null as stdin, so only stdout is the terminal that hangs up. */
     stdinDevNull?: boolean;
-    /** Closes the terminal when this settles, instead of at a needle or the 8 s deadline. */
+    /** Closes the terminal when this settles, instead of at a needle or at NEEDLE_BOUND_S. */
     closeWhen?: Promise<unknown>;
     /**
      * Sends fx's stdout to a file, returned as `stdout`, and makes stderr the
@@ -4472,13 +4477,14 @@ describe("cli: closed terminal", () => {
         chmodSync(join(bin, name), 0o700);
       }
       try {
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, well after the grant.
+        // The terminal closes once fx asks for the account, after the grant,
+        // while that answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["login", "grok"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: {
             HOME: home,
@@ -17470,9 +17476,19 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const MCP_QUESTION = "Choose a number or enter a value";
   const COPY_QUESTION = "Copy this repository";
 
+  // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
+  // so no byte of one is left as text (FXC-4133).
   function plainText(text: string): string {
-    return text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\r/g, "");
+    return text
+      .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
+      .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+      .replace(/\x1b[ -\/]*[0-~]/g, "")
+      .replace(/\r/g, "");
   }
+
+  test("plainText leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(plainText("pa01\x1b7pa02\x1b(Bpa03\r\n")).toBe("pa01pa02pa03\n");
+  });
 
   function countOf(text: string, needle: string): number {
     return text.split(needle).length - 1;
