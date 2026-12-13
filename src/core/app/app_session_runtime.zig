@@ -1252,6 +1252,7 @@ pub fn Runtime(comptime App: type) type {
             agent.total_input_tokens = 0;
             agent.total_output_tokens = 0;
             agent.total_web_search_requests = 0;
+            forgetRoutedModel(agent);
             if (comptime runtime_profile.allows(App, .js_host_sessions)) {
                 try beginFreshJsHostSession(app, agent, carried);
             }
@@ -3715,6 +3716,13 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
             agents.storeTotal(&agent.total_web_search_requests, 0);
+            forgetRoutedModel(agent);
+        }
+
+        /// The routed model belongs to the session that ran the turn, so a
+        /// session the agent starts or resumes shows none until its own reply.
+        fn forgetRoutedModel(agent: *AppAgent) void {
+            if (comptime agents.hasAgentField(App, "routed_model")) agent.routed_model = .{};
         }
 
         /// The agent's conversation, preferences, and totals from a resumed
@@ -3756,6 +3764,7 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
             agents.storeTotal(&agent.total_web_search_requests, 0);
+            forgetRoutedModel(agent);
         }
 
         fn hydrateResumedSession(
@@ -8854,6 +8863,7 @@ const TestApp = struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
+        routed_model: agents.RoutedModel = .{},
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: Persistence = .{},
         stream: types.StreamState = .{},
@@ -9422,9 +9432,12 @@ test "js-host resume restores transcript context preferences and revision" {
     );
     app.agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .last;
+    // A routed model from the session open before the resume.
+    app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "restored/model", .routed_model = "openai/gpt-5" });
 
     try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
 
+    try std.testing.expect(app.agent().routed_model.routedFor("restored/model") == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
     try std.testing.expectEqualStrings("remember this prompt", app.cards.items[0].text);
@@ -10304,6 +10317,9 @@ test "a fresh session clears usage counters without a durable store" {
     app.agent().total_input_tokens = 43_000;
     app.agent().total_output_tokens = 1_200;
     app.agent().total_web_search_requests = 3;
+    // The model the previous session's last turn was routed to, which the footer shows.
+    app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "router/coding", .routed_model = "openai/gpt-5" });
+    try std.testing.expectEqualStrings("openai/gpt-5", app.agent().routed_model.routedFor("router/coding").?);
 
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
 
@@ -10311,6 +10327,7 @@ test "a fresh session clears usage counters without a durable store" {
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_input_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_output_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_web_search_requests);
+    try std.testing.expect(app.agent().routed_model.routedFor("router/coding") == null);
 }
 
 test "v2 ultrafast resume applies process overrides without persisting them" {
