@@ -1089,6 +1089,8 @@ pub fn composeFooterFrame(
             shell.layout.cols,
         );
     };
+    // The frame takes the row when it is pushed and leaves it empty, so this frees it only on an error before that.
+    defer hint_row.deinit(alloc);
     frame.danger_status_visible = danger_status_visible;
     // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits.
     const keep_hint_row = approval_active or ctx.ctrl_c_pending;
@@ -1983,14 +1985,12 @@ test "footer generic picker selection moves up before reverse scrolling" {
     try expectGenericPickerSelectionAtRow(.file, 5, 1, 4);
 }
 
-test "a narrow menu keeps its pending ctrl+c cue whole when a status note shows" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-    var shell = TranscriptRuntime{
+/// The screen for a menu footer test at `cols` columns.
+fn armedMenuShell(cols: u16) TranscriptRuntime {
+    return .{
         .layout = .{
             .rows = 24,
-            .cols = 40,
+            .cols = cols,
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
@@ -2002,11 +2002,14 @@ test "a narrow menu keeps its pending ctrl+c cue whole when a status note shows"
         .cursor_row = 10,
         .cursor_col = 1,
     };
-    defer shell.deinit(alloc);
-    var ctx = testContext(&input);
+}
+
+fn armedMenuInput(input: *const InputRuntime, note: []const u8, warns: bool) FooterPlannerInput {
+    var ctx = testContext(input);
     ctx.ctrl_c_pending = true;
-    ctx.status_note = "No assistant reply to copy right now.";
-    const planner_input: FooterPlannerInput = .{
+    ctx.status_note = note;
+    ctx.status_note_warns = warns;
+    return .{
         .active_label = null,
         .ctx = ctx,
         .place_mid_line_active = false,
@@ -2018,17 +2021,61 @@ test "a narrow menu keeps its pending ctrl+c cue whole when a status note shows"
         .picker_kind = .help,
         .picker_items = &.{ "help item 0", "help item 1", "help item 2" },
     };
-    const frame_plan = planFooterPaint(&shell, planner_input);
-    try frame_plan.paint.validate();
-    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
-    defer frame.deinit(alloc);
-    var hint_text: []const u8 = "";
-    for (frame.rows.items) |row| {
-        if (row.row == frame_plan.paint.footer.hint) hint_text = row.text.items;
+}
+
+test "a narrow menu keeps its pending ctrl+c cue whole when a status note shows" {
+    const display_width = @import("../../core/shared/display_width.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const cue = "press ctrl+c again to exit";
+    const note = "No assistant reply to copy right now.";
+    // The cue takes 26 columns, and a note beside it takes a 4-column gap and at least 16 columns: 46 in all.
+    const cases = [_]struct { cols: u16, shows_cue: bool, shows_note: bool }{
+        .{ .cols = 20, .shows_cue = false, .shows_note = false },
+        .{ .cols = 40, .shows_cue = true, .shows_note = false },
+        .{ .cols = 45, .shows_cue = true, .shows_note = false },
+        .{ .cols = 46, .shows_cue = true, .shows_note = true },
+        .{ .cols = 80, .shows_cue = true, .shows_note = true },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |warns| {
+            var shell = armedMenuShell(case.cols);
+            defer shell.deinit(alloc);
+            const planner_input = armedMenuInput(&input, note, warns);
+            const frame_plan = planFooterPaint(&shell, planner_input);
+            try frame_plan.paint.validate();
+            var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+            defer frame.deinit(alloc);
+            var hint_text: []const u8 = "";
+            for (frame.rows.items) |row| {
+                if (row.row == frame_plan.paint.footer.hint) hint_text = row.text.items;
+            }
+            errdefer std.debug.print("cols={d} warns={} row={s}\n", .{ case.cols, warns, hint_text });
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(hint_text) <= case.cols);
+            try std.testing.expectEqual(case.shows_cue, std.mem.find(u8, hint_text, cue) != null);
+            // Too narrow for the whole cue, the row shows its start, never the note.
+            if (!case.shows_cue) try std.testing.expect(std.mem.find(u8, hint_text, "press") != null);
+            try std.testing.expectEqual(case.shows_note, std.mem.find(u8, hint_text, "No assistant") != null);
+            if (case.shows_note) try std.testing.expectEqual(warns, std.mem.find(u8, hint_text, ui_render.red_style) != null);
+        }
     }
-    // The 40-column row has no room for the note beside the cue, so the note waits; the cue stays.
-    try std.testing.expect(std.mem.find(u8, hint_text, "press ctrl+c again to exit") != null);
-    try std.testing.expect(std.mem.find(u8, hint_text, "No assistant reply") == null);
+}
+
+test "a menu's hint row that runs out of memory beside a status note is freed" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    // A note long enough to grow the row's list when it is added, on a row wide enough to show it.
+    const long_note = "Trace saved. Review and redact it before sharing, since it can hold the prompts, the tool results, and the paths of the files the session read or wrote.";
+    for ([_]u16{ 40, 80, 240 }) |cols| {
+        var shell = armedMenuShell(cols);
+        defer shell.deinit(std.testing.allocator);
+        // Armed, the note waits or shows beside the cue; not armed, a narrow note takes the row's place.
+        var armed = armedMenuInput(&input, long_note, false);
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, armed });
+        armed.ctx.ctrl_c_pending = false;
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, armed });
+    }
 }
 
 test "footer picker status frame owns unused reserved picker rows" {

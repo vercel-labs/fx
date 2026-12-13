@@ -3293,6 +3293,39 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
   }
 }, TIMEOUT * 4);
 
+const forkCueTest = "/fork keeps a pending Ctrl+C's quit cue on its narrow key row while a status note shows";
+test.skipIf(!tmuxAvailable())(forkCueTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-cue-");
+  const gateway = replyToLatest([["Fork cue one.", "CUE_ONE"]]);
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(40, 24);
+    await app.session.sendText("Fork cue one.");
+    await app.session.waitForPane((pane) => pane.includes("CUE_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForStableComposer();
+    // A copy target that does not exist: a warning note, which shows for 8 seconds.
+    await app.session.sendText("/copy nonexistent");
+    await app.session.waitForPane((pane) => pane.includes("Copy target not found"), TIMEOUT);
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork") || pane.includes("Copy target not found"), TIMEOUT);
+    // The first Ctrl+C keeps /fork open and arms the exit.
+    await app.session.sendKeys("C-c");
+    const armed = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("press c"), TIMEOUT);
+    // At 40 columns the note has no room beside the cue, so it waits.
+    expect(inlineMenu(armed.split("\n")).hint.trimEnd()).toBe("press ctrl+c again to exit");
+    // At 46 columns it fits beside the whole cue.
+    await app.session.resizeWindow(46, 24);
+    const wide = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("Copy target"), TIMEOUT);
+    expect(inlineMenu(wide.split("\n")).hint).toStartWith("press ctrl+c again to exit");
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("Fork 1"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 const forkShrinkTest = "after the terminal shrinks, Up moves the /fork highlight within the prompts it draws";
 test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
   const fixture = createFixture("fx-v2-app-fork-shrink-");
