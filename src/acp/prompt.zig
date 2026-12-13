@@ -2012,7 +2012,7 @@ pub fn isManualCompactParams(
 
 const rename_command = "/rename";
 
-fn commandOfText(trimmed: []const u8) ?PromptCommand {
+pub fn commandOfText(trimmed: []const u8) ?PromptCommand {
     if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
     if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
     const after = trimmed[rename_command.len..];
@@ -2358,8 +2358,13 @@ fn titleFromRecentMessages(
     session: *server.ActiveSessionState,
 ) !RecentTitle {
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
-        return .{ .kept = .{ .why = "nothing to name yet: send a message first" } };
+        return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
     defer alloc.free(excerpt);
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| signed_in: {
+        if (server.signInRequiredError(err, session.provider) == null) return err;
+        break :signed_in false;
+    };
+    if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     const call = switch (acpTitleCall(state, session)) {
         .ready => |ready| ready,
         .unavailable => |why| return .{ .kept = .{ .why = why } },
@@ -2470,14 +2475,22 @@ pub fn handlePromptWithInputId(
         .unused_v2_input_id = v2_input_id,
     };
     defer scope.release();
-    const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
-        return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
-    if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
-    if (!ultrafastPromptAllowed(state, session)) {
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Ultrafast mode requires a verified compatible Gateway model",
-        } };
+    const classified: Preclassified = preclassified orelse
+        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
+    // `/rename` sends no turn, so the turn's sign-in and Ultrafast checks do
+    // not hold it up: a typed title needs no model, and a bare one checks
+    // the sign-in for its own title request (`titleFromRecentMessages`).
+    const renames = classified == .command and classified.command == .rename;
+    if (!renames) {
+        const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
+            return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
+        if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
+        if (!ultrafastPromptAllowed(state, session)) {
+            return .{ .rpc_error = .{
+                .code = ErrorCode.invalid_request,
+                .message = "Ultrafast mode requires a verified compatible Gateway model",
+            } };
+        }
     }
 
     const params = msg.params_raw orelse {
@@ -2556,8 +2569,6 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    const classified: Preclassified = preclassified orelse
-        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
     switch (classified) {
         .turn => {},
         .command => |command| {
@@ -3001,7 +3012,7 @@ const AcpTitleCall = union(enum) {
 };
 
 fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
-    const no_model: AcpTitleCall = .{ .unavailable = "this provider has no title model" };
+    const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };
     const bundle = state.cfg.provider_set.select(session.provider);
     const provider_title_model = bundle.title_model orelse return no_model;
     // A Token Pass session of a team with Token Pass titles itself with a
@@ -3013,7 +3024,7 @@ fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSession
     const agent_stream = bundle.agent_stream orelse return no_model;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
-        return .{ .unavailable = "the title model needs a sign-in that this provider takes" };
+        return .{ .unavailable = session_title_generation.needs_sign_in_text };
     }
     return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
 }
