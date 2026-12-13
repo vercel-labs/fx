@@ -7620,10 +7620,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(trace).toContain("event=prompt_steering_consumed");
         expect(trace).not.toContain("event=cancel_requested");
 
-        // The command was never stopped: released, it runs to its end.
+        // The command was never stopped: released, it runs to its end. The
+        // shell creates the file before printf writes to it, so the test
+        // waits for the text, not the file.
         writeFileSync(releasePath, "release\n");
-        await waitForCondition(() => existsSync(finishedPath), "background command completion");
-        expect(readFileSync(finishedPath, "utf8")).toBe("BACKGROUND_STEERING_TOOL_DONE");
+        const finishedText = () => (existsSync(finishedPath) ? readFileSync(finishedPath, "utf8") : "");
+        await waitForCondition(
+          () => finishedText() === "BACKGROUND_STEERING_TOOL_DONE",
+          "background command completion",
+        );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         expect(session.isAlive()).toBe(true);
         expect(session.isPaneAlive()).toBe(true);
