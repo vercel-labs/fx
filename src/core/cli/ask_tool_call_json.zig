@@ -929,6 +929,23 @@ test "maskArguments hides a quoted credential that a shell word joins to a URL e
     try std.testing.expect(std.mem.find(u8, shown, "api.example.com/v1/items") != null);
 }
 
+test "maskArguments hides a URL password that a shell word quotes, and keeps the arguments valid JSON" {
+    // The command's decoded text holds the shell's own quotes, which end no
+    // JSON string, so each URL runs on to its `@` (finding #169).
+    const alloc = std.testing.allocator;
+    const shown = (try maskArguments(alloc, "shell", "{\"command\":\"curl https://alice:\\\"opaque-args-dq1\\\"@api.example.com/v1/a https://\\\"bob\\\":\\\"opaque-args-dq2\\\"@api.example.com/v1/b https://carol:'opaque-args-sq'@api.example.com/v1/c\",\"description\":\"mail ops@example.com\"}")).?;
+    defer alloc.free(shown);
+    errdefer std.debug.print("shown: {s}\n", .{shown});
+    try std.testing.expect(std.mem.find(u8, shown, "opaque-args") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, shown, .{});
+    defer parsed.deinit();
+    const command = parsed.value.object.get("command").?.string;
+    for ([_][]const u8{ "@api.example.com/v1/a", "@api.example.com/v1/b", "@api.example.com/v1/c" }) |path| {
+        try std.testing.expect(std.mem.find(u8, command, path) != null);
+    }
+    try std.testing.expectEqualStrings("mail ops@example.com", parsed.value.object.get("description").?.string);
+}
+
 test "maskArguments writes a fetch URL with no scheme hidden whole, also when a toolbox run carries the fetch" {
     const alloc = std.testing.allocator;
     const direct = (try maskArguments(alloc, "web_fetch", "{\"url\":\"alice:tok_test_pw@example.com/p\"}")).?;

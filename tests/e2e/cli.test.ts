@@ -16362,6 +16362,63 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask JSON hides a URL password that a shell word quotes, in both modes",
+    async () => {
+      // A double quote in a shell word is no JSON string's end, so the URL runs on to its `@` (finding #169).
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["opaque-dq-pass-4b1e", "opaque-dq-pass-8c2d", "opaque-sq-pass-3f7a"];
+      const command = [
+        "true",
+        `https://alice:"${opaque[0]}"@api.example.com/v1/a`,
+        `https://"bob":"${opaque[1]}"@api.example.com/v1/b`,
+        `https://carol:'${opaque[2]}'@api.example.com/v1/c`,
+      ].join(" ");
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_quoted_password", toolName: "shell", input: { command } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_QUOTED_PASSWORD");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-quoted-password-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run the command"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          for (const value of opaque) expect(run.stdout).not.toContain(value);
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const call = lines.at(-1).tool_calls.find((each: { call_id: string }) => each.call_id === "call_quoted_password");
+          expect(call.status).toBe("success");
+          for (const path of ["@api.example.com/v1/a", "@api.example.com/v1/b", "@api.example.com/v1/c"]) {
+            expect(call.arguments.command).toContain(path);
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask JSON keeps a secret masked when the tool-result budget cuts its key away, in both modes",
     async () => {
       const home = createIsolatedTestHome();

@@ -1249,6 +1249,8 @@ const SecretSpans = struct {
     /// so each byte is read for URLs once and a run of nested URLs is not
     /// read again from each of its starts.
     url_end: usize = 0,
+    /// `readsAsJsonDocument(text)`, read once, for the URLs' runs.
+    json_document: ?bool = null,
 
     fn next(self: *SecretSpans) ?SecretSpan {
         return self.nextBefore(self.text.len);
@@ -1277,7 +1279,8 @@ const SecretSpans = struct {
                 findKnownSecretSpan(self.text, self.at) orelse
                 if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
             const url_span = if (self.with_urls and self.at >= self.url_end) url: {
-                const url = urlAt(self.text, self.at) orelse break :url null;
+                if (self.json_document == null) self.json_document = readsAsJsonDocument(self.text);
+                const url = urlAt(self.text, self.at, self.json_document.?) orelse break :url null;
                 self.url_end = url.end;
                 break :url url.span;
             } else null;
@@ -1481,16 +1484,62 @@ fn unionSpan(url: ?SecretSpan, rule: ?SecretSpan) ?SecretSpan {
 const url_end_bytes = " \t\r\n\"'<>`";
 
 /// Where the run after a URL's end byte ends: at the next space, or at the
-/// next `"` that no `\` escapes. In a JSON payload such a `"` opens the next
-/// string, so a URL never takes in the fields after its own string. The run
-/// starts after the end byte, and a URL that a space ends has none.
-fn urlRunEnd(text: []const u8, from: usize) usize {
+/// next `"` that closes a JSON string (`QuoteStop`), so a URL never takes in
+/// the fields after its own string. The run starts after the end byte, and a
+/// URL that a space or such a quote ends has none.
+fn urlRunEnd(text: []const u8, from: usize, stop: QuoteStop) usize {
     var at = from;
     while (at < text.len) : (at += 1) {
         if (isUrlSpace(text[at])) return at;
-        if (text[at] == '"' and text[at - 1] != '\\') return at;
+        if (closesJsonString(text, at, stop)) return at;
     }
     return text.len;
+}
+
+/// Which `"` that no `\` escapes ends a URL's run, as the quote that closes
+/// a JSON string (`quoteStop`).
+const QuoteStop = enum {
+    /// Every one: in a JSON document a quote inside a string is the escape
+    /// `\"`.
+    every,
+    /// One that JSON can close a string with: after it, and any space, comes
+    /// the text's end, `,`, `:`, `]` or `}`.
+    closing,
+    /// None.
+    none,
+};
+
+/// The quotes that end the run of the URL at `start`. In plain text, such as
+/// a decoded shell command, a quote is the shell's own, as in
+/// `https://user:"pass"@host` or `https://"user":"pass"@host`, and cuts no
+/// user info off its `@`. Only a URL that opens a string, right after a `"`,
+/// can end at a quote there, so the next field of a quoted JSON fragment
+/// stays out of it.
+fn quoteStop(json_document: bool, text: []const u8, start: usize) QuoteStop {
+    if (json_document) return .every;
+    const opens_string = start > 0 and text[start - 1] == '"' and (start < 2 or text[start - 2] != '\\');
+    return if (opens_string) .closing else .none;
+}
+
+fn closesJsonString(text: []const u8, at: usize, stop: QuoteStop) bool {
+    if (text[at] != '"' or (at > 0 and text[at - 1] == '\\')) return false;
+    switch (stop) {
+        .every => return true,
+        .none => return false,
+        .closing => {
+            var next = at + 1;
+            while (next < text.len and isUrlSpace(text[next])) next += 1;
+            return next == text.len or std.mem.findScalar(u8, ",:]}", text[next]) != null;
+        },
+    }
+}
+
+/// Whether `text` reads as a JSON document: its first byte past any space is
+/// `{` or `[`. `SegmentReader` and the URL runs (`quoteStop`) share it.
+fn readsAsJsonDocument(text: []const u8) bool {
+    var first: usize = 0;
+    while (first < text.len and std.ascii.isWhitespace(text[first])) first += 1;
+    return first < text.len and (text[first] == '{' or text[first] == '[');
 }
 
 fn isUrlSpace(byte: u8) bool {
@@ -1511,12 +1560,14 @@ const UrlSpan = struct {
 /// any case, anywhere, or at any other scheme followed by `://`, and runs to
 /// the first byte of `url_end_bytes`. When an `@` follows in the run after
 /// that byte (`urlRunEnd`), it runs to the run's end, so a quote in user
-/// info, as in `https://user:12'ss@host`, cannot cut it. Each byte is read a
-/// few times at most.
+/// info, as in `https://user:12'ss@host` or `https://user:"pass"@host`,
+/// cannot cut it. Each byte is read a few times at most.
 const UrlSpans = struct {
     text: []const u8,
     at: usize = 0,
-    next_run_end: ?usize = null,
+    /// `readsAsJsonDocument(text)`, read once.
+    json_document: ?bool = null,
+    next_run_end: [3]?usize = @splat(null),
     next_at_sign: ?usize = null,
 
     fn nextBefore(self: *UrlSpans, limit: usize) ?UrlSpan {
@@ -1527,8 +1578,10 @@ const UrlSpans = struct {
             const start = self.at;
             var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
             var runs_on = false;
-            if (end < text.len and !isUrlSpace(text[end])) {
-                const run_end = self.runEnd(end + 1);
+            if (self.json_document == null) self.json_document = readsAsJsonDocument(text);
+            const stop = quoteStop(self.json_document.?, text, start);
+            if (end < text.len and !isUrlSpace(text[end]) and !closesJsonString(text, end, stop)) {
+                const run_end = self.runEnd(end + 1, stop);
                 if (nextOf(text, end, "@", &self.next_at_sign) < run_end) {
                     end = run_end;
                     runs_on = true;
@@ -1549,13 +1602,15 @@ const UrlSpans = struct {
         return null;
     }
 
-    /// `urlRunEnd`, kept for the next URL as `nextOf` keeps its answer.
-    fn runEnd(self: *UrlSpans, from: usize) usize {
-        if (self.next_run_end) |known| {
+    /// `urlRunEnd`, kept for the next URL as `nextOf` keeps its answer, one
+    /// answer for each `QuoteStop`.
+    fn runEnd(self: *UrlSpans, from: usize, stop: QuoteStop) usize {
+        const kept = &self.next_run_end[@backingInt(stop)];
+        if (kept.*) |known| {
             if (known >= from) return known;
         }
-        const found = urlRunEnd(self.text, from);
-        self.next_run_end = found;
+        const found = urlRunEnd(self.text, from, stop);
+        kept.* = found;
         return found;
     }
 };
@@ -1638,6 +1693,50 @@ test "every mask hides a quoted credential that a shell word joins to a URL endi
     try std.testing.expect(std.mem.find(u8, shown, "\"note\":\"kept\"") != null);
     // A quote that closes the URL's own string before a space opens no value.
     try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, "curl \"https://api.example.com/v1?token=\" -H kept"), "\" -H kept"));
+}
+
+test "every mask hides a URL password that a shell word quotes, and a JSON string's end still ends the URL" {
+    // A `"` ends a URL's run only where JSON can close a string there, so a
+    // shell word's quotes around user info no longer cut the URL before its
+    // `@` (finding #169).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const texts = [_][]const u8{
+        "curl https://alice:\"opaque-userinfo-dq1\"@api.example.com/v1",
+        "curl https://\"bob\":\"opaque-userinfo-dq2\"@api.example.com/v1 -o out",
+        "curl https://carol:'opaque-userinfo-sq'@api.example.com/v1",
+        "curl \"https://dave:\"opaque-userinfo-dq3\"@api.example.com/v1\"",
+        "{\"command\":\"curl https://alice:\\\"opaque-userinfo-json1\\\"@api.example.com/v1\"}",
+        "{\"command\":\"curl https://\\\"bob\\\":\\\"opaque-userinfo-json2\\\"@api.example.com/v1\"}",
+    };
+    for (texts) |text| {
+        var buf: [256]u8 = undefined;
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskToolSecrets(arena, text), try maskSecretsCutShort(arena, text), maskSecretsInto(&buf, text) }) |shown| {
+            errdefer std.debug.print("text: {s}\nshown: {s}\n", .{ text, shown });
+            try std.testing.expect(std.mem.find(u8, shown, "opaque-userinfo") == null);
+            // A JSON escape in user info leaves the URL unreadable, so it
+            // hides whole there.
+            if (text[0] == '{')
+                try std.testing.expect(try std.json.validate(arena, shown))
+            else
+                try std.testing.expect(std.mem.find(u8, shown, "@api.example.com/v1") != null);
+        }
+    }
+    // The quote that closes a URL's string before `,`, `]`, `}` or a member's
+    // `:` ends it, so the next field's `@` takes nothing in, in a JSON
+    // document or in plain text that quotes one.
+    for ([_][]const u8{
+        "[\"https://api.example.com/v1\",\"ops@example.com\"]",
+        "{\"url\":\"https://api.example.com/v1\",\"mail\":\"ops@example.com\"}",
+        "{\"https://api.example.com\":\"ops@example.com\"}",
+        "sent {\"url\":\"https://api.example.com/v1\",\"mail\":\"ops@example.com\"}",
+        "sent {\"url\":\"https://api.example.com\",\"mail\":\"ops@example.com\"}",
+        "sent [\"https://api.example.com\" , \"ops@example.com\"]",
+    }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text});
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
 }
 
 test "maskSecrets trims a URL that a long run of closing brackets ends in one pass" {
@@ -3778,7 +3877,7 @@ fn findSecretSpanWith(text: []const u8, start: usize, with_urls: bool) ?SecretSp
 /// a cut splits (`maskSecretTailsAfterBreaks`, `joinLinesInsideSecrets`,
 /// `secretSafeSuffixStart`) see it whole. It ends as `UrlSpans` ends one.
 fn matchesHidingUrl(text: []const u8, start: usize) ?SecretSpan {
-    const url = urlAt(text, start) orelse return null;
+    const url = urlAt(text, start, readsAsJsonDocument(text)) orelse return null;
     return url.span;
 }
 
@@ -3786,12 +3885,13 @@ fn matchesHidingUrl(text: []const u8, start: usize) ?SecretSpan {
 /// would not show it as written. Null when no URL starts there.
 const UrlAt = struct { end: usize, span: ?SecretSpan };
 
-fn urlAt(text: []const u8, start: usize) ?UrlAt {
+fn urlAt(text: []const u8, start: usize, json_document: bool) ?UrlAt {
     const http = urlStartAt(text, start) orelse return null;
     var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
     var runs_on = false;
-    if (end < text.len and !isUrlSpace(text[end])) {
-        const run_end = urlRunEnd(text, end + 1);
+    const stop = quoteStop(json_document, text, start);
+    if (end < text.len and !isUrlSpace(text[end]) and !closesJsonString(text, end, stop)) {
+        const run_end = urlRunEnd(text, end + 1, stop);
         if (std.mem.findScalar(u8, text[end..run_end], '@') != null) {
             end = run_end;
             runs_on = true;
@@ -4936,10 +5036,7 @@ const SegmentReader = struct {
     member_key: ?Segment = null,
 
     fn init(text: []const u8) SegmentReader {
-        var first: usize = 0;
-        while (first < text.len and std.ascii.isWhitespace(text[first])) first += 1;
-        const json = first < text.len and (text[first] == '{' or text[first] == '[');
-        return .{ .text = text, .json = json, .seg = .plain(text) };
+        return .{ .text = text, .json = readsAsJsonDocument(text), .seg = .plain(text) };
     }
 
     /// A reader of `text` as plain text, standing at `at`.

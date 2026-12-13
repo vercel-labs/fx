@@ -3691,3 +3691,51 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 2,
 );
+
+test(
+  "/trace keeps no password of a refused fetch target with no scheme that a status entry holds, with a path, with none, or unreadable",
+  async () => {
+    // A refused fetch's status entry keeps the target as written, and /trace writes entries through the free-text
+    // mask, which reads no URL without a scheme. Opaque passwords, since a password shaped like a token hides by
+    // its shape alone (finding #137).
+    const root = createStoryRoot();
+    roots.push(root);
+    const clipboardBin = join(root.root, "clipboard-bin");
+    mkdirSync(clipboardBin);
+    writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(clipboardBin, "osascript"), 0o755);
+    const passwords = ["plainpassalpha", "plainpassbravo", "plainpasscharlie"];
+    const finalText = "SCHEMELESS_STATUS_ENTRY_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "tf_path", toolName: "web_fetch", input: { url: "alice:plainpassalpha@example.com/p" } },
+        { type: "tool-call", toolCallId: "tf_nopath", toolName: "web_fetch", input: { url: "bob:plainpassbravo@example.com" } },
+        { type: "tool-call", toolCallId: "tf_unreadable", toolName: "web_fetch", input: { url: "carol:plainpasscharlie@[example.com/p" } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const env = { ...storyEnv(root, gateway), PATH: `${clipboardBin}:${process.env.PATH}`, TMPDIR: root.root };
+    const session = await TmuxSession.create({ cwd: root.workspace, env, width: 160, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // The person's own screen shows the targets as the model wrote them.
+    expect(await session.captureFullScrollback()).toContain("alice:plainpassalpha@example.com/p");
+    await session.sendText("/trace");
+    await session.waitForText("Trace saved at", TIMEOUT);
+    const report = readTraceReport(latestTraceReportPath(root.root));
+    expect(report.records.at(-1)?.type).toBe("end");
+    // Each refused fetch's status entry reaches the trace, with its target hidden.
+    const hiddenTargets = report.records.filter(
+      (record) => record.type === "transcript_entry" && typeof record.text === "string" && record.text.includes("Failed [redacted]"),
+    );
+    expect(hiddenTargets).toHaveLength(3);
+    const leaks = report.text.split("\n").filter((line) => passwords.some((password) => line.includes(password)));
+    if (leaks.length > 0) throw new Error(`the trace keeps a fetch password:\n${leaks.join("\n")}`);
+  },
+  TIMEOUT * 2,
+);
