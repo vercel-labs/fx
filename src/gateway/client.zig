@@ -1861,13 +1861,15 @@ fn destroyOwnClient(client: *std.http.Client) void {
 }
 
 /// A request an open job handed over, with the client it runs on when that
-/// client is the job's own. `deinit` ends the request, then frees the client.
+/// client is the job's own. `deinit` ends the request, and wipes what its
+/// connection holds of it when the pool keeps that connection
+/// (`http_pool.endRequest`), then frees the client.
 pub const OpenedRequest = struct {
     request: std.http.Client.Request,
     own_client: ?*std.http.Client = null,
 
     pub fn deinit(self: *OpenedRequest) void {
-        self.request.deinit();
+        http_pool.endRequest(&self.request);
         if (self.own_client) |client| destroyOwnClient(client);
         self.* = undefined;
     }
@@ -11334,12 +11336,16 @@ test "unpooled requests keep close semantics" {
 }
 
 fn pooledLoopbackCall(pool: *http_pool.HttpPool, url: []const u8) anyerror!StreamResult {
+    return pooledLoopbackCallWithKey(pool, url, "test-key");
+}
+
+fn pooledLoopbackCallWithKey(pool: *http_pool.HttpPool, url: []const u8, api_key: []const u8) anyerror!StreamResult {
     var cancel_flag = std.atomic.Value(bool).init(false);
     var callback_ctx: u8 = 0;
     return streamGatewayCompletionCoreWithOptions(
         std.testing.allocator,
         .{
-            .api_key = "test-key",
+            .api_key = api_key,
             .model = "test/model",
             .retry_count = 1,
             .chat_url = url,
@@ -11379,6 +11385,35 @@ test "shared pool reuses one keep-alive connection across sequential requests" {
     try std.testing.expectEqual(@as(usize, 2), harness.fixture.requests_served.load(.seq_cst));
     // Close the pooled connection before the fixture teardown so the serve
     // loop observes EOF and the fixture thread can join.
+    _ = pool.deinit();
+    harness.fixture.deinit();
+    if (harness.fixture.failure) |err| return err;
+}
+
+test "a shared pool's kept connection waits idle with none of its request's key, and carries the next request" {
+    const key = "SECRET_MARK_gateway_key";
+    var harness = try ConnectionSetupHarness.init(.keep_alive_reuse, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var scan: testing_allocator.HeldScan = .{ .needle = key };
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(scan.allocator());
+    defer _ = pool.deinit();
+
+    var first = try pooledLoopbackCallWithKey(&pool, harness.url, key);
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ok", first.completion.content.?);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 0), scan.holding());
+
+    var second = try pooledLoopbackCallWithKey(&pool, harness.url, key);
+    defer second.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ok", second.completion.content.?);
+    try std.testing.expectEqual(@as(usize, 0), scan.holding());
+    try std.testing.expectEqual(@as(usize, 1), harness.fixture.accepted_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), harness.fixture.requests_served.load(.seq_cst));
+    // Close the pooled connection so the fixture thread can join.
     _ = pool.deinit();
     harness.fixture.deinit();
     if (harness.fixture.failure) |err| return err;
