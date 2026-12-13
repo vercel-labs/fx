@@ -104,14 +104,16 @@ class FnSpan(NamedTuple):
 
 class Binding(NamedTuple):
     """One `const` or `var` with a value: its name, its value's bytes and
-    kind, read through parentheses and `comptime`, the kind being its node's
-    tag or a builtin's name such as `@field`, and whether a test holds it
-    (see zig_facts.zig's `bindings`)."""
+    kind, read through parentheses, `comptime`, and `@as`, the kind being its
+    node's tag or a builtin's name such as `@field`, whether the value as
+    written is in parentheses or `comptime`, and whether a test holds it (see
+    zig_facts.zig's `bindings`)."""
 
     name: str
     start: int
     end: int
     kind: str
+    wrapped: bool
     in_test: bool
 
 
@@ -349,7 +351,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             functions=tuple((first, last, text(name)) for first, last, name in entry["functions"]) if "functions" in entry else None,
             names=tuple(NameAt(start, decoded(name), tuple(map(decoded, objects)) if objects else ()) for start, name, objects in entry["names"]) if "names" in entry else None,
             fn_spans=tuple(FnSpan(start, end, line, text(name), bool(in_test)) for start, end, line, name, in_test in entry["fn_spans"]) if "fn_spans" in entry else None,
-            bindings=tuple(Binding(text(name), start, end, text(kind), bool(in_test)) for name, start, end, kind, in_test in entry["bindings"]) if "bindings" in entry else None,
+            bindings=tuple(Binding(text(name), start, end, text(kind), bool(wrapped), bool(in_test)) for name, start, end, kind, wrapped, in_test in entry["bindings"]) if "bindings" in entry else None,
             code=text(entry["code"]) if "code" in entry else None,
             strings=text(entry["strings"]) if "strings" in entry else None,
         )

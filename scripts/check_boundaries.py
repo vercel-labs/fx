@@ -203,10 +203,12 @@ class TargetPickScan:
     build target beside store work: the sink picks the store by the build
     target once. The function `picks_allowed_in` names in its file may, as it
     picks far more than the store by the target. A pick is a name in
-    `picks`, or the name of a `const` or `var` outside a test whose value,
-    through parentheses and `comptime`, is one of `alias_kinds` and holds a
-    pick, until no new name comes; a value of `field_name_kinds`, an @field
-    call, holds one only in the names it gives itself, not in its object. Store
+    `picks`, or the name of a `const` or `var` outside a test whose value
+    holds a pick and, read through parentheses, `comptime`, and `@as`, is one
+    of `alias_kinds`, or, written in parentheses or `comptime`, is any kind
+    but `wrapped_not_alias_kinds`, as the old check took such a value; until
+    no new name comes. A value of `field_name_kinds`, an @field call, holds a
+    pick only in the names it gives itself, not in its object. Store
     work is a name in `store_calls`, or a field and its object in
     `store_fields`, such as `open` of `Store`. Zig's own parser reads every
     name (zig_facts' `names`): a quoted name is decoded, an @field call's
@@ -216,9 +218,10 @@ class TargetPickScan:
     a labeled block, `@as`, a parameter, or a constant of another file
     (FXC-3876); store work named through a constant bound to `Store` or to
     `Store.open`; and a pick beside store work outside any function. A
-    `switch` or a labeled block that holds a pick is an alias even when it
-    only uses the pick to choose a type, a false alarm that a code change
-    answers."""
+    `switch` or a labeled block that holds a pick, and a value in
+    parentheses or `comptime` that holds one, is an alias even when it only
+    uses the pick to choose a type: a false alarm, which a code change
+    answers, where a miss would let a store pick through."""
 
     sources: str
     message: str
@@ -226,6 +229,7 @@ class TargetPickScan:
     alias_kinds: tuple[str, ...]
     store_calls: tuple[str, ...]
     store_fields: tuple[tuple[str, str], ...] = ()
+    wrapped_not_alias_kinds: tuple[str, ...] = ()
     field_name_kinds: tuple[str, ...] = ()
     picks_allowed_in: tuple[tuple[str, str], ...] = ()
 
@@ -983,6 +987,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "call_one", "call_one_comma", "call", "call_comma", "orelse", "catch", "@field",
                 "switch", "switch_comma", "block", "block_semicolon", "block_two", "block_two_semicolon",
             ),
+            # The old check took any value in parentheses or `comptime` that
+            # holds a pick, such as `comptime @intFromBool(pick) > 0`; so does
+            # this one, but for an `if` that chooses by the pick and a builtin
+            # that takes only its type (#5814).
+            wrapped_not_alias_kinds=("if", "if_simple", "@TypeOf", "@typeInfo", "@typeName", "@sizeOf", "@bitSizeOf", "@alignOf"),
             # @field(if (host_target.is_wasm) A else B, "name") picks by
             # the target but gives the name `name`, which picks nothing.
             field_name_kinds=("@field",),
@@ -1531,7 +1540,12 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
         assert facts.names is not None and facts.fn_spans is not None and facts.bindings is not None
         starts = [name.start for name in facts.names]
         picks = set(rule.picks)
-        aliases = [binding for binding in facts.bindings if not binding.in_test and binding.kind in rule.alias_kinds]
+        aliases = [
+            binding
+            for binding in facts.bindings
+            if not binding.in_test
+            and (binding.kind in rule.alias_kinds or (binding.wrapped and binding.kind not in rule.wrapped_not_alias_kinds))
+        ]
         added = True
         while added:
             added = False

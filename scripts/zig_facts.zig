@@ -29,7 +29,7 @@
 //!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "names": [[START, NAME, [OBJECT, ...]], ...],    only with --names
 //!      "fn_spans": [[START, END, LINE, NAME, IN_TEST], ...], only with --names
-//!      "bindings": [[NAME, START, END, KIND, IN_TEST], ...], only with --names
+//!      "bindings": [[NAME, START, END, KIND, WRAPPED, IN_TEST], ...], only with --names
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX,                     only with --strings
 //!      "lookups": COUNT}                   only with --lookups
@@ -121,9 +121,11 @@
 //! by START: its bytes from START to END, the byte after its last token,
 //! the line and the name of its name, and whether a test holds it (1 or 0).
 //! `bindings` holds each `const` or `var` with a value, by START: its name,
-//! its value's bytes and KIND, both read through parentheses and `comptime`:
-//! its node's tag such as `field_access` or, for a builtin call, the
-//! builtin's name such as `@field`; and whether a test holds it. A test here is any `test` block, a member's too.
+//! its value's bytes and KIND, both read through parentheses, `comptime`,
+//! and `@as(T, x)`, which gives `x`: its node's tag such as `field_access`
+//! or, for a builtin call, the builtin's name such as `@field`; whether the
+//! value as written is in parentheses or `comptime` (1 or 0); and whether a
+//! test holds it. A test here is any `test` block, a member's too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
@@ -1068,13 +1070,18 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
     for (bindings.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
         const decl = tree.fullVarDecl(entry[1]).?;
-        const value = withoutComptime(tree, decl.ast.init_node.unwrap().?);
+        const as_written = decl.ast.init_node.unwrap().?;
+        const value = bindingValue(tree, as_written);
+        const wrapped = switch (tree.nodeTag(as_written)) {
+            .grouped_expression, .@"comptime" => true,
+            else => false,
+        };
         try out.writeByte('[');
         try writeHex(out, try source.name(decl.ast.mut_token + 1));
         try out.print(",{d},{d},", .{ tree.tokenStart(tree.firstToken(value)), tokenEnd(tree, tree.lastToken(value)) });
         const tag = tree.nodeTag(value);
         try writeHex(out, if (isBuiltinCall(tag)) tree.tokenSlice(tree.nodeMainToken(value)) else @tagName(tag));
-        try out.print(",{d}]", .{@intFromBool(inAnyTest(tests.items, tree.firstToken(entry[1])))});
+        try out.print(",{d},{d}]", .{ @intFromBool(wrapped), @intFromBool(inAnyTest(tests.items, tree.firstToken(entry[1]))) });
     }
     try out.writeByte(']');
 }
@@ -1092,6 +1099,19 @@ fn objectNames(source: *const Source, field_names: *const std.AutoHashMapUnmanag
         else => return &.{},
     };
     return source.gpa.dupe([]const u8, &.{try source.name(token)});
+}
+
+/// A binding's value as `bindings` reads it: through parentheses,
+/// `comptime`, and `@as(T, x)`, which gives `x`.
+fn bindingValue(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var inner = withoutComptime(tree, node);
+    while (isBuiltinCall(tree.nodeTag(inner)) and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(inner)), "@as")) {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buffer, inner) orelse break;
+        if (params.len != 2) break;
+        inner = withoutComptime(tree, params[1]);
+    }
+    return inner;
 }
 
 /// The byte after `token`.

@@ -3196,6 +3196,38 @@ class TargetPickScanTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/branches.zig": {11, 14, 17}}, self.found({"src/acp/branches.zig": text}))
 
+    def test_a_wrapped_value_that_holds_a_pick_is_an_alias_as_in_the_old_check(self) -> None:
+        # The old check took any value in parentheses or `comptime` that held
+        # a pick; so does this one, but for #5814's `if` and type-only
+        # builtins. `@as(T, x)` is read as `x`.
+        text = (
+            'const by_compare = comptime @intFromBool(host_target.is_wasm) > 0;\n'
+            'const by_arch_order = (@intFromEnum(builtin.cpu.arch) >= @intFromEnum(Arch.wasm32));\n'
+            'const by_try = comptime (try detect(host_target.is_wasm));\n'
+            'const by_index = comptime table[@intFromBool(host_target.is_wasm)];\n'
+            'const by_as = comptime @as(bool, host_target.is_wasm);\n'
+            'const by_builtin = comptime @intFromBool(host_target.is_wasm);\n'
+            'fn use_by_compare(sink: anytype) !void {\n'
+            '    if (comptime by_compare) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_arch_order(sink: anytype) !void {\n'
+            '    if (comptime by_arch_order) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_try(sink: anytype) !void {\n'
+            '    if (comptime by_try) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_index(sink: anytype) !void {\n'
+            '    if (comptime by_index) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_as(sink: anytype) !void {\n'
+            '    if (comptime by_as) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_builtin(sink: anytype) !void {\n'
+            '    if (comptime by_builtin) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+        )
+        self.assertEqual({"src/acp/wrapped_picks.zig": {7, 10, 13, 16, 19, 22}}, self.found({"src/acp/wrapped_picks.zig": text}))
+
     def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
         for rule in check_boundaries.RULES["session-store"]:
             if isinstance(rule, check_boundaries.TargetPickScan):
