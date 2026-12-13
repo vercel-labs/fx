@@ -162,13 +162,20 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     try std.testing.expectEqualStrings("", empty);
 }
 
+/// The longest provider error detail fx decodes and masks; a longer one
+/// becomes a fixed message.
+const max_error_detail_bytes: usize = 64 * 1024;
+/// The longest held secret fx masks in an error detail; with a longer one the
+/// detail becomes a fixed message.
+const max_masked_secret_bytes: usize = 16 * 1024;
+
 /// Caller owns the bounded diagnostic, with each of `secrets` masked in the
 /// whole of it. Normalize JSON before masking so later diagnostic decoding
 /// cannot restore an escaped credential: the parse reads the whole text and
 /// cuts none of it.
 pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
-    if (raw.len > 64 * 1024) return alloc.dupe(u8, "Provider error details exceeded the local limit");
-    for (secrets) |value| if (value.len > 16 * 1024) return alloc.dupe(u8, "Provider error details exceeded the local limit");
+    if (raw.len > max_error_detail_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
+    for (secrets) |value| if (value.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     check_json_depth(raw) catch return alloc.dupe(u8, "Provider error details exceeded the nesting limit");
     // Built through Wiping: the parse tree and the growing writers give back blocks that hold the credential.
     var wiping: secret_wipe.Wiping = .init(alloc);
@@ -181,7 +188,7 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
     };
     defer if (parsed) |*value| value.deinit();
     const detail = if (parsed) |value| try std.json.Stringify.valueAlloc(wiped, value.value, .{}) else try alloc.dupe(u8, raw);
-    if (detail.len > 64 * 1024) {
+    if (detail.len > max_error_detail_bytes) {
         secret_wipe.zeroAndFree(alloc, detail);
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
@@ -198,7 +205,7 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
 ///
 /// Every form is found in an unmasked copy of `text`, so a secret that holds
 /// a shorter one, or overlaps another, is masked whole in any order.
-pub fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
+fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
     if (text.len == 0 or secrets.len == 0) return;
     // Built through Wiping: the growing writers give back blocks that hold a secret.
     var wiping: secret_wipe.Wiping = .init(alloc);

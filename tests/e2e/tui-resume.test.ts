@@ -52,8 +52,9 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
-import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
+import { writtenBytes, writtenBytesAfterExit } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
@@ -317,13 +318,13 @@ function streamedTextResponse(text: string): Response {
 }
 
 async function waitForCondition(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   description: string,
   timeout = TIMEOUT,
 ): Promise<void> {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await Bun.sleep(50);
   }
   throw new Error(`Timed out waiting for ${description}.`);
@@ -1412,10 +1413,10 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-function expectAltExitToPreserveNormalViewport(tapePath: string): void {
+async function expectAltExitToPreserveNormalViewport(tapePath: string): Promise<void> {
   // fx's writes, joined, without the tape's frame headers between them, so a
   // marker that two writes split reads whole (FXC-4005).
-  const tape = Buffer.from(joinStdout(readTapeFrames(tapePath)).text, "binary");
+  const tape = await writtenBytes(tapePath, TIMEOUT);
   const leaveAlternate = Buffer.from("\x1b[?1049l");
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
@@ -1431,7 +1432,7 @@ function expectAltExitToPreserveNormalViewport(tapePath: string): void {
 
 // FXC-4005: the check searched the tape file itself, so a marker that two
 // writes split had a frame header in its middle and was not found.
-test("the normal viewport check after the alternate screen reads markers that two writes split", () => {
+test("the normal viewport check after the alternate screen reads markers that two writes split", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-joined-"));
   try {
     const exit = "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
@@ -1440,11 +1441,11 @@ test("the normal viewport check after the alternate screen reads markers that tw
     for (let cut = 1; cut < exit.length; cut += 1) {
       const tapePath = join(dir, `cut-${cut}.fxtape`);
       writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: exit.slice(0, cut) }, { kind: 1, payload: exit.slice(cut) }, later]));
-      expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath);
     }
     const clearsFirstRow = join(dir, "clears-first-row.fxtape");
     writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
-    expect(() => expectAltExitToPreserveNormalViewport(clearsFirstRow)).toThrow();
+    await expect(expectAltExitToPreserveNormalViewport(clearsFirstRow)).rejects.toThrow();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1557,7 +1558,7 @@ printf '${trailingMarker}   '
         normalizeVolatileStatusRows(compactGrid),
       );
 
-      const tape = readFileSync(tapePath);
+      const tape = await writtenBytes(tapePath, TIMEOUT);
       expect(tape.includes(Buffer.from(`│ ${ansiMarker}`))).toBe(false);
       expect(tape.includes(Buffer.from(`\x1b[31m${ansiMarker}`))).toBe(false);
       expect(tape.includes(Buffer.from(`NUL:\x00:END`))).toBe(false);
@@ -2243,7 +2244,7 @@ test.skipIf(!tmuxAvailable())(
         normalizeVolatileStatusRows(compactGrid),
       );
       expect(countOccurrences(restoredScrollback, "FULL_CTRL_O_DONE")).toBe(1);
-      expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
       if (active) {
@@ -3202,7 +3203,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(draft, TIMEOUT);
       await active.sendKeys("C-o");
       await Bun.sleep(150);
-      const entered = readFileSync(tapePath);
+      const entered = await writtenBytes(tapePath, TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
       const enterOffset = entered.lastIndexOf(enterAlternate);
       expect(enterOffset).toBeGreaterThanOrEqual(0);
@@ -3217,11 +3218,11 @@ test.skipIf(!tmuxAvailable())(
       expect(restored).toContain(`┃ ${draft}`);
       expect(restored).not.toContain("press ctrl+c again to exit");
 
-      const tape = readFileSync(tapePath);
+      const tape = await writtenBytes(tapePath, TIMEOUT);
       const leaveAlternate = Buffer.from("\x1b[?1049l");
       const leaveOffset = tape.lastIndexOf(leaveAlternate);
       expect(leaveOffset).toBeGreaterThan(enterOffset);
-      expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
       if (active) {
@@ -3486,14 +3487,14 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
       const leaveAlternate = Buffer.from("\x1b[?1049l");
-      const tapeBeforeCancel = readFileSync(tapePath);
+      const tapeBeforeCancel = await writtenBytes(tapePath, TIMEOUT);
       const enterOffset = tapeBeforeCancel.lastIndexOf(enterAlternate);
       expect(enterOffset).toBeGreaterThanOrEqual(0);
 
       await active.sendKeys("C-c");
       await Bun.sleep(250);
 
-      const tape = readFileSync(tapePath);
+      const tape = await writtenBytes(tapePath, TIMEOUT);
       expect(tape.indexOf(leaveAlternate, enterOffset + enterAlternate.length)).toBeGreaterThan(
         enterOffset,
       );
@@ -3640,7 +3641,7 @@ test.skipIf(!tmuxAvailable())(
       await Bun.sleep(250);
       const inlineAfterWheel = (await active.capturePaneGrid()).join("\n");
       expect(inlineAfterWheel).not.toContain("esc close · pgup/pgdn scroll");
-      expect(readFileSync(tapePath)).not.toContain(Buffer.from("\x1b[?1000h\x1b[?1006h"));
+      expect((await writtenBytes(tapePath, TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       expect(readFileSync(tracePath, "utf8")).not.toContain(
         "depth_transition from=inline to=full",
       );
@@ -3651,7 +3652,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("Right");
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      expect(readFileSync(tapePath)).not.toContain(Buffer.from("\x1b[?1000h\x1b[?1006h"));
+      expect((await writtenBytes(tapePath, TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       const alternateScrollTraceStart = statSync(tracePath).size;
       await active.sendHexBytes(["1b", "5b", "41"]);
       await active.sendHexBytes(["1b", "5b", "42"]);
@@ -3880,7 +3881,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-o");
       await active.waitForText(questionMarker, TIMEOUT);
 
-      const tape = readFileSync(tapePath);
+      const tape = await writtenBytes(tapePath, TIMEOUT);
       const questionOffset = tape.lastIndexOf(Buffer.from(questionMarker));
       expect(questionOffset).toBeGreaterThanOrEqual(0);
       expect(tape.lastIndexOf(Buffer.from("\x1b[?1049l"), questionOffset)).toBeGreaterThanOrEqual(0);
@@ -4423,7 +4424,7 @@ test.skipIf(!tmuxAvailable())(
         expect(occurrences).toBeGreaterThanOrEqual(1);
         expect(occurrences).toBeLessThanOrEqual(2);
       }
-      const tape = readFileSync(tapePath).toString("latin1");
+      const tape = (await writtenBytes(tapePath, TIMEOUT)).toString("latin1");
       expect(countOccurrences(tape, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(tape, "\x1b[?1049l")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
@@ -4780,7 +4781,14 @@ test.skipIf(!tmuxAvailable())(
       fakeGatewayFinalText(finalSentinel),
     ]);
 
-    const tapeText = () => existsSync(tapePath) ? readFileSync(tapePath).toString("latin1") : "";
+    const tapeText = async () => existsSync(tapePath) ? (await writtenBytes(tapePath, TIMEOUT)).toString("latin1") : "";
+    // fx records a write after the terminal takes it, so the pane can show a
+    // marker before the tape holds it.
+    const tapeTextWith = async (marker: string, description: string): Promise<string> => {
+      let tape = "";
+      await waitForCondition(async () => (tape = await tapeText()).includes(marker), description);
+      return tape;
+    };
     const alternateDepthAt = (tape: string, end = tape.length): number => {
       let depth = 0;
       for (const transition of tape.slice(0, end).matchAll(/\x1b\[\?1049([hl])/g)) {
@@ -4842,7 +4850,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("C-o");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 1,
+        async () => alternateDepthAt(await tapeText()) === 1,
         "Ctrl-O to enter the alternate screen",
       );
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
@@ -4890,7 +4898,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("C-o");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 0,
+        async () => alternateDepthAt(await tapeText()) === 0,
         "Ctrl-O to restore compact history",
       );
       expect(pressureRows(await active.captureFullScrollback())).toEqual(
@@ -4899,13 +4907,13 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("C-o");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 1,
+        async () => alternateDepthAt(await tapeText()) === 1,
         "the repeated Ctrl-O entry",
       );
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("C-o");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 0,
+        async () => alternateDepthAt(await tapeText()) === 0,
         "the repeated Ctrl-O exit",
       );
       expect(pressureRows(await active.captureFullScrollback())).toEqual(
@@ -4914,16 +4922,16 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("C-o");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 1,
+        async () => alternateDepthAt(await tapeText()) === 1,
         "Ctrl-O to reopen before the file handoff",
       );
       writeFileSync(releasePath, "release\n");
       await waitForCondition(
-        () => tapeText().includes(activeDone),
+        async () => (await tapeText()).includes(activeDone),
         "the gated command stream to finish",
       );
       await active.waitForText("Apply this change?", TIMEOUT);
-      const fileApprovalTape = tapeText();
+      const fileApprovalTape = await tapeTextWith("Apply this change?", "the tape to record the file approval");
       const fileApprovalOffset = fileApprovalTape.lastIndexOf("Apply this change?");
       expect(fileApprovalOffset).toBeGreaterThanOrEqual(0);
       expect(alternateDepthAt(fileApprovalTape, fileApprovalOffset)).toBe(1);
@@ -4931,7 +4939,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("3");
       await active.sendKeys("Enter");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 0,
+        async () => alternateDepthAt(await tapeText()) === 0,
         "file approval rejection to restore inline ownership",
       );
       const afterFileRejection = await active.waitForPane(
@@ -4945,12 +4953,12 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendKeys("C-o");
       await waitForCondition(
-        () => alternateDepthAt(tapeText()) === 1,
+        async () => alternateDepthAt(await tapeText()) === 1,
         "Ctrl-O to reopen before the question handoff",
       );
       releaseQuestion();
       await active.waitForText(questionMarker, TIMEOUT);
-      const questionTape = tapeText();
+      const questionTape = await tapeTextWith(questionMarker, "the tape to record the question");
       const questionOffset = questionTape.lastIndexOf(questionMarker);
       expect(questionOffset).toBeGreaterThanOrEqual(0);
       expect(alternateDepthAt(questionTape, questionOffset)).toBe(0);
@@ -5001,7 +5009,7 @@ test.skipIf(!tmuxAvailable())(
       expect(clearedComposer).not.toContain(questionAnswerInstruction);
       expect(clearedComposer).not.toContain(questionCancelInstruction);
 
-      const finalTape = tapeText();
+      const finalTape = await tapeText();
       let alternateDepth = 0;
       let maximumAlternateDepth = 0;
       let alternateEnters = 0;
@@ -5662,7 +5670,7 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(countOccurrences(scrollback, expected)).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      expect(readFileSync(tapePath).includes(Buffer.from(RESUME_LABEL))).toBe(
+      expect(writtenBytesAfterExit(tapePath).includes(Buffer.from(RESUME_LABEL))).toBe(
         false,
       );
       // The command fills the line below the label by itself, untrimmed, so
@@ -13893,7 +13901,7 @@ test.skipIf(!tmuxAvailable())(
         height: 24,
       });
       await active.waitForComposer(TIMEOUT);
-      const initialTape = readFileSync(initialTapePath);
+      const initialTape = await writtenBytes(initialTapePath, TIMEOUT);
       expect(initialTape.includes(Buffer.from("\x1b[?1002h"))).toBe(false);
       expect(initialTape.includes(Buffer.from("\x1b[?1006h"))).toBe(false);
       expect(initialTape.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
@@ -13923,7 +13931,7 @@ test.skipIf(!tmuxAvailable())(
 
       const resumed = await waitForScrollback(active, earlyMarker);
       expect(resumed).toContain(earlyMarker);
-      const tape = readFileSync(tapePath);
+      const tape = await writtenBytes(tapePath, TIMEOUT);
       expect(tape.includes(Buffer.from("\x1b[?1002h"))).toBe(false);
       expect(tape.includes(Buffer.from("\x1b[?1006h"))).toBe(false);
       expect(tape.includes(Buffer.from("\x1b[?1049h"))).toBe(false);

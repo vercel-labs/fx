@@ -30,6 +30,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { writtenBytes } from "./tape-writes";
 
 const TIMEOUT = 90_000;
 
@@ -591,8 +592,8 @@ function fileUrlPath(path: string): string {
  * bytes it recorded to `tape`, or undefined when it wrote none. A running
  * row can link a name to the path its call named before the call ends.
  */
-function lastLinkTarget(tape: string, name: string): string | undefined {
-  const bytes = readFileSync(tape).toString("latin1");
+async function lastLinkTarget(tape: string, name: string): Promise<string | undefined> {
+  const bytes = (await writtenBytes(tape, TIMEOUT)).toString("latin1");
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // The name, then any style resets, then the link's close.
   const link = new RegExp(`\\x1b\\]8;;file://([^\\x1b]*)\\x1b\\\\${escaped}(?:\\x1b\\[[0-9;]*m)*\\x1b\\]8;;\\x1b\\\\`, "g");
@@ -616,9 +617,9 @@ async function resumeStory(
 }
 
 /** Whether fx's recorded bytes link any file whose URL path ends in `name`. */
-function linksTo(tape: string, name: string): boolean {
+async function linksTo(tape: string, name: string): Promise<boolean> {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test(readFileSync(tape).toString("latin1"));
+  return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test((await writtenBytes(tape, TIMEOUT)).toString("latin1"));
 }
 
 // From #4613's deep review: a cut command row drew its "…" in the color of
@@ -695,7 +696,7 @@ test.skipIf(!tmuxAvailable())(
     // Each name links to its file, so Cmd+click opens it: a relative path in
     // the workspace, and a symlinked one where it resolves.
     const targets = { "main.ts": fileUrlPath(realpathSync(main)), "notes.md": fileUrlPath(notes), "window.ts": fileUrlPath(realpathSync(join(root.workspace, "desktop", "src", "window.ts"))) };
-    for (const [name, target] of Object.entries(targets)) expect(lastLinkTarget(tape, name)).toBe(target);
+    for (const [name, target] of Object.entries(targets)) expect(await lastLinkTarget(tape, name)).toBe(target);
     // What the model gets and what the session saves stay as they were.
     for (const request of gateway.requests) expect(request.body).not.toContain("resolved_path");
     expect(gateway.requests.at(-1)!.body).toContain("edited desktop/src/main.ts (");
@@ -705,7 +706,7 @@ test.skipIf(!tmuxAvailable())(
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Tidied main.ts.", resumedTape);
     expect(group(resumedLines, /^● Edited /)).toEqual(story);
-    for (const [name, target] of Object.entries(targets)) expect(lastLinkTarget(resumedTape, name)).toBe(target);
+    for (const [name, target] of Object.entries(targets)) expect(await lastLinkTarget(resumedTape, name)).toBe(target);
     for (const log of savedSessionLogs(root.home)) expect(readFileSync(log, "utf8")).not.toContain("resolved_path");
   },
   TIMEOUT * 3,
@@ -749,20 +750,20 @@ test.skipIf(!tmuxAvailable())(
     // link.md links to the note it points to; notes.md, whose file would
     // run, and gone.md, which names no file, link to nothing.
     const real = fileUrlPath(realpathSync(join(root.workspace, "real", "real.md")));
-    const expectLinks = (recorded: string) => {
-      expect(lastLinkTarget(recorded, "link.md")).toBe(real);
-      expect(lastLinkTarget(recorded, "notes.md")).toBeUndefined();
-      expect(lastLinkTarget(recorded, "gone.md")).toBeUndefined();
-      for (const name of ["notes.md", "link.md", "gone.md", "run.command", "missing.md"]) expect(linksTo(recorded, name)).toBe(false);
+    const expectLinks = async (recorded: string) => {
+      expect(await lastLinkTarget(recorded, "link.md")).toBe(real);
+      expect(await lastLinkTarget(recorded, "notes.md")).toBeUndefined();
+      expect(await lastLinkTarget(recorded, "gone.md")).toBeUndefined();
+      for (const name of ["notes.md", "link.md", "gone.md", "run.command", "missing.md"]) expect(await linksTo(recorded, name)).toBe(false);
     };
-    expectLinks(tape);
+    await expectLinks(tape);
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Read the notes.", resumedTape, { ready });
     expect(group(resumedLines, /^● /)).toEqual(story);
-    expectLinks(resumedTape);
+    await expectLinks(resumedTape);
   },
   TIMEOUT * 3,
 );
@@ -790,7 +791,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     const ready = /^ {2}Explored /m;
     const lines = paneLines(await session.waitForText(ready, TIMEOUT));
-    expect(lastLinkTarget(tape, "link.md")).toBe(fileUrlPath(realpathSync(join(root.workspace, "real", "real.md"))));
+    expect(await lastLinkTarget(tape, "link.md")).toBe(fileUrlPath(realpathSync(join(root.workspace, "real", "real.md"))));
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
@@ -806,8 +807,8 @@ test.skipIf(!tmuxAvailable())(
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Read the note.", resumedTape, { ready, cwd: other, target: id });
     expect(group(resumedLines, /^● /)).toEqual(group(lines, /^● /));
-    expect(lastLinkTarget(resumedTape, "link.md")).toBeUndefined();
-    expect(linksTo(resumedTape, "real.md")).toBe(false);
+    expect(await lastLinkTarget(resumedTape, "link.md")).toBeUndefined();
+    expect(await linksTo(resumedTape, "real.md")).toBe(false);
   },
   TIMEOUT * 3,
 );
@@ -819,8 +820,8 @@ const CONTROL_QUERY = "a\u009b31mred";
 const CONTROL_QUERY_SHOWN = "a\\u{009b}31mred";
 
 /// Whether fx wrote the raw bytes of U+009B, which a tape holds as latin1.
-function writesRawC1(tape: string): boolean {
-  return readFileSync(tape).toString("latin1").includes("\u00c2\u009b");
+async function writesRawC1(tape: string): Promise<boolean> {
+  return (await writtenBytes(tape, TIMEOUT)).toString("latin1").includes("\u00c2\u009b");
 }
 
 test.skipIf(!tmuxAvailable())(
@@ -846,14 +847,14 @@ test.skipIf(!tmuxAvailable())(
       expect(full).toContain(`Searched the web for ${CONTROL_QUERY_SHOWN}`);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
-      expect(writesRawC1(tape!)).toBe(false);
+      expect(await writesRawC1(tape!)).toBe(false);
       await session.kill();
       sessions.splice(sessions.indexOf(session), 1);
 
       const resumedTape = join(root.root, "resumed.fxtape");
       const { lines: resumedLines } = await resumeStory(root, gateway, "Searched the web.", resumedTape, { ready: /^● Searched /m, width });
       expect(resumedLines).toContain(row);
-      expect(writesRawC1(resumedTape)).toBe(false);
+      expect(await writesRawC1(resumedTape)).toBe(false);
     }
   },
   TIMEOUT * 4,

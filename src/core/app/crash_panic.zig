@@ -559,7 +559,7 @@ fn writeLines(w: *std.Io.Writer, fx_version: []const u8, git_commit: []const u8,
     // years 1970 to 9999.
     var utc_buf: [40]u8 = undefined;
     const utc: ?[]const u8 = if (now_ms > 0 and now_ms <= local_time.max_timestamp_ms)
-        try trace_report.formatUtc(&utc_buf, now_ms)
+        try local_time.formatUtc(&utc_buf, now_ms)
     else
         null;
 
