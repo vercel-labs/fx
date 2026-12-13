@@ -10454,7 +10454,7 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
             .keep => projection.entry_actions.appendAssumeCapacity(.keep),
             .hide => projection.entry_actions.appendAssumeCapacity(.hide),
             .override => |override| {
-                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols);
+                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols, checkpoint);
                 try projection.appendOwnedOverride(alloc, override.kind, bytes);
             },
         }
@@ -10464,11 +10464,13 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
 
 /// Fits one expanded override to `cols` without hiding any of it. The full
 /// transcript exists to show everything, so rows word-wrap instead of
-/// clipping, and each wrapped row continues under the detail indent.
+/// clipping, and each wrapped row continues under the detail indent. Each
+/// line's wrap counts its work for `checkpoint` (R2.1).
 fn materializeExpandedOverride(
     alloc: std.mem.Allocator,
     bytes: []const u8,
     cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -10477,7 +10479,7 @@ fn materializeExpandedOverride(
     while (lines.next()) |line| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        const wrapped = try transcript_blocks.wrapFullToolStatus(alloc, line, cols, "    ");
+        const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(alloc, line, cols, "    ", checkpoint);
         defer alloc.free(wrapped);
         try out.writer.writeAll(wrapped);
     }
@@ -18720,4 +18722,40 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
         120, // cols
     };
     try checkStoryRows(&unwrapped_plain);
+}
+
+// FXC-4328: the expanded overrides' wrap took no checkpoint, so a pending key
+// waited for a long row or for many empty lines (R2.1).
+test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More bytes in one row, and more empty lines, than the checkpoint's
+    // work between two polls.
+    const long_row = try alloc.alloc(u8, 4 * 4096);
+    defer alloc.free(long_row);
+    for (long_row, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'x';
+    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    for ([_][]const u8{ long_row, &empty_lines }, 0..) |bytes, case| {
+        errdefer std.debug.print("case {d}\n", .{case});
+        var relationships: Projection = .{};
+        defer relationships.deinit(alloc);
+        try relationships.appendOwnedOverride(alloc, .tool_status, try alloc.dupe(u8, bytes));
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+        const result = materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint);
+        if (result) |projection| {
+            var owned = projection;
+            owned.deinit(alloc);
+        } else |_| {}
+        try std.testing.expectError(error.InputPending, result);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
 }

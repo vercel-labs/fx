@@ -6690,6 +6690,44 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
     }
 }
 
+// FXC-4328: the Ctrl+O build reflowed a diff and wrapped a notice's gray rows
+// with no checkpoint, so a pending key waited for a large one (R2.1).
+test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a notice's rows" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More diff lines, and more bytes of notice, than the checkpoint's work
+    // between two polls.
+    var diff: std.ArrayList(u8) = .empty;
+    defer diff.deinit(alloc);
+    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (0..4096) |index| try body.print(alloc, "word {d} ", .{index});
+    const Case = enum { diff, notice };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        const entries = [_]transcript_blocks.TranscriptEntry{switch (case) {
+            .diff => .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = diff.items, .class = .diff_block } },
+            .notice => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = body.items, .visibility = .compact_and_full } },
+        }};
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const result = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint);
+        if (result) |projection| {
+            var owned = projection;
+            owned.deinit(alloc);
+        } else |_| {}
+        try std.testing.expectError(error.InputPending, result);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
 // FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
 // visible unit starts a new one, so the two rows a paged record holds can each
 // be nearly 20 KiB at 80 columns, and their render went on with no checkpoint.
@@ -8433,7 +8471,7 @@ const ProjectionComposeContext = struct {
     ) !bool {
         const self = fromOpaque(context);
         if (self.diffForEntry(entry)) |diff| {
-            const reflowed = try transcript_blocks.reflowDiffBlock(self.alloc, diff, self.cols);
+            const reflowed = try transcript_blocks.reflowDiffBlockInterruptible(self.alloc, diff, self.cols, self.checkpoint);
             defer self.alloc.free(reflowed);
             try out.writer.writeAll(reflowed);
             return std.mem.endsWith(u8, reflowed, "\n");
@@ -8549,7 +8587,7 @@ const ProjectionComposeContext = struct {
     /// Word-wraps `text` to the screen, later rows under the detail indent,
     /// each row gray on its own.
     fn appendGrayRows(self: *ProjectionComposeContext, out: *std.Io.Writer.Allocating, text: []const u8) !void {
-        const wrapped = try transcript_blocks.wrapFullToolStatus(self.alloc, text, self.cols, detail_indent);
+        const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(self.alloc, text, self.cols, detail_indent, self.checkpoint);
         defer self.alloc.free(wrapped);
         const styles = self.builder.styles();
         var rows = std.mem.splitScalar(u8, wrapped, '\n');
