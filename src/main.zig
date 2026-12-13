@@ -584,7 +584,7 @@ const App = struct {
         defer if (self.should_exit) agent.worker.requestShutdown();
         try self.endHeldTerminalReplies();
         if (try event_loop.pump_ready_input(
-            self.terminal,
+            &self.terminal,
             &self.should_exit,
             RenderAppRuntime.eventLoopCallbacks(self),
         )) |exit_cause| {
@@ -1959,7 +1959,7 @@ const App = struct {
         self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
         while (true) {
             const exit_cause = try event_loop.run(
-                self.terminal,
+                &self.terminal,
                 &self.should_exit,
                 loop_timeout.active_ms,
                 callbacks,

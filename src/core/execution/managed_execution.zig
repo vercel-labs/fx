@@ -273,7 +273,7 @@ test "a host note goes only to a result that reports the command's end" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -341,7 +341,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "detach_call" },
         .output_chunk_ctx = &probe,
@@ -356,7 +356,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
     try std.testing.expect(runtime.commandRunningForOutputContext(&probe, "detach_call"));
     try std.testing.expect(!runtime.commandRunningForOutputContext(&probe, "other_call"));
 
-    try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } });
     errdefer probe.gate.set(zio);
     const detacher = try std.Thread.spawn(.{}, DetachProbe.detach, .{ &runtime, &probe });
     probe.gate.set(zio);
@@ -365,7 +365,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
     try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
 
     try tmp.dir.writeFile(zio, .{ .sub_path = "go", .data = "go\n" });
-    var done = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    var done = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer done.deinit(alloc);
     try std.testing.expect(std.meta.activeTag(done.snapshot.state) != .running);
     try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
@@ -2573,7 +2573,7 @@ fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3034,7 +3034,6 @@ test "steering yield returns a captured command running and keeps it running" {
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "managed-execution");
     defer debug_trace.resetForTest();
-    defer debug_trace.shutdown();
     const Trace = struct {
         fn has(trace_alloc: std.mem.Allocator, path: []const u8, line: []const u8) !bool {
             var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
@@ -3055,7 +3054,7 @@ test "steering yield returns a captured command running and keeps it running" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .tool_yield_flag = &yield_flag,
@@ -3077,16 +3076,20 @@ test "steering yield returns a captured command running and keeps it running" {
     try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    // A follow-up wait yields too, and the command still runs.
+    // A follow-up wait yields too, once its own grace has passed and within
+    // as many polls, and the command still runs.
+    const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
+    const wait_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - wait_timeouts_before;
+    try std.testing.expect(wait_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try std.testing.expectEqual(SnapshotState.running, followed.snapshot.state);
     try runtime.commitDelivery(followed.snapshot.execution_id, followed.reservation_id);
 
     // Once the turn takes its steering, a wait sees the command finish.
     yield_flag.store(false, .seq_cst);
-    var completed = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     switch (completed.snapshot.state) {
         .completed => {},
@@ -3109,7 +3112,7 @@ test "a command that ends inside the steering grace returns its result" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .tool_yield_flag = &yield_flag,
@@ -3148,7 +3151,7 @@ test "a captured command's end notice is sent once when the command ends" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .end_notice = .{ .id = 7, .notify = Notices.notify },
@@ -3165,7 +3168,7 @@ test "a captured command's end notice is sent once when the command ends" {
     // The worker sends the notice after it settles the command, so the test
     // waits for the send itself.
     try Notices.sent.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(10_000),
+        .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
     } });
     try std.testing.expectEqual(@as(u64, 7), Notices.last_id.load(.acquire));
@@ -3194,7 +3197,7 @@ test "a start that is refused or reuses an entry sends its end notice" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
         .end_notice = .{ .id = 1, .notify = Notices.notify },
@@ -3255,7 +3258,7 @@ test "a timed yield returns its command running only after the test hold lets it
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 50,
     };
@@ -3270,7 +3273,7 @@ test "a timed yield returns its command running only after the test hold lets it
     try std.testing.expect(returned_ms >= timed_yield_held_at_ms);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    var completed = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     switch (completed.snapshot.state) {
         .completed => {},
@@ -3294,7 +3297,7 @@ test "a command that ends before its yield time never reaches the test hold" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 30_000,
     };
@@ -3771,7 +3774,7 @@ test "a cancel takes only the running commands steering detached in its turn" {
         defer started.deinit(alloc);
         try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
     }
-    var ended = try runtime.wait(alloc, "ended", 10_000, null);
+    var ended = try runtime.wait(alloc, "ended", state_wait_ms, null);
     defer ended.deinit(alloc);
     try std.testing.expect(ended.snapshot.state != .running);
     try runtime.commitDelivery(ended.snapshot.execution_id, ended.reservation_id);
@@ -4616,7 +4619,7 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };

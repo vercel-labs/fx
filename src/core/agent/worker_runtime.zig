@@ -7733,6 +7733,7 @@ fn dupeToolResultMemory(
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
+        .view_cap_bytes = memory.view_cap_bytes,
         .model_view_covers_full_file = memory.model_view_covers_full_file,
         .command_output_replay = command_output_replay,
         .command_process_presentation = memory.command_process_presentation,
@@ -7760,6 +7761,20 @@ fn freeToolResultMemory(
     types.freeOpenedRecord(alloc, value.opened_record);
     if (value.display_output) |display| alloc.free(@constCast(display));
     types.freeToolImageViews(alloc, value.tool_image_views);
+}
+
+test "worker dupeToolResultMemory preserves view_cap_bytes" {
+    const alloc = std.testing.allocator;
+    const copy = (try dupeToolResultMemory(alloc, .{
+        .output_handle = "result-1",
+        .preview = "preview",
+        .output_bytes = 24_000,
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    })).?;
+    defer freeToolResultMemory(alloc, copy);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
 }
 
 /// A prompt the user typed. A test of another author's prompt sets `author`.

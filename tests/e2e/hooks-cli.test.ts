@@ -159,7 +159,11 @@ describe("fx hook", () => {
   });
 
   test("list says a matcher that names capability_search or mcp_select_tool never runs for it, in text and in JSON", async () => {
-    const root = createRoot({ hooks: { PreToolUse: [{ matcher: "capability_search|mcp_select_tool|shell", hooks: [{ type: "command", command: "true", id: "old_names" }] }] } });
+    // SessionStart's matcher tests the session's source, not a tool name, so it gets no such problem.
+    const root = createRoot({ hooks: {
+      PreToolUse: [{ matcher: "capability_search|mcp_select_tool|shell", hooks: [{ type: "command", command: "true", id: "old_names" }] }],
+      SessionStart: [{ matcher: "capability_search", hooks: [{ type: "command", command: "true", id: "non_tool" }] }],
+    } });
     const message = (name: string) => `Hook old_names matches ${name}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.`;
     const text = await hook(root, ["hook", "list"]);
     expect(text.code).toBe(0);

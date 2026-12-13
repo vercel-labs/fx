@@ -2360,7 +2360,7 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
 const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace" };
 
 /// Whether a profile's workspace entry sets `key`, as the merge reads it.
-pub fn workspaceEntrySets(key: []const u8) bool {
+fn workspaceEntrySets(key: []const u8) bool {
     for (workspace_entry_unread_keys) |unread| {
         if (std.mem.eql(u8, key, unread)) return false;
     }
