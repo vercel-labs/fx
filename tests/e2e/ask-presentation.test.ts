@@ -3931,6 +3931,83 @@ describe("fx ask masks each line at its writer", () => {
     expect(result.stderr).not.toContain("st_SPLIT");
   }, TIMEOUT);
 
+  // A fetch URL with no scheme does not read as a URL, so the writer's free-text mask cannot find its user info.
+  // fx ask writes a fetch's target as the URL rule shows it, which hides such a URL whole: for a call web_fetch
+  // refuses, and for one whose arguments validation refuses (`additionalProperties` is false).
+  for (const mode of ["text", "--json", "--stream-events"]) {
+    test(`fx ask ${mode} writes no password of a fetch URL with no scheme, valid or refused by validation`, async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "sl_valid", toolName: "web_fetch", input: { url: "user:tok_test_SL1@example.com/p" } },
+          { type: "tool-call", toolCallId: "sl_rejected", toolName: "web_fetch", input: { url: "user:tok_test_SL2@example.com/p", extra: 1 } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("SCHEMELESS_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const args = ["ask", "--yolo", "--no-save", "--no-color", ...(mode === "text" ? [] : [mode]), "Fetch them."];
+      const result = await runFx(args, { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT });
+      expect(result.code, result.stderr).toBe(0);
+      // The model gets its own calls back as it wrote them.
+      expect(gateway.requests[1]!.body).toContain("tok_test_SL1");
+      expect(result.stdout, mode).not.toContain("tok_test_SL");
+      expect(result.stderr, mode).not.toContain("tok_test_SL");
+      if (mode !== "--stream-events") return;
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const id of ["sl_valid", "sl_rejected"]) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === id);
+        expect(start?.target, id).toBe("[redacted URL]");
+      }
+    }, TIMEOUT);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask on a terminal draws a fetch URL with no scheme as the model wrote it, as the TUI does",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "sl_valid", toolName: "web_fetch", input: { url: "user:tok_test_SL1@example.com/p" } },
+          { type: "tool-call", toolCallId: "sl_rejected", toolName: "web_fetch", input: { url: "user:tok_test_SL2@example.com/p", extra: 1 } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("SCHEMELESS_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const rawPath = join(root.root, "pane-output.raw");
+      const ready = join(root.root, "capture-ready");
+      const fx = [FX_BIN, "ask", "--yolo", "--no-save", "Fetch them."].map(shellQuote).join(" ");
+      // fx starts only once the pane's raw output goes to the file, so the
+      // file holds every row it draws, also one it draws over later. On a
+      // terminal fx ask draws its own screen, so its rows show the target as
+      // the call wrote it, as the TUI's do (tui-tool-story.test.ts); only
+      // output that leaves the screen hides it (the tests above).
+      const script = `while [ ! -e ${shellQuote(ready)} ]; do sleep 0.05; done; ${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 160,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      session.startPaneOutputCapture(rawPath);
+      writeFileSync(ready, "");
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const raw = () => (existsSync(rawPath) ? readFileSync(rawPath, "latin1") : "");
+      expect(await waitForCondition(() => raw().includes("__FX_EXIT_"), 5_000)).toBe(true);
+      const output = raw();
+      expect(output).toContain("SCHEMELESS_DONE");
+      expect(output).toContain("Fetching user:tok_test_SL1@example.com/p");
+      expect(output).toContain("Fetching user:tok_test_SL2@example.com/p");
+      expect(output).not.toContain("[redacted URL]");
+    },
+    TIMEOUT,
+  );
+
   test("a debug trace file masks each line at its writer", async () => {
     const root = createRoot();
     // grep_files names a file it skips in the trace (`grep_search.isLineText`).

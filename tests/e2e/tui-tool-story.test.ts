@@ -3538,3 +3538,37 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 2,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "the screen and Ctrl+O show a fetch URL with no scheme as the model wrote it, valid or refused by validation",
+  async () => {
+    // fx ask's output hides such a URL whole (ask-presentation.test.ts); the person's own screen shows it.
+    const root = createStoryRoot();
+    roots.push(root);
+    const finalText = "SCHEMELESS_SCREEN_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "sl_valid", toolName: "web_fetch", input: { url: "user:tok_test_SL1@example.com/p" } },
+        { type: "tool-call", toolCallId: "sl_rejected", toolName: "web_fetch", input: { url: "user:tok_test_SL2@example.com/p", extra: 1 } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 160, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    const screen = await session.captureFullScrollback();
+    if (screen.includes("[redacted")) throw new Error(`the screen masks a fetch URL:\n${screen}`);
+    expect(screen).toContain("user:tok_test_SL1@example.com/p");
+    await session.sendKeys("C-o");
+    const full = await session.waitForText("esc close", TIMEOUT);
+    if (full.includes("[redacted")) throw new Error(`Ctrl+O masks a fetch URL:\n${full}`);
+    expect(full).toContain("user:tok_test_SL1@example.com/p");
+    expect(full).toContain("user:tok_test_SL2@example.com/p");
+  },
+  TIMEOUT * 2,
+);

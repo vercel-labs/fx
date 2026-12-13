@@ -189,7 +189,7 @@ pub const ProvisionalToolStatuses = struct {
         var shown_tool_name = tool_name;
         const argument_label: ?[]const u8 = if (is_toolbox) resource: {
             const json = arguments_json orelse break :resource null;
-            if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, json, &buf)) |row| {
+            if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, hooks.label_door, json, &buf)) |row| {
                 observed_label = row.label_value;
                 observed_kind = row.activity_kind;
                 shown_tool_name = row.tool_name;
@@ -204,7 +204,8 @@ pub const ProvisionalToolStatuses = struct {
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
             const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
+            const named = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
+            const value = try tooling_presentation.doorLabelValue(scratch.allocator(), hooks.label_door, presentation.label_arg_kind, named);
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
             if (encoded.truncated) break :resource null;
             const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
@@ -223,7 +224,10 @@ pub const ProvisionalToolStatuses = struct {
         // read opens, once that value streams in.
         const builtin = hooks.tool_registry.lookup(tool_name);
         const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
-            tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")
+            if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")) |named|
+                try tooling_presentation.doorLabelValue(scratch.allocator(), hooks.label_door, spec.label_arg_kind, named)
+            else
+                null
         else
             null else null;
         if (streamed_value) |value| observed_label = value;
@@ -989,6 +993,7 @@ const BuiltinRunRow = struct {
 fn toolboxBuiltinRunRow(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
+    door: tool_dispatch.LabelDoor,
     arguments_json: []const u8,
     buf: []u8,
 ) !?BuiltinRunRow {
@@ -1019,7 +1024,7 @@ fn toolboxBuiltinRunRow(
         activity_kind = presentation.activity_kind;
         break :parsed try tooling_presentation.statusLabelValue(scratch, presentation, args);
     } else tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json);
-    const value = target orelse "";
+    const value = try tooling_presentation.doorLabelValue(scratch, door, spec.label_arg_kind, target orelse "");
     if (value.len == 0) return .{ .tool_name = shown.name, .activity_kind = activity_kind, .label = null, .label_value = null };
     const encoded = try text_utils.encodeTerminalSafe(scratch, value, 240);
     return .{
@@ -2946,6 +2951,45 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
     switch (capture.events.items[3]) {
         .progress => |event| try std.testing.expectEqualStrings("● Matching\x1b[0m", event.text),
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a provisional row that leaves the screen hides a fetch URL the URL rule cannot read, and the screen's row shows it" {
+    const alloc = std.testing.allocator;
+    const url_arguments = "{\"url\":\"user:tok_test_pw@example.com/p\"}";
+    const Case = struct { name: []const u8, arguments_json: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "web_fetch", .arguments_json = url_arguments },
+        .{ .name = toolbox.tool_name, .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":" ++ url_arguments ++ "}" },
+    };
+    for (cases) |case| {
+        for ([_]tool_dispatch.LabelDoor{ .screen, .exit }) |door| {
+            var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+            defer capture.deinit();
+            var hooks = capture.hooks();
+            hooks.tool_registry = test_builtin_tools.advertisement_set.registry;
+            hooks.label_door = door;
+            var statuses = ProvisionalToolStatuses{};
+            defer statuses.deinit(alloc);
+            const action_label = ProvisionalToolStatuses.preflight(hooks.tool_registry, case.name).?.eligible.action_label;
+            try statuses.publish(&hooks, alloc, 7, "fetch_1", case.name, .read, action_label, null, case.arguments_json);
+            var texts: usize = 0;
+            for (capture.events.items) |event| {
+                const text = switch (event) {
+                    .progress => |progress| progress.text,
+                    .provisional => |provisional| provisional.cancelled_summary orelse continue,
+                    else => continue,
+                };
+                texts += 1;
+                const shows_url = std.mem.find(u8, text, "user:tok_test_pw@example.com/p") != null;
+                try std.testing.expectEqual(door == .screen, shows_url);
+                if (door == .exit) {
+                    try std.testing.expect(std.mem.find(u8, text, "tok_test_pw") == null);
+                    try std.testing.expect(std.mem.find(u8, text, "[redacted URL]") != null);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), texts);
+        }
     }
 }
 

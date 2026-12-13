@@ -9,6 +9,7 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const shared_theme = @import("../shared/theme.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -35,7 +36,10 @@ pub const ToolActionInput = struct {
     workspace_root: []const u8 = "",
     display_target: ?[]const u8 = null,
     command_placement: ?types.CommandPlacement = null,
+    door: LabelDoor = .screen,
 };
+
+pub const LabelDoor = tool_dispatch.LabelDoor;
 
 /// Formats a command action label with its non-local placement suffix (`"on remote"`,
 /// `"on isolated"`). Local or unplaced runs keep `base_label` unchanged.
@@ -2008,8 +2012,8 @@ pub fn bridgeCallRowSummary(alloc: Allocator, words: []const u8, outcome: types.
 
 /// The value a call's arguments name, as its rows and status lines show it:
 /// as the call wrote it, a URL too, since these lines are the person's own
-/// screen. `fx ask` masks them where they leave it (`cli_ask.exitDoorText`).
-/// Null when they name none. A toolbox search or list names what it looks
+/// screen. An exit door writes it through `doorLabelValue`. Null when they
+/// name none. A toolbox search or list names what it looks
 /// through (`toolbox.searchTarget`), which lives in `alloc`.
 pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
     switch (presentation.label_arg_kind) {
@@ -2017,6 +2021,17 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
         else => {},
     }
     return tool_dispatch.presentationLabelValue(presentation, args);
+}
+
+/// `value`, the value a call's arguments name for `kind`, as `door` writes
+/// it. A screen writes it as the call wrote it. An exit door writes a URL
+/// through the URL rule (`url_reader.displayAlloc`), which hides one it
+/// cannot read whole, such as `user:password@host` with no scheme, that the
+/// free-text mask (`cli_ask.exitDoorText`) would not see as a URL. Lives in
+/// `alloc`, or is `value`.
+pub fn doorLabelValue(alloc: Allocator, door: LabelDoor, kind: tool_dispatch.LabelArgKind, value: []const u8) Allocator.Error![]const u8 {
+    if (door == .screen or kind != .url or value.len == 0) return value;
+    return url_reader.displayAlloc(alloc, value);
 }
 
 /// `statusLabelValue` as a person's lines show it: a toolbox run or open of
@@ -2084,9 +2099,12 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     if (spec.executor_kind == .web_search) {
         return alloc.print("{s} {f}", .{ presentation.action_label, text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args)) });
     }
-    const value = input.display_target orelse
+    const named = input.display_target orelse
         call.resolved_display_target orelse
-        try shownStatusLabelValue(scratch, presentation, args, call.mcp_tool) orelse
+        try shownStatusLabelValue(scratch, presentation, args, call.mcp_tool);
+    const value = if (named) |target|
+        try doorLabelValue(scratch, input.door, presentation.label_arg_kind, target)
+    else
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
@@ -2155,9 +2173,12 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
         const encoded = try text_utils.encodeTerminalSafe(alloc, detail, max_run_command_activity_bytes);
         return encoded.bytes;
     }
-    const value = input.display_target orelse
+    const named = input.display_target orelse
         call.resolved_display_target orelse
-        try statusLabelValue(scratch, presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args);
+    const value = if (named) |target|
+        try doorLabelValue(scratch, input.door, presentation.label_arg_kind, target)
+    else
         "";
     const abbreviated = if (presentation.label_arg_kind == .path)
         abbreviateWorkspacePath(input.workspace_root, value)
@@ -3513,23 +3534,41 @@ test "a fetch's plain action names its URL as the model wrote it, its own or a t
     }
 }
 
-test "formatShortSafeTarget names a fetch's URL as the model wrote it" {
+test "a fetch's URL reads as the model wrote it on a screen, and as the URL rule shows it at an exit door" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=tok_test_123&b=1#x&y" },
-        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://user:tok_test_123@example.com/p" },
-        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    const urls = [_][]const u8{
+        "https://example.com/p?a&token=tok_test_123&b=1#x&y",
+        "https://user:tok_test_123@example.com/p",
+        "https://medium.com/@writer/post",
+        // No scheme: the free-text mask sees no URL, so only the URL rule
+        // hides its user info.
+        "user:tok_test_123@example.com/p",
     };
-    for (cases) |case| {
-        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+    for (urls) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
         defer alloc.free(arguments);
-        // `fx ask --stream-events` names a call's target in its tool start
-        // event with this, and masks it at its writer (`cli_ask.exitDoorText`).
-        const target = try formatShortSafeTarget(alloc, .{
-            .tool_registry = test_builtin_tools.registry,
-            .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
-        });
-        defer alloc.free(target);
-        try std.testing.expectEqualStrings(case.shown, target);
+        const call: ToolCall = .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments };
+        const shown = try url_reader.displayAlloc(alloc, url);
+        defer alloc.free(shown);
+        for ([_]LabelDoor{ .screen, .exit }) |door| {
+            const expected = if (door == .screen) url else shown;
+            // `fx ask --stream-events` names a call's target in its tool
+            // start event with this.
+            const target = try formatShortSafeTarget(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call, .door = door });
+            defer alloc.free(target);
+            try std.testing.expectEqualStrings(expected, target);
+            const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call, .door = door });
+            defer alloc.free(line);
+            try std.testing.expect(std.mem.endsWith(u8, line, expected));
+            if (door == .exit) try std.testing.expect(std.mem.find(u8, line, "tok_test_") == null);
+        }
     }
+    // A call that names no URL keeps its row's own words at an exit door.
+    const bare: ToolCall = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{}" };
+    const target = try formatShortSafeTarget(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = bare, .door = .exit });
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("", target);
+    const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = bare, .door = .exit });
+    defer alloc.free(line);
+    try std.testing.expect(std.mem.find(u8, line, "[redacted") == null);
 }

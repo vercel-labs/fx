@@ -293,6 +293,10 @@ pub const AgentRuntimeDeps = struct {
     render_assistant_text: bool = true,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
+    /// Where the rows a call gets while it streams in are written: a host
+    /// whose rows leave the person's screen, as `fx ask` output does, sets
+    /// `.exit`, so their URL targets fail closed (`tool_dispatch.LabelDoor`).
+    label_door: tool_dispatch.LabelDoor = .screen,
     context_registry: ?context_contract.Registry = null,
     context_enabled: bool = false,
     /// True where a turn's images are files the user named by path, as in the

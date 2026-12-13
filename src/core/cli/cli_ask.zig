@@ -3178,6 +3178,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .agent_stream_provider = ctx.agentStreamProvider(),
         .render_assistant_text = ctx.output_mode.isTerminal(),
         .tool_registry = ctx.toolRegistry(),
+        .label_door = labelDoor(ctx),
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .image_folder_rules = true,
@@ -3633,6 +3634,7 @@ fn finishCliPermissionOutcome(
         .tool_registry = tool_ctx.tool_registry,
         .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
         .workspace_root = tool_ctx.workspace_root,
+        .door = labelDoor(ctx),
     });
     switch (outcome.requirement orelse .approval_required) {
         .configured_rule => try writeBlockedActionGuidance(
@@ -3808,6 +3810,14 @@ fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
     );
 }
 
+/// Where this run's tool rows are written. On a terminal fx ask draws its own
+/// screen, which shows a target as the call wrote it, as the TUI does. Any
+/// other output (text, JSON, the event stream, stderr) leaves the screen, so
+/// a URL target there fails closed (`tool_dispatch.LabelDoor`).
+fn labelDoor(ctx: *const AskContext) tool_presentation.LabelDoor {
+    return if (ctx.output_mode.isTerminal()) .screen else .exit;
+}
+
 fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
@@ -3816,6 +3826,7 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
         .command_placement = call.command_placement,
+        .door = labelDoor(ctx),
     });
 }
 
@@ -3847,6 +3858,7 @@ fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: Tool
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
         .command_placement = call.command_placement,
+        .door = labelDoor(ctx),
     });
 }
 
@@ -3861,6 +3873,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
         .command_placement = call.command_placement,
+        .door = labelDoor(ctx),
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -4663,6 +4676,7 @@ fn formatStreamStartTarget(
         .call = resolved_call,
         .workspace_root = workspace_root,
         .display_target = resolved orelse display_target,
+        .door = .exit,
     });
 }
 
@@ -13697,6 +13711,65 @@ test "pushToolLifecycle emits tool_start and tool_end in stream_events mode with
     try std.testing.expectEqualStrings("read_file", p2.value.object.get("name").?.string);
     try std.testing.expectEqualStrings("completed", p2.value.object.get("status").?.string);
     try std.testing.expect(p2.value.object.get("error") == null);
+}
+
+test "fx ask writes a fetch URL with no scheme hidden whole, in its stream-events start lines and its action lines" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .stream_events;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The free-text mask sees no URL here, so only the URL rule hides it.
+    // The second call names an argument the schema refuses, as a call that
+    // validation rejects does.
+    const calls = [_]ToolCall{
+        .{ .id = "valid", .name = "web_fetch", .arguments_json = "{\"url\":\"user:tok_test_pw@example.com/p\"}" },
+        .{ .id = "refused", .name = "web_fetch", .arguments_json = "{\"url\":\"user:tok_test_pw@example.com/p\",\"extra\":1}" },
+    };
+    for (calls) |call| {
+        try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+            .id = .{ .turn_id = 1, .call_id = call.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.name,
+            .activity_kind = .read,
+            .arguments_json = call.arguments_json,
+        } });
+        const lines = [_][]const u8{
+            try describeToolAction(&ctx, arena, call, null, &.{}),
+            try describeToolActionCompleted(&ctx, arena, call, null, &.{}),
+            try describeToolActionDenied(&ctx, arena, call, null, "Refused", &.{}),
+        };
+        for (lines) |line| {
+            try std.testing.expect(std.mem.find(u8, line, "tok_test_pw") == null);
+            try std.testing.expect(std.mem.find(u8, line, "[redacted URL]") != null);
+        }
+    }
+
+    try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, "tok_test_pw") == null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "tok_test_pw") == null);
+    var events = std.mem.splitScalar(u8, std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n"), '\n');
+    var starts: usize = 0;
+    while (events.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("tool_start", parsed.value.object.get("type").?.string);
+        try std.testing.expectEqualStrings("[redacted URL]", parsed.value.object.get("target").?.string);
+        starts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), starts);
+
+    // On a terminal fx ask draws its own screen, which shows the target as
+    // the call wrote it, as the TUI does.
+    ctx.output_mode = .terminal;
+    const shown = try describeToolAction(&ctx, arena, calls[0], null, &.{});
+    try std.testing.expect(std.mem.find(u8, shown, "user:tok_test_pw@example.com/p") != null);
 }
 
 fn testFailStartupAccessDenied(

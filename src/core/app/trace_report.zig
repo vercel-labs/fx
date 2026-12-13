@@ -440,6 +440,7 @@ const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const exit_door = @import("../shared/exit_door.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
@@ -2028,13 +2029,22 @@ fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHisto
     };
 }
 
+/// Whether `call` keeps no arguments in the trace: a web_fetch call, and a
+/// toolbox run that carries one, since its URL may have no scheme, which the
+/// free-text mask does not read as a URL.
+fn omitsCallPayloads(arena: std.mem.Allocator, call: types.ToolCall) std.mem.Allocator.Error!bool {
+    if (diagnostics.omitsToolPayloads(call.name)) return true;
+    const carried = try toolbox.carriedCall(arena, call.name, call.arguments_json) orelse return false;
+    return diagnostics.omitsToolPayloads(carried.name);
+}
+
 fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     const entry = lastInterruptedTurn(history) orelse return;
     try r.begin("interrupted_turn");
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
         // A web_fetch call keeps no arguments, as a finished one keeps none.
-        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name)) {
+        if (call.arguments_json.len > 0 and !try omitsCallPayloads(r.arena, call)) {
             try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
@@ -8413,6 +8423,36 @@ test "trace interrupted web_fetch call carries no URL, as a finished web_fetch c
         try std.testing.expectEqualStrings("web_fetch", try testString(record, "in_flight_tool"));
         try expectAbsent(record, "in_flight_args");
         try expectAbsent(record, "in_flight_args_bytes");
+    }
+}
+
+test "trace interrupted toolbox run of web_fetch carries no URL, even one with no scheme" {
+    const Case = struct { arguments_json: []const u8, keeps_args: bool };
+    const cases = [_]Case{
+        .{ .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"user:tok_test_TB1@example.com/p\"}}", .keeps_args = false },
+        .{ .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"user:tok_test_TB2@example.com/p\\\"}\"}", .keeps_args = false },
+        // A run of another tool keeps its masked arguments, as a direct call does.
+        .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .keeps_args = true },
+    };
+    for (cases) |case| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("go") },
+            .tool_call = .{ .id = "call_1", .name = toolbox.tool_name, .arguments_json = case.arguments_json },
+            .completed_tool_names = &.{},
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try expectNotIn(w.out.written(), "tok_test_");
+        const record = try trace.one("interrupted_turn");
+        if (case.keeps_args) {
+            try std.testing.expect(std.mem.find(u8, try testString(record, "in_flight_args"), "*.md") != null);
+        } else {
+            try expectAbsent(record, "in_flight_args");
+            try expectAbsent(record, "in_flight_args_bytes");
+        }
     }
 }
 
