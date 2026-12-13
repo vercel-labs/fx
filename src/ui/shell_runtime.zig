@@ -2,6 +2,7 @@ const std = @import("std");
 const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
+const image_protocol = @import("terminal/image_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
@@ -448,6 +449,13 @@ pub const TerminalState = struct {
         if (self.writeThroughShell(ui_terminal.theme_color_scheme_query)) |written| return written;
         var stdout_file = std.Io.File.stdout();
         try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_color_scheme_query);
+    }
+
+    /// Asks the terminal whether it draws images (`image_protocol.query`).
+    pub fn requestImageSupport(self: TerminalState) !void {
+        if (self.writeThroughShell(image_protocol.query)) |written| return written;
+        var stdout_file = std.Io.File.stdout();
+        try stdout_file.writeStreamingAll(io_mod.getIo(), image_protocol.query);
     }
 
     pub fn requestThemeResponseFence(self: TerminalState) !void {
