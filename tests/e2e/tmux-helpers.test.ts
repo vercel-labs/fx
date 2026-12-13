@@ -3130,7 +3130,11 @@ test("every test server that holds replies through untilStopped ends them after 
     if (relative.split("/").includes("node_modules")) continue;
     const path = join(testsRoot, relative);
     if (skip.has(path)) continue;
-    const text = readFileSync(path, "utf8");
+    const bytes = readFileSync(path);
+    // Most files hold no reply: a search of the raw bytes skips them before
+    // any decoding.
+    if (bytes.indexOf("untilStopped") < 0) continue;
+    const text = bytes.toString("utf8");
     if (!/\buntilStopped\b/.test(text)) continue;
     const found = heldReplyProblems(relative, text);
     problems.push(...found.problems);
@@ -3138,7 +3142,9 @@ test("every test server that holds replies through untilStopped ends them after 
   }
   expect(problems).toEqual([]);
   expect(servers).toBeGreaterThanOrEqual(18);
-});
+  // It reads every .ts file under tests/, which on a loaded runner can pass
+  // Bun's 5 s default (FXC-4159).
+}, 30_000);
 
 // Every tmux command a test runs names a server of the test's own, never the
 // default server or the one TMUX names, so a test never touches the
@@ -3321,11 +3327,17 @@ test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.
       const path = `${folder}/${name}`;
       if (statSync(join(REPO_ROOT, path)).isDirectory()) walk(path);
       else if (/\.(?:[cm]?[jt]s|tsx|sh)$/.test(name) && !TMUX_DOORS.has(path)) {
-        for (const line of directTmuxCalls(readFileSync(join(REPO_ROOT, path), "utf8"))) found.push(`${path}:${line}`);
+        const bytes = readFileSync(join(REPO_ROOT, path));
+        // Each pattern names tmux: a search of the raw bytes skips a file
+        // without it before any decoding.
+        if (bytes.indexOf("tmux") < 0) continue;
+        for (const line of directTmuxCalls(bytes.toString("utf8"))) found.push(`${path}:${line}`);
       }
     }
   };
   walk("tests");
   walk("benchmarks");
   expect(found).toEqual([]);
-});
+  // It reads every source file under tests/ and benchmarks/, which on a
+  // loaded runner can pass Bun's 5 s default (FXC-4159).
+}, 30_000);
