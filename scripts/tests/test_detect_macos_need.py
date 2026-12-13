@@ -83,7 +83,7 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
         if indent == 2:
             # A trigger header holds a block below it, or `{}` for none. An
             # inline value, such as `{ types: [labeled] }`, raises.
-            trigger = re.fullmatch(r"  ([A-Za-z_]+):[ \t]*(\{\})?[ \t]*(?:#.*)?", line)
+            trigger = re.fullmatch(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?", line)
             if trigger is None:
                 raise AssertionError(f"on: trigger must be a block or {{}}: {line!r}")
             current = trigger.group(1)
@@ -169,7 +169,7 @@ def _label_workflow_jobs(text: str, name: str) -> dict[str, str]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
-        if indent in (1, 3) or (indent == 2 and not re.fullmatch(r"  [A-Za-z0-9_-]+:[ \t]*(?:#.*)?", line)):
+        if indent in (1, 3) or (indent == 2 and not re.fullmatch(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?", line)):
             raise AssertionError(f"{name}: job header is not a plain id: {line!r}")
     jobs = workflow_jobs(text)
     for job_id, body in jobs.items():
@@ -1600,6 +1600,11 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "on:\n  pull_request:\n      types: [labeled]\n",
             "on:\n  pull_request:\n   types: [labeled]\n",
             "on:\n  - push\n",
+            # The deep review of #6161: a `#` glued to the colon or to `{}`
+            # is no comment, as YAML reads it.
+            "on:\n  pull_request:#labeled\n    types: [labeled]\n",
+            "on:\n  workflow_dispatch: {}#manual\n",
+            "on:\n  workflow_dispatch:{}\n",
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 _workflow_triggers(bad)
@@ -1640,6 +1645,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "  model:\n" + guarded + "  evil: {runs-on: ubuntu-latest}\n",
             "  model:\n" + guarded + "  evil :\n    runs-on: ubuntu-latest\n",
             "  model:\n" + guarded + "   evil:\n    runs-on: ubuntu-latest\n",
+            # The deep review of #6161: a `#` glued to the colon makes no job
+            # header, so the job would join the one above it.
+            "  model:\n" + guarded + "  evil:#note\n    runs-on: ubuntu-latest\n",
         ):
             text = self.LABEL_FIXTURE_HEAD.split("jobs:\n")[0] + "jobs:\n" + jobs
             with self.subTest(jobs=jobs), self.assertRaises(AssertionError):
