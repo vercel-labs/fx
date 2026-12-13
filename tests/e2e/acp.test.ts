@@ -2396,6 +2396,56 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
+test("ACP replays an agent message and a failed command's update without the escapes they held, as they streamed live", async () => {
+  // FXC-4417: the live agent_message_chunk lost its escapes, but session/load
+  // replayed them; a failed command's update had no live test.
+  const command = "printf '\\033[31mfailed\\033[0m \\033]8;;https://a.example\\033\\\\docs\\033]8;;\\033\\\\\\n'; exit 1";
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "\u001b[31mred\u001b[0m reply \u001b]8;;https://b.example\u001b\\link\u001b]8;;\u001b\\")
+    : configuredToolCompletion(body.model, "shell", { request: { action: "run", command } }, "call_failing"));
+  const agentText = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.sessionUpdate === "agent_message_chunk")
+    .map((message: any) => message.params.update.content?.text)
+    .join("");
+  const finalUpdates = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_failing")
+    .map((message: any) => message.params.update)
+    .filter((update: any) => update.status === "completed" || update.status === "failed")
+    .map((update: any) => ({ status: update.status, text: update.content?.[0]?.content?.text }));
+  const expectPlain = (lines: any[]) => {
+    expect(agentText(lines)).toContain("red reply [link](https://b.example)");
+    expect(finalUpdates(lines)).toEqual([{ status: "failed", text: "failed [docs](https://a.example)\n" }]);
+    for (const message of lines.filter((message: any) => message.method === "session/update")) {
+      expect(JSON.stringify(message.params.update)).not.toContain("\\u001b");
+    }
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Run the failing command.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    expectPlain(prompt.messages);
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    expectPlain(client.rawLines.map(line => JSON.parse(line)));
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 test("ACP shell's completed and replayed updates hold no escape byte and no link whose address could hide part of it", async () => {
   // FXC-4351: the completed update carries the command's whole output, and a
   // client often shows it in place of what streamed. The command prints a
