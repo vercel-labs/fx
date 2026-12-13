@@ -3108,6 +3108,22 @@ class TargetPickScanTests(unittest.TestCase):
     def test_the_allowed_function_is_read_by_its_quoted_name_too(self) -> None:
         self.assertEqual({}, self.found({"src/acp/server.zig": 'fn @"dispatch"(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n'}))
 
+    def test_the_allowed_function_is_allowed_only_in_its_own_file(self) -> None:
+        dispatch = "fn dispatch(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n"
+        self.assertEqual({"src/acp/other.zig": {1}}, self.found({"src/acp/server.zig": dispatch, "src/acp/other.zig": dispatch}))
+
+    def test_an_alias_declared_before_the_one_it_names_is_an_alias(self) -> None:
+        # Read in file order, last_pick names first_pick, which is not yet an
+        # alias when last_pick is read: aliases are read until none is added.
+        text = (
+            "const last_pick = !first_pick;\n"
+            "const first_pick = host_target.is_wasm;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (comptime last_pick) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/order.zig": {3}}, self.found({"src/acp/order.zig": text}))
+
     def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
         for rule in check_boundaries.RULES["session-store"]:
             if isinstance(rule, check_boundaries.TargetPickScan):
