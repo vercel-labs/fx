@@ -181,6 +181,15 @@ const RowStarts = struct {
     }
 };
 
+/// How many steps the wrap's loop has taken in tests, so a test can pin how
+/// much work a wrap does without reading a clock (`RULES.md` R7.3).
+threadlocal var test_wrap_steps: usize = 0;
+
+/// Tests turn this off to wrap a run of tabs past a row's end one tab at a
+/// time, as the wrap did before it stepped over the run (FXC-4034), so a test
+/// can compare the two.
+threadlocal var test_skip_tab_runs: bool = true;
+
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
 /// `row_limit` rows are those of the whole wrap: a wrap changes only the row
@@ -251,14 +260,18 @@ fn wrapAssistantTextWithBaseGutter(
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
+    // Where the text of a line whose marker wraps starts (`ProseLineStart`).
+    var marker_text_start: ?usize = null;
     var rest_scans: RestOfLineScans = .{};
     if (!literal_command) {
         const line = proseLineStart(text, 0, col, cols, content_cols, too_wide);
         continuation = line.continuation;
         drop_blank = line.drop;
+        marker_text_start = line.text_start;
     }
     var i: usize = 0;
     while (i < text.len) {
+        if (builtin.is_test) test_wrap_steps += 1;
         if (row_limit) |limit| if (row_starts.count > limit) break;
         try build_checkpoint.tick(checkpoint);
         if (!row_has_content and !literal_command) {
@@ -271,12 +284,20 @@ fn wrapAssistantTextWithBaseGutter(
                 // still go, so the mark draws on no blank cell and starts
                 // no row.
                 if (col == base_gutter + 1) {
-                    const marker_drop = lineStartBlankDrop(text, i, null, col, cols, content_cols, too_wide);
+                    const marker_drop = lineStartBlankDrop(text, .{ .index = i, .width = 0 }, col, cols, content_cols, too_wide);
                     if (marker_drop.until > marker_drop.from) drop_blank = marker_drop;
                 }
                 continue;
             }
         }
+        if (marker_text_start) |text_start| if (i >= text_start) {
+            marker_text_start = null;
+            // The marker wrapped, so its text starts here, at `col` on a
+            // later row, and the blanks that start it go when the row would
+            // hold only them and marks. A drop that the wrap's break set for
+            // these bytes stands (FXC-4053).
+            if (!drop_blank.holds(i)) drop_blank = lineStartBlankDrop(text, .{ .index = i, .width = 0 }, col, cols, content_cols, too_wide);
+        };
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const ch = text[i];
@@ -325,6 +346,7 @@ fn wrapAssistantTextWithBaseGutter(
                 const line = proseLineStart(text, i, col, cols, content_cols, too_wide);
                 continuation = line.continuation;
                 drop_blank = line.drop;
+                marker_text_start = line.text_start;
             }
             continue;
         }
@@ -342,6 +364,16 @@ fn wrapAssistantTextWithBaseGutter(
             i += 1;
             zero_width_run_bytes = 0;
             open_after_space = true;
+            // At the row's last column each tab after this one writes
+            // nothing, changes nothing, and starts no row, so the wrap steps
+            // over the run at once (FXC-4034). Its bytes still count as work
+            // (R2.1). A source map would record each of them, so a wrap with
+            // one, which only prose has, steps one by one.
+            if (literal_command and source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
+                const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
+                try build_checkpoint.consume(checkpoint, run_end - i);
+                i = run_end;
+            }
             continue;
         }
         if (ch < 32) {
@@ -1216,12 +1248,21 @@ const BlankDrop = struct {
 };
 
 /// How the prose line at `line_start` lays out: the indent of its rows after
-/// the first, and the blanks at its text's start that make no row.
-const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop };
+/// the first, and the blanks at its text's start that make no row. A marker
+/// wider than the row wraps, so its text starts at a column that only the
+/// wrap reaches: then `text_start` is where that text starts, and the wrap
+/// finds its blanks there (FXC-4053). A footnote or definition marker that
+/// does not fit is left out instead (`leftOutMarker`), and the loop finds
+/// them again where it ends.
+const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null };
 
 fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, content_cols: u16, too_wide: TooWide) ProseLineStart {
     const continuation = assistantContinuation(text, line_start);
-    const drop = lineStartBlankDrop(text, line_start, continuation, col, cols, content_cols, too_wide);
+    const line_text = lineTextStart(text, line_start, continuation);
+    if (@as(usize, col) + line_text.width > @as(usize, cols) + 1 and leftOutMarker(text, line_start) == null) {
+        return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index };
+    }
+    const drop = lineStartBlankDrop(text, line_text, col, cols, content_cols, too_wide);
     // The drop takes the spaces that a prose indent counts, so the line's
     // text starts its first row, and the rows after it take no indent
     // either (FXC-3993).
@@ -1229,18 +1270,16 @@ fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, cont
     return .{ .continuation = if (drops_indent) null else continuation, .drop = drop };
 }
 
-/// The blanks that start the text of the line at `line_start`, after its
-/// marker, and make no row (`zeroWidthLineStartEnd`).
+/// The blanks that start a line's text, after its marker (`lineTextStart`),
+/// and make no row (`zeroWidthLineStartEnd`).
 fn lineStartBlankDrop(
     text: []const u8,
-    line_start: usize,
-    continuation: ?AssistantContinuation,
+    line_text: LineTextStart,
     col: u16,
     cols: u16,
     content_cols: u16,
     too_wide: TooWide,
 ) BlankDrop {
-    const line_text = lineTextStart(text, line_start, continuation);
     const text_col = col +| @as(u16, @intCast(@min(line_text.width, std.math.maxInt(u16))));
     const until = zeroWidthLineStartEnd(text, line_text.index, text_col, cols, content_cols, too_wide) orelse return .{};
     return .{ .from = line_text.index, .until = until };
@@ -1256,6 +1295,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
     var zero_width = false;
     var row_ends = false;
     var blank_seen = false;
+    var space_seen = false;
     var leading_marks_end: ?usize = null;
     var i = start;
     while (i < text.len) {
@@ -1269,6 +1309,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
             next_col += 1;
             i += 1;
             blank_seen = true;
+            space_seen = true;
         } else if (text[i] == '\t') {
             // A tab moves to its stop and never wraps, so it draws no cell of
             // the line's own and goes with the marks, as a space does.
@@ -1280,7 +1321,7 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
             i = step.end;
             if (step.marks) {
                 zero_width = true;
-                if (!blank_seen) leading_marks_end = i;
+                if (!space_seen) leading_marks_end = i;
             }
         }
     }
@@ -1292,8 +1333,11 @@ fn zeroWidthLineStartEnd(text: []const u8, start: usize, col: u16, cols: u16, co
         if (unit.byte_len == 0) return null;
         row_ends = next_col > cols or display_width.shouldWrapAt(@intCast(next_col), too_wide.width(content_cols, unit.cell_width), cols);
     }
-    // When the row does not end, the characters after a blank join that
-    // blank, which is the line's own, so only the ones before it go.
+    // When the row does not end, the characters after a space join that
+    // space, which is the line's own, so only the ones before it go. A tab
+    // draws no cell of the line's own, so the ones that only tabs come
+    // before go too, with the tabs, as Markdown drops a paragraph's leading
+    // blanks (FXC-4024).
     if (row_ends and blank_seen) return i;
     return leading_marks_end;
 }
@@ -1399,15 +1443,18 @@ fn firstVisibleWidth(text: []const u8) ?u16 {
     return null;
 }
 
+/// The footnote or definition marker at `start`. A row too narrow for it
+/// leaves it out (`infeasibleMarkerEnd`), so it never wraps.
+fn leftOutMarker(text: []const u8, start: usize) ?MarkerPrefix {
+    if (footnotePrefix(text, start)) |prefix| return prefix;
+    if (definitionPrefixEnd(text, start)) |end| return .{ .end = end, .indent = 2 };
+    return null;
+}
+
 /// Returns the end of a row-leading footnote or definition marker that cannot
 /// fit within `cols` together with the next visible rune.
 fn infeasibleMarkerEnd(text: []const u8, start: usize, base_gutter: u16, cols: u16) ?usize {
-    const marker: MarkerPrefix = if (footnotePrefix(text, start)) |prefix|
-        prefix
-    else if (definitionPrefixEnd(text, start)) |end|
-        .{ .end = end, .indent = 2 }
-    else
-        return null;
+    const marker = leftOutMarker(text, start) orelse return null;
     const next_width = firstVisibleWidth(text[marker.end..]) orelse 1;
     if (@as(usize, base_gutter) + marker.indent + next_width <= cols) return null;
     return marker.end;
@@ -2885,6 +2932,167 @@ test "a command output prefix stops its wrap at the row after the limit at every
     };
 }
 
+// From FXC-4034's profile: a tab at the row's last column starts no row, so
+// the compact prefix of one long line of tabs read the whole line, one step
+// for each tab, on every projection, and 1 MiB of them took seconds to show.
+test "a literal wrap steps over a run of tabs past the row's end at once" {
+    const alloc = std.testing.allocator;
+    const Wrap = enum { prefix, command, tool };
+    const tails = [_][]const u8{ "", "xyz", "\x1b[1mxyz\x1b[22m", "\nabc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (std.enums.values(Wrap)) |wrap| for (tails) |tail| for ([_]u16{ 1, 2, 3, 4, 10, 20, 80 }) |cols| {
+        // Enough tabs in each run to reach the row's end at every width.
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |tab_count, index| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, "abc");
+            try text.appendNTimes(alloc, '\t', tab_count);
+            try text.appendSlice(alloc, tail);
+            const before = test_wrap_steps;
+            const out = switch (wrap) {
+                .prefix => (try wrapLiteralCommandOutputPrefix(alloc, text.items, cols, 5)).bytes,
+                .command => try wrapLiteralCommandOutput(alloc, text.items, cols),
+                .tool => try wrapLiteralToolOutput(alloc, text.items, cols),
+            };
+            alloc.free(out);
+            steps[index] = test_wrap_steps - before;
+        }
+        errdefer std.debug.print("{t} wrap at {d} columns, tail {f}: {d} steps for 100 tabs, {d} for 100000\n", .{ wrap, cols, std.zig.fmtString(tail), steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+test "a command output prefix is the full wrap's first rows after a run of tabs past the row's end" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "x", "xyz abc", "\u{65e5}\u{301}", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\r\tq", "\nabc\t\tdef" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "", "a", "abcdefghijklmnopqrst" }) |lead| for (tails) |tail| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, lead);
+        try text.appendNTimes(alloc, '\t', 300);
+        try text.appendSlice(alloc, tail);
+        for (1..41) |cols| for ([_]usize{ 1, 2, 5 }) |row_limit| {
+            errdefer std.debug.print("lead {f}, tail {f}\n", .{ std.zig.fmtString(lead), std.zig.fmtString(tail) });
+            try expectPrefixOfFullWrap(alloc, text.items, @intCast(cols), row_limit);
+        };
+    };
+}
+
+// The wrap steps over the run at once, but its bytes still count as work, so
+// a key pressed while it reads a long run stops it there (R2.1).
+test "a pending key stops a literal wrap in a long run of tabs past the row's end" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More tabs than the checkpoint's work between two polls.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendSlice(alloc, "abc");
+    try text.appendNTimes(alloc, '\t', 2 * 4096);
+    try text.append(alloc, 'x');
+    var probe = Probe{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+    if (wrapLiteralToolOutputInterruptible(alloc, text.items, 10, &checkpoint)) |out| {
+        alloc.free(out);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.InputPending, err);
+    try std.testing.expectEqual(@as(usize, 1), probe.polls);
+}
+
+/// Fails unless each literal wrap of `text` at `cols` columns gives the same
+/// bytes, and the prefix the same `has_more`, with the tab-run skip as one
+/// tab at a time.
+fn expectTabRunSkipKeepsWraps(alloc: Allocator, text: []const u8, cols: u16) !void {
+    const Wrap = enum { command, tool, prefix_1, prefix_2, prefix_5 };
+    for (std.enums.values(Wrap)) |wrap| {
+        var outputs: [2][]u8 = undefined;
+        var has_more: [2]bool = .{ false, false };
+        var made: usize = 0;
+        defer for (outputs[0..made]) |out| alloc.free(out);
+        for ([_]bool{ true, false }, 0..) |skip, index| {
+            test_skip_tab_runs = skip;
+            defer test_skip_tab_runs = true;
+            outputs[index] = switch (wrap) {
+                .command => try wrapLiteralCommandOutput(alloc, text, cols),
+                .tool => try wrapLiteralToolOutput(alloc, text, cols),
+                .prefix_1, .prefix_2, .prefix_5 => prefix: {
+                    const rows: usize = switch (wrap) {
+                        .prefix_1 => 1,
+                        .prefix_2 => 2,
+                        else => 5,
+                    };
+                    const prefix = try wrapLiteralCommandOutputPrefix(alloc, text, cols, rows);
+                    has_more[index] = prefix.has_more;
+                    break :prefix prefix.bytes;
+                },
+            };
+            made += 1;
+        }
+        errdefer std.debug.print("{t} wrap at {d} columns of {f}\nwith the skip {f}\ntab by tab    {f}\n", .{
+            wrap, cols, std.zig.fmtString(text), std.zig.fmtString(outputs[0]), std.zig.fmtString(outputs[1]),
+        });
+        try std.testing.expectEqualStrings(outputs[1], outputs[0]);
+        try std.testing.expectEqual(has_more[1], has_more[0]);
+    }
+}
+
+// From gate2's check of #5818 (FXC-4102): a skip that starts one column early,
+// or that skips with no column check, dropped the end of rows, and no test
+// compared its rows with the wrap's one tab at a time. The runs here start at
+// each column near the row's end and reach and pass it.
+test "a literal wrap gives the same rows with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "xyz abc", "\u{65e5}\u{301}", "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\nabc\t\tdef" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Every width up to 18, and wider ones. A tab stop falls on the row's
+    // last but one column at 2, 10, 18, 26, 34, and 82 columns.
+    var widths: [22]u16 = undefined;
+    for (widths[0..18], 1..) |*width, value| width.* = @intCast(value);
+    widths[18..].* = .{ 26, 34, 82, 121 };
+    for (widths) |cols| {
+        // Leads that put the run's first tab at every column from 10 before
+        // the row's end to one row on, and at the row's start.
+        var lead: usize = 0;
+        while (lead <= @as(usize, cols) + 2) : (lead += 1) {
+            if (lead > 2 and lead + 10 < cols) continue;
+            // Enough tabs to reach the row's end from the lead, and two more.
+            const reach = (@as(usize, cols) -| lead) / 8 + 1;
+            for (1..reach + 3) |tab_count| for (tails) |tail| {
+                text.clearRetainingCapacity();
+                try text.appendNTimes(alloc, 'a', lead);
+                try text.appendNTimes(alloc, '\t', tab_count);
+                try text.appendSlice(alloc, tail);
+                try expectTabRunSkipKeepsWraps(alloc, text.items, cols);
+            };
+        }
+    }
+}
+
+test "seeded texts with tab runs wrap the same with the tab-run skip as one tab at a time" {
+    const alloc = std.testing.allocator;
+    const long_run = @import("../../core/shared/text_utils.zig").repeat("\t", 12);
+    const pieces = [_][]const u8{ "a", "xyz", "abcdefghijk", " ", "\t", "\t\t\t", long_run, "\n", "\r", "\u{65e5}", "\u{301}", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://e.com\x1b\\", "\x1b]8;;\x1b\\", "\x07" };
+    var prng = std.Random.DefaultPrng.init(0x5818);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..2000) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 24)) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        try expectTabRunSkipKeepsWraps(alloc, text.items, random.intRangeAtMost(u16, 1, 48));
+    }
+}
+
 // From #5531's deep review (FXC-3858): its probe's cases at their own widths.
 test "a command output prefix is the full wrap's first rows in the deep review's cases" {
     const alloc = std.testing.allocator;
@@ -3613,5 +3821,66 @@ test "a link of only zero-width characters after a space opens on no row" {
                 try std.testing.expect(std.mem.find(u8, wrapped, "https://e.x") == null);
             }
         }
+    }
+}
+
+// From #5687's gate (FXC-4024): a mark right after a tab at a line's text
+// start had no cell of the line's own before it, but the tab counted as the
+// line's own blank, so the mark stayed and drew on the tab's blank cells,
+// also after a quote's rail (markdown_document.zig tests that case). It goes
+// now with the tab, as Markdown drops a paragraph's leading blanks.
+test "a mark that only tabs come before at a line's text start goes with them" {
+    for ([_]MarksCase{
+        .{ .text = "\t\u{301}abc", .cols = 4, .want = "  ab\n  c" },
+        .{ .text = "\t\u{301}abc", .cols = 12, .want = "  abc" },
+        .{ .text = "\t\t\u{301}abc", .cols = 12, .want = "  abc" },
+        // From #5687's deep review (F-2): at the row's last column the tab
+        // moves no column, so the mark after it joined the gutter. No style
+        // is open, so the row writes no close either.
+        .{ .text = "\u{200b}\t\u{301}\x1b[22mx", .cols = 3, .want = "  x" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const alloc = std.testing.allocator;
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(wrapped);
+        try std.testing.expectEqualStrings(case.want, wrapped);
+        try expectNoMarkOnRowBlanks(wrapped, case.cols);
+    }
+    // A mark after a space of the line's own marks that space and stays, and
+    // a tab with no mark after it keeps its columns.
+    const alloc = std.testing.allocator;
+    const kept = try wrapTranscriptAssistantTextInterruptible(alloc, "\t \u{301}abc", 12, null);
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("         \u{301}abc", kept);
+    const tab = try wrapTranscriptAssistantTextInterruptible(alloc, "\tabc", 12, null);
+    defer alloc.free(tab);
+    try std.testing.expectEqualStrings("        abc", tab);
+}
+
+// From #5687's gate (FXC-4024): no test removed the escape step of the scan
+// that drops the marks after an orphan wrap's space, so the marks after an
+// escape there could stay and start the next row on its gutter.
+test "an orphan wrap drops the marks after its space past an escape among them" {
+    try expectMarksCase(.{ .text = "a  \u{301}\x1b[1m\u{302}c\x1b[22m", .cols = 4, .want = "  a\n  \x1b[1mc\x1b[22m" });
+}
+
+// From #5687's gate (FXC-4024): no test removed the source map's update when
+// the plain wrap cuts the run that ends its row, so the points in the cut
+// run could point past the row's end, into the next row's bytes.
+test "the retention map's points stay in order when a row's last run with marks is cut" {
+    const alloc = std.testing.allocator;
+    // The word after the space is not the line's last, so no orphan rule
+    // moves a word, and the plain wrap cuts the run. The run, a space and
+    // three marks, is longer than the line break and the gutter that start
+    // the next row, so a point left in it would come after that row's first
+    // points.
+    var map = try retentionSourceMap(alloc, "ab \u{301}\u{302}\u{303} cd ef", 5);
+    defer map.deinit(alloc);
+    var previous: RetentionSourceMap.Point = .{ .source = 0, .rendered = 0 };
+    for (map.points.items) |point| {
+        errdefer std.debug.print("point {any} after {any}\n", .{ point, previous });
+        try std.testing.expect(point.source >= previous.source);
+        try std.testing.expect(point.rendered >= previous.rendered);
+        previous = point;
     }
 }

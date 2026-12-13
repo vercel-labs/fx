@@ -1740,7 +1740,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Says how many prompts that had not started were not sent, how many queued prompts the switch's
         /// subagents had, and what became of the root agent's queued prompts, which the switch had cleared from
-        /// the queue before it failed. The worker never had the first, so no session log keeps them. Each
+        /// the queue before it failed. The worker never had the first, and the switch withdrew their records. Each
         /// sentence follows from where the root's prompts are kept, relative to the session the person is in
         /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
         /// withdrawal was not written comes back when this session is reopened; where the switch had closed
@@ -2080,6 +2080,7 @@ pub fn Runtime(comptime App: type) type {
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
             if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
+            if (comptime @hasField(AppAgent, "closing_cancel_notice")) agent.closing_cancel_notice = null;
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -3598,15 +3599,17 @@ pub fn Runtime(comptime App: type) type {
                 stop,
             );
             defer checkpoint.deinit(app.alloc);
+            const stopped_base = try session_codec.continuationBase(app.alloc, &entry.execution);
             // An answer that waited in the control dir answers the question the stop left open.
             const resumed_answer = if (comptime @hasDecl(App, "takeResumedAskAnswer")) app.takeResumedAskAnswer(agent, &checkpoint.execution) else null;
             const v2 = agent.session_persistence.v2;
             // The log's stopped turn answers that call as one that may have
             // partly run (D28), and a continuation that extends it would keep
             // that answer. An empty base writes the turn in full instead, the
-            // copy format, which replaces the stopped turn on replay.
+            // copy format, which replaces the stopped turn on replay. So does
+            // one whose open question the turn asks again (D116).
             const no_base: types.ExecutionMemory = .{};
-            const base = if (resumed_answer != null) &no_base else &entry.execution;
+            const base = if (resumed_answer != null) &no_base else stopped_base;
             if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
                 if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);
@@ -4241,7 +4244,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn appendHistoryTurn(app: *App, agent: *AppAgent, turn: types.HistoryTurn) !void {
-            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, 0, false);
+            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, .{}, false);
         }
 
         /// Tells the agent's worker that a finished turn is committed, or
@@ -4307,7 +4310,7 @@ pub fn Runtime(comptime App: type) type {
                 turn,
                 .finished_prompt,
                 finished.snapshot_file_ownership,
-                finished.capture_turn,
+                .{ .capture = finished.capture_turn, .host = finished.turn_id },
                 defer_save_notice,
             );
             // No failure is a saved end, or one a close held back, whose
@@ -4472,31 +4475,37 @@ pub fn Runtime(comptime App: type) type {
             finished_prompt,
         };
 
+        /// What a commit names of its turn: the workspace capture token, 0
+        /// for none, and the turn's id, 0 for the turn whose writes come
+        /// now. The loop can commit a turn after the next one began, so it
+        /// names the turn (`Session.commitTurnOf`).
+        const CommitIds = struct { capture: u64 = 0, host: u64 = 0 };
+
         fn appendHistoryTurnWithPendingPresentation(
             app: *App,
             agent: *AppAgent,
             turn: types.HistoryTurn,
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
-            /// The turn's workspace capture token from its finished prompt
-            /// (`types.FinishedPrompt.capture_turn`); 0 commits no captures.
-            capture_turn: u64,
+            /// The turn's workspace capture token from its finished prompt,
+            /// and its turn id (`types.FinishedPrompt.capture_turn`, `turn_id`).
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             if (comptime !agents.hasAgentField(App, "session_persistence")) {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             }
             const interrupted = switch (turn) {
                 .interrupted => |entry| entry,
-                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice),
+                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice),
             };
             var pending = agent.session_persistence.pending_cancelled_command orelse {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             };
             agent.session_persistence.pending_cancelled_command = null;
             const call = interrupted.tool_call orelse {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             };
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -4507,7 +4516,7 @@ pub fn Runtime(comptime App: type) type {
                 !std.mem.eql(u8, call.id, pending.lifecycle_id.call_id))
             {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             }
             defer pending.discard(app.alloc);
 
@@ -4525,7 +4534,7 @@ pub fn Runtime(comptime App: type) type {
                     .{ .interrupted = enriched_interrupted },
                     mode,
                     snapshot_file_ownership,
-                    capture_turn,
+                    ids,
                     defer_save_notice,
                 );
             }
@@ -4535,7 +4544,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_artifact_handle = pending.command_artifact_handle,
             };
             const enriched: types.HistoryTurn = .{ .interrupted = enriched_interrupted };
-            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, ids, defer_save_notice);
         }
 
         fn ensurePendingCancelledCommand(
@@ -4599,7 +4608,7 @@ pub fn Runtime(comptime App: type) type {
             turn: types.HistoryTurn,
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
-            capture_turn: u64,
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             var prepared = try (if (comptime @hasDecl(@TypeOf(agent.session), "prepareHistoryEntry"))
@@ -4626,7 +4635,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
+                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, ids, defer_save_notice);
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -4659,25 +4668,23 @@ pub fn Runtime(comptime App: type) type {
             v2: *session_adapter.Session,
             prepared: *types.HistoryTurn,
             mode: AppendHistoryMode,
-            capture_turn: u64,
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             const failure: anyerror = saved: {
-                v2.prepareTurn(prepared) catch |err| break :saved err;
+                v2.prepareTurnOf(ids.host, prepared) catch |err| break :saved err;
                 const captures = &agent.session_persistence.turn_capture;
                 // The token the turn's finished prompt carried, never one
                 // asked of `captures`: a turn the UI commits late must not
                 // take a later turn's captures (D98). The session writes
                 // none when it no longer holds this token's.
-                const capture_token: ?session_adapter.Session.CaptureTurn = if (capture_turn != 0) @fromBackingInt(capture_turn) else null;
+                const capture_token: ?session_adapter.Session.CaptureTurn = if (ids.capture != 0) @fromBackingInt(ids.capture) else null;
                 if (comptime turn_capture.supported) {
                     if (agent.session_persistence.workspace_capture) debug_trace.logf("workspace", "event=workspace_capture_commit session={s} held={} thread={d}", .{ v2.id(), capture_token != null, std.Thread.getCurrentId() });
                 }
-                const committed = if (capture_token) |token|
-                    v2.commitTurnWithCaptures(prepared.*, agent.session.languageSnapshot(), token)
-                else
-                    v2.commitTurn(prepared.*, agent.session.languageSnapshot());
-                committed catch |err| break :saved err;
+                // The turn it commits, which may end after the next turn
+                // began (`Session.commitTurnOf`).
+                v2.commitTurnOf(ids.host, prepared.*, agent.session.languageSnapshot(), capture_token) catch |err| break :saved err;
                 captures.committed(capture_token);
                 return null;
             };
@@ -7248,13 +7255,14 @@ pub fn Runtime(comptime App: type) type {
                     try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
-            // A failed MCP call's line says why, as it did live
-            // (`tool_presentation.mcpFailureCause`).
+            // A failed MCP call's line says why, as it did live: read from
+            // the full stored copy by handle when truncated, falling back to
+            // the saved preview only when no full copy is available.
             const action_detail = if (outcome_decision) |decision|
                 decision.detail
             else if (!deferred and permission_denial_reason == null and result.status == .failure and
                 try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json) != null)
-                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.display_output orelse result.output)
+                try historicalMcpFailureCause(agent, action_arena.allocator(), result)
             else
                 null;
             const formatted_action = if (action_detail) |detail|
@@ -7621,6 +7629,36 @@ pub fn Runtime(comptime App: type) type {
             };
             defer app.alloc.free(output);
             return writeSavedCommandOutput(sink, output);
+        }
+
+        fn historicalMcpFailureCause(
+            agent: *AppAgent,
+            arena: Allocator,
+            result: types.PersistedToolResult,
+        ) !?[]const u8 {
+            if (result.truncated) {
+                if (result.output_handle) |handle| {
+                    if (agent.session_persistence.v2 != null and
+                        result.stored_output_bytes > 0 and
+                        result.stored_output_bytes <= result_store.stored_text_max_bytes)
+                    {
+                        if (activeChildCapability(agent) catch null) |capability| {
+                            if (result_store.readForReplayManaged(
+                                arena,
+                                capability,
+                                handle,
+                                result.stored_output_bytes,
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => null,
+                            }) |full_stored| {
+                                return tool_presentation.mcpFailureCause(arena, full_stored);
+                            }
+                        }
+                    }
+                }
+            }
+            return tool_presentation.mcpFailureCause(arena, result.display_output orelse result.output);
         }
 
         fn writeUnreportedToolStatus(
@@ -18748,7 +18786,7 @@ test "a turn end that a close held back is no save failure: a waiting switch sti
     app.agent().session_persistence.pending_live_session_policy = .carry_forward;
     try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig }) == .committed);
     var prepared: types.HistoryTurn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } };
-    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, 0, true);
+    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, .{}, true);
     // A deferred notice goes to the turn's presentation, as the pacer
     // carries it.
     if (failure) |held| try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = held }) == .committed);
@@ -18888,9 +18926,9 @@ test "a cancelled turn's end that the session saves keeps its cancel, and anothe
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // An earlier turn's finish saves nothing about turn 41's cancel.
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });
-    try std.testing.expect(app.agent().cancel_notice.?.end == .waiting);
+    try std.testing.expect(!app.agent().worker.turnFinal(41));
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 41 });
-    try std.testing.expect(app.agent().cancel_notice.?.end == .saved);
+    try std.testing.expect(app.agent().worker.turnFinal(41));
 }
 
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {
@@ -19429,4 +19467,63 @@ test "a bare --resume's prompt restarts with the words that the launch named no 
         "the launch named no session, so its first prompt was not sent",
         try launchPromptRestartReason(&app, "picked"),
     );
+}
+
+test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy by handle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try (&app).agent().session_persistence.v2.?.beginTurn();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const filler = try arena.alloc(u8, 20 * 1024);
+    @memset(filler, 'y');
+    const full_reply = try arena.print(
+        "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
+        .{filler},
+    );
+    const capability = try Runtime(TestApp).activeChildCapability((&app).agent());
+    const prepared = try result_store.prepareManaged(arena, capability, "call-mcp-20k", "mcp_fixture_echo", full_reply.len, full_reply, 16 * 1024);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.memory.preview.?.len <= result_store.summary_preview_bytes);
+    const restored_preview_block = try result_store.formatStoredResultOutput(
+        arena,
+        prepared.memory.output_handle.?,
+        prepared.memory.preview.?,
+        full_reply.len,
+    );
+    const persisted: types.PersistedToolResult = .{
+        .tool_call_id = @constCast("call-mcp-20k"),
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .status = .failure,
+        .output = restored_preview_block,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .output_bytes = full_reply.len,
+        .stored_output_bytes = full_reply.len,
+        .truncated = true,
+    };
+    const detail = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, persisted)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", detail);
+
+    // Without a stored handle (old session with preview only), fall back without fabricating text.
+    var no_handle = persisted;
+    no_handle.output_handle = null;
+    const fallback = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, no_handle)).?;
+    try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
 }
