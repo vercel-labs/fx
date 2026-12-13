@@ -42,7 +42,7 @@ const NO_AUTH = {
 
 const serialTest = test.serial;
 
-/** The names of the checks `fx doctor --json` failed, in order. */
+/** The names of the checks `fx doctor --all --json` failed, in order. */
 function failedDoctorChecks(stdout: string): string[] {
   return JSON.parse(stdout).checks
     .filter((check: { status: string }) => check.status === "fail")
@@ -423,18 +423,18 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("Enter");
         await session.waitForText("* Switched to anthropic/claude-opus-4.7", TIMEOUT);
         await session.sendText("/fast");
-        await session.waitForText("* fast: on", TIMEOUT);
+        await session.waitForText("fast: on", TIMEOUT);
         await session.sendText("/fast off");
-        await session.waitForText("* fast: off", TIMEOUT);
+        await session.waitForText("fast: off", TIMEOUT);
         await session.sendText("/fast on");
         await session.sendText("/fast sometimes");
         await session.waitForText("usage: /fast [on|off]", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.sendText("/statusline session");
-        await session.waitForText("* statusline: session:", TIMEOUT);
+        await session.waitForText("statusline: session:", TIMEOUT);
         await session.sendText("/statusline workspace");
-        await session.waitForText("* statusline: workspace:", TIMEOUT);
+        await session.waitForText("statusline: workspace:", TIMEOUT);
         await disablePromptHistory(session, join(home, ".fx", "settings.json"));
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -709,7 +709,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("C-u");
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.waitForStableComposer(TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -1532,7 +1532,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context: on", TIMEOUT);
+        await session.waitForText("statusline: context: on", TIMEOUT);
         await session.sendLiteral("/model new-reasoning");
         await session.waitForText("provider/new-reasoning-model", TIMEOUT);
         await session.sendKeys("Enter");
@@ -1644,7 +1644,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -1769,10 +1769,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         writeFileSync(settingsPath, JSON.stringify({ sandbox_team: "bad team", sandbox_project: "bad/proj" }) + "\n", { mode: 0o600 });
         const badTeamGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
         expect([badTeamGet.code, badTeamGet.stdout]).toEqual([1, ""]);
-        expect(badTeamGet.stderr).toContain("malformed_settings");
+        expect(badTeamGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
         const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
         expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
-        expect(badProjGet.stderr).toContain("malformed_settings");
+        expect(badProjGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -1797,7 +1797,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(malformedStatus.code).toBe(0);
-      expect(malformedStatus.stderr).toContain("malformed_settings");
+      expect(malformedStatus.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
       expect(readFileSync(settingsPath, "utf8")).toBe(malformed);
 
       const malformedStatusLine = "{\"status_line\":{\"context\":1}}\n";
@@ -1807,7 +1807,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(malformedStatusLineStatus.code).toBe(0);
-      expect(malformedStatusLineStatus.stderr).toContain("malformed_settings");
+      expect(malformedStatusLineStatus.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
       expect(readFileSync(settingsPath, "utf8")).toBe(malformedStatusLine);
 
       const inertOutputSettings =
@@ -1827,7 +1827,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       expect(inertStatus.code).toBe(0);
       expect(inertStatus.stderr).not.toContain("legacy_workspace_preferences");
       // No credential here, so doctor's auth check fails and nothing else does.
-      const inertDoctor = await runFx(["doctor", "--json"], {
+      const inertDoctor = await runFx(["doctor", "--all", "--json"], {
         cwd: workspaceRoot,
         env: { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" },
       });
@@ -1850,13 +1850,14 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
       const oversized = JSON.stringify({ padding: "x".repeat(65 * 1024) }) + "\n";
       writeFileSync(settingsPath, oversized, { mode: 0o600 });
-      const oversizedDoctor = await runFx(["doctor", "--json"], {
+      const oversizedDoctor = await runFx(["doctor", "--all", "--json"], {
         cwd: workspaceRoot,
         env: { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" },
       });
       expect(oversizedDoctor.code).toBe(1);
       expect(failedDoctorChecks(oversizedDoctor.stdout)).toEqual(["config", "auth"]);
-      expect(oversizedDoctor.stdout).toContain("settings_too_large");
+      expect(oversizedDoctor.stdout).toContain("~/.fx/settings.json is ignored: it is too large to read");
+      expect(oversizedDoctor.stdout).not.toContain("settings_too_large");
       expect(readFileSync(settingsPath, "utf8")).toBe(oversized);
 
       const external = join(root, "external-settings.json");
@@ -1868,7 +1869,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(unsafeStatus.code).toBe(0);
-      expect(unsafeStatus.stderr).toContain("durable_path_unsafe");
+      expect(unsafeStatus.stderr).toContain("~/.fx/settings.json is ignored: it is not a regular file");
       expect(readFileSync(external, "utf8")).toBe("{\"model\":\"external\"}\n");
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -1920,8 +1921,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           secondSession.sendText("/statusline context"),
         ]);
         await Promise.all([
-          session.waitForText("* statusline: session:", TIMEOUT),
-          secondSession.waitForText("* statusline: context:", TIMEOUT),
+          session.waitForText("statusline: session:", TIMEOUT),
+          secondSession.waitForText("statusline: context:", TIMEOUT),
         ]);
         await Promise.all([
           session.sendText("/quit"),
@@ -2294,7 +2295,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendText("/workspace list");
         await session.waitForText(unseenBeforeRoot, TIMEOUT);
         await session.waitForText(unseenAfterRoot, TIMEOUT);
-        const pane = await session.capturePaneGrid();
+        const pane = await session.capturePane();
         expect(pane).not.toContain(targetRoot);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -2411,7 +2412,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await secondSession.waitForText(unseenBeforeRoot, TIMEOUT);
         await secondSession.waitForText(survivorRoot, TIMEOUT);
         await secondSession.waitForText(unseenAfterRoot, TIMEOUT);
-        const pane = await secondSession.capturePaneGrid();
+        const pane = await secondSession.capturePane();
         expect(pane).not.toContain(retargetRoot);
         await secondSession.sendText("/quit");
         await secondSession.waitForSessionEnd(TIMEOUT);
@@ -2569,7 +2570,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await secondSession.sendText("/workspace list");
         await secondSession.waitForText(firstRoot, TIMEOUT);
         await secondSession.waitForText(addedRoot, TIMEOUT);
-        const pane = await secondSession.capturePaneGrid();
+        const pane = await secondSession.capturePane();
         expect(pane).not.toContain(secondRoot);
         await secondSession.sendText("/quit");
         await secondSession.waitForSessionEnd(TIMEOUT);
@@ -2851,7 +2852,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           "the primary workspace cannot be added or removed",
           TIMEOUT,
         );
-        let pane = await session.capturePaneGrid();
+        let pane = await session.capturePane();
         expect(pane).not.toContain("PrimaryDirectory");
 
         await session.sendText(`/workspace remove ${sharedRoot}`);
@@ -2865,7 +2866,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           TIMEOUT,
         );
         await session.waitForText("additional directories: (none)", TIMEOUT);
-        pane = await session.capturePaneGrid();
+        pane = await session.capturePane();
         expect(pane).not.toContain("PrimaryDirectory");
 
         await session.sendText("/quit");

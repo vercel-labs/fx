@@ -187,6 +187,12 @@ pub fn ApprovalRuntime(comptime App: type) type {
             requestActiveSurfaceFrame(app);
         }
 
+        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !bool {
+            if (!agent.approval_prompt.isActive()) return false;
+            try submitPermissionChoice(app, agent, decision);
+            return true;
+        }
+
         fn submitPermissionChoice(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !void {
             debug_trace.logf(
                 "permission",
@@ -373,7 +379,8 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 interrupt.traceInterruptRequested(app, agent, "input_approval");
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             }
-            agent.worker.cancelApprovalTurn();
+            // A cancel that already landed kept its own cancel in the log.
+            interrupt.cancelShownApproval(agent, if (already_cancelled) .not_kept else .kept_in_log);
 
             clearApprovalPrompt(app, agent, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();

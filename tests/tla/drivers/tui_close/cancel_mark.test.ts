@@ -18,7 +18,13 @@
 //   ends the turn as cancelled and sends nothing.
 //
 // /quit is not a cancel: one more run streams part of the reply, types
-// /quit, and checks that the log has no mark.
+// /quit, and checks that the log has no mark. It also checks design c's exit
+// (tests/tla/tui_close/TuiClose.tla): fx ends within the exit's budget after
+// `event=exit_begun` (ExitWithinBudget), and the turn is committed or marked
+// closed, never left open (SessionResumable).
+//
+// A process counts as ended once it is a zombie: the parent that adopts it
+// may never read its status.
 //
 //   bun test ./tests/tla/drivers/tui_close/cancel_mark.test.ts
 //
@@ -29,6 +35,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { processRuns } from "../../../e2e/tmux-helpers";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 
@@ -61,18 +68,57 @@ function waitFor(ready: () => boolean, ms = TIMEOUT): Promise<boolean> {
   });
 }
 
-function processGone(pid: number): Promise<void> {
+// Whether a process still runs. A zombie has ended: its parent has not read
+// its status yet, which a parent that adopts orphans may never do.
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (existsSync("/proc")) {
+    try {
+      return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+    } catch {
+      return false;
+    }
+  }
+  // No /proc, as on macOS: ask ps, with a deadline. A ps that does not
+  // answer says nothing about the process, so it throws.
+  return processRuns(pid);
+}
+
+// Resolves with the time `pid` was first seen ended.
+function processGone(pid: number): Promise<number> {
   return within(
-    waitFor(() => {
-      try {
-        process.kill(pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    }).then(() => undefined),
+    waitFor(() => !alive(pid)).then(() => Date.now()),
     "fx to exit",
   );
+}
+
+// closer.zig exit_budget_ms, and the time the scheduler may add.
+const BUDGET_MS = 2000;
+const MARGIN_MS = 500;
+
+// The newest turn of a log: "committed" once its end is written, "marked"
+// once a close marked it and no end came, "cancelled" for a cancel's mark
+// with no end, else "open", or "none".
+function lastTurn(log: string): string {
+  let turn = "none";
+  for (const line of log.split("\n")) {
+    if (!line.trim()) continue;
+    let entry: any;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry.kind === "turn_started") turn = "open";
+    else if (entry.kind === "item" && entry.type === "turn_closing" && turn === "open") turn = "marked";
+    else if (entry.kind === "turn_cancelling") turn = "cancelled";
+    else if (entry.kind === "turn_committed" || entry.kind === "turn_interrupted") turn = "committed";
+  }
+  return turn;
 }
 
 type Run = {
@@ -219,6 +265,8 @@ test("the model's shown-cancel verdicts", async () => {
   const design = await run("design", "resume.cfg");
   expect({ exitCode: design.exitCode, violated: design.violated }).toEqual({ exitCode: 0, violated: null });
   expect((await run("at-esc", "resume-mutation-shows-cancelled-at-esc.cfg")).violated).toBe("ShownCancelKept");
+  expect((await run("when-done", "resume-mutation-shows-cancelled-when-done.cfg")).violated).toBe("ShownCancelKept");
+  expect((await run("when-end-unsaved", "resume-mutation-shows-cancelled-when-end-unsaved.cfg")).violated).toBe("ShownCancelKept");
 }, TIMEOUT * 4);
 
 test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a close then writes the mark, which no later start continues", async () => {
@@ -266,6 +314,70 @@ test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a cl
   }
 }, TIMEOUT * 4);
 
+// /new closes the cancelled turn's session, whose close or end keeps the
+// cancel; its "Cancelling…" line goes with its transcript, and the new
+// session's screen never says "Cancelled" for it (ShownCancelKept).
+test.skipIf(!canRun())("a /new after Esc never says Cancelled on the new session's screen, and the closed session keeps the cancel", async () => {
+  const run = await startRun("new-session", true);
+  let session: any = null;
+  try {
+    session = await startScreen(run);
+    await session.waitForText(CANCELLING, TIMEOUT);
+    const saved = await targetModule("saved-sessions.ts");
+    const closedId = saved.onlySessionId(run.home);
+    // The switch waits for the turn to stop; the release lets its held end go on.
+    await session.sendText("/new");
+    writeFileSync(join(run.root, "cancel-end-release"), "");
+    // The new session's screen no longer has the closed one's line.
+    let pane: string = await session.waitForPane((shown: string) => !shown.includes(CANCELLING), TIMEOUT);
+    // Nothing on the new screen says "Cancelled", which gives no sign to
+    // wait for, so the run looks at the screen for one second, many frames.
+    let cancelledShown = false;
+    const lookUntil = Date.now() + 1_000;
+    while (Date.now() < lookUntil && !cancelledShown) {
+      pane = await session.capturePane();
+      cancelledShown = pane.includes("Cancelled");
+    }
+    expect({ step: "NewSession", cancelled: cancelledShown, pane: cancelledShown ? pane : "" }).toEqual({
+      step: "NewSession",
+      cancelled: false,
+      pane: "",
+    });
+    const log = readFileSync(join(saved.sessionDir(run.home, closedId), "log.jsonl"), "utf8");
+    keep(run, "new-session", log);
+    const ends = (saved.parseEndedJsonlLines(log) as any[])
+      .map((entry) => entry.kind)
+      .filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
+    expect({ rule: "CancelNeverResumes", kept: ends.length > 0 }).toEqual({ rule: "CancelNeverResumes", kept: true });
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// With the marker held back, only the turn's own end keeps the cancel:
+// "Cancelled" shows once the loop saved it, never before (ShownCancelKept).
+test.skipIf(!canRun())("with no mark, Esc says Cancelled once the turn's end is saved", async () => {
+  const run = await startRun("end-saved", true);
+  let session: any = null;
+  try {
+    session = await startScreen(run);
+    await session.waitForText(CANCELLING, TIMEOUT);
+    expect((await session.capturePane()).includes("Cancelled")).toBe(false);
+    writeFileSync(join(run.root, "cancel-end-release"), "");
+    await session.waitForText("Cancelled", TIMEOUT);
+    const ends = (await kinds(run)).filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
+    expect({ step: "EscEnd", ends }).toEqual({ step: "EscEnd", ends: ["turn_interrupted"] });
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 // /quit is not the person's cancel of the turn, so it writes no mark
 // (`tests/tla/session_manager/system-design.md` D108, "Not a cancel").
 test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark", async () => {
@@ -277,6 +389,11 @@ test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark", async ()
   // not wait on the hold the cancel runs use.
   delete run.env.FX_TEST_CANCEL_END_HELD;
   delete run.env.FX_TEST_CANCEL_END_RELEASE;
+  const trace = join(run.root, "trace.log");
+  run.env.FX_TRACE_LOG = trace;
+  // A ThreadSanitizer build sleeps atexit_sleep_ms (1000 by default) in its
+  // _exit, which is not fx's exit; other builds ignore the name.
+  run.env.TSAN_OPTIONS = `${process.env.TSAN_OPTIONS ?? ""} atexit_sleep_ms=0`.trim();
   let session: any = null;
   try {
     const helpers = await targetHelpers();
@@ -294,7 +411,7 @@ test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark", async ()
     await session.waitForText(firstWords, TIMEOUT);
     const pid = session.processPid();
     await session.sendText("/quit");
-    await processGone(pid).catch(async (err: Error) => {
+    const endedAt = await processGone(pid).catch(async (err: Error) => {
       throw new Error(`${err.message}\nLast pane:\n${await session.capturePane()}`);
     });
     await session.kill();
@@ -302,6 +419,10 @@ test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark", async ()
     const log = await logOf(run);
     keep(run, "quit", log);
     expect({ step: "ExitUser", marked: (await kinds(run)).includes("turn_cancelling") }).toEqual({ step: "ExitUser", marked: false });
+    const begun = /^(\d+) \[app\] event=exit_begun/m.exec(existsSync(trace) ? readFileSync(trace, "utf8") : "");
+    const elapsed = begun ? endedAt - Number(begun[1]) : null;
+    expect({ rule: "ExitWithinBudget", begun: begun !== null, within: elapsed !== null && elapsed <= BUDGET_MS + MARGIN_MS }).toEqual({ rule: "ExitWithinBudget", begun: true, within: true });
+    expect({ rule: "SessionResumable", committedOrMarked: ["committed", "marked"].includes(lastTurn(log)) }).toEqual({ rule: "SessionResumable", committedOrMarked: true });
     expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();

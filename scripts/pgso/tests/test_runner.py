@@ -19,6 +19,7 @@ from scripts import child_process
 from scripts.pgso import runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.tests.sigterm import default_sigterm
 
 
 class FakeChild:
@@ -66,6 +67,50 @@ def read_exactly(fd: int, count: int, seconds: float) -> bytes:
             break
         data += os.read(fd, count - len(data))
     return data
+
+
+class SteppedClock:
+    """A monotonic clock that moves only when a test moves it: by setting
+    `now`, or by `stall_after_next_read`, which moves it right after the next
+    read, as a SIGSTOP between that read and the one after it would."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+        self._stall_seconds = 0.0
+
+    def monotonic(self) -> float:
+        value = self.now
+        self.now += self._stall_seconds
+        self._stall_seconds = 0.0
+        return value
+
+    def stall_after_next_read(self, seconds: float) -> None:
+        self._stall_seconds = seconds
+
+
+# A wait loop that never ends fails the test instead of hanging it.
+MAX_RECORDED_WAITS = 100
+
+
+class RecordedChild:
+    """A command for `runner._wait_for_command`: each wait moves `clock` by its
+    seconds and is kept in `waits`, and the command ends at wait number
+    `waits_until_end` (None: never). A wait below zero raises ValueError, as
+    `child_process.Child.wait` does."""
+
+    def __init__(self, clock: SteppedClock, waits_until_end: int | None) -> None:
+        self.clock = clock
+        self.waits_until_end = waits_until_end
+        self.waits: list[float] = []
+
+    def wait(self, seconds: float) -> bool:
+        if seconds < 0:
+            raise ValueError(f"a wait takes some seconds or none, not {seconds!r}")
+        self.waits.append(seconds)
+        if len(self.waits) > MAX_RECORDED_WAITS:
+            raise AssertionError(f"more than {MAX_RECORDED_WAITS} waits")
+        self.clock.now += seconds
+        return self.waits_until_end is not None and len(self.waits) >= self.waits_until_end
 
 
 class PgsoRunnerTests(unittest.TestCase):
@@ -199,7 +244,7 @@ class PgsoRunnerTests(unittest.TestCase):
         manifest = str(pathlib.Path(__file__).resolve().parents[1] / "corpus.json")
         commands = {
             "corpus --list": lambda: corpus.main(["--manifest", manifest, "--list"]),
-            "distributed plan": lambda: distributed.main(["plan", "--phase", "startup"]),
+            "distributed plan": lambda: distributed.main(["plan", "--phase", "measure", "--target", "aarch64-macos"]),
         }
         for name, command in commands.items():
             with self.subTest(command=name):
@@ -295,29 +340,125 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertFalse(worker.is_alive())
             self.assertEqual([], errors)
 
-    def test_a_heartbeat_that_takes_long_leaves_a_look_not_a_wait_of_less_than_none(self) -> None:
-        # A heartbeat that waited for room on a full stdout could leave the
-        # next one due, and the wait for it below zero, which `wait`
-        # refuses. A clock that moves only when the test moves it.
+    def test_after_a_heartbeat_that_takes_long_the_command_waits_a_whole_period(self) -> None:
+        # The deep review of #4595 (B1): a heartbeat that waited for room on
+        # a full stdout left the next one due at once, so each later wait was
+        # a look of none, the command's output was read one chunk a heartbeat,
+        # and it ran past its limit. A clock that moves only when the test
+        # moves it.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        for heartbeat_seconds in (period * 0.99, period, period * 2.5):
+            with self.subTest(heartbeat_seconds=heartbeat_seconds):
+                clock = [0.0]
+                waits: list[float] = []
+
+                class Child:
+                    def wait(self, seconds: float) -> bool:
+                        waits.append(seconds)
+                        if seconds < 0:
+                            raise ValueError(seconds)
+                        clock[0] += seconds
+                        return len(waits) >= 4
+
+                def slow_heartbeat(_seconds: float) -> None:
+                    clock[0] += heartbeat_seconds
+
+                with mock.patch.object(runner.time, "monotonic", lambda: clock[0]):
+                    self.assertFalse(runner._wait_for_command(Child(), 0.0, 10_000, slow_heartbeat))
+                self.assertEqual([period] * 4, waits)
+
+    def test_a_heartbeat_waits_no_longer_than_the_command_has_left(self) -> None:
         clock = [0.0]
         waits: list[float] = []
+        period = runner.COMMAND_HEARTBEAT_SECONDS
 
         class Child:
             def wait(self, seconds: float) -> bool:
                 waits.append(seconds)
-                if seconds < 0:
-                    raise ValueError(seconds)
                 clock[0] += seconds
-                return len(waits) >= 4
+                return False
 
         def slow_heartbeat(_seconds: float) -> None:
-            clock[0] += runner.COMMAND_HEARTBEAT_SECONDS * 2.5
+            clock[0] += period / 2
 
         with mock.patch.object(runner.time, "monotonic", lambda: clock[0]):
-            self.assertFalse(runner._wait_for_command(Child(), 0.0, 10_000, slow_heartbeat))
-        self.assertEqual(4, len(waits))
-        self.assertEqual([], [seconds for seconds in waits if seconds < 0])
-        self.assertIn(0.0, waits, "the heartbeat left the next one due, so a look")
+            self.assertTrue(runner._wait_for_command(Child(), 0.0, period * 2, slow_heartbeat))
+        self.assertEqual([period, period / 2], waits)
+
+    def test_a_stall_after_a_heartbeat_leaves_one_look_then_a_whole_period(self) -> None:
+        # The deep review of #4871 (follow-up 1): the script can be stopped,
+        # such as by SIGSTOP, after a heartbeat set the next one and before
+        # the loop reads the clock again. The next heartbeat is then already
+        # due, and the wait for it is below zero, which `Child.wait` refuses.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        clock = SteppedClock(0.0)
+        child = RecordedChild(clock, waits_until_end=4)
+        heartbeats: list[float] = []
+
+        def heartbeat(seconds: float) -> None:
+            heartbeats.append(seconds)
+            if len(heartbeats) == 1:
+                clock.stall_after_next_read(period * 1.5)
+
+        with mock.patch.object(runner.time, "monotonic", clock.monotonic):
+            self.assertFalse(runner._wait_for_command(child, 0.0, 10_000, heartbeat))
+        self.assertEqual([period, 0.0, period, period], child.waits)
+        self.assertEqual([period, period * 2.5, period * 3.5], heartbeats)
+
+    def test_a_stall_before_the_first_wait_leaves_one_look_then_a_whole_period(self) -> None:
+        # The deep review of #4871 (follow-up 1): a stall between the
+        # command's start and the first wait leaves the first heartbeat due.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        clock = SteppedClock(period * 1.5)
+        child = RecordedChild(clock, waits_until_end=3)
+        heartbeats: list[float] = []
+        with mock.patch.object(runner.time, "monotonic", clock.monotonic):
+            self.assertFalse(runner._wait_for_command(child, 0.0, 10_000, heartbeats.append))
+        self.assertEqual([0.0, period, period], child.waits)
+        self.assertEqual([period * 1.5, period * 2.5], heartbeats)
+
+    def test_a_heartbeat_that_runs_past_the_deadline_ends_the_wait_at_once(self) -> None:
+        # The deep review of #4871 (follow-up 1): no test let a heartbeat
+        # cross the deadline.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        clock = SteppedClock(0.0)
+        child = RecordedChild(clock, waits_until_end=None)
+        heartbeats: list[float] = []
+
+        def heartbeat(seconds: float) -> None:
+            heartbeats.append(seconds)
+            clock.now += period * 1.5
+
+        with mock.patch.object(runner.time, "monotonic", clock.monotonic):
+            self.assertTrue(runner._wait_for_command(child, 0.0, period * 2, heartbeat))
+        self.assertEqual([period], child.waits)
+        self.assertEqual([period], heartbeats)
+
+    def test_a_command_that_writes_much_ends_in_time_while_heartbeats_wait_on_a_full_stdout(self) -> None:
+        # The deep review of #4595 (B1): with each heartbeat waiting
+        # SINK_WAIT_SECONDS on a full stdout, every wait after the first was a
+        # look that read one chunk, so a healthy command timed out.
+        read_end, write_end, _ = full_pipe()
+        self.addCleanup(os.close, read_end)
+        sink = open(write_end, "w", encoding="utf-8", closefd=True)
+        self.addCleanup(sink.close)
+        written_chars = 4 * 1024 * 1024
+        # The command waits past its first heartbeat before it writes, so the
+        # heartbeats, not the first wait, have to leave it time to be read.
+        child_code = f"import sys, time; time.sleep(0.5); sys.stderr.write('e' * {written_chars}); sys.stderr.flush()"
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            with (
+                mock.patch.object(runner, "SINK_WAIT_SECONDS", 0.1),
+                mock.patch.object(runner, "COMMAND_HEARTBEAT_SECONDS", 0.1),
+                contextlib.redirect_stdout(sink),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                result = run_checked(
+                    [sys.executable, "-c", child_code],
+                    cwd=root, env=os.environ.copy(), timeout_s=10, log_path=root / "much.json",
+                )
+        self.assertEqual(written_chars, result.stderr_total_chars)
 
     def test_silent_command_emits_periodic_heartbeats(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
@@ -855,6 +996,57 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual("spawn_failed", log["status"])
             self.assertIsNone(log["returncode"])
 
+    def test_a_failed_command_stays_a_command_failure_when_its_log_cannot_be_written(self) -> None:
+        # The PGSO control check counts only a CommandFailed as a scenario's
+        # own failure (scripts/pgso/corpus.py `_check_on_control`). A log
+        # path that is a folder makes the real log write fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "log.json"
+            log_path.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(runner.CommandFailed) as caught:
+                run_checked(["/bin/sh", "-c", "exit 3"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=log_path)
+
+        self.assertEqual("command failed with exit code 3: /bin/sh", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, PgsoError)
+        self.assertIn("could not write command log", str(caught.exception.__cause__))
+        self.assertIn("its log could not be written", "\n".join(caught.exception.__notes__))
+
+    def test_a_cancel_while_a_failure_is_logged_stays_a_cancel(self) -> None:
+        # The signal handler raises PipelineCancelled wherever the main
+        # thread is, here in the failure's log write.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with mock.patch.object(runner, "_write_log", side_effect=runner.PipelineCancelled("pipeline cancelled by SIGTERM")), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(runner.PipelineCancelled):
+                run_checked(["/bin/sh", "-c", "exit 3"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "log.json")
+
+    def test_a_passing_command_whose_log_cannot_be_written_still_fails(self) -> None:
+        # Only a command's own failure keeps its error; a pass that cannot be
+        # logged fails as it did before.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "log.json"
+            log_path.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(PgsoError) as caught:
+                run_checked(["/bin/sh", "-c", "exit 0"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=log_path)
+
+        self.assertNotIsInstance(caught.exception, runner.CommandFailed)
+        self.assertIn("could not write command log", str(caught.exception))
+
+    def test_only_a_command_that_ran_and_failed_is_a_command_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for argv, failed in (
+                (["/bin/sh", "-c", "exit 3"], True),
+                (["/bin/sh", "-c", "echo noise >&2"], True),
+                ([str(root / "missing-program")], False),
+            ):
+                with self.subTest(argv=argv):
+                    with self.assertRaises(PgsoError) as caught:
+                        run_checked(argv, cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "log.json", require_empty_stderr=True)
+                    self.assertEqual(failed, isinstance(caught.exception, runner.CommandFailed))
+
     def test_timeout_terminates_the_whole_process_group(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
@@ -869,7 +1061,7 @@ class PgsoRunnerTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with self.assertRaisesRegex(PgsoError, "timed out after 0.5 seconds"):
+            with self.assertRaisesRegex(PgsoError, "timed out after 0.5 seconds"), default_sigterm():
                 run_checked(
                     ["/bin/sh", str(script)],
                     cwd=root,
@@ -919,7 +1111,7 @@ class ErrorTextTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(forged)), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=PgsoError(forged)), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
         )
         for label, patch, run in cases:
             with self.subTest(label=label):
@@ -933,11 +1125,14 @@ class ErrorTextTests(unittest.TestCase):
     def test_the_addon_command_prints_an_error_escaped(self) -> None:
         from scripts.pgso import addon
 
+        stderr = io.StringIO()
         stdout = io.StringIO()
-        with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stdout(stdout):
+        with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
             parser.return_value.parse_args.return_value = mock.Mock()
             self.assertEqual(1, addon.main([]))
-        self.assertEqual(f"[pgso] error: {GUTTERED}\n", stdout.getvalue())
+        self.assertEqual(f"[pgso] error: {GUTTERED}\n", stderr.getvalue())
+        self.assertEqual("", stdout.getvalue())
 
 
 if __name__ == "__main__":

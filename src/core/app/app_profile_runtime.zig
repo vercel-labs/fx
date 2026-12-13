@@ -5,6 +5,8 @@ const std = @import("std");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const control_names = @import("../tooling/control_names.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
@@ -383,12 +385,24 @@ pub fn Runtime(comptime App: type) type {
 
         /// After startup has read the user's permission mode, applies the
         /// profile's own for this session. A profile without one keeps the
-        /// user's. Reports the launch profile here, because startup is what
-        /// turns tracing on.
+        /// user's, and a mode the launch named (`--ask`, `--permission-mode`)
+        /// wins over the profile's, so a profile, also one a resumed session
+        /// restores, never widens what the person chose. Reports the launch
+        /// profile here, because startup is what turns tracing on.
         pub fn applyLaunchMode(app: *App) !void {
             try reportProfile(app, &app.main_agent, "main");
+            try noticeProfileWarnings(app, &app.main_agent);
             const permission = app_permission_runtime.Runtime(App);
-            permission.initMode(app, &app.main_agent, profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent)));
+            const profile_mode = profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent));
+            permission.initMode(app, &app.main_agent, launchModeOver(app, profile_mode));
+        }
+
+        /// The launch's own permission mode when it named one, else `profile_mode`.
+        pub fn launchModeOver(app: *App, profile_mode: types.PermissionMode) types.PermissionMode {
+            if (comptime !@hasField(App, "launch_permission_override")) return profile_mode;
+            const explicit = app.launch_permission_override orelse return profile_mode;
+            if (explicit != profile_mode) debug_trace.eventf("profile", "profile_mode_launch_wins", .{}, "profile={s} launch={s}", .{ @tagName(profile_mode), @tagName(explicit) });
+            return explicit;
         }
 
         /// The permission mode `agent`'s profile gives it over `parent`, the
@@ -403,6 +417,24 @@ pub fn Runtime(comptime App: type) type {
                 @tagName(mode),
             });
             return mode;
+        }
+
+        /// Shows one warning for each entry of `agent`'s profile's `tools`
+        /// that names a tool fx no longer uses, or no tool of fx at all
+        /// (`control_names.writeProfileWarning`).
+        pub fn noticeProfileWarnings(app: *App, agent: *AppAgent) !void {
+            if (comptime !@hasDecl(App, "baseToolSet")) return;
+            const held = &agent.profile;
+            const entries = held.profile.tools orelse return;
+            const registry = app.baseToolSet().registry;
+            var text: std.Io.Writer.Allocating = .init(app.alloc);
+            defer text.deinit();
+            for (entries) |entry| {
+                text.clearRetainingCapacity();
+                const warned = control_names.writeProfileWarning(&text.writer, held.profile.name, entry, registry) catch return error.OutOfMemory;
+                if (!warned) continue;
+                try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{ .topic = "profile", .tone = .warning, .body = text.written() });
+            }
         }
 
         /// Traces how `agent`'s profile resolved: its ignored keys, prompt,

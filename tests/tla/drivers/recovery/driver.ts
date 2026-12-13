@@ -12,7 +12,9 @@
 // the lab holds. The model starts on either kind of host, one that can ask
 // the user and one that cannot, so the graph has an initial state for each.
 // The module treats both alike; only fx's end of a request that needs the
-// user differs (HostEnds).
+// user differs (HostEnds). A request whose provider names its own waits for
+// its 5xx (`capped`, the Google AI Ultra plan's 503 and 504) starts on every
+// host but the budgeted one, so the graph has five initial states.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/recovery/driver.ts
@@ -127,7 +129,7 @@ async function loadGraph(out: string): Promise<Graph> {
     states.set(id!, state);
     if (/style\s*=\s*filled/.test(rest!)) inits.push(id!);
   }
-  if (inits.length !== 3) fail(2, `the graph has ${inits.length} initial states, not one for each kind of host`);
+  if (inits.length !== 5) fail(2, `the graph has ${inits.length} initial states, not one for each kind of host and request`);
   console.log(`graph: ${states.size} states, ${run.durationMs} ms`);
   return { states, next, inits };
 }
@@ -137,7 +139,9 @@ async function loadGraph(out: string): Promise<Graph> {
 // fix, then a broken gateway, otherwise a complete answer. A broken gateway
 // fails as a 5xx or as a refused login, and a sign-in wait resends at the end
 // of its wait or when the sign-in fx opened closes, by the attempt's parity,
-// so both of each are walked. A block is a content filter's failure, and
+// so both of each are walked. A capped request's broken gateway is always a
+// 5xx that carries the provider's waits: the Google AI Ultra plan has no
+// refused fx login. A block is a content filter's failure, and
 // fx ending a request nobody can answer drops the module's state, since
 // that host keeps no record.
 function opsFor(label: string, s: Model): Op[] {
@@ -149,6 +153,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
+      if (s.gateway === "broken" && s.capped) return [{ op: "failed", kind: "server", capped: true }];
       if (s.gateway === "broken") return [{ op: "failed", kind: s.attempt % 2 === 0 ? "refused" : "server" }];
       return [{ op: "event", name: "succeeded" }];
     case "SignInPoll":
@@ -446,8 +451,18 @@ if (options.selfCheck) {
     },
     {
       name: "ignores the retry budget on a budgeted host",
-      target: "if (elapsed_ms +| requested_delay_ms > budget_ms) {",
-      planted: "if (false and elapsed_ms +| requested_delay_ms > budget_ms) {",
+      target: "    return elapsed_ms +| delay_ms > budget_ms;",
+      planted: "    return false and elapsed_ms +| delay_ms > budget_ms;",
+    },
+    {
+      name: "keeps resending a capped request on its last own wait",
+      target: "    if (state.scheduled_resends >= waits_ms.len) return finishFailed(state);\n    const delay_ms = waits_ms[state.scheduled_resends];",
+      planted: "    const delay_ms = waits_ms[@min(state.scheduled_resends, waits_ms.len - 1)];",
+    },
+    {
+      name: "waits its own backoff for a failure that names the provider's waits",
+      target: "    if (failure.resend_waits_ms) |waits| return waitOnSchedule(state, failure, waits, now_ms);\n",
+      planted: "",
     },
   ];
   let mutantsCaught = true;
