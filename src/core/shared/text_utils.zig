@@ -1542,6 +1542,58 @@ fn readsAsJsonDocument(text: []const u8) bool {
     return first < text.len and (text[first] == '{' or text[first] == '[');
 }
 
+/// The most bytes past a URL's end that `shellWordUserInfoEnd` reads of its
+/// shell word. User info that a shell word quotes is a name and a password,
+/// far shorter, and the bound keeps a text of many URL starts to one short
+/// read for each.
+const max_shell_user_info_bytes = 1024;
+
+/// Where the URL at `start` ends when a quote at `end` cuts its authority
+/// short and the rest of its shell word holds an `@`: at the first end byte
+/// past the word's last `@`, so all before that `@` is user info. A shell
+/// joins the word's quoted pieces into one URL, as `https://bob:pw@host/p`
+/// from `"https://"bob":"pw"@host/p"`, `'https://'bob':'pw'@host/p'` or
+/// `https://bob:"p w"@host/p`. Null in a JSON document, where a `"` that no
+/// `\` escapes ends a string, when a `/`, `?` or `#` already ended the
+/// authority, or when the word holds no `@`. The word ends at a space or tab
+/// outside quotes or at a line break. The URL starts inside the quote right
+/// before it, if any, and a quote that the line never closes is no quote
+/// from its first space on, so an apostrophe in prose takes in no email
+/// after it.
+fn shellWordUserInfoEnd(text: []const u8, start: usize, end: usize, json_document: bool) ?usize {
+    if (json_document or end >= text.len or (text[end] != '"' and text[end] != '\'')) return null;
+    const scheme_end = std.mem.find(u8, text[start..end], "://") orelse return null;
+    if (std.mem.findAny(u8, text[start + scheme_end + 3 .. end], "/?#") != null) return null;
+    var quote: ?u8 = if (start > 0 and (text[start - 1] == '"' or text[start - 1] == '\'')) text[start - 1] else null;
+    var last_at: ?usize = null;
+    // The first space inside the open quote, and the last `@` before it.
+    var quoted_space: ?usize = null;
+    var at_before_space: ?usize = null;
+    const limit = @min(text.len, end + max_shell_user_info_bytes);
+    var at = end;
+    while (at < limit) : (at += 1) {
+        const byte = text[at];
+        if (byte == '\n' or byte == '\r') break;
+        if (quote) |open| {
+            if (byte == open and !(open == '"' and text[at - 1] == '\\')) {
+                quote = null;
+                quoted_space = null;
+            } else if ((byte == ' ' or byte == '\t') and quoted_space == null) {
+                quoted_space = at;
+                at_before_space = last_at;
+            }
+        } else if (byte == ' ' or byte == '\t') {
+            break;
+        } else if (byte == '"' or byte == '\'') {
+            quote = byte;
+        }
+        if (byte == '@') last_at = at;
+    }
+    if (quote != null and quoted_space != null) last_at = at_before_space;
+    const user_info_end = last_at orelse return null;
+    return std.mem.findAnyPos(u8, text, user_info_end + 1, url_end_bytes) orelse text.len;
+}
+
 fn isUrlSpace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
 }
@@ -1580,7 +1632,10 @@ const UrlSpans = struct {
             var runs_on = false;
             if (self.json_document == null) self.json_document = readsAsJsonDocument(text);
             const stop = quoteStop(self.json_document.?, text, start);
-            if (end < text.len and !isUrlSpace(text[end]) and !closesJsonString(text, end, stop)) {
+            if (shellWordUserInfoEnd(text, start, end, self.json_document.?)) |user_info_end| {
+                end = user_info_end;
+                runs_on = true;
+            } else if (end < text.len and !isUrlSpace(text[end]) and !closesJsonString(text, end, stop)) {
                 const run_end = self.runEnd(end + 1, stop);
                 if (nextOf(text, end, "@", &self.next_at_sign) < run_end) {
                     end = run_end;
@@ -1707,6 +1762,11 @@ test "every mask hides a URL password that a shell word quotes, and a JSON strin
         "curl https://\"bob\":\"opaque-userinfo-dq2\"@api.example.com/v1 -o out",
         "curl https://carol:'opaque-userinfo-sq'@api.example.com/v1",
         "curl \"https://dave:\"opaque-userinfo-dq3\"@api.example.com/v1\"",
+        // A URL that opens a shell string, with its user info in later quoted
+        // pieces of the same word, which the shell joins into one URL.
+        "curl \"https://\"erin\":\"opaque-userinfo-word1\"@api.example.com/v1\" -o out",
+        "curl 'https://'fay':'opaque-userinfo-word2'@api.example.com/v1'",
+        "curl https://\"gus:opaque-userinfo-word3\"@api.example.com/v1",
         "{\"command\":\"curl https://alice:\\\"opaque-userinfo-json1\\\"@api.example.com/v1\"}",
         "{\"command\":\"curl https://\\\"bob\\\":\\\"opaque-userinfo-json2\\\"@api.example.com/v1\"}",
     };
@@ -1723,16 +1783,34 @@ test "every mask hides a URL password that a shell word quotes, and a JSON strin
                 try std.testing.expect(std.mem.find(u8, shown, "@api.example.com/v1") != null);
         }
     }
+    // A quoted password with a space in it is one shell word too.
+    for ([_][]const u8{
+        "curl https://hal:\"opaque-userinfo spaced\"@api.example.com/v1 -o out",
+        "curl \"https://\"ivy\":'opaque-userinfo spaced'\"@api.example.com/v1\"",
+    }) |text| {
+        var buf: [256]u8 = undefined;
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskToolSecrets(arena, text), try maskSecretsCutShort(arena, text), maskSecretsInto(&buf, text) }) |shown| {
+            errdefer std.debug.print("text: {s}\nshown: {s}\n", .{ text, shown });
+            try std.testing.expect(std.mem.find(u8, shown, "opaque-userinfo") == null);
+        }
+    }
     // The quote that closes a URL's string before `,`, `]`, `}` or a member's
     // `:` ends it, so the next field's `@` takes nothing in, in a JSON
-    // document or in plain text that quotes one.
+    // document or in plain text that quotes one. An email that a space
+    // keeps apart from a URL in prose is no user info, also after a quote
+    // that the line never closes.
     for ([_][]const u8{
         "[\"https://api.example.com/v1\",\"ops@example.com\"]",
         "{\"url\":\"https://api.example.com/v1\",\"mail\":\"ops@example.com\"}",
         "{\"https://api.example.com\":\"ops@example.com\"}",
+        "{\"url\":\"https://example.com/\",\"note\":\"a@b\"}",
+        "{\"url\":\"https://example.com\",\"note\":\"a@b\"}",
         "sent {\"url\":\"https://api.example.com/v1\",\"mail\":\"ops@example.com\"}",
-        "sent {\"url\":\"https://api.example.com\",\"mail\":\"ops@example.com\"}",
         "sent [\"https://api.example.com\" , \"ops@example.com\"]",
+        "See https://example.com/docs or mail ops@example.com.",
+        "See https://example.com or mail ops@example.com.",
+        "See \"https://example.com\" or mail ops@example.com.",
+        "It's at https://example.com' or mail ops@example.com.",
     }) |text| {
         errdefer std.debug.print("text: {s}\n", .{text});
         try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
@@ -3890,7 +3968,10 @@ fn urlAt(text: []const u8, start: usize, json_document: bool) ?UrlAt {
     var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
     var runs_on = false;
     const stop = quoteStop(json_document, text, start);
-    if (end < text.len and !isUrlSpace(text[end]) and !closesJsonString(text, end, stop)) {
+    if (shellWordUserInfoEnd(text, start, end, json_document)) |user_info_end| {
+        end = user_info_end;
+        runs_on = true;
+    } else if (end < text.len and !isUrlSpace(text[end]) and !closesJsonString(text, end, stop)) {
         const run_end = urlRunEnd(text, end + 1, stop);
         if (std.mem.findScalar(u8, text[end..run_end], '@') != null) {
             end = run_end;

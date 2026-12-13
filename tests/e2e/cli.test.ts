@@ -16368,12 +16368,24 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-dq-pass-4b1e", "opaque-dq-pass-8c2d", "opaque-sq-pass-3f7a"];
+      const opaque = [
+        "opaque-dq-pass-4b1e",
+        "opaque-dq-pass-8c2d",
+        "opaque-sq-pass-3f7a",
+        "opaque-word-pass-5a9c",
+        "opaque-word-pass-6b0d",
+        "opaque-word-pass-7c1e",
+      ];
+      // The last three are one shell word each that the shell joins into one URL, such as
+      // `"https://"dave":"pw"@host/p"`, whose URL opens a shell string.
       const command = [
         "true",
         `https://alice:"${opaque[0]}"@api.example.com/v1/a`,
         `https://"bob":"${opaque[1]}"@api.example.com/v1/b`,
         `https://carol:'${opaque[2]}'@api.example.com/v1/c`,
+        `"https://"dave":"${opaque[3]}"@api.example.com/v1/d"`,
+        `'https://'erin':'${opaque[4]}'@api.example.com/v1/e'`,
+        `https://"fay:${opaque[5]}"@api.example.com/v1/f`,
       ].join(" ");
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
@@ -16406,7 +16418,7 @@ describe("cli: ask stream events", () => {
           const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
           const call = lines.at(-1).tool_calls.find((each: { call_id: string }) => each.call_id === "call_quoted_password");
           expect(call.status).toBe("success");
-          for (const path of ["@api.example.com/v1/a", "@api.example.com/v1/b", "@api.example.com/v1/c"]) {
+          for (const path of ["a", "b", "c", "d", "e", "f"].map((name) => `@api.example.com/v1/${name}`)) {
             expect(call.arguments.command).toContain(path);
           }
         }
