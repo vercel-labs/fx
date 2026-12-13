@@ -650,6 +650,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn runLogoutCommand(app: *App, agent: *AppAgent, target: []const u8) !void {
+            // A sign-out counts even when it leaves the credential in use as
+            // it was, such as one of fx on a local connection.
+            noteProviderChoice(app);
             if (try rejectPendingPreparation(app)) return;
             if (try rejectFinishingSignInRefresh(app)) return;
             if (hostManagesAuth(app)) {
@@ -1675,8 +1678,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The person's provider choices so far and what `agent` runs on: its
-        /// identity, its provider, and the auth runtime's `routingStamp`. A
-        /// background model change, such as Token Pass's start model, keeps it.
+        /// identity, its provider, the auth runtime's `routingStamp`, and the
+        /// stamp of the credential that provider uses (`credentialStampFor`). A background model change, such as Token Pass's
+        /// start model, keeps it.
         fn keySaveContext(app: *App, agent: *AppAgent) ?auth_runtime.KeySaveContext {
             if (comptime !@hasField(App, "provider_selection")) return null;
             var hasher = std.hash.Wyhash.init(app.auth.routingStamp());
@@ -1686,6 +1690,7 @@ pub fn Runtime(comptime App: type) type {
             hasher.update(provider.label());
             return .{
                 .choice_generation = app.provider_selection.choice_generation,
+                .credential_stamp = app.auth.credentialStampFor(provider),
                 .routing_stamp = hasher.final(),
             };
         }
@@ -1946,6 +1951,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginChatGptSignIn(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .codex })) return;
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openChatGptSignInPickerFromRoot(app.alloc);
@@ -1961,6 +1967,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginGrokSignIn(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .grok })) return;
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGrokSignInPickerFromRoot(app.alloc);
@@ -2004,6 +2011,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginGoogleSignIn(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .google })) return;
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc);
@@ -3217,6 +3225,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginSignIn(app: *App, agent: *AppAgent, from_root: bool) !void {
+            noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .{ .sign_in = .gateway })) return;
             try app.flushBeforeBlockingExternalWork();
 
@@ -7099,7 +7108,7 @@ test "every provider, credential, team, and sign-in choice advances the provider
 
     // A key save started before any of these only stores its key
     // (`auth_runtime.Runtime.takeApiKeySaveResult`).
-    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in };
+    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in, fx_sign_in, chatgpt_sign_in, grok_sign_in };
     var missed: usize = 0;
     for (std.enums.values(Choice)) |choice| {
         const before = app.provider_selection.choice_generation;
@@ -7110,6 +7119,10 @@ test "every provider, credential, team, and sign-in choice advances the provider
             .team_apply => _ = try rt.applyTeamChoice(&app, app.agent(), 0),
             .gateway_sign_in => try rt.beginSignInForProviderPicker(&app, app.agent()),
             .google_sign_in => try rt.beginGoogleSignInForProviderPicker(&app, app.agent()),
+            // The sign-ins a failed request opens.
+            .fx_sign_in => try rt.beginSignIn(&app, app.agent(), false),
+            .chatgpt_sign_in => try rt.beginChatGptSignIn(&app, app.agent()),
+            .grok_sign_in => try rt.beginGrokSignIn(&app, app.agent()),
         }
         if (app.provider_selection.choice_generation == before) {
             std.debug.print("choice {t} left the generation at {d}\n", .{ choice, before });

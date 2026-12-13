@@ -2534,6 +2534,9 @@ pub fn Runtime(comptime App: type) type {
             }
             picker.selection_failure = null;
             const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
+            // The pick is the choice, also while the session opens or asks
+            // where to work.
+            noteConversationChoice(app);
             _ = try open.enter(v2_store, request);
             requestPickerFrame(app);
             return true;
@@ -2996,6 +2999,8 @@ pub fn Runtime(comptime App: type) type {
         /// copy of each of them or of none. Returns the chosen prompt's text
         /// for the composer once it forked, else null; caller owns it.
         pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !?[]u8 {
+            // The fork is the choice, also while it asks about subagents.
+            noteConversationChoice(app);
             const menu = &agent.session_persistence.fork_menu;
             if (menu.question) |children| {
                 const yes = bring orelse return null;
@@ -4056,6 +4061,7 @@ pub fn Runtime(comptime App: type) type {
             const v2_store = agent.session_persistence.v2_store orelse return error.SessionStoreUnavailable;
             var request = try session_persistence.SessionPickerOpen.Request.init(session_id, app.workspace_root);
             request.stay_here = true;
+            noteConversationChoice(app);
             const started = try agent.session_persistence.session_picker_open.enter(v2_store, request);
             requestPickerFrame(app);
             return started;
