@@ -682,6 +682,31 @@ describe("fx doctor local checks", () => {
     ]);
   });
 
+  // A profile reads whole tool names and * on its own, and never decides MCP tools, so it ignores patterns, !*, and
+  // mcp_ names. Each gets a warning, and advice for an entry written with ! keeps the !.
+  test("a profile entry fx ignores, a left-out provider or unknown name, and an empty mcp_select_tool pattern each warn truly", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { "": "deny" } } }));
+    mkdirSync(join(r.home, ".fx", "agents", "wilds"), { recursive: true });
+    writeFileSync(join(r.home, ".fx", "agents", "wilds", "profile.json"), JSON.stringify({
+      description: "Wild entries",
+      tools: ["*", "!exa_search", "!toolbx", "!*", "read_*", "!shell*", "mcp_linear_list", "!mcp_linear_delete"],
+    }));
+    const { stdout, code } = await doctor(r, env(r), ["config"]);
+    expect(code).toBe(0);
+    const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+    expect(warnings).toEqual([
+      "config: The rule deny mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.",
+      "profiles: Profile wilds lists !exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write !web_search instead.",
+      "profiles: Profile wilds lists !toolbx, which is not a tool fx has, so fx ignores it. Did you mean !toolbox?",
+      "profiles: Profile wilds lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list.",
+      "profiles: Profile wilds lists read_*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it. List each tool by its name, such as read_file.",
+      "profiles: Profile wilds lists !shell*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it and leaves no tool out. Write ! and each tool's name, such as !shell.",
+      "profiles: Profile wilds lists mcp_linear_list, but a profile's tools never decide MCP tools, so fx ignores it. MCP tools follow mcp_servers: list a server there to let the agent use its tools.",
+      "profiles: Profile wilds lists !mcp_linear_delete, but a profile's tools never decide MCP tools, so fx ignores it and leaves no MCP tool out. To keep a server's tools from the agent, leave the server out of mcp_servers.",
+    ]);
+  });
+
   test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");
