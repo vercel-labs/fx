@@ -933,22 +933,21 @@ function fxEnvReads(src: string): Set<string> {
   const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
   const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
   const named = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"\s*;/g;
-  const alias = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*(?:\w+\.)+(\w+)\s*;/g;
   const callArguments = /\b\w*env\w*\(([^)\n]*)/gi;
   const reads = new Set<string>();
   const constants: FxNameConstant[] = [];
-  const bytes = new Map<string, Buffer>();
-  // In the order of their paths, so that a test can give the same files in
-  // another order by their names alone.
+  // Each file is read and decoded once, in the order of the paths, so that a
+  // test can give the same files in another order by their names alone. The
+  // rounds below search every file for the pub names, so each is decoded.
+  const texts = new Map<string, string>();
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" }).sort()) {
-    if (file.endsWith(".zig")) bytes.set(file, readFileSync(join(src, file)));
+    if (file.endsWith(".zig")) texts.set(file, readFileSync(join(src, file), "utf8"));
   }
   // Each read and each name constant is on one line that names an FX_
-  // variable, and most files name none: a search of the raw bytes skips
-  // them before any decoding (FXC-4260).
-  for (const [file, data] of bytes) {
-    if (data.indexOf('"FX_') < 0) continue;
-    for (const line of linesHolding(data.toString("utf8"), '"FX_')) {
+  // variable, and most files name none.
+  for (const [file, text] of texts) {
+    if (!text.includes('"FX_')) continue;
+    for (const line of linesHolding(text, '"FX_')) {
       for (const match of line.matchAll(call)) reads.add(match[1]!);
       for (const match of line.matchAll(constant)) reads.add(match[1]!);
       for (const match of line.matchAll(named)) constants.push(fxNameConstant(file, match[2]!, match[1] !== undefined, match[3]!));
@@ -961,7 +960,6 @@ function fxEnvReads(src: string): Set<string> {
   // searched yet, and a constant made of the name takes the pair's FX_ name.
   // A new pub pair goes to the next round, so the result is the same in any
   // order of the files and the rounds (FXC-4291).
-  const texts = new Map([...bytes].map(([file, data]) => [file, data.toString("utf8")]));
   const taken = new Map<string, Set<string>>();
   const searched = new Set<string>();
   const queue = (round: Map<string, Set<string>>, name: string, fxName: string) => {
@@ -975,24 +973,15 @@ function fxEnvReads(src: string): Set<string> {
   for (const c of constants) if (c.isPub) queue(round, c.name, c.fxName);
   while (round.size > 0) {
     const next = new Map<string, Set<string>>();
-    const qualified = new RegExp(`\\.(${[...round.keys()].join("|")})\\b`, "g");
+    const names = [...round.keys()];
+    const qualified = new RegExp(`\\.(${names.join("|")})\\b`, "g");
     for (const [file, text] of texts) {
       const found = new Set([...text.matchAll(qualified)].map((match) => match[1]!));
       if (found.size === 0) continue;
       if (!taken.has(file)) taken.set(file, new Set());
       for (const name of found) {
         taken.get(file)!.add(name);
-        for (const line of linesHolding(text, `.${name}`)) {
-          for (const match of line.matchAll(alias)) {
-            if (match[3] !== name) continue;
-            const isPub = match[1] !== undefined;
-            for (const fxName of round.get(name)!) {
-              if (constants.some((c) => c.file === file && c.name === match[2] && c.fxName === fxName)) continue;
-              constants.push(fxNameConstant(file, match[2]!, isPub, fxName));
-              if (isPub) queue(next, match[2]!, fxName);
-            }
-          }
-        }
+        takeAliases(constants, file, text, name, round.get(name)!, (alias, fxName) => queue(next, alias, fxName));
       }
     }
     round = next;
@@ -1013,6 +1002,33 @@ function fxEnvReads(src: string): Set<string> {
     }
   }
   return reads;
+}
+
+/// Adds to `constants` each constant of `file` made of the pub name `name`,
+/// such as `pub const socket_env = child_env.bridge_socket_name;`, with each
+/// FX_ name in `fxNames`, and hands each new pub one to `queuePub` for the
+/// next round. A constant it has already covers a new one, but a pub one is
+/// new beside one that is not, since only a pub one reaches other files.
+function takeAliases(
+  constants: FxNameConstant[],
+  file: string,
+  text: string,
+  name: string,
+  fxNames: Set<string>,
+  queuePub: (alias: string, fxName: string) => void,
+) {
+  const alias = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*(?:\w+\.)+(\w+)\s*;/g;
+  for (const line of linesHolding(text, `.${name}`)) {
+    for (const match of line.matchAll(alias)) {
+      if (match[3] !== name) continue;
+      const isPub = match[1] !== undefined;
+      for (const fxName of fxNames) {
+        if (constants.some((c) => c.file === file && c.name === match[2] && c.fxName === fxName && (c.isPub || !isPub))) continue;
+        constants.push(fxNameConstant(file, match[2]!, isPub, fxName));
+        if (isPub) queuePub(match[2]!, fxName);
+      }
+    }
+  }
 }
 
 // From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
@@ -1052,6 +1068,7 @@ test("the FX_ read scan counts a camelCase reader and a constant that names a na
         'pub const planted_chain = "FX_PLANTED_CHAIN";',
         'pub const planted_local = "FX_PLANTED_LOCAL";',
         'pub const planted_unread = "FX_PLANTED_UNREAD";',
+        'pub const planted_scoped = "FX_PLANTED_SCOPED";',
       ],
       "wire.zig": [
         'const child = @import("child.zig");',
@@ -1064,10 +1081,23 @@ test("the FX_ read scan counts a camelCase reader and a constant that names a na
       "reader.zig": [
         'const wire = @import("wire.zig");',
         'const chain = @import("nested/chain.zig");',
+        'const scoped = @import("scoped.zig");',
         "fn read() void {",
         "    _ = io_mod.getenv(wire.socket_env);",
         "    _ = io_mod.getenv(chain.chain_two);",
+        "    _ = io_mod.getenv(scoped.Public.scoped_name);",
         "}",
+      ],
+      // A constant that is not pub, then a pub one of the same name in another
+      // struct: the first does not cover the second, which another file reads.
+      "scoped.zig": [
+        'const child = @import("child.zig");',
+        "const Private = struct {",
+        "    const scoped_name = child.planted_scoped;",
+        "};",
+        "pub const Public = struct {",
+        "    pub const scoped_name = child.planted_scoped;",
+        "};",
       ],
       // A constant of the file's own that names one, read by its own name.
       "local.zig": ['const child = @import("child.zig");', "const local = child.planted_local;", "fn read() void {", "    _ = std.posix.getenv(local);", "}"],
@@ -1075,7 +1105,7 @@ test("the FX_ read scan counts a camelCase reader and a constant that names a na
     mkdirSync(join(src, "nested"));
     for (const [name, lines] of Object.entries(files)) writeFileSync(join(src, name), lines.join("\n") + "\n");
     // FX_PLANTED_UNREAD has a constant that names it, but no reader takes it.
-    expect([...fxEnvReads(src)].sort()).toEqual(["FX_PLANTED_ALIAS", "FX_PLANTED_CAMEL", "FX_PLANTED_CHAIN", "FX_PLANTED_LOCAL"]);
+    expect([...fxEnvReads(src)].sort()).toEqual(["FX_PLANTED_ALIAS", "FX_PLANTED_CAMEL", "FX_PLANTED_CHAIN", "FX_PLANTED_LOCAL", "FX_PLANTED_SCOPED"]);
   } finally {
     rmSync(src, { recursive: true, force: true });
   }
@@ -2860,13 +2890,22 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     });
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
-    await session?.kill();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
-    if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
-    rmSync(root, { recursive: true, force: true });
+      await session?.kill();
+    } finally {
+      // The seed session keeps the server up for 60 s, so it goes also when
+      // the kill fails. A server that is gone already fails this command,
+      // which leaves nothing to stop.
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      } catch {}
+    }
+    try {
+      if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+      if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
