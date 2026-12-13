@@ -2,13 +2,13 @@
 // that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
@@ -83,6 +83,28 @@ function env(r: Root, extra: Record<string, string | undefined> = {}): Record<st
   return Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined)) as Record<string, string>;
 }
 
+/** setpriv's flags that drop every capability, so a file's mode decides who reads it. */
+const DROP_CAPABILITIES = "--inh-caps=-all --ambient-caps=-all --bounding-set=-all";
+
+/** The full path of a setpriv whose `DROP_CAPABILITIES` leave a file of mode
+ * 0111 unreadable, as it is for a user who is not root; null when this machine
+ * has none, such as macOS. */
+function setprivThatDropsReads(): string | null {
+  if (!existsSync("/proc/self/exe")) return null;
+  const setpriv = Bun.which("setpriv");
+  if (!setpriv) return null;
+  const dir = mkdtempSync(join("/tmp", "fx-doctor-setpriv-"));
+  try {
+    const probe = join(dir, "probe");
+    writeFileSync(probe, "");
+    chmodSync(probe, 0o111);
+    const run = spawnSync("/bin/sh", ["-c", `exec "$1" ${DROP_CAPABILITIES} /bin/sh -c 'test ! -r "$1"' sh "$2"`, "sh", setpriv, probe]);
+    return run.status === 0 ? setpriv : null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** doctor's text report: a check line is two spaces, its mark, its name in
  * a column, and its detail; its fix, when it has one, is the next line. */
 const MARK = { ok: "\u2713", warn: "!", fail: "\u2717" } as const;
@@ -123,7 +145,8 @@ async function doctor(r: Root, environment: Record<string, string>, args: string
 
 /** Processes whose command line contains `marker`. */
 function running(marker: string): string {
-  return spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
+  const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
+  return answeredToolRun(run, `pgrep -f ${marker}`).stdout.toString().trim();
 }
 
 /** An fx login with no team, which loads only the public model list. */
@@ -371,6 +394,19 @@ describe("fx doctor areas", () => {
     expect(s.requests()).toBe(asked);
   }, TIMEOUT);
 
+  test("the git check's gh gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const r = makeRoot();
+    gitRepo(r);
+    const seenPath = join(r.root, "gh-seen.txt");
+    writeScript(join(r.bin, "gh"), `printf 'socket=%s token=%s prompt=%s' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GH_PROMPT_DISABLED" > '${seenPath}'\nexit 0`);
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const result = await doctor(r, env(r, outer), ["git", "--json"]);
+    expect(JSON.parse(result.stdout).areas).toEqual(["git"]);
+    // gh still gets the rest of what doctor gives it, such as its prompts turned off.
+    expect(readFileSync(seenPath, "utf8")).toBe("socket= token= prompt=1");
+  }, TIMEOUT);
+
   test("a gateway and an MCP server that never answer cost nothing to a run that names neither", async () => {
     const s = markedSetup(() => new Promise<Response>(() => {}));
     const local = ["install", "config", "sessions", "git", "skills", "themes"];
@@ -429,6 +465,33 @@ describe("fx doctor areas", () => {
     expect(oddJson.mcp.servers).toEqual([]);
     expect(oddJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
     expect(oddJson.checks[0].detail).toBe("~/.fx/mcp.json server 'bad\\x1bname' was skipped: its name has a character fx won't print.");
+
+    // A server that needs a variable that is not set is held back, as the
+    // MCP host holds it back, and its note is the area's line.
+    const unset = makeRoot();
+    writeFileSync(join(unset.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { needs_env: { command: ["/bin/true", "${DOCTOR_E2E_UNSET_VAR}"] } } }));
+    const unsetJson = JSON.parse((await doctor(unset, env(unset), ["mcp", "--json"])).stdout);
+    expect(unsetJson.mcp.servers).toEqual([]);
+    expect(unsetJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
+    expect(unsetJson.checks[0].detail).toContain("server 'needs_env' field argument requires environment variable 'DOCTOR_E2E_UNSET_VAR'");
+
+    // With no HOME, fx starts no MCP server, so a project's servers are not
+    // checked, and the area says so.
+    const project = makeRoot();
+    writeFileSync(join(project.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const projectText = await doctor(project, env(project, { HOME: undefined }), ["mcp"]);
+    expect(projectText.stdout).toContain("\nMCP servers\n  ! mcp        1 MCP server was not checked: HOME is not set to an absolute path\n               fix: set HOME, then run fx doctor mcp again\n");
+
+    // A config issue beside them is its own line, and does not stand in for
+    // the servers that were not checked.
+    const mixed = makeRoot();
+    writeFileSync(join(mixed.workspace, ".mcp.json"), JSON.stringify({
+      mcpServers: { proj1: { command: "/bin/true" }, proj2: { command: "/bin/true" }, bad1: { type: "http", url: "http://example.com/mcp" } },
+    }));
+    const mixedJson = JSON.parse((await doctor(mixed, env(mixed, { HOME: undefined }), ["mcp", "--json"])).stdout);
+    expect(mixedJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
+    expect(mixedJson.checks[0].detail).toContain(".mcp.json server 'bad1' was skipped");
+    expect(mixedJson.checks[1]).toMatchObject({ detail: "2 MCP servers were not checked: HOME is not set to an absolute path", fix: "set HOME, then run fx doctor mcp again" });
   }, TIMEOUT);
 
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {
@@ -528,6 +591,112 @@ describe("fx doctor exit code and output", () => {
     }
   }, TIMEOUT);
 
+  // From #5639's deep review (FXC-4027): a mark that the wrap left alone in a
+  // header value drew a line of only its indent.
+  test.skipIf(!tmuxAvailable())("a header value draws no line for a mark that the wrap leaves alone", async () => {
+    const r = makeRoot();
+    // The folder's name puts a mark between two spaces right where the
+    // Workspace value wraps: the value's column starts at 15, and the pane is
+    // as wide as the path up to the mark.
+    const before = join(r.workspace, "a");
+    const after = "b".repeat(before.length);
+    const folder = `${before} \u0301 ${after}`;
+    mkdirSync(folder);
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor config; echo DOCTOR-ENDED`)}`;
+    const session = await TmuxSession.create({ cmd, cwd: folder, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 15 + before.length });
+    try {
+      await session.waitForText("DOCTOR-ENDED", 15_000);
+      const screen = await session.captureFullScrollback();
+      const lines = screen.split("\n").map((line) => line.trimEnd());
+      const workspace = lines.findIndex((line) => line.startsWith("  Workspace    "));
+      expect(lines[workspace], screen).toBe(`  Workspace    ${before}`);
+      expect(lines[workspace + 1], screen).toBe(`${" ".repeat(15)}${after}`);
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+
+  // Needs Linux's procfs, where the kernel names a running binary whose file an update replaced.
+  test.skipIf(!existsSync("/proc/self/exe"))("an fx that an update replaced on disk is named where it is installed, not as another fx on PATH", () => {
+    const r = makeRoot();
+    const installed = join(r.bin, "fx");
+    copyFileSync(FX_BIN, installed);
+    chmodSync(installed, 0o755);
+    const staged = join(r.bin, "fx.new");
+    copyFileSync(FX_BIN, staged);
+    chmodSync(staged, 0o755);
+    // The shell holds the installed fx open, renames the new fx over it as an
+    // update does (`upgrade_helpers.replaceBinary`), and runs the old one
+    // through the open file, which the kernel then names "<path> (deleted)":
+    // as when a long fx session runs its own `$FX_BIN doctor` after an update.
+    // PATH holds only the test's bin folder, so mv is named in full.
+    const run = spawnSync("/bin/sh", ["-c", 'exec 3< "$1"; /bin/mv "$2" "$1"; exec /proc/self/fd/3 doctor install --json', "sh", installed, staged], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 30_000,
+    });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const json = JSON.parse(run.stdout.toString());
+    const install = json.checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${installed} (`);
+    expect(run.stdout.toString()).not.toContain("(deleted)");
+  }, TIMEOUT);
+
+  test.skipIf(!existsSync("/proc/self/exe"))("an fx whose own file name ends in \" (deleted)\" is named by that whole name", () => {
+    const r = makeRoot();
+    // No update replaced this one: the name is the file's own.
+    const binary = join(r.bin, "fx (deleted)");
+    copyFileSync(FX_BIN, binary);
+    chmodSync(binary, 0o755);
+    const run = spawnSync("/bin/sh", ["-c", 'exec "$1" doctor install --json', "sh", binary], { cwd: r.workspace, env: env(r), timeout: 30_000 });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${binary} (`);
+  }, TIMEOUT);
+
+  test.skipIf(!existsSync("/proc/self/exe"))("a named pipe where the kernel names the replaced fx does not hold up doctor", () => {
+    const r = makeRoot();
+    const installed = join(r.bin, "fx");
+    copyFileSync(FX_BIN, installed);
+    chmodSync(installed, 0o755);
+    const staged = join(r.bin, "fx.new");
+    copyFileSync(FX_BIN, staged);
+    chmodSync(staged, 0o755);
+    // A pipe that no one writes: fx looks at what is there, and never opens it.
+    expect(spawnSync("mkfifo", [`${installed} (deleted)`]).status).toBe(0);
+    // A doctor that waits on the pipe is stopped, and fails the test.
+    const run = spawnSync("/bin/sh", ["-c", 'exec 3< "$1"; /bin/mv "$2" "$1"; exec /proc/self/fd/3 doctor install --json', "sh", installed, staged], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    expect(run.signal, "doctor waited on the pipe").toBeNull();
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${installed} (`);
+  }, TIMEOUT);
+
+  const setpriv = setprivThatDropsReads();
+  test.skipIf(setpriv === null)("an fx that its user may run but not read, whose own file name ends in \" (deleted)\", is named by that whole name", () => {
+    const r = makeRoot();
+    const binary = join(r.bin, "fx (deleted)");
+    copyFileSync(FX_BIN, binary);
+    chmodSync(binary, 0o111);
+    const run = spawnSync("/bin/sh", ["-c", `exec "$1" ${DROP_CAPABILITIES} "$2" doctor install --json`, "sh", setpriv!, binary], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 30_000,
+    });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${binary} (`);
+  }, TIMEOUT);
+
   test("--help names every area, --all, --fix, and --deep, and a bad flag still exits 2, named as the flag that is wrong", async () => {
     const r = makeRoot();
     const help = await doctor(r, env(r), ["--help"]);
@@ -549,6 +718,58 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
+  test("a rule, a profile, or a hook written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true },
+      permission: { capability_search: "deny", read_fil: "deny", read_file: "allow", mcp_select_tool: { a: "deny" } },
+    }));
+    // Two servers whose tools' names can start the same way, so the advice for `a` names `a_b` too.
+    const server = { type: "local", command: ["true"], enabled: true };
+    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server, a_b: server } }));
+    mkdirSync(join(r.home, ".fx", "agents", "worker"), { recursive: true });
+    writeFileSync(join(r.home, ".fx", "agents", "worker", "profile.json"), JSON.stringify({ description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool", "!capability_search", "exa_search"] }));
+    writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
+    const { stdout, code } = await doctor(r, env(r), ["config"]);
+    expect(code).toBe(0);
+    const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+    expect(warnings).toEqual([
+      "config: The rule deny capability_search still stops the agent from searching skills and tools. fx no longer uses the name capability_search, but the rule keeps working, since no newer rule stops a search. To keep one MCP tool out of search, deny it by its name, such as mcp_files_*.",
+      "config: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
+      "config: The rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b.",
+      "profiles: Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?",
+      "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.",
+      "profiles: Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent. To keep MCP tools out of search, leave their servers out of mcp_servers. To keep the agent from searching and opening skills and tools, write !toolbox: that also keeps the main agent from running tools that way, but a subagent can still run the MCP tools of the servers its profile allows.",
+      "profiles: Profile worker lists exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.",
+      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
+    ]);
+  });
+
+  // A profile reads whole tool names and * on its own, and never decides MCP tools, so it ignores patterns, !*, and
+  // mcp_ names. Each gets a warning, and advice for an entry written with ! keeps the !.
+  test("a profile entry fx ignores, a left-out provider or unknown name, and an empty mcp_select_tool pattern each warn truly", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { "": "deny" } } }));
+    mkdirSync(join(r.home, ".fx", "agents", "wilds"), { recursive: true });
+    writeFileSync(join(r.home, ".fx", "agents", "wilds", "profile.json"), JSON.stringify({
+      description: "Wild entries",
+      tools: ["*", "!exa_search", "!toolbx", "!*", "read_*", "!shell*", "mcp_linear_list", "!mcp_linear_delete"],
+    }));
+    const { stdout, code } = await doctor(r, env(r), ["config"]);
+    expect(code).toBe(0);
+    const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+    expect(warnings).toEqual([
+      "config: The rule deny mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.",
+      "profiles: Profile wilds lists !exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write !web_search instead.",
+      "profiles: Profile wilds lists !toolbx, which is not a tool fx has, so fx ignores it. Did you mean !toolbox?",
+      "profiles: Profile wilds lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list.",
+      "profiles: Profile wilds lists read_*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it. List each tool by its name, such as read_file.",
+      "profiles: Profile wilds lists !shell*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it and leaves no tool out. Write ! and each tool's name, such as !shell.",
+      "profiles: Profile wilds lists mcp_linear_list, but a profile's tools never decide MCP tools, so fx ignores it. MCP tools follow mcp_servers: list a server there to let the agent use its tools.",
+      "profiles: Profile wilds lists !mcp_linear_delete, but a profile's tools never decide MCP tools, so fx ignores it and leaves no MCP tool out. To keep a server's tools from the agent, leave the server out of mcp_servers.",
+    ]);
+  });
+
   test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");
@@ -693,6 +914,34 @@ describe("fx doctor local checks", () => {
     writeFileSync(join(skill, "SKILL.md"), "---\nname: not a safe name/../x\n---\nbody\n");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["skills"]);
     expect(result.stdout).toMatch(/^  ! skills +.*broken/m);
+  }, TIMEOUT);
+
+  test("a linked skill folder in the fx skills folder is named with why it was skipped, and its fix clears it", async () => {
+    const r = makeRoot();
+    const source = join(r.home, "src", "orc-worker");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "SKILL.md"), "---\nname: orc-worker\ndescription: linked\n---\nbody\n");
+    const managedLink = join(r.home, ".fx", "skills", "orc-worker");
+    mkdirSync(join(r.home, ".fx", "skills"), { recursive: true });
+    symlinkSync(source, managedLink, "dir");
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+
+    const text = await doctor(r, environment, ["skills"]);
+    expect(text.stdout).toContain(`${managedLink} was skipped: it is a link, and fx follows no links in this folder`);
+    expect(text.stdout).toContain(`${FIX}move the skill folder here, or link it from ~/.agents/skills instead`);
+
+    const json = JSON.parse((await doctor(r, environment, ["skills", "--json"])).stdout);
+    expect(json.checks).toContainEqual(expect.objectContaining({
+      status: "warn",
+      detail: `${managedLink} was skipped: it is a link, and fx follows no links in this folder`,
+      fix: "move the skill folder here, or link it from ~/.agents/skills instead",
+    }));
+
+    rmSync(managedLink);
+    mkdirSync(join(r.home, ".agents", "skills"), { recursive: true });
+    symlinkSync(source, join(r.home, ".agents", "skills", "orc-worker"), "dir");
+    const fixed = await doctor(r, environment, ["skills"]);
+    expect(fixed.stdout).toMatch(/^  ✓ skills +every skill file loads$/m);
   }, TIMEOUT);
 });
 
@@ -867,8 +1116,48 @@ describe("fx doctor MCP", () => {
     const unreadable = makeRoot();
     writeFileSync(join(unreadable.workspace, ".mcp.json"), "{not json\n");
     const whole = await doctor(unreadable, env(unreadable, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json server 'unknown' was skipped: invalid_json.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
+    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
+    expect(whole.stdout).not.toContain("unknown");
     expect(whole.code).toBe(1);
+
+    // A .mcp.json that is not a regular file is named as the file, not as a server.
+    const folder = makeRoot();
+    mkdirSync(join(folder.workspace, ".mcp.json"));
+    const notFile = await doctor(folder, env(folder, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(notFile.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
+
+    // A link to a good file is refused as a link, not as too big or unreadable.
+    const linked = makeRoot();
+    writeFileSync(join(linked.root, "real.json"), JSON.stringify({ mcpServers: { real: { command: "/bin/true" } } }));
+    symlinkSync(join(linked.root, "real.json"), join(linked.workspace, ".mcp.json"));
+    const link = await doctor(linked, env(linked, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(link.stdout).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
+
+    // A file of exactly 1 MiB is read; one byte more is refused as too big.
+    const mib = 1024 * 1024;
+    const sized = (size: number) => {
+      const head = `{"mcpServers":{"big":{"command":"/bin/true"}},"pad":"`;
+      return head + "x".repeat(size - head.length - 2) + `"}`;
+    };
+    const atLimit = makeRoot();
+    writeFileSync(join(atLimit.workspace, ".mcp.json"), sized(mib));
+    const atLimitJson = JSON.parse((await doctor(atLimit, env(atLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
+    expect(atLimitJson.mcp.servers.map((server: any) => server.name)).toEqual(["big"]);
+    expect(atLimitJson.checks.filter((check: any) => check.name === "mcp_config")).toEqual([]);
+    const overLimit = makeRoot();
+    writeFileSync(join(overLimit.workspace, ".mcp.json"), sized(mib + 1));
+    const tooBig = await doctor(overLimit, env(overLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(tooBig.stdout).toContain(".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers.\n");
+
+    // A ~/.fx/mcp.json fx can't read stops every MCP server, so the
+    // project's server is still listed, and doctor says it was not checked.
+    const brokenProfile = makeRoot();
+    writeFileSync(join(brokenProfile.home, ".fx", "mcp.json"), "{not json\n");
+    writeFileSync(join(brokenProfile.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const profileJson = JSON.parse((await doctor(brokenProfile, env(brokenProfile, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
+    expect(profileJson.mcp.servers.map((server: any) => server.name)).toEqual(["proj1"]);
+    expect(profileJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
+    expect(profileJson.checks[1]).toMatchObject({ detail: "1 MCP server was not checked: the MCP config could not be read", fix: "fix the MCP config, then run fx doctor mcp again" });
 
     const oneBad = makeRoot();
     writeFileSync(join(oneBad.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { odd: { type: "weird", url: "x" }, docs: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));

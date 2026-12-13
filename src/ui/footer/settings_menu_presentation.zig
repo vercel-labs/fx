@@ -371,6 +371,8 @@ fn cloneClipped(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, text, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -669,4 +671,23 @@ test "a settings menu with no columns needs no rows" {
     try std.testing.expect(menuRowCount(projection, 40, 40) > 0);
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 40));
     try std.testing.expectEqual(@as(u16, 0), visibleModelItemsForBudget(projection, 0, 40));
+}
+
+test "a settings menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    for (std.enums.values(settings_catalog.Category)) |category| {
+        const projection: render_input.SettingsMenuProjection = .{ .active = true, .category = category, .snapshot = test_snapshot };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("category {t} at {d} columns\n", .{ category, width });
+            var row = try composeSettingsMenuRow(alloc, projection, 0, width, menuRowCount(projection, width, 17));
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }

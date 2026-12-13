@@ -123,7 +123,7 @@ function shellRequest(c: Case, root: string, index: number) {
   return { action: "run", command, profile: c.profile, yield_time_ms: 30_000 };
 }
 
-// The review data inside <permission_review>, with XML entities decoded.
+// The review data inside <review_data>, with XML entities decoded.
 function reviewData(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -132,10 +132,10 @@ function reviewData(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>")) ?? "";
-  const start = instruction.indexOf("<review_data");
-  const end = instruction.indexOf("</review_data>");
-  return instruction.slice(instruction.indexOf(">", start) + 1, end)
+  const dataMessage = texts.find((text) => text.includes("<review_data")) ?? "";
+  const start = dataMessage.indexOf("<review_data");
+  const end = dataMessage.indexOf("</review_data>");
+  return dataMessage.slice(dataMessage.indexOf(">", start) + 1, end)
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", "\"").replaceAll("&amp;", "&");
 }
 

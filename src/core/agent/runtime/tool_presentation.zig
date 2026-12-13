@@ -16,6 +16,7 @@ const tool_args = @import("../../tooling/tool_args.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../mcp/tool_result.zig");
+const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -75,13 +76,19 @@ fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Err
     return if (try std.json.validate(scratch, json)) json else null;
 }
 
+/// What a row names a call by when nothing better is known: a name the model
+/// sent that reads as an MCP tool, in words (`tool_words.guess`), else the
+/// name as typed, since it may be no tool fx has. Lives in `arena` or is
+/// static.
 fn fallbackToolDisplay(
+    arena: Allocator,
     registry: tool_dispatch.Registry,
     tool_name: []const u8,
-) []const u8 {
+) Allocator.Error![]const u8 {
     // Provider-executed search backends are never registered locally; their
     // stream names (exa_search, ...) are internal identifiers, not display copy.
     if (tooling_presentation.isProviderSearchAlias(tool_name)) return "web search";
+    if (types.isMcpToolName(tool_name)) if (try mcp_tool_words.guess(arena, tool_name, "")) |words| return words;
     const lookup_name = if (std.mem.eql(u8, tool_name, "run_command"))
         "shell"
     else
@@ -343,7 +350,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -663,7 +670,7 @@ pub const ProvisionalToolStatuses = struct {
             }
             errdefer self.forgetTerminal(alloc, status.id);
             const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
+                try fallbackToolDisplay(arena, hooks.tool_registry, status.tool_name);
             const encoded = try text_utils.encodeTerminalSafe(
                 arena,
                 detail,
@@ -756,7 +763,8 @@ pub const ProvisionalToolStatuses = struct {
         return true;
     }
 
-    fn hasTerminal(self: *const ProvisionalToolStatuses, id: []const u8) bool {
+    /// Whether the call with `id` already got its terminal row.
+    pub fn hasTerminal(self: *const ProvisionalToolStatuses, id: []const u8) bool {
         for (self.terminal_ids.items) |existing| {
             if (std.mem.eql(u8, existing, id)) return true;
         }
@@ -1241,7 +1249,7 @@ test "read_tool_result rows name the earlier call whose output they read" {
         // The model may drop the `.txt` that `validate` restores.
         .{ .arguments_json = "{\"request\":{\"handle\":\"result-read_file-1\"}}", .expected = "more output from src/main.zig" },
         .{ .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-ffff.bin\"}}", .expected = null },
-        .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool call T5" },
+        .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool call" },
     };
     for (cases) |case| {
         const call: ToolCall = .{ .id = "page", .name = "read_tool_result", .arguments_json = case.arguments_json };
@@ -1307,6 +1315,7 @@ pub noinline fn startToolVisibleLifecycle(
         .tool_name = call.name,
         .activity_kind = activity_kind,
         .arguments_json = redacted_arguments,
+        .argument_integrity = call.argument_integrity,
         .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
@@ -1473,7 +1482,7 @@ fn trackedCancelledSummary(
     registry: tool_dispatch.Registry,
     tracked: ProvisionalToolStatuses.TrackedStatus,
 ) Allocator.Error![]const u8 {
-    const detail = tracked.label_value orelse fallbackToolDisplay(registry, tracked.tool_name);
+    const detail = tracked.label_value orelse try fallbackToolDisplay(arena, registry, tracked.tool_name);
     const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
     if (tracked.runs_mcp) return tooling_presentation.formatMcpPlainAction(arena, .{ .ended = "Cancelled" }, encoded.bytes);
     return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
@@ -1830,8 +1839,13 @@ fn presentedToolResult(
     if (activity_kind != .command or !std.mem.eql(u8, call.name, "shell")) {
         return safe_result;
     }
-    return try managed_execution.modelOutputDelta(arena, safe_result) orelse
-        safe_result;
+    // The result parses in scratch, so the turn's arena, which frees nothing
+    // until the turn ends, keeps only the delta.
+    var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch.deinit();
+    const delta = try managed_execution.modelOutputDelta(scratch.allocator(), safe_result) orelse
+        return safe_result;
+    return try arena.dupe(u8, delta);
 }
 
 test "shell command presentation projects output delta without changing other results" {
@@ -1866,6 +1880,45 @@ test "shell command presentation projects output delta without changing other re
         "unchanged",
         try presentedToolResult(arena, read_call, .read, "unchanged"),
     );
+}
+
+test "a shell result's delta parses in scratch, so the turn keeps only the delta" {
+    const shell_call = ToolCall{ .id = "shell-result", .name = "shell", .arguments_json = "{}" };
+    // 64 KB of output in lines, each escaped in the result's JSON.
+    const line = text_utils.repeat("y", 99) ++ "\\n";
+    const result = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":6,\"output_delta\":\"" ++ text_utils.repeat(line, 640) ++ "\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const delta = try presentedToolResult(turn.allocator(), shell_call, .command, result);
+    try std.testing.expectEqual(@as(usize, 64_000), delta.len);
+    try std.testing.expectEqualStrings(text_utils.repeat("y", 99) ++ "\n", delta[0..100]);
+    try std.testing.expectEqual(delta.len, turn.requested_bytes);
+}
+
+test "a shell call's finish keeps in the turn only its delta and its row" {
+    const call = ToolCall{ .id = "shell-finish", .name = "shell", .arguments_json = "{\"command\":\"yes | head\"}" };
+    const line = text_utils.repeat("y", 99) ++ "\\n";
+    const result = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":6,\"output_delta\":\"" ++ text_utils.repeat(line, 640) ++ "\"}";
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        5,
+        call,
+        true,
+        null,
+        .{ .status = .success, .model_output = result },
+        result,
+        .{ .output_bytes = result.len, .stored_output_bytes = result.len },
+        null,
+        &.{},
+    );
+    // The 64,000-byte delta and a small row; main kept the parse tree too.
+    try std.testing.expect(turn.requested_bytes < 64_000 + 4096);
 }
 
 pub const ToolOutcomeDecision = struct {
@@ -1931,8 +1984,7 @@ fn runningCommandDecisionIn(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const action = tool_args.optionalStringArg(args, "action") orelse "run";
-    if (!std.mem.eql(u8, action, "run")) return null;
+    if (!tool_args.shellActionIsRun(args)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -1952,6 +2004,9 @@ test "a shell run that returns its command running reads Still running" {
 
     const no_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"command\":\"sleep 30\"}" };
     try std.testing.expect((try runningCommandDecision(no_action, running)) != null);
+    // The shell refuses an action that is not a string, so no command runs.
+    const null_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":null,\"command\":\"sleep 30\"}" };
+    try std.testing.expect((try runningCommandDecision(null_action, running)) == null);
 
     const finished = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"running\"}";
     try std.testing.expect((try runningCommandDecision(run, finished)) == null);
@@ -1979,7 +2034,7 @@ pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     };
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "interact")) return false;
-    if (tool_args.optionalStringArg(args, "chars")) |chars| if (chars.len > 0) return false;
+    if (tool_args.shellInteractChars(args) != null) return false;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -2093,6 +2148,9 @@ test "a shell check finds its command ended only from a completed result" {
     try std.testing.expect(try checkFoundCommandEnded(check, passed));
     const empty_chars = ToolCall{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"\"}" };
     try std.testing.expect(try checkFoundCommandEnded(empty_chars, passed));
+    // The shell drops a null placeholder, so this check sends nothing either.
+    const null_chars = ToolCall{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}" };
+    try std.testing.expect(try checkFoundCommandEnded(null_chars, passed));
     const failed = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"\"}";
     try std.testing.expect(try checkFoundCommandEnded(check, failed));
 
@@ -2255,23 +2313,16 @@ fn failureStatusDetail(
     if (result.status_detail) |detail| {
         if (!std.mem.eql(u8, detail, "preflight failed")) return detail;
 
-        if (file_mutation_contract.isToolName(call.name) and
-            std.mem.startsWith(u8, safe_result, call.name))
-        {
-            const failure_prefix = " failed: ";
-            const remainder = safe_result[call.name.len..];
-            if (std.mem.startsWith(u8, remainder, failure_prefix)) {
-                // Lines after the first carry detail for the model, such as
-                // the text a failed edit most likely meant.
-                const reason = remainder[failure_prefix.len..];
-                const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
-                if (actionable.len > 0 and
-                    std.mem.findScalar(u8, actionable, '\r') == null)
-                {
-                    const masked = try text_utils.maskSecrets(arena, actionable);
-                    const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
-                    return if (encoded.bytes.len == 0) detail else encoded.bytes;
-                }
+        if (file_mutation_contract.failureWithoutLabel(call.name, safe_result)) |reason| {
+            // Lines after the first carry detail for the model, such as the
+            // text a failed edit most likely meant.
+            const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
+            if (actionable.len > 0 and
+                std.mem.findScalar(u8, actionable, '\r') == null)
+            {
+                const masked = try text_utils.maskSecrets(arena, actionable);
+                const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
+                return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
         }
 
@@ -2292,7 +2343,16 @@ fn failureStatusDetail(
         break :carried_mcp types.isMcpToolName(carried.name);
     };
     if (!mcp_call) return null;
-    return mcpFailureCause(arena, safe_result);
+    // Prefer an explicit human-facing display_output when set (such as a missing
+    // toolbox target); otherwise read the cause from the full uncut server reply
+    // before any model view cut it, falling back to `safe_result` only if empty.
+    const cause_source = if (result.display_output != null and result_store.storedPreview(safe_result) == null)
+        safe_result
+    else if (result.model_output.len > 0)
+        result.model_output
+    else
+        safe_result;
+    return mcpFailureCause(arena, cause_source);
 }
 
 /// Why an MCP call failed, from the result the model got, for its status
@@ -2640,8 +2700,8 @@ test "formatToolStatusWithStats accents the +/- counts and falls back to neutral
 
     const neutral = try formatToolStatusWithStats(alloc, "Edited x", 3, 1, .{});
     defer alloc.free(neutral);
-    try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m+3") != null);
-    try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m-1") != null);
+    try std.testing.expect(std.mem.find(u8, neutral, shared_theme.fx_dark.diff_added_style ++ "+3") != null);
+    try std.testing.expect(std.mem.find(u8, neutral, shared_theme.fx_dark.diff_removed_style ++ "-1") != null);
 }
 
 test "tool summaries use the light theme's grays in a light terminal" {
@@ -2657,13 +2717,21 @@ test "tool summaries use the light theme's grays in a light terminal" {
     try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m") == null);
 }
 
-test "fallback tool display never exposes provider search backend names" {
+test "fallback tool display never exposes provider search backend names or MCP aliases" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     for ([_][]const u8{ "exa_search", "perplexity_search", "parallel_search" }) |name| {
-        try std.testing.expectEqualStrings("web search", fallbackToolDisplay(test_tool_registry, name));
+        try std.testing.expectEqualStrings("web search", try fallbackToolDisplay(arena, test_tool_registry, name));
     }
-    try std.testing.expectEqualStrings("tool call", fallbackToolDisplay(test_tool_registry, "read_file"));
-    try std.testing.expectEqualStrings("tool call", fallbackToolDisplay(test_tool_registry, "run_command"));
-    try std.testing.expectEqualStrings("mcp_custom", fallbackToolDisplay(test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "read_file"));
+    try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "run_command"));
+    try std.testing.expectEqualStrings("Fixture to echo", try fallbackToolDisplay(arena, test_tool_registry, "mcp_fixture_echo"));
+    // A name the model sent that reads as no alias may be no tool fx has, so
+    // it shows as typed.
+    try std.testing.expectEqualStrings("mcp_custom", try fallbackToolDisplay(arena, test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("mcp__filesystem__read_text_file", try fallbackToolDisplay(arena, test_tool_registry, "mcp__filesystem__read_text_file"));
+    try std.testing.expectEqualStrings("other_tool", try fallbackToolDisplay(arena, test_tool_registry, "other_tool"));
 }
 
 test "provisional lifecycle preflight distinguishes unknown eligible and ineligible tools" {
@@ -2906,7 +2974,7 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
     }
     switch (capture.events.items[1]) {
         .progress => |event| try std.testing.expectEqualStrings(
-            "● Reading\x1b[0m \x1b[38;5;245msrc/main.zig\x1b[0m",
+            "● Reading\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/main.zig\x1b[0m",
             event.text,
         ),
         else => return error.TestExpectedEqual,
@@ -3030,6 +3098,32 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         if (std.mem.eql(u8, case.label, tooling_presentation.mcp_using_label)) {
             try std.testing.expectEqualStrings("Cancelled using Fixture to echo", capture.events.items[0].provisional.cancelled_summary.?);
         }
+    }
+}
+
+test "a streaming toolbox run or open of a unicode server's tool never shows its alias" {
+    // A toolbox run or open names a tool fx gave the model, so its row reads
+    // in words even when the alias spells no server, as a unicode server's
+    // "mcp___n___echo" does, and no host has named it yet.
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_using_label },
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label },
+        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Opening" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("arguments: {s}\n", .{case.arguments_json});
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), null, case.arguments_json);
+        try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+        var expected_buf: [512]u8 = undefined;
+        const expected = try formatProvisionalProgressLabel(&expected_buf, case.label, mcp_tool_words.unnamed);
+        try std.testing.expectEqualStrings(expected, capture.events.items[1].progress.text);
+        try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "mcp___n___echo") == null);
     }
 }
 
@@ -3318,7 +3412,7 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), "skill:opaque/location", json);
     }
     try std.testing.expectEqualStrings(
-        "● Reading skill resource\x1b[0m \x1b[38;5;245mr/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
+        "● Reading skill resource\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "r/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
         capture.events.items[1].progress.text,
     );
     try std.testing.expectEqualStrings("r/é中\"\x1b[31m\n\r\t\x00\u{0080}.md", statuses.tracked.items[0].label_value.?);
@@ -3326,7 +3420,7 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
 
 test "provisional toolbox labels wait for the call when an encoded resource exceeds the progress buffer" {
     const alloc = std.testing.allocator;
-    const max_detail = 512 - "● Reading skill resource\x1b[0m \x1b[38;5;245m\x1b[0m".len;
+    const max_detail = 512 - ("● Reading skill resource\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "\x1b[0m").len;
     for ([_]usize{ max_detail, max_detail + 1, 512, 513, 4096 }) |len| {
         var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
         defer capture.deinit();
@@ -3362,7 +3456,7 @@ test "provisional non-skill labels retain hints regardless of completed argument
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", .read, eligibleActionLabel("read_file"), "original.txt", json);
-        try std.testing.expectEqualStrings("● Reading\x1b[0m \x1b[38;5;245moriginal.txt\x1b[0m", capture.events.items[1].progress.text);
+        try std.testing.expectEqualStrings("● Reading\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "original.txt\x1b[0m", capture.events.items[1].progress.text);
         try std.testing.expectEqualStrings("original.txt", statuses.tracked.items[0].label_value.?);
     }
 }
@@ -4120,6 +4214,16 @@ test "dynamic MCP failure flattens a multi-line detail into a terminal-safe summ
     try std.testing.expect(std.mem.findScalar(u8, terminal.outcome.summary, '\n') == null);
 }
 
+test "MCP failure text with an escaped tab before a password shows the cause masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"bad config:\\n\\tpassword: hunter2"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expect(std.mem.find(u8, cause, "hunter2") == null);
+}
+
 test "dynamic MCP failure flattens a pretty-printed JSON error body" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -4552,10 +4656,10 @@ test "cancelled shell wait names the observation instead of the process" {
 const zod_limit_issue = "{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}";
 const limit_cause = "arguments rejected: limit is a string, the schema wants a number";
 
-/// The text a refused MCP call gives the model, as the result cap's store gives it back: the first
-/// `preview_bytes` of `text` in a preview block, because `text` is over the cap.
+/// The text a refused MCP call gives the model when only a legacy 4 KiB head
+/// preview is available (for example, an old session with no full copy).
 fn storedFailureText(arena: Allocator, text: []const u8) ![]const u8 {
-    const head = try result_store.previewText(arena, text, result_store.preview_bytes);
+    const head = try result_store.previewText(arena, text, result_store.summary_preview_bytes);
     return result_store.formatStoredResultOutput(arena, "result-mcp-aaaa-bbbb.txt", head, text.len);
 }
 
@@ -4601,7 +4705,7 @@ test "failure status detail names the cause of a zod message that alone is over 
         "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
         .{filler},
     );
-    try std.testing.expect(text.len > 2000 and text.len < result_store.preview_bytes);
+    try std.testing.expect(text.len > 2000 and text.len < result_store.summary_preview_bytes);
     try std.testing.expectEqualStrings(limit_cause, (try mcpFailureDetail(arena, try storedFailureText(arena, text))).?);
 }
 
@@ -4613,7 +4717,7 @@ test "failure status detail never shows the preview block of a stored refusal" {
     var list: std.Io.Writer.Allocating = .init(arena);
     for (0..60) |_| try list.writer.print("{s},", .{zod_limit_issue});
     const cut = try arena.print("MCP protocol error -32602: Invalid arguments: [{s}{{}}]", .{list.written()});
-    try std.testing.expect(cut.len > result_store.preview_bytes);
+    try std.testing.expect(cut.len > result_store.summary_preview_bytes);
     try std.testing.expectEqualStrings(
         "the server rejected the call's parameters (-32602)",
         (try mcpFailureDetail(arena, try storedFailureText(arena, cut))).?,
@@ -4625,6 +4729,68 @@ test "failure status detail never shows the preview block of a stored refusal" {
     const detail = (try mcpFailureDetail(arena, try storedFailureText(arena, words))).?;
     try std.testing.expect(std.mem.startsWith(u8, detail, "the server could not run the tool: bbbb"));
     try std.testing.expect(std.mem.find(u8, detail, "tool_result_preview") == null);
+}
+
+test "a 20 KiB zod invalid-params reply gives exact cause when model view is cut to 16 KiB (saved and --no-save)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Build a valid >20 KiB zod invalid-params JSON-RPC error (> 16 KiB MCP view).
+    const filler = try arena.alloc(u8, 20 * 1024);
+    @memset(filler, 'y');
+    const zod_message = try arena.print(
+        "Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
+        .{filler},
+    );
+    const full_reply = try arena.print("MCP protocol error -32602: {s}", .{zod_message});
+    const call: ToolCall = .{ .id = "call_mcp_20k", .name = "mcp__fixture__echo", .arguments_json = "{}" };
+
+    // Saved path: result_store cuts the model view to 16 KiB head+tail while
+    // `result.model_output` still holds the full uncut server reply.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, ".");
+    const prepared = try result_store.prepare(arena, dir, call.id, call.name, full_reply.len, full_reply, 16 * 1024);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.model_output.len <= 16 * 1024);
+    const saved_exec: ToolExecutionResult = .{ .model_output = full_reply, .status = .failure };
+    const saved_detail = (try failureStatusDetail(
+        arena,
+        call,
+        saved_exec,
+        prepared.model_output,
+        &.{"mcp__fixture__echo"},
+    )).?;
+    try std.testing.expectEqualStrings(limit_cause, saved_detail);
+
+    // --no-save path: `mcp_tool_result.extract` cuts `model_output` at 16 KiB
+    // while computing `status_detail` from the full uncut reply first.
+    var rpc: std.Io.Writer.Allocating = .init(arena);
+    try rpc.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":");
+    try text_utils.writeJsonCompact(zod_message, &rpc.writer);
+    try rpc.writer.writeAll("}}");
+    const extracted = try mcp_tool_result.extract(arena, .{
+        .server_name = "fixture",
+        .tool_name = "echo",
+        .response = rpc.writer.buffered(),
+        .max_tool_result_bytes = 16 * 1024,
+        .protocol = .legacy,
+    });
+    try std.testing.expect(extracted.model_output.len <= 16 * 1024);
+    const nosave_exec: ToolExecutionResult = .{
+        .model_output = extracted.model_output,
+        .status = .failure,
+        .status_detail = extracted.status_detail,
+    };
+    const nosave_detail = (try failureStatusDetail(
+        arena,
+        call,
+        nosave_exec,
+        extracted.model_output,
+        &.{"mcp__fixture__echo"},
+    )).?;
+    try std.testing.expectEqualStrings(limit_cause, nosave_detail);
 }
 
 test "failure status detail shows an MCP error's message and never its data, for a code other than -32602" {

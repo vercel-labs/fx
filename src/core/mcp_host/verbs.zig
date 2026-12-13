@@ -700,6 +700,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 const not_plain_words = "isn't a plain file; replace it with one";
 const link_loop_words = "is a link that loops or passes through too many links; replace it with a plain file";
 const too_large_words = std.fmt.comptimePrint("is over {d} MB, the most fx reads; make it smaller", .{config_file.max_read_bytes / (1024 * 1024)});
+const too_large_after_words = std.fmt.comptimePrint("written back, it would be over {d} MB, the most fx reads; make it smaller by hand first", .{config_file.max_read_bytes / (1024 * 1024)});
 const too_deep_words = std.fmt.comptimePrint("is nested more than {d} levels deep; flatten it by hand first", .{json_depth.max_depth});
 
 /// Why a write to `path` failed; a link says what it points to.
@@ -734,6 +735,7 @@ fn refusalWords(arena: Allocator, refusal: config_file.Refusal) ![]const u8 {
             const words = try project_config.misspelledWords(arena, misspelled);
             return fmt_rt.allocPrint(arena, "{s}, and run the command again", .{words});
         },
+        .too_large => return too_large_after_words,
     }
 }
 
@@ -742,6 +744,7 @@ fn refusalToken(refusal: config_file.Refusal) []const u8 {
     return switch (refusal) {
         .entry => |problem| @tagName(problem),
         .misspelled => "misspelled_key",
+        .too_large => "too_large",
     };
 }
 
@@ -827,7 +830,7 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
     if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
-    if (host) |h| try writeNotes(c, h);
+    if (host) |h| try writeNotes(c, arena, h);
     const p = try paths(c, arena);
     if (json) {
         try writeListJson(c.out, arena, statuses, p);
@@ -1012,11 +1015,8 @@ noinline fn writeStatusFields(j: *JsonOut, arena: Allocator, s: Status, p: Paths
 }
 
 /// What loading the config skipped, so a server never vanishes without a reason.
-fn writeNotes(c: Context, host: *Host) !void {
-    // A reload on the UI thread may replace them meanwhile.
-    host.notes_mutex.lockUncancelable(host.runtime.io);
-    defer host.notes_mutex.unlock(host.runtime.io);
-    for (host.notes) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
+fn writeNotes(c: Context, arena: Allocator, host: *Host) !void {
+    for (try host.notesCopy(arena)) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
 }
 
 fn safe(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -1042,7 +1042,7 @@ fn findStatus(statuses: []const Status, name: []const u8) ?Status {
 fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     const host = (try c.hosts.get(c.hosts.context, null)) orelse return missing(c, arena, name);
     defer c.hosts.release(c.hosts.context, host);
-    try writeNotes(c, host);
+    try writeNotes(c, arena, host);
     const server = findServer(host, name) orelse return missing(c, arena, name);
     const tools: []runtime_mod.Tool = switch (host.runtime.tools(arena, name, c.cancel) catch |err| switch (err) {
         error.Held => runtime_mod.ToolsResult{ .tools = &.{} },
@@ -1454,7 +1454,7 @@ const Waiter = struct {
                 w.reason = w.gpa.dupe(u8, f.reason) catch null;
                 w.done = false;
             },
-            .needs_login, .login_dropped => {},
+            .needs_login, .login_dropped, .tool_left_out => {},
             .not_saved => |n| if (std.mem.eql(u8, n.server, w.name) and w.not_saved == null) {
                 w.not_saved = w.gpa.dupe(u8, n.reason) catch null;
             },
@@ -1502,7 +1502,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
 /// Starts signing in to `server`. Null once it has started; else the exit
 /// code, having said why it couldn't.
 fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config.zig").Server, name: []const u8, open: bool) !?u8 {
-    host.runtime.login(name, open) catch |err| switch (err) {
+    host.runtime.login(name, open, null) catch |err| switch (err) {
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
             try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });

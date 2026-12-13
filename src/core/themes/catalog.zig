@@ -4,6 +4,7 @@
 //! the files that changed since the scan it starts from.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
@@ -390,7 +391,10 @@ pub const Live = struct {
         if (!task.done.load(.acquire)) return false;
         self.task = null;
         var changed = false;
-        if (task.take(gpa)) |next| {
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+        const scanned = task.take(gpa);
+        finished_wait.end();
+        if (scanned) |next| {
             var fresh = next;
             if (self.snapshot) |*old| {
                 changed = !old.sameList(&fresh);

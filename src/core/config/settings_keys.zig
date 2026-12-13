@@ -4,6 +4,7 @@
 //! reports them.
 
 const std = @import("std");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const provider_order = @import("../shared/provider_order.zig");
 
 const Allocator = std.mem.Allocator;
@@ -89,6 +90,9 @@ const Extra = struct {
     /// Child keys fx reads but no list, schema, or completion shows: the
     /// features that ship dark in `experiments.zig`.
     secret_children: []const []const u8 = &.{},
+    /// Child keys fx no longer uses. Like a retired key, `fx doctor` stays
+    /// quiet about one, and `fx config` treats it as unknown.
+    retired_children: []const []const u8 = &.{},
     /// The strings fx accepts for a string key, or for each value of a string
     /// map, with a fixed set.
     values: []const []const u8 = &.{},
@@ -103,6 +107,11 @@ const Extra = struct {
     /// forever, the current one wins any value both set, and every save of
     /// the settings store writes only the current one.
     renamed_to: ?[]const u8 = null,
+    /// Fixed members of an `.object` setting whose values are bounded strings,
+    /// such as `gateway_endpoint.base_url`.
+    fields: []const Field = &.{},
+    /// The names of `fields`, in the same order, for a "did you mean".
+    field_names: []const []const u8 = &.{},
 };
 
 pub const Key = struct {
@@ -119,6 +128,21 @@ pub const Key = struct {
     workspace_only: bool = false,
     /// Read only at the top of the profile, never inside a `workspaces` entry.
     top_level_only: bool = false,
+
+    pub fn fields(self: Key) []const Field {
+        return if (self.extra) |e| e.fields else &.{};
+    }
+
+    pub fn fieldNames(self: Key) []const []const u8 {
+        return if (self.extra) |e| e.field_names else &.{};
+    }
+
+    pub fn hasField(self: Key, name: []const u8) bool {
+        for (self.fieldNames()) |field| {
+            if (std.mem.eql(u8, field, name)) return true;
+        }
+        return false;
+    }
 
     pub fn children(self: Key) []const []const u8 {
         return if (self.extra) |e| e.children else &.{};
@@ -167,12 +191,36 @@ pub const Key = struct {
         return false;
     }
 
+    pub fn hasRetiredChild(self: Key, name: []const u8) bool {
+        const extra = self.extra orelse return false;
+        for (extra.retired_children) |child| {
+            if (std.mem.eql(u8, child, name)) return true;
+        }
+        return false;
+    }
+
     /// Whether editors should mark the key as old: retired, renamed, or
     /// superseded.
     pub fn deprecated(self: Key) bool {
         return self.where == .retired or self.renamedTo() != null or self.supersededBy() != null;
     }
 };
+
+/// One member of an object setting: a string matching `pattern`, at most
+/// `max_length` bytes.
+pub const Field = struct {
+    name: []const u8,
+    description: []const u8,
+    pattern: []const u8,
+    max_length: usize,
+    required: bool,
+};
+
+const gateway_endpoint_fields = [_]Field{
+    .{ .name = "base_url", .description = "Loopback gateway address", .pattern = gateway_endpoint.base_url_pattern, .max_length = gateway_endpoint.max_base_url_bytes, .required = true },
+    .{ .name = "key_file", .description = "Key filename in fx's folder", .pattern = gateway_endpoint.key_file_pattern, .max_length = gateway_endpoint.max_key_file_name_bytes, .required = true },
+};
+const gateway_endpoint_field_names = [_][]const u8{ "base_url", "key_file" };
 
 const sound_children = [_][]const u8{ "attention_required", "max", "turn_end" };
 const sound_child_descriptions = [_][]const u8{
@@ -210,10 +258,12 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
-    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "google", "mods" } }, .description = "Unfinished features, off by default" },
+    // `experimental.google` turned the Google provider on before it shipped.
+    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "mods", "inline_tool_images" }, .retired_children = &.{"google"} }, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
+    .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "Local AI Gateway address and key file" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },
     .{ .name = "input_appearance", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "max_agent_steps", .where = .project_safe, .kind = .integer, .extra = &.{ .minimum = 0 }, .description = "Most agent steps per turn; 0 means no limit" },
@@ -247,7 +297,7 @@ pub const keys = [_]Key{
     .{ .name = "statusLine", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .renamed_to = "status_line" }, .description = "Older name of status_line" },
     .{ .name = "status_line", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions }, .description = "What the footer shows" },
     .{ .name = "theme", .where = .profile, .kind = .string, .description = "off for the terminal's own colors, fx for fx's own (the default), light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes or an enabled mod" },
-    .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "direct", "toolbox" } }, .description = "Where each built-in tool is offered: \"direct\" sends it with the tools, \"toolbox\" lists it in the toolbox menu" },
+    .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "always", "on_demand", "direct", "toolbox" } }, .description = "When the agent gets each built-in tool: \"always\" puts the tool in every request, and \"on_demand\" lets the agent find it when it needs it (default: on_demand for install_skill and monitor; always for the rest)" },
     .{ .name = "trusted", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "ultrafast_mode", .where = .profile, .kind = .boolean, .description = "Request the higher-priced Ultrafast tier for an eligible AI Gateway model" },
     .{ .name = "update_channel", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "stable", "dev" } }, .description = "Release channel for updates" },
@@ -258,8 +308,13 @@ pub const keys = [_]Key{
 
 const names = blk: {
     var list: [keys.len][]const u8 = undefined;
-    for (keys, 0..) |key, index| list[index] = key.name;
-    break :blk list;
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where == .retired) continue;
+        list[count] = key.name;
+        count += 1;
+    }
+    break :blk list[0..count].*;
 };
 
 pub fn find(name: []const u8) ?Key {
@@ -413,10 +468,23 @@ fn appendUnknown(
             try found.append(alloc, .{ .name = name, .workspace = workspace, .known = &names });
             continue;
         };
+        if (key.fields().len > 0 and entry.value_ptr.* == .object) {
+            var members = entry.value_ptr.object.iterator();
+            while (members.next()) |member| {
+                if (key.hasField(member.key_ptr.*)) continue;
+                try found.append(alloc, .{
+                    .name = member.key_ptr.*,
+                    .parent = key.name,
+                    .workspace = workspace,
+                    .known = key.fieldNames(),
+                });
+            }
+            continue;
+        }
         if (key.children().len == 0 or entry.value_ptr.* != .object) continue;
         var children = entry.value_ptr.object.iterator();
         while (children.next()) |child| {
-            if (key.hasChild(child.key_ptr.*)) continue;
+            if (key.hasChild(child.key_ptr.*) or key.hasRetiredChild(child.key_ptr.*)) continue;
             try found.append(alloc, .{
                 .name = child.key_ptr.*,
                 .parent = key.name,
@@ -465,6 +533,9 @@ test "every key says what it holds and what it does" {
         if (key.values().len > 0) try std.testing.expect(key.kind == .string or key.kind == .string_map);
         if (key.minimum() != null or key.maximum() != null) try std.testing.expectEqual(Kind.integer, key.kind);
         if (key.maxItems() != null) try std.testing.expectEqual(Kind.strings, key.kind);
+        if (key.fields().len > 0) try std.testing.expectEqual(Kind.object, key.kind);
+        try std.testing.expectEqual(key.fields().len, key.fieldNames().len);
+        for (key.fields(), key.fieldNames()) |field, name| try std.testing.expectEqualStrings(field.name, name);
         if (key.supersededBy()) |path| {
             const dot = std.mem.findScalar(u8, path, '.') orelse path.len;
             try std.testing.expect(find(path[0..dot]) != null);
@@ -573,7 +644,7 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     try std.testing.expectEqualStrings("fast_mdoe", unknown[0].name);
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
-    try std.testing.expectEqual(@as(usize, keys.len), unknown[0].known.len);
+    try std.testing.expectEqual(liveKeyCount(), unknown[0].known.len);
 
     // An older name is a known setting, so only a mistyped child is reported.
     try std.testing.expectEqualStrings("contxt", unknown[1].name);
@@ -631,7 +702,7 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 
     const top = unknownPart("fast_mdoe").?;
     try std.testing.expectEqualStrings("fast_mdoe", top.name);
-    try std.testing.expect(top.parent == null and top.known.len == keys.len);
+    try std.testing.expect(top.parent == null and top.known.len == liveKeyCount());
 
     const child = unknownPart("status_line.contxt").?;
     try std.testing.expectEqualStrings("contxt", child.name);
@@ -647,11 +718,11 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 }
 
 test "secret experiments are known settings that no list of children names" {
-    for ([_][]const u8{ "experimental.mods", "experimental.google" }) |path| {
-        try std.testing.expect(unknownPart(path) == null);
-    }
+    try std.testing.expect(unknownPart("experimental.mods") == null);
+    // `google` is retired: not a setting, but quiet in a file.
+    try std.testing.expect(unknownPart("experimental.google") != null);
     const experimental = find("experimental").?;
-    try std.testing.expect(experimental.hasChild("mods") and experimental.hasChild("google"));
+    try std.testing.expect(experimental.hasChild("mods") and !experimental.hasChild("google"));
     for (experimental.children()) |child| {
         try std.testing.expect(!experimental.hasSecretChild(child));
     }
@@ -674,6 +745,30 @@ test "a non-object file has no unknown keys" {
     const unknown = try findUnknown(std.testing.allocator, .{ .integer = 3 }, .profile);
     defer std.testing.allocator.free(unknown);
     try std.testing.expectEqual(@as(usize, 0), unknown.len);
+}
+
+/// The keys a did-you-mean suggestion may name: every key but the retired ones.
+fn liveKeyCount() usize {
+    var count: usize = 0;
+    for (keys) |key| {
+        if (key.where != .retired) count += 1;
+    }
+    return count;
+}
+
+test "a retired key is never a did-you-mean suggestion" {
+    for (names) |name| {
+        try std.testing.expect(find(name).?.where != .retired);
+    }
+    const typo = unknownPart("sandbax").?;
+    for (typo.known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
+    }
+    const retired = unknownPart("sandbox").?;
+    try std.testing.expect(retired.parent == null);
+    for (retired.known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
+    }
 }
 
 test "sandbox names are profile settings that take a Vercel name" {
@@ -716,4 +811,35 @@ test "the provider description names the providers in catalog order" {
         return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a mistyped gateway_endpoint member is reported like an unknown key" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787","keyfile":"a.key"}}
+    , .{});
+    defer parsed.deinit();
+    const unknown = try findUnknown(alloc, parsed.value, .profile);
+    defer alloc.free(unknown);
+    try std.testing.expectEqual(@as(usize, 1), unknown.len);
+    try std.testing.expectEqualStrings("keyfile", unknown[0].name);
+    try std.testing.expectEqualStrings("gateway_endpoint", unknown[0].parent.?);
+    try std.testing.expectEqual(@as(usize, 2), unknown[0].known.len);
+}
+
+test "the gateway_endpoint members publish the parser's patterns and bounds" {
+    try std.testing.expectEqualStrings(gateway_endpoint.base_url_pattern, gateway_endpoint_fields[0].pattern);
+    try std.testing.expectEqual(@as(usize, gateway_endpoint.max_base_url_bytes), gateway_endpoint_fields[0].max_length);
+    try std.testing.expectEqualStrings(gateway_endpoint.key_file_pattern, gateway_endpoint_fields[1].pattern);
+    try std.testing.expectEqual(@as(usize, gateway_endpoint.max_key_file_name_bytes), gateway_endpoint_fields[1].max_length);
+}
+
+test "tool_placement says always and on_demand in plain words, and lists the older words only as values" {
+    const key = find("tool_placement").?;
+    try std.testing.expect(std.mem.find(u8, key.description, "toolbox") == null);
+    try std.testing.expect(std.mem.find(u8, key.description, "direct") == null);
+    try std.testing.expect(std.mem.find(u8, key.description, "\"always\" puts the tool in every request") != null);
+    try std.testing.expect(std.mem.find(u8, key.description, "\"on_demand\" lets the agent find it when it needs it") != null);
+    try std.testing.expectEqualStrings("always", key.values()[0]);
+    try std.testing.expectEqualStrings("on_demand", key.values()[1]);
 }

@@ -732,6 +732,29 @@ test "the cap counts files and keeps the folder rows before the next file" {
     try std.testing.expectEqual(@as(?usize, null), capCut(entries[4..], 0));
 }
 
+test "folder rows the cap does not count stay within the collection limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    const folders_per_listing = 20;
+    for (0..folders_per_listing) |i| {
+        for (0..folders_per_listing) |j| try tree.dir(try arena.print("plain/d{d:0>2}/s{d:0>2}", .{ i, j }));
+    }
+    const root = try std.Io.Dir.path.join(arena, &.{ tree.root, "plain" });
+    const cap = 10;
+    // The walk stops after the listing that crosses the limit; each worker
+    // may finish one listing it already started.
+    for ([_]usize{ 1, 8 }) |workers| {
+        var result = try scan(std.testing.allocator, root, .{ .candidate_cap = cap, .max_workers = workers }, null);
+        defer result.deinit();
+        try std.testing.expect(result.tree.incomplete and result.tree.cap_reached);
+        try std.testing.expectEqual(@as(usize, 0), testFileCount(result.tree.entries));
+        try std.testing.expect(result.tree.entries.len <= collect_factor * cap + workers * folders_per_listing);
+    }
+}
+
 const TestTree = struct {
     tmp: std.testing.TmpDir,
     root: []const u8,

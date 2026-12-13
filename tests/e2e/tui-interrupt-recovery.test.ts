@@ -262,14 +262,14 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Hold this response.");
       await waitForCondition(() => held.started, "first request start");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
 
       session.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
       await waitForCondition(() => followUp.started, "follow-up request after tool completion");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       const activeGrid = await session.capturePaneGrid();
       expect(activeGrid.join("\n")).toContain("Read probe.txt");
-      expect(activeGrid.join("\n")).toContain("Thinking");
+      expect(activeGrid.join("\n")).toContain("Working");
       expect(gateway.requests[1]!.body).toContain("<turn_aborted>");
       expect(gateway.requests[1]!.body).not.toContain("<user_steering>");
       expect(countOccurrences(readTrace(tracePath), "event=worker_begin")).toBe(2);
@@ -277,7 +277,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.sendKeys("C-c");
       await waitForCondition(() => followUp.cancelled, "follow-up cancellation");
       await waitForCondition(
@@ -293,7 +293,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("Read probe.txt");
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(2);
-      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Thinking");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Working");
       expect(gateway.requests).toHaveLength(4);
       expect(held.cancelCount).toBe(1);
       expect(followUp.cancelCount).toBe(1);
@@ -302,7 +302,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const replay = bunSpawnFxSync(["replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("CANCEL_NEXT_PROMPT_COMPLETE");
-      expect(replay.stdout.toString()).not.toContain("Thinking");
+      expect(replay.stdout.toString()).not.toContain("Working");
     },
     TIMEOUT * 2,
   );
@@ -855,7 +855,7 @@ while :; do sleep 1; done
 
       expect(session.paneStatus().status).toBe(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      expect(readTrace(tracePath)).toContain("stage name=complete");
+      expect(readTrace(tracePath)).toContain("stage name=save_and_stop");
       await waitForCondition(() => !processExists(commandPid), "held command termination");
     },
     TIMEOUT * 2,

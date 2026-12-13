@@ -10,7 +10,8 @@ from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
+from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -18,13 +19,16 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
     verify_candidate,
 )
+from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
     EvidenceRecorder,
     REQUIRED_EVIDENCE,
@@ -51,7 +55,7 @@ REQUIRED_HYPERFINE_VERSION = "1.20.0"
 
 
 def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
-    path = path.resolve()
+    path = resolved(path, "output directory")
     try:
         # `present`, not exists(): on Python 3.14 exists() is False for a path
         # in a folder without search permission, so that path passed as new.
@@ -68,7 +72,7 @@ def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
 
 
 def load_read_only_manifest(path: pathlib.Path) -> Mapping[str, object]:
-    manifest_path = path.resolve() / "manifest.json"
+    manifest_path = resolved(path, "PGSO output directory") / "manifest.json"
     try:
         # A manifest in a folder without search permission is an error that
         # names it, not a missing one (`checked_is_file`).
@@ -206,8 +210,8 @@ def _configuration(arguments: argparse.Namespace) -> dict[str, object]:
     return {
         "target": arguments.target,
         "update_channel": arguments.update_channel,
-        "corpus": str(arguments.corpus.resolve()),
-        "llvm_bin": str(pathlib.Path(arguments.llvm_bin).resolve()),
+        "corpus": str(resolved(arguments.corpus, "corpus manifest")),
+        "llvm_bin": str(resolved(pathlib.Path(arguments.llvm_bin), "LLVM bin folder")),
         "samples": arguments.samples,
         "timeout_seconds": arguments.timeout_seconds,
         "zig": arguments.zig,
@@ -408,6 +412,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         stage = "corpus-training"
         recorder.stage(stage, "running")
         startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
+        raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+        startup_exclude_scenarios = (
+            raw_exclude if isinstance(raw_exclude, tuple) else startup_scenarios
+        )
         training_result = run_corpus(
             corpus,
             paths.instrumented_binary,
@@ -415,7 +423,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             paths.merged_profile,
             toolchain=toolchain,
             bun=bun,
-            startup_scenarios=startup_scenarios,
+            startup_scenarios=startup_exclude_scenarios,
             startup_profile_dir=paths.startup_profiles,
         )
         merged_raw_profiles += training_result.merged_raw_profiles
@@ -426,10 +434,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "merged_raw_profiles": merged_raw_profiles,
             "summary": profile_summary,
         }
-        if startup_scenarios:
+        if startup_exclude_scenarios:
             training_profile["startup_profiles"] = {
                 name: read_sha256(paths.startup_profiles / f"{name}.profdata", "startup profile")
-                for name in startup_scenarios
+                for name in startup_exclude_scenarios
             }
         recorder.stage(
             stage,
@@ -469,32 +477,55 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             toolchain,
             paths,
             benchmark_profiles=benchmark_profiles,
-            startup_scenarios=startup_scenarios,
+            startup_scenarios=startup_exclude_scenarios,
         )
-        apply_profile(
+        cold_rodata_exclude = collect_cold_rodata_exclude_functions(
             toolchain,
             paths,
-            bitcode_sha256,
-            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
-            no_outline_functions=paths.startup_order if startup_scenarios else None,
             no_merge_functions=no_merge_functions,
+            instrumented_binary=paths.instrumented_binary,
+            repo_root=REPO_ROOT,
         )
-        link_candidate(toolchain, paths)
+        def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
+            extra_kwargs: dict[str, object] = (
+                {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+            )
+            apply_profile(
+                toolchain,
+                paths,
+                bitcode_sha256,
+                opt_size_functions=paths.startup_exempt if startup_scenarios else None,
+                no_outline_functions=paths.startup_order if startup_scenarios else None,
+                no_merge_functions=no_merge_functions,
+                cold_rodata_exclude_functions=cold_rodata_exclude,
+                **extra_kwargs,
+            )
+            link_candidate(toolchain, paths)
+            verified = verify_candidate(
+                toolchain,
+                paths,
+                control_identity,
+            )
+            if not verified.artifact.preferred_headroom_met:
+                raise PgsoError(
+                    "candidate meets the hard size ceiling but lacks "
+                    "0.250 MiB preferred adoption headroom"
+                )
+            ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
+            for linked in linked_benchmarks.values():
+                verify_supplement_functions(
+                    ir_text,
+                    linked.supplement.function_names,
+                    production_module="fx",
+                )
+            return verified, ir_text
+
+        candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
         linked_benchmarks = relink_profile_linked_benchmarks(
             toolchain,
             paths,
             linked_benchmarks,
         )
-        candidate = verify_candidate(
-            toolchain,
-            paths,
-            control_identity,
-        )
-        if not candidate.artifact.preferred_headroom_met:
-            raise PgsoError(
-                "candidate meets the hard size ceiling but lacks "
-                "0.250 MiB preferred adoption headroom"
-            )
         artifacts = {
             "control": {
                 "path": str(control),
@@ -512,10 +543,13 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "linker": json.loads(
                 read_text(paths.logs / "candidate-layout.json", "candidate layout")
             ),
+            "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
+                paths.logs, heavy_root=paths.root / "heavy"
+            ),
         }
         supplement_evidence = profile_linked_benchmark_evidence(
             linked_benchmarks,
-            read_text(paths.profile_use_ir, "production profile-use IR", errors="replace"),
+            production_ir,
         )
         profile = {
             "path": str(paths.merged_profile),
@@ -598,7 +632,12 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         recorder.complete()
         return recorder.path
     except BaseException as error:
-        recorder.fail(stage, error)
+        try:
+            recorder.fail(stage, error)
+        except Exception as record_error:
+            # The real error stays the one raised, a KeyboardInterrupt or a
+            # SystemExit too; a manifest that could not record it is a note.
+            error.add_note(f"the evidence manifest could not record this failure: {error_with_notes(record_error)}")
         raise
 
 

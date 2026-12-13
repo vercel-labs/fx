@@ -58,6 +58,15 @@ pub const FreeformInsertResult = edit_contract.InsertResult;
 /// The model never sees or chooses this slot.
 pub const freeform_option_label = "Other";
 
+/// Whether `shown`, a copy `syncFromOptions` made terminal-safe, is the one it
+/// makes of `raw`, so a batch asked again keeps the person's place.
+fn shownAs(alloc: Allocator, shown: []const u8, raw: []const u8) !bool {
+    if (text_utils.isTerminalSafeText(raw)) return std.mem.eql(u8, shown, raw);
+    const safe = try text_utils.dupeTerminalSafeText(alloc, raw);
+    defer alloc.free(safe);
+    return std.mem.eql(u8, shown, safe);
+}
+
 pub const OwnedQuestionOption = struct {
     label: []const u8,
     description: ?[]const u8 = null,
@@ -224,17 +233,21 @@ pub const QuestionPrompt = struct {
         entries: []const types.QuestionBatchEntry,
         append_freeform: bool,
     ) !void {
-        if (self.active and self.matches(entries, append_freeform)) return;
+        if (self.active and try self.matches(alloc, entries, append_freeform)) return;
 
         self.discard(alloc, "prompt_replaced");
         try self.entries.ensureTotalCapacity(alloc, entries.len);
+        // The panel draws these copies, so each is terminal-safe as streamed
+        // text is (R4.6): an asker other than `ask_user_question`, such as
+        // fx's own daily-limit question with its model name, can hold outside
+        // text. A label is also the answer, so the asker gets it as shown.
         for (entries) |incoming| {
             const has_freeform = switch (incoming.submission) {
                 .none => append_freeform,
                 .input => true,
                 .choice => false,
             };
-            const q_copy = try alloc.dupe(u8, incoming.question);
+            const q_copy = try text_utils.dupeTerminalSafeText(alloc, incoming.question);
             errdefer alloc.free(q_copy);
 
             var opts: std.ArrayList(OwnedQuestionOption) = .empty;
@@ -248,10 +261,10 @@ pub const QuestionPrompt = struct {
 
             try opts.ensureTotalCapacity(alloc, incoming.options.len + @intFromBool(has_freeform));
             for (incoming.options) |opt| {
-                const label_copy = try alloc.dupe(u8, opt.label);
+                const label_copy = try text_utils.dupeTerminalSafeText(alloc, opt.label);
                 errdefer alloc.free(label_copy);
                 const desc_copy: ?[]u8 = if (opt.description) |d|
-                    try alloc.dupe(u8, d)
+                    try text_utils.dupeTerminalSafeText(alloc, d)
                 else
                     null;
                 opts.appendAssumeCapacity(.{
@@ -280,7 +293,7 @@ pub const QuestionPrompt = struct {
         self.active = true;
     }
 
-    fn matches(self: QuestionPrompt, entries: []const types.QuestionBatchEntry, append_freeform: bool) bool {
+    fn matches(self: QuestionPrompt, alloc: Allocator, entries: []const types.QuestionBatchEntry, append_freeform: bool) !bool {
         if (self.entries.items.len != entries.len) return false;
         for (self.entries.items, entries) |owned, incoming| {
             if (owned.submission != incoming.submission) return false;
@@ -290,15 +303,13 @@ pub const QuestionPrompt = struct {
                 .input => true,
                 .choice => false,
             };
-            if (!std.mem.eql(u8, owned.question, incoming.question)) return false;
+            if (!try shownAs(alloc, owned.question, incoming.question)) return false;
             const expected_len = incoming.options.len + @intFromBool(has_freeform);
             if (owned.options.items.len != expected_len) return false;
             for (incoming.options, 0..) |n, i| {
                 const o = owned.options.items[i];
-                if (!std.mem.eql(u8, o.label, n.label)) return false;
-                const od: []const u8 = o.description orelse "";
-                const nd: []const u8 = n.description orelse "";
-                if (!std.mem.eql(u8, od, nd)) return false;
+                if (!try shownAs(alloc, o.label, n.label)) return false;
+                if (!try shownAs(alloc, o.description orelse "", n.description orelse "")) return false;
             }
             if (has_freeform) {
                 const slot = owned.options.items[owned.options.items.len - 1];
@@ -559,7 +570,7 @@ pub const QuestionPrompt = struct {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
-        const end = text_boundaries.nextWordDeleteEnd(entry.freeform_buffer.items, entry.freeform_cursor);
+        const end = text_boundaries.nextWordEnd(entry.freeform_buffer.items, entry.freeform_cursor);
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
@@ -1465,16 +1476,16 @@ test "question freeform applies word and logical line deletions" {
     );
     prompt.freeformCursorHome();
     prompt.freeformDeleteWordRight();
-    try std.testing.expectEqualStrings("two\nthree four", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" two\nthree four", prompt.entries.items[0].freeform_buffer.items);
 
     prompt.freeformCursorEnd();
     prompt.freeformCursorWordLeft();
     prompt.freeformDeleteToLineStart();
-    try std.testing.expectEqualStrings("two\nfour", prompt.entries.items[0].freeform_buffer.items);
-    try std.testing.expectEqual(@as(usize, "two\n".len), prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqualStrings(" two\nfour", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqual(@as(usize, " two\n".len), prompt.entries.items[0].freeform_cursor);
 
     prompt.freeformDeleteToLineEnd();
-    try std.testing.expectEqualStrings("two\n", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" two\n", prompt.entries.items[0].freeform_buffer.items);
 
     prompt.clearFreeformDraft("test_cleanup");
     try std.testing.expectEqual(
@@ -1507,10 +1518,14 @@ test "question freeform word deletion keeps preceding characters intact" {
 
     try std.testing.expectEqual(
         FreeformInsertResult.inserted,
-        try prompt.insertFreeformSlice(std.testing.allocator, "one e\u{301}lan 🙂", 64),
+        try prompt.insertFreeformSlice(std.testing.allocator, "one e\u{301}lan", 64),
     );
     prompt.freeformDeleteWordLeft();
-    try std.testing.expectEqualStrings("one e\u{301}lan ", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("one ", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqual(
+        FreeformInsertResult.inserted,
+        try prompt.insertFreeformSlice(std.testing.allocator, "e\u{301}lan 🙂", 64),
+    );
     prompt.freeformDeleteWordLeft();
     try std.testing.expectEqualStrings("one ", prompt.entries.items[0].freeform_buffer.items);
 }
@@ -1600,6 +1615,9 @@ test "question freeform edits graphemes with cursor actions" {
         try prompt.insertFreeformSlice(std.testing.allocator, "alpha beta 👨‍👩‍👧‍👦", 128),
     );
     prompt.freeformCursorWordLeft();
+    try std.testing.expectEqual(@as(usize, "alpha ".len), prompt.entries.items[0].freeform_cursor);
+    prompt.freeformCursorEnd();
+    prompt.freeformCursorLeft();
     try std.testing.expectEqual(@as(usize, "alpha beta ".len), prompt.entries.items[0].freeform_cursor);
     prompt.freeformDeleteNext();
     try std.testing.expectEqualStrings("alpha beta ", prompt.entries.items[0].freeform_buffer.items);
@@ -1933,4 +1951,25 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
         prompt.resetAfterSubmission(alloc);
         try std.testing.expect(!prompt.isActive());
     }
+}
+
+test "a batch with control bytes asked again keeps the choice, and its labels are terminal-safe" {
+    // From FXC-3645: the prompt keeps terminal-safe copies, so the check for
+    // a batch asked again compares them with the safe form of its text.
+    const alloc = std.testing.allocator;
+    var prompt = QuestionPrompt{};
+    defer prompt.deinit(alloc);
+    const options = [_]types.QuestionOption{
+        .{ .label = "one \x1b[31m", .description = "first \x1b]8;;https://example.com\x1b\\" },
+        .{ .label = "two \xc2\x9b" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick \x1b[2J", .options = &options }};
+    try prompt.syncFrom(alloc, &entries);
+    prompt.moveChoice(1);
+    try prompt.syncFrom(alloc, &entries);
+
+    try std.testing.expectEqual(@as(u8, 1), prompt.entries.items[0].choice_index);
+    try std.testing.expectEqualStrings("Pick \\x1b[2J", prompt.entries.items[0].question);
+    try std.testing.expectEqualStrings("two \\u{009b}", prompt.selectedLabel().?);
+    try std.testing.expectEqualStrings("first \\x1b]8;;https://example.com\\x1b\\", prompt.entries.items[0].options.items[0].description.?);
 }

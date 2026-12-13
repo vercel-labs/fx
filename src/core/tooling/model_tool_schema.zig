@@ -198,6 +198,31 @@ pub const ObjectSchema = struct {
         return self.propertyIndex(name) != null;
     }
 
+    pub fn propertyType(self: ObjectSchema, index: usize) JsonType {
+        const p = self.pool.?;
+        return p.properties[p.objects[self.object_index].props_start + index].json_type;
+    }
+
+    /// The type of an array property's items, or null when the property is no
+    /// array or holds objects.
+    pub fn propertyItemType(self: ObjectSchema, index: usize) ?JsonType {
+        const p = self.pool.?;
+        const property = p.properties[p.objects[self.object_index].props_start + index];
+        return switch (property.shape_kind) {
+            .array_values => property.array_item_type,
+            else => null,
+        };
+    }
+
+    pub fn requires(self: ObjectSchema, name: []const u8) bool {
+        const p = self.pool orelse return false;
+        var words: PackedWordIter = .{ .bytes = p.objects[self.object_index].required.slice(p.blob) };
+        while (words.next()) |word| {
+            if (std.mem.eql(u8, word, name)) return true;
+        }
+        return false;
+    }
+
     pub fn additionalProperties(self: ObjectSchema) ?bool {
         const p = self.pool orelse return null;
         return p.objects[self.object_index].additional_properties.toOptional();

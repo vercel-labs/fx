@@ -5,6 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -386,7 +387,9 @@ fn isCapturedCommandCall(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
-    return action == .string and std.mem.eql(u8, action.string, expected_action);
+    if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(parsed.value.object) != null;
+    return true;
 }
 
 /// Reprojects a prepared registered ordinary candidate immediately before its

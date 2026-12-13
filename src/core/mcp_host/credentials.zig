@@ -151,7 +151,7 @@ pub const Store = struct {
             error.DurablePathUnsafe => "it isn't a plain file",
             error.NoSpaceLeft, error.DiskQuota => "the disk is full",
             error.ReadOnlyFileSystem => "its disk is read-only",
-            error.KeychainReadFailed, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
+            error.KeychainReadFailed, error.KeychainReadTimedOut, error.KeychainReplyTooLarge, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
             else => @errorName(err),
         };
     }
@@ -388,11 +388,10 @@ pub const Store = struct {
     }
 
     fn write(s: Store, alloc: Allocator, locked: *Locked, doc: Doc) !void {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The document grows around the credentials, so each block its growth gives back, and the last, are wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         try doc.encode(&out.writer);
         locked.restamp();
         switch (s.backend) {
@@ -538,7 +537,10 @@ fn writeDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, doc: *const dropped_
 /// instead of waiting for a writer.
 fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir, s: Store) !?[]u8 {
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    return store_file.read(alloc, dir.dir, file_name, s.place(&place_buffer), .secret, max_store_bytes) catch |err| switch (err) {
+    // The read buffer grows around the credentials, and is freed when the file is too large.
+    // Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    return store_file.read(wiping.allocator(), dir.dir, file_name, s.place(&place_buffer), .secret, max_store_bytes) catch |err| switch (err) {
         error.DurablePathUnsafe, error.CredentialFileRefused => {
             debug_trace.logf("mcp", "MCP credential store refused, left as it is err={s}", .{@errorName(err)});
             return error.CredentialStoreUnreadable;
@@ -626,7 +628,10 @@ const Doc = struct {
             version: u32,
             servers: []const struct { name: json_decode.Text, url: json_decode.Text, workspace: ?[]const u8 = null, mod_name: ?json_decode.Text = null, credential: json_decode.Text },
         };
-        var arena: std.heap.ArenaAllocator = .init(alloc);
+        // The parse decodes each escaped credential into the arena, and a parse that fails
+        // keeps those copies until the arena goes, so its blocks are wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const saved = try json_decode.parseFromSliceLeaky(Saved, arena.allocator(), bytes, .{ .ignore_unknown_fields = true });
         if (saved.version != 1 and saved.version != 2) return error.UnsupportedVersion;
@@ -1455,4 +1460,87 @@ test "a saved MCP sign-ins file open to others or with another hard link is refu
     const again = (try store.lookup(testing.allocator, key)).?;
     defer secret.zeroAndFree(testing.allocator, again);
     try testing.expectEqualStrings(saved, again);
+}
+
+// --- Wiped store reads, writes and parses (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
+// does not overwrite the block.
+
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const wipe_needle = "SECRET_MARK_mcp_store";
+const wipe_key: Key = .{ .name = "linear", .url = "https://mcp.linear.app/mcp" };
+const wipe_padding: [10_000]u8 = @splat('x');
+
+test "reading the store file gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The padding comes after the credential, so the read buffer grows after it holds it.
+    const credential = wipe_needle ++ wipe_padding;
+    try store.put(testing.allocator, wipe_key, credential);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    const got = (try store.lookup(scan.allocator(), wipe_key)).?;
+    const read_back = std.mem.eql(u8, credential, got);
+    secret.zeroAndFree(scan.allocator(), got);
+    try testing.expect(read_back);
+    try scan.expectWiped();
+}
+
+test "writing the store gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The newline is escaped, so the writer writes the needle, then grows for the padding.
+    const credential = wipe_needle ++ "\n" ++ wipe_padding;
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try store.put(scan.allocator(), wipe_key, credential);
+    try scan.expectWiped();
+
+    const got = (try store.lookup(testing.allocator, wipe_key)).?;
+    defer secret.zeroAndFree(testing.allocator, got);
+    try testing.expectEqualStrings(credential, got);
+}
+
+test "a store file whose parse fails after an escaped credential gives back no block that still holds it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The file never holds the needle: its first letter is escaped, so only the parse's
+    // decoded copy does. The document ends before it closes, so the parse fails after it.
+    const cut = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"\\u0053" ++ wipe_needle[1..] ++ "\"}";
+    var dir = try store.openDir();
+    defer dir.close();
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = cut, .flags = .{ .permissions = .fromMode(0o600) } });
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try testing.expectError(error.CredentialStoreUnreadable, store.lookup(scan.allocator(), wipe_key));
+    try scan.expectWiped();
+}
+
+test "a store file too long to read gives back no block that still holds a credential" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    // The credential comes first, so the read buffer holds it before the file runs past the limit.
+    const too_long = try testing.allocator.alloc(u8, max_store_bytes);
+    defer testing.allocator.free(too_long);
+    @memset(too_long, 'x');
+    @memcpy(too_long[0..wipe_needle.len], wipe_needle);
+    var dir = try store.openDir();
+    defer dir.close();
+    try dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = file_name, .data = too_long, .flags = .{ .permissions = .fromMode(0o600) } });
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
+    try testing.expectError(error.StreamTooLong, store.lookup(scan.allocator(), wipe_key));
+    try scan.expectWiped();
 }

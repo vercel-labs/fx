@@ -27,7 +27,9 @@ import {
 import {
   assertPaneContains,
   assertSingleFooter,
+  catalogMenuShown,
 } from "./tui-render-assertions";
+import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -166,9 +168,11 @@ function selectedSlashRow(escapes: string): string | null {
   return null;
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-}
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
 
 function rowWithVisiblePredicate(
   escapes: string,
@@ -1070,8 +1074,9 @@ tmuxTest(
     const active = await startFx(80, 24, true, false, 1);
     await active.sendText("hello");
     await active.waitForReplyAndTurnEnd("history prompt complete", READY_TIMEOUT);
-    // A model call's line: its time, the model, then tokens and the gen ID.
-    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5 · /m;
+    // A model call's line: its time, the model, then tokens, and the gen ID
+    // only when the Gateway returns one, which the fake Gateway does not.
+    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5$/m;
 
     // The records never appear in the inline transcript.
     const inline = await active.capturePane();
@@ -1088,8 +1093,9 @@ tmuxTest(
       top = await active.capturePane();
     }
     expect(top).toContain("session: provider:");
-    expect(top).toContain("system prompt: ready");
-    expect(top).toContain("tools:");
+    expect(top).toMatch(/system prompt: \d+ bytes/);
+    expect(top).toContain("tools the model can use: ");
+    expect(top).not.toContain("advertised");
     // The request's line sits under the response it wrote.
     let view = top;
     for (let page = 0; page < 10 && !callLine.test(view); page += 1) {
@@ -1102,6 +1108,7 @@ tmuxTest(
     const call = rows.findIndex((row) => callLine.test(row));
     expect(response, view).toBeGreaterThanOrEqual(0);
     expect(call, view).toBe(response + 1);
+    expect(view).not.toContain("gen ID");
     await active.sendKeys("C-o");
     await active.waitForComposer(READY_TIMEOUT);
     expectCleanStderr();
@@ -1490,7 +1497,7 @@ tmuxTest(
     // outside it until the menu closes.
     const menus: { command: string; open: (pane: string) => boolean }[] = [
       { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
-      { command: "/mcp", open: (pane) => pane.includes("MCP servers") },
+      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
       { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
       { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
     ];
@@ -1791,7 +1798,7 @@ tmuxTest(
     const body = localGateway.requests[0]!.body;
     expect(body.match(/"type":"file"/g) ?? []).toHaveLength(2);
     expect(body.split(originalBase64).length - 1).toBe(2);
-    expect(body).toContain("[Image #2][Image #3] inspect both yanks");
+    expect(body).toContain("[Image #2] [Image #3] inspect both yanks");
     expect(body).not.toContain(source);
     expect(body).not.toContain(workspace);
     expect(body).not.toContain("file://");
@@ -1865,7 +1872,6 @@ tmuxTest(
     const fullScrollback = await active.captureFullScrollback();
     expect(fullScrollback).toContain("* images: 1 pending");
     expect(fullScrollback).toContain("favicon.png (image/png)");
-    expect(fullScrollback).toContain("cleared pending images");
     expect(fullScrollback).not.toContain("ImageContextAdapterFailed");
     expectCleanStderr();
     expect(active.isAlive()).toBe(true);

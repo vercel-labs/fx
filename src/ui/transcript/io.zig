@@ -6,6 +6,7 @@
 // owners.
 
 const builtin = @import("builtin");
+const poll_once = @import("../../core/shared/poll_once.zig");
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -74,7 +75,7 @@ pub const OwedBytes = struct {
     /// stall never leaves the terminal inside a sequence and never ends fx;
     /// only a cleanup that does not fit ends fx. Frames, the approval screen
     /// included, never wait in the queue.
-    pub const capacity = 16 * 1024;
+    const capacity = 16 * 1024;
     const max_segments = 64;
 
     const Segment = struct {
@@ -109,12 +110,15 @@ pub const OwedBytes = struct {
         if (remaining > 0) {
             debug_trace.logf("terminal", "owed frame bytes dropped bytes={d} reason=deinit", .{remaining});
         }
+        if (self.len > 0) {
+            debug_trace.logf("terminal", "owed control bytes dropped bytes={d} reason=deinit", .{self.len});
+        }
         self.clearFrame();
     }
 
     /// Marks whether the last write stopped because the terminal would
     /// block: the one way `would_block` changes.
-    pub fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
+    fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
         self.would_block = blocked;
         self.noteState();
     }
@@ -133,12 +137,12 @@ pub const OwedBytes = struct {
         debug_trace.logf("terminal", "terminal_state owed_bytes={d} blocked={s}", .{ owed, if (self.would_block) "true" else "false" });
     }
 
-    pub fn framePending(self: *const OwedBytes) []const u8 {
+    fn framePending(self: *const OwedBytes) []const u8 {
         const frame = self.frame_buf orelse return &.{};
         return frame[self.frame_offset..];
     }
 
-    pub fn hasOwedFrame(self: *const OwedBytes) bool {
+    fn hasOwedFrame(self: *const OwedBytes) bool {
         return self.framePending().len > 0;
     }
 
@@ -154,7 +158,7 @@ pub const OwedBytes = struct {
     /// bytes already went out. Precondition: nothing else is owed yet (at most
     /// one frame in flight, and any prior owed bytes drained before this frame
     /// wrote byte 0). Returns false if that does not hold or allocation fails.
-    pub fn oweFrameTail(self: *OwedBytes, alloc: Allocator, bytes: []const u8) bool {
+    fn oweFrameTail(self: *OwedBytes, alloc: Allocator, bytes: []const u8) bool {
         if (bytes.len == 0) return true;
         if (self.hasOwed()) return false;
         const copy = alloc.dupe(u8, bytes) catch return false;
@@ -175,7 +179,7 @@ pub const OwedBytes = struct {
         self.noteState();
     }
 
-    pub fn clearFrame(self: *OwedBytes) void {
+    fn clearFrame(self: *OwedBytes) void {
         if (self.frame_buf) |frame| {
             if (self.frame_alloc) |alloc| alloc.free(frame);
         }
@@ -450,6 +454,20 @@ pub fn drainOwedBytes(shell: anytype, metrics: *Metrics) !void {
     }
 }
 
+/// Whether a frame may go out now: the one rule the TUI and fx ask both
+/// follow before they plan a frame. What fx owes goes out first, if the
+/// terminal takes bytes (`drainOwedBytes`). While a frame's tail is still
+/// owed, or the terminal still would block, no new frame goes out: the
+/// request stays, and its changes go into the next frame once the terminal
+/// took the bytes, so at most one frame is in flight
+/// (`tests/tla/flow_ledger/OwedQueue.tla` OwedDrains). Returns
+/// `error.TerminalHungUp` when the terminal hung up.
+pub fn frameMayGoOut(shell: anytype, metrics: *Metrics) !bool {
+    try drainOwedBytes(shell, metrics);
+    if (hasOwedFrameBytes(shell)) return false;
+    return terminalTakesBytes(shell);
+}
+
 /// The terminal to watch for room while a busy one holds back owed bytes or a
 /// blocked frame, so the loop wakes on POLLOUT; null otherwise, so an idle
 /// loop never polls a terminal that is always writable.
@@ -461,6 +479,40 @@ pub fn owedOutputHandle(shell: anytype) ?std.posix.fd_t {
         false;
     if (!shell.terminal_owed.hasOwed() and !pending_render) return null;
     return shell.stdout_file.handle;
+}
+
+/// What ended a wait for room (`waitForRoom`).
+pub const Room = enum {
+    /// The terminal takes bytes again.
+    room,
+    /// `wake` became readable: whoever waits decides why.
+    woken,
+    /// The terminal hung up or went bad.
+    hung_up,
+};
+
+/// Waits until `output`, a busy terminal that `owedOutputHandle` names, has
+/// room again, or until `wake` becomes readable. A front end without a loop
+/// of its own, such as fx ask, waits here; the TUI's loop waits for room and
+/// for keys together (`shell_runtime.TerminalState.pollInputOrWritable`).
+/// A signal that interrupts the poll does not end the wait: one that must,
+/// such as a Ctrl+C, writes to `wake`.
+pub fn waitForRoom(output: std.posix.fd_t, wake: std.posix.fd_t) Room {
+    while (true) {
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+            // poll skips a negative descriptor.
+            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        const outcome = poll_once.pollOnce(&fds, std.math.maxInt(i32)) catch |err| {
+            debug_trace.logf("terminal", "wait for room failed err={s}", .{@errorName(err)});
+            return .hung_up;
+        };
+        if (outcome != .ready) continue;
+        if (wake >= 0 and fds[1].revents != 0) return .woken;
+        if (fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) return .hung_up;
+        if (fds[0].revents & std.posix.POLL.OUT != 0) return .room;
+    }
 }
 
 /// Records the part of a frame the terminal took, and whether it stopped
@@ -536,14 +588,6 @@ fn recordCompleteFrame(metrics: *Metrics, bytes: []const u8) terminal_diff.Frame
     record_tape.recordStdout(bytes);
     metrics.ansi_bytes += bytes.len;
     return .complete;
-}
-
-pub fn frameSinkFrom(
-    ctx: *anyopaque,
-    write_frame: *const fn (*anyopaque, *Metrics, []const u8) terminal_diff.FrameSinkWriteResult,
-    owe_bytes: *const fn (*anyopaque, []const u8) bool,
-) terminal_diff.FrameSink {
-    return .{ .ctx = ctx, .write_frame = write_frame, .owe_bytes = owe_bytes };
 }
 
 test "writeFrameBytes writes the frame without feeding shadow" {
@@ -1126,6 +1170,32 @@ test "owed bytes drain without a frame, and the loop watches the terminal only w
     var wire: [1]u8 = undefined;
     _ = try file.readPositionalAll(std.testing.io, &wire, 0);
     try std.testing.expectEqual(@as(u8, 0x07), wire[0]);
+}
+
+test "a frame may go out only once the tail of the last one went out, as the TUI and fx ask both ask" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 0 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    defer shell.terminal_owed.deinit();
+    var metrics: Metrics = .{};
+    try std.testing.expect(try frameMayGoOut(&shell, &metrics));
+
+    const tail = "the rest of the last frame";
+    try std.testing.expect(oweFrameTail(&shell, std.testing.allocator, tail));
+    // The terminal takes no byte: the tail stays owed, and no frame goes out.
+    try std.testing.expect(!try frameMayGoOut(&shell, &metrics));
+    try std.testing.expect(hasOwedFrameBytes(&shell));
+
+    tty.budget = std.math.maxInt(usize);
+    // The tail goes out first, then a frame may.
+    try std.testing.expect(try frameMayGoOut(&shell, &metrics));
+    try std.testing.expect(!hasOwedBytes(&shell));
+    var wire: [tail.len]u8 = undefined;
+    _ = try file.readPositionalAll(std.testing.io, &wire, 0);
+    try std.testing.expectEqualStrings(tail, &wire);
 }
 
 test "the shadow terminal reads past a link or a mark flood longer than the engine reads" {

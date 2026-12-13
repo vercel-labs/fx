@@ -21,6 +21,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { expectPermissionModeContext } from "./permission-mode-context";
+import { catalogMenuShown } from "./tui-render-assertions";
 
 const WARNING = "Full access enabled: fx permission checks disabled";
 const COMPACT_WARNING = "Full access";
@@ -400,10 +401,10 @@ describe.skipIf(!tmuxAvailable())("yolo interactive mode", () => {
 
       await session.waitForText("auto ·", TIMEOUT);
       await session.sendText("/mcp");
-      await session.waitForText("MCP servers", TIMEOUT);
+      await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), TIMEOUT);
       await session.sendKeys("BTab");
       await session.sendKeys("Escape");
-      const closed = await session.waitForPane((pane) => !pane.includes("MCP servers"), TIMEOUT);
+      const closed = await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), TIMEOUT);
       expect(closed).toContain("auto ·");
       expect(closed).not.toContain("full access ·");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).permission_mode).toBe("auto");

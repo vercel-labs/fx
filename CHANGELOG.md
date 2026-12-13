@@ -1,8 +1,83 @@
 # fx
 
-## 0.0.19
+## 0.0.20
 
 <!-- release:start -->
+
+**fx now runs Gemini on your Google AI Ultra plan or a Gemini API key. Long sessions use 3× less memory, and subagents auto-recover on resume.**
+
+### New Features
+
+- `fx login google` signs in with your Google AI Ultra plan, and `--api-key` or `GEMINI_API_KEY` uses a Gemini API key.
+- `/provider` offers Google sign-in and a Gemini API key next to AI Gateway.
+- `fx logout google` signs out on this device, and `--disconnect` also disconnects your Google Account from fx.
+- `fx theme set <name>` sets your theme from the command line, the same as `fx config set theme`.
+- `fx --control-dir <path> --control-key-fd <n>` lets another program send prompts and answer questions and approvals in a session through signed files, also across an update restart.
+
+### Improvements
+
+- After a closed window, `fx -c` and `--resume` continue each running subagent's turn instead of reporting it as interrupted.
+- A message you send while fx waits to retry a request goes with the next try, instead of sending a new request at once.
+- Esc during a retry wait ends the turn with `Cancelled`, without asking what fx can do differently.
+- In a turn with 600 tool steps, fx uses 3× less memory, 646 MB instead of 2.08 GB at its peak, and the screen keeps up with the model.
+- While a 600-step turn waits on a question, fx uses 6× less CPU, 9% to 16% instead of about 100%.
+- Opening a long chat uses less memory: a paged ACP load of an 11 MiB chat grows by 101.5 MiB instead of 841.2 MiB.
+- Chats that an older fx saved open faster after their first open.
+- A bare `@` lists your recent files first, then `AGENTS.md` and `CLAUDE.md`.
+- `@` search takes about 2 ms per key press instead of 40 ms in a workspace of 100,000 paths with accented or CJK names.
+- Failed edits count on their file's row, and a failed edit says why in plain words, also after a resume.
+- The activity row shows `Connecting N MCP servers` while MCP servers start.
+- An MCP server that gave up after 8 failed starts gets one more try on each new call.
+- `fx --resume <id>` asks before it opens a session that last worked in another folder.
+- ACP opens a session whose folder is gone in the folder `fx acp` runs in, and says so, instead of refusing it.
+- `fx models ls`, `/model`, and libfx's `listModels` list AI Gateway routers such as `vercel/auto`.
+- The agent knows your fx version and update channel, so it doesn't offer dev-channel options on stable.
+
+### Bug Fixes
+
+- While AI Gateway runs a search, each search row ends when its results arrive, and the answer reaches scrollback as it streams.
+- Typing right after `/trace` shows in under 100 ms instead of about 2.9 s, and `/quit` no longer waits for the trace.
+- A resumed session runs at the Fast or Ultrafast setting it was saved with, also after `/fast` or `/ultrafast`.
+- `/provider` and `/model` win over a launch's `--model`, so `fx --resume` keeps the model you picked.
+- A second instance keeps its provider and model when `/new` or `/clear` starts a fresh session.
+- `fx acp` takes each session's provider and model from `--provider`, the environment, and the settings of the session's folder, as `fx ask` does.
+- ACP answers a cancel during a model catalog load as cancelled, also for model and provider changes.
+- A prompt sent while you change a configured connection's key source goes out with that connection's key instead of failing.
+- Stopping a subagent's work stops only that work's turn, and `Cancelled` shows only on the turn it cancelled.
+- Over SSH or on a busy machine, fx starts right below the shell's text instead of leaving empty rows above it.
+- On macOS, Ctrl+C ends fx when the terminal stops reading its output.
+- fx no longer loses or repeats transcript rows after the terminal cuts a frame or a notice is rewritten.
+- Theme colors come back after prompts and resets, and a theme's inline code and links keep their background.
+- `@` with a folder that doesn't exist, such as `@ui/footer`, searches all files instead of showing `Directory unavailable`.
+- The `@` picker finds every file in repositories near its 100,000-file limit.
+- Recalling a prompt from history no longer opens the `$` skill list, so Enter sends the prompt.
+- `/model <id> <level>` keeps its spaces and works when the model list cannot load.
+- Word motion and word delete stop where macOS does, and `don't` moves as one word.
+- Ctrl+O over `/usage` or `/mcp` gives the menu back, as other menus do.
+- The Ultrafast notice shows below the reply it is about.
+- In piped `fx ask`, permission prompts, hook replies, and continued answers start on their own line.
+- Hook matchers treat a multi-byte character as one character, so `^é+$` matches `éé`.
+- MCP tool rows name the server and the tool in words, also after a resume with the servers gone.
+- When another fx drops an MCP login, this fx signs out too and asks you to log in again.
+- `fx doctor mcp` lists every configured server, names a config file it skips, and fails when it cannot read a config.
+- `/usage` and `fx usage` say when your team's plan has no usage reports, instead of saying AI Gateway refused your sign-in.
+- Typo hints for settings suggest current names, never retired or renamed ones.
+
+### Security
+
+- Programs that fx did not register, such as an inner fx's commands and hooks, no longer get the outer chat's `fx mcp call` access.
+- A launch's `--ask` applies to every instance it starts, and the picker's folder restart passes only a mode you chose.
+- A stopped turn that you resume from the session picker runs with its own session's profile.
+- fx wipes API keys and tokens from memory when a provider error or a Vercel reply quotes them, and keeps no copy of `VERCEL_TOKEN`.
+- fx masks the password in a URL that is joined to another URL without a space.
+
+### Breaking Changes
+
+- `fx acp --provider <name>` without `--model` refuses `initialize` when the settings name no model for that provider.
+
+<!-- release:end -->
+
+## 0.0.19
 
 **fx ships four new built-in themes. It now updates automatically and auto-recovers from a crashed turn. The resume picker lists a large profile 19× faster, in 0.40 s instead of 7.75 s.**
 
@@ -62,8 +137,6 @@
 ### Breaking Changes
 
 - The `startup_scrollback` setting is removed, and fx starts below the shell's output and leaves it on screen.
-
-<!-- release:end -->
 
 ## 0.0.18
 

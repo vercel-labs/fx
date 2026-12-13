@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const builtin = @import("builtin");
@@ -1017,7 +1018,12 @@ pub const SignInRuntime = struct {
         self.mutex.unlock(io_mod.getIo());
 
         if (comptime !host_target.is_wasm) {
-            if (thread) |handle| handle.join();
+            if (thread) |handle| {
+                const known = input_loop_guard.beginKnownWait(.sign_in_cancel_join, &.{.thread_join});
+                defer known.end();
+                input_loop_guard.noteBlockingWork(.thread_join);
+                handle.join();
+            }
         }
         self.clearFlow(alloc);
         return cancelled;
@@ -3024,14 +3030,14 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
-        try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, raw);
         self.active = true;
         return self;
     }
 
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
-        io_mod.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, self.original) catch {};
+        io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
         self.active = false;
     }
 };

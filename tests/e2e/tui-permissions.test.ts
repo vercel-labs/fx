@@ -32,8 +32,10 @@ import {
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stopBusyReader } from "./busy-terminal";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
+import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
+import { writtenBytesHolding } from "./tape-writes";
 
 const TIMEOUT = 30_000;
 const MAXIMUM_WRITE_TIMEOUT = 120_000;
@@ -150,48 +152,115 @@ function expectDiffSentinelOnRail(text: string, sentinel: string) {
   for (const row of rows) expect(row.startsWith("  │")).toBe(true);
 }
 
-function fullDisplayClearCount(tapePath: string): number {
-  const clear = Buffer.from("\x1b[2J");
-  let count = 0;
-  for (const frame of stdoutFrames(tapePath)) {
-    let offset = 0;
-    while (offset < frame.payload.length) {
-      const next = frame.payload.indexOf(clear, offset);
-      if (next < 0) break;
-      count += 1;
-      offset = next + clear.length;
+/// Each row of a `capture-pane -e` capture, as its cells: the character and
+/// the SGR background on it, as tmux writes it ("" for the terminal's own).
+/// tmux writes only the changes from the cell before, across rows too, so
+/// the background carries from one row to the next.
+function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
+  const rows: { char: string; bg: string }[][] = [];
+  let cells: { char: string; bg: string }[] = [];
+  let bg = "";
+  for (let i = 0; i < capture.length; ) {
+    if (capture[i] === "\n") {
+      rows.push(cells);
+      cells = [];
+      i += 1;
+      continue;
     }
+    if (capture[i] === "\x1b") {
+      const sgr = /^\x1b\[([0-9;:]*)m/.exec(capture.slice(i));
+      if (sgr) {
+        const params = sgr[1] === "" ? ["0"] : sgr[1].split(";");
+        for (let k = 0; k < params.length; k++) {
+          const head = Number(params[k].split(":")[0] || "0");
+          // A color's own parameters follow its 5 or 2.
+          const operands = params[k].includes(":") ? 0 : params[k + 1] === "5" ? 2 : params[k + 1] === "2" ? 4 : 0;
+          if (head === 0 || head === 49) bg = "";
+          else if ((head >= 40 && head <= 47) || (head >= 100 && head <= 107)) bg = String(head);
+          else if (head === 48) bg = params.slice(k, k + 1 + operands).join(";");
+          if (head === 38 || head === 48 || head === 58) k += operands;
+        }
+        i += sgr[0].length;
+        continue;
+      }
+      // An OSC, any other CSI, and every other ECMA-35 escape, such as
+      // ESC 7 or ESC ( B, go whole, so no byte of one is left as a cell.
+      const rest = capture.slice(i);
+      const other = /^\x1b\][^\x07\x1b]*(\x07|\x1b\\)/.exec(rest) ??
+        /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) ??
+        /^\x1b[ -/]*[0-~]/.exec(rest);
+      i += other ? other[0].length : 1;
+      continue;
+    }
+    const char = String.fromCodePoint(capture.codePointAt(i)!);
+    cells.push({ char, bg });
+    i += char.length;
   }
-  return count;
+  rows.push(cells);
+  return rows;
 }
 
-function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
-  const frames = stdoutFrames(tapePath).slice(frameStart);
-  const leaveFrames = frames.filter((frame) =>
-    frame.payload.includes("\x1b[?1049l")
-  );
-  expect(leaveFrames).toHaveLength(1);
-  const payload = leaveFrames[0]!.payload;
-  const restoreIndex = payload.indexOf(
-    "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l",
-  );
-  const syncStart = payload.indexOf("\x1b[?2026h");
-  const syncEnd = payload.indexOf("\x1b[?2026l");
+/// The screen clears on the tape, counted over the joined writes, so a clear
+/// that two writes split counts once (FXC-4009).
+async function fullDisplayClearCount(tapePath: string): Promise<number> {
+  return sequenceOffsets(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)), "\x1b[2J").length;
+}
+
+/// The approval screen closes inside one synchronized update: the update
+/// that holds the alternate screen's only leave hides the cursor, restores
+/// the modes, and resets the screen when it does, before it ends. Read over
+/// the joined writes, so an update the terminal took in two writes reads
+/// whole (FXC-4005).
+async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
+  const stdout = joinStdout((await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart)).text;
+  const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+  const leaves = [...stdout.matchAll(/\x1b\[\?1049l/g)];
+  expect(leaves).toHaveLength(1);
+  const leaveAt = leaves[0]!.index;
+  const syncStart = stdout.lastIndexOf("\x1b[?2026h", leaveAt);
+  const syncEnd = stdout.indexOf("\x1b[?2026l", leaveAt);
+  expect(syncStart).toBeGreaterThanOrEqual(0);
+  expect(syncEnd).toBeGreaterThan(leaveAt);
+  // The update is still open at the leave.
+  expect(stdout.indexOf("\x1b[?2026l", syncStart)).toBe(syncEnd);
+  // A reset after the update's end, before the next update, is outside it.
+  const nextBegin = stdout.indexOf("\x1b[?2026h", syncEnd);
+  const lateReset = stdout.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H", syncEnd);
+  expect(lateReset < 0 || (nextBegin >= 0 && lateReset > nextBegin)).toBe(true);
+  const payload = stdout.slice(syncStart, syncEnd + "\x1b[?2026l".length);
+  const restoreIndex = payload.indexOf(restore);
   const cursorHide = payload.indexOf("\x1b[?25l");
   const resetClear = payload.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-  expect(syncStart).toBeGreaterThanOrEqual(0);
-  expect(cursorHide).toBeGreaterThan(syncStart);
+  const end = payload.length - "\x1b[?2026l".length;
+  expect(cursorHide).toBeGreaterThan(0);
   if (resetClear >= 0) {
     expect(resetClear).toBeGreaterThan(cursorHide);
     expect(resetClear).toBeGreaterThan(restoreIndex);
-    expect(resetClear).toBeLessThan(syncEnd);
   }
-  expect(restoreIndex).toBeGreaterThan(syncStart);
-  expect(syncEnd).toBeGreaterThan(restoreIndex);
-  expect(payload.length).toBeGreaterThan(
-    Buffer.byteLength("\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l"),
-  );
+  expect(restoreIndex).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(restoreIndex);
+  expect(payload.length).toBeGreaterThan(restore.length);
 }
+
+/// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
+/// ESC ( B, left out, so no byte of one is left as text (FXC-4133). An OSC's
+/// text stays, as it did when only CSI went.
+function withoutEscapes(text: string): string {
+  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[ -/]*[0-~]/g, "");
+}
+
+test("withoutEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(withoutEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b[1mpa04")).toBe("pa01pa02pa03pa04");
+});
+
+// FXC-4280: captureBackgrounds left all but the ESC of an escape it did not
+// read, so ESC 7, ESC ( B, or a mode change showed as cells.
+test("captureBackgrounds leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
+  const rows = captureBackgrounds("\x1b[44mpa\x1b7x\x1b(By\x1b[?25lz\x1b[2 qv\x1b[0mw\n\x1b[41mq");
+  expect(rows.map((cells) => cells.map((cell) => cell.char).join(""))).toEqual(["paxyzvw", "q"]);
+  expect(rows[0]!.map((cell) => cell.bg)).toEqual(["44", "44", "44", "44", "44", "44", ""]);
+  expect(rows[1]!.map((cell) => cell.bg)).toEqual(["41"]);
+});
 
 function sessionIdFromHome(root: IsolatedRoot): string {
   return onlySessionId(root.home);
@@ -529,13 +598,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         expect(readFileSync(target, "utf8")).toBe("original line\n");
         await session.resizeWindow(72, 18, 400);
         await waitForFileApproval(session);
-        const approvalExitFrameStart = stdoutFrames(tapePath).length;
+        const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
         await session.sendKeys(decision);
         await session.waitForPane((pane) => {
           const finished = readFileSync(tracePath, "utf8").match(/event=prompt_finish /g)?.length ?? 0;
           return finished === 2 && composerContains(pane, draft) && !pane.includes(APPLY_QUESTION);
         }, TIMEOUT);
-        expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+        await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
         await expectCompleteHistory();
         expect(readFileSync(target, "utf8")).toBe(
           decision === "1" ? "approved line\n" : "original line\n",
@@ -651,34 +720,34 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       });
       expect(normalizeVolatileStatusRows(await session.capturePaneGrid())).toEqual(initialReview);
 
-      const stdoutBeforeDecision = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
-      ).toString();
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the review the screen shows.
+      const stdoutBeforeDecision = (await writtenBytesHolding(tapePath, "the review on the alternate screen", (bytes) => {
+        const enter = bytes.indexOf("\x1b[?1049h");
+        return enter >= 0 && bytes.indexOf("must not be written", enter) > enter;
+      }, TIMEOUT)).toString();
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
-      const publishedBeforeApproval = stdoutBeforeDecision.slice(0, approvalEnter)
-        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes(marker);
+      const publishedBeforeApproval = withoutEscapes(stdoutBeforeDecision.slice(0, approvalEnter)).includes(marker);
       // Complete blocks may publish before approval and be repainted as review
       // context. Only text not yet published must stay out of the owned screen.
       if (!publishedBeforeApproval) {
-        expect(stdoutBeforeDecision.slice(approvalEnter)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).not.toContain(marker);
       }
 
-      const approvalExitFrameStart = stdoutFrames(tapePath).length;
+      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await decide(session, 3);
       await session.waitForText("file approval pacer gate completed", 5_000);
-      expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
 
       const stdoutAfterDecision = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
       if (!publishedBeforeApproval) {
-        expect(stdoutAfterDecision.slice(approvalEnter, approvalExit)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutAfterDecision.slice(approvalEnter, approvalExit))).not.toContain(marker);
       }
       expect((await session.capturePane()).split(marker)).toHaveLength(2);
       expect(gateway.requests).toHaveLength(2);
@@ -784,11 +853,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         ).join("\n") + "\n",
       );
       await waitForPaneGridChange(session, completeSgrApproval);
-      const approvalFrames = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(tracePath, "utf8")).not.toContain("discard pending mouse report");
 
-      const clears_before_wheel = fullDisplayClearCount(tapePath);
+      const clears_before_wheel = await fullDisplayClearCount(tapePath);
       expect(clears_before_wheel).toBeGreaterThan(0);
       await sendHexUntilPane(
         session,
@@ -800,7 +869,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       approval = (await session.capturePaneGrid()).join("\n");
       expect(approval).not.toContain(APPLY_QUESTION);
       expect(findActiveFileApprovalBlock(approval.split("\n"))).toBeNull();
-      expect(fullDisplayClearCount(tapePath)).toBe(clears_before_wheel);
+      expect(await fullDisplayClearCount(tapePath)).toBe(clears_before_wheel);
 
       for (let index = 0; index < 4; index++) {
         await session.sendHexBytes([
@@ -972,7 +1041,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(hintRow).toBe(choiceThreeRow + 3);
 
       const stdout = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       );
       expect(stdout.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
 
@@ -986,10 +1055,10 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
 
-      const approvalExitFrameStart = stdoutFrames(tapePath).length;
+      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await decide(session, 1);
       await session.waitForText("short review complete", TIMEOUT);
-      expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
       expectCleanStderr(stderrPath);
     },
     TIMEOUT,
@@ -1236,14 +1305,14 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
 
-      const approvalExitFrameStart = stdoutFrames(tapePath).length;
+      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await launched.session.sendKeys("Escape");
       await launched.session.waitForPane(
         (pane) => !pane.includes(APPLY_QUESTION),
         TIMEOUT,
       );
       await new Promise((resolve) => setTimeout(resolve, 300));
-      expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
 
       expect(existsSync(target)).toBe(false);
       expect(gateway.requests).toHaveLength(1);
@@ -2012,6 +2081,68 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 
   test(
+    "a wrapped diff row's gutter keeps the terminal's background under a theme that highlights changed words",
+    async () => {
+      // From #4778's review: the gutter test above runs under a theme with no
+      // word background, so it read the same before and after the gutter
+      // stopped taking the text's styles. Geist draws changed words on a
+      // background, which a continuation's bar and indent must not take,
+      // while the wrapped word keeps it.
+      const root = createIsolatedRoot();
+      const target = join(root.workspace, "highlighted.txt");
+      const oldLine = `const wrapped_value = "${"A".repeat(180)}OLD_WRAP_TAIL";\n`;
+      const newLine = `const wrapped_value = "${"B".repeat(180)}NEW_WRAP_TAIL";\n`;
+      writeFileSync(target, oldLine);
+      const gateway = startFakeGateway([
+        toolCall("highlighted_diff", "edit_file", {
+          path: "highlighted.txt",
+          old_string: oldLine,
+          new_string: newLine,
+        }),
+        finalText("HIGHLIGHTED_DIFF_COMPLETE"),
+      ]);
+      const { session, stderrPath } = await launch(
+        root,
+        gateway,
+        { width: 72, height: 40 },
+        { FX_THEME: "geist", NO_COLOR: undefined },
+      );
+
+      await session.sendText("Replace the highlighted fixture value.");
+      await waitForFileApproval(session, { required: ["OLD_WRAP_TAIL", "NEW_WRAP_TAIL"] });
+      await decide(session, 1);
+      await session.waitForReplyAndTurnEnd("HIGHLIGHTED_DIFF_COMPLETE", TIMEOUT);
+      await session.sendKeys("C-o");
+      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+
+      const rows = captureBackgrounds(await session.capturePaneEscapes());
+      const text = (cells: { char: string }[]) => cells.map((cell) => cell.char).join("");
+      for (const [marker, letter] of [["-", "A"], ["+", "B"]] as const) {
+        // The diff row's first row: its gutter's background, and the word
+        // background where the changed word starts.
+        const first = rows.find((cells) => new RegExp(`^  │ +\\d+ \\${marker} const wrapped_value`).test(text(cells)));
+        expect(first).toBeDefined();
+        const gutterBg = first![2].bg;
+        const wordBg = first![text(first!).indexOf(letter)].bg;
+        expect(wordBg).not.toBe(gutterBg);
+        // Its continuation rows: the bar and the indent on the gutter's
+        // background, and the wrapped word on the word background.
+        const continuations = rows.filter((cells) => new RegExp(`^  │ +${letter}`).test(text(cells)));
+        expect(continuations.length).toBeGreaterThan(0);
+        for (const cells of continuations) {
+          const start = text(cells).indexOf(letter);
+          for (const cell of cells.slice(0, start)) expect(cell.bg).toBe(gutterBg);
+          expect(cells[start].bg).toBe(wordBg);
+        }
+      }
+
+      expect(session.isAlive()).toBe(true);
+      expectCleanStderr(stderrPath);
+    },
+    90_000,
+  );
+
+  test(
     "edit preflight failure shows the exact mismatch",
     async () => {
       const root = createIsolatedRoot();
@@ -2031,7 +2162,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const settled = await session.waitForReplyAndTurnEnd("edit failure handled", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
-      expect(scrollback).toContain("old_string not found in file");
+      // The row says the edit tool's reason in plain words.
+      expect(scrollback).toContain("Couldn't edit preflight.txt · text not found");
       expect(scrollback).not.toContain("preflight failed");
       expect(settled).not.toContain(APPLY_QUESTION);
       expect(readFileSync(target, "utf8")).toBe("before\n");
@@ -2330,7 +2462,7 @@ function cpuSeconds(pid: number): number {
     const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
     return (Number(fields[11]) + Number(fields[12])) / 100;
   } catch {
-    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
     return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
   }
 }
@@ -2361,7 +2493,7 @@ function setPaneWindow(paneTty: string, cols: number, rows: number) {
 /// The fx process the pane started: the pane's own process runs fx's
 /// command line, so fx may be its child.
 function fxProcessUnder(panePid: number): number {
-  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8" })
+  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 10_000 })
     .split("\n")
     .map((line) => line.trim().split(/\s+/))
     .filter((cols) => cols.length >= 3)
@@ -3070,4 +3202,63 @@ describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () =
       activeSession = null;
     }
   }, TIMEOUT * 4);
+});
+
+// FXC-4005: the check read the leave's own write, so an update the terminal
+// took in two writes failed it, and a leave that two writes split was not
+// found at all.
+describe("expectAtomicApprovalExit over the joined writes", () => {
+  const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+  const exit = `\x1b[?2026h\x1b[?25l${restore}\x1b[0m\x1b[2J\x1b[3J\x1b[Hrows\x1b[?2026l\x1b[?25h`;
+  let dir: string | null = null;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = null;
+  });
+  const tapeOf = (payloads: string[]): string => {
+    dir ??= mkdtempSync(join(tmpdir(), "fx-approval-exit-joined-"));
+    const path = join(dir, `tape-${payloads.join("").length}-${payloads[0]!.length}.fxtape`);
+    writeFileSync(path, tapeBytes(payloads.map((payload) => ({ kind: 1, payload }))));
+    return path;
+  };
+
+  test("an exit the terminal took in two writes still reads as one update", async () => {
+    for (let cut = 1; cut < exit.length; cut += 1) {
+      await expectAtomicApprovalExit(tapeOf([exit.slice(0, cut), exit.slice(cut)]), 0);
+    }
+  });
+
+  test("a leave outside the update that holds the restore still fails", async () => {
+    const paint = "\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
+    await expect(expectAtomicApprovalExit(tapeOf([paint, restore, paint]), 0)).rejects.toThrow();
+    await expect(expectAtomicApprovalExit(tapeOf([restore, paint]), 0)).rejects.toThrow();
+  });
+
+  test("a screen reset after the update ends fails, in the same write or a later one", async () => {
+    const reset = "\x1b[0m\x1b[2J\x1b[3J\x1b[H";
+    const update = `\x1b[?2026h\x1b[?25l${restore}rows\x1b[?2026l`;
+    const late = `${update}${reset}\x1b[?25h`;
+    await expect(expectAtomicApprovalExit(tapeOf([late]), 0)).rejects.toThrow();
+    for (let cut = 1; cut < late.length; cut += 1) {
+      await expect(expectAtomicApprovalExit(tapeOf([late.slice(0, cut), late.slice(cut)]), 0)).rejects.toThrow();
+    }
+    // A reset in a later update is that update's own.
+    await expectAtomicApprovalExit(tapeOf([update, `\x1b[?2026h${reset}more\x1b[?2026l`]), 0);
+  });
+});
+
+// FXC-4009: the count matched each write on its own, so a clear that a write
+// cut was not counted.
+test("fullDisplayClearCount counts a screen clear that two writes split once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-clear-count-joined-"));
+  try {
+    const text = "a\x1b[2Jb\x1b[2Jc";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: text.slice(cut) }]));
+      expect({ cut, clears: await fullDisplayClearCount(tapePath) }).toEqual({ cut, clears: 2 });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

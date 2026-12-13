@@ -4,7 +4,7 @@
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
-import { googleApiKeySpec } from "./google.js";
+import { googleApiKeySpec, googlePlanSpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
 import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
@@ -29,6 +29,7 @@ const maxUrlBytes = 16 * 1024;
 const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
 const maxModelCatalogBytes = 4 * 1024 * 1024;
 const maxModelCatalogEntries = 10_000;
+const chatModelTypes = new Set(["language", "router", "virtual"]);
 const transportActivityIntervalMs = 250;
 const maxUnreadEventBytes = 1024 * 1024;
 const maxUnreadEvents = 256;
@@ -209,6 +210,10 @@ export function normalizeAgentOptions(value) {
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
   const hostKeyProvider = apiKeyProviders.has(options.provider);
+  if (options.googlePlan !== undefined) {
+    if (typeof options.googlePlan !== "boolean") throw new TypeError("googlePlan must be a boolean");
+    if (options.provider !== "google") throw new TypeError('googlePlan needs provider "google"');
+  }
   // Gateway needs its key; every other provider runs on the host's credentials.
   options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
   if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
@@ -567,6 +572,7 @@ function agentEnvironment(options) {
   return {
     ...(options.apiKey === undefined ? {} : { AI_GATEWAY_API_KEY: options.apiKey }),
     ...(options.providerName === undefined ? {} : { FX_PROVIDER: options.providerName }),
+    ...(options.googlePlan === undefined ? {} : { FX_GOOGLE_PLAN: options.googlePlan ? "true" : "false" }),
     ...(options.customProvider === undefined ? {} : { FX_CONFIGURED_PROVIDERS: options.customProvider.json }),
     ...(options.model === undefined ? {} : { FX_MODEL: options.model }),
     ...(options.effort === undefined ? {} : { FX_EFFORT: options.effort }),
@@ -668,7 +674,7 @@ export async function listModels(options = {}) {
   const ids = new Set();
   for (const entry of catalog.data) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.type === "string" && entry.type.toLowerCase() !== "language") continue;
+    if (typeof entry.type === "string" && !chatModelTypes.has(entry.type.toLowerCase())) continue;
     if (typeof entry.id !== "string" || entry.id.length === 0) continue;
     if (encoder.encode(entry.id).length > maxModelBytes) continue;
     ids.add(entry.id);
@@ -1345,13 +1351,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // turn for another agent, so this one stores nothing more.
   let handedOff = false;
   const handedOffError = () => new Error("this agent handed its session off; open it again to continue");
-  // Input events (`accepted:<id>`, `withdrawn:<id>`) once stored, and the
-  // steer and withdraw calls waiting for them, which resolve only then
-  // (`tests/tla/durable/Inbox.tla`).
-  const durableInputs = new Set();
+  // Input events (`accepted:<id>`, `withdrawn:<id>`) once stored, as null, or
+  // as the error of one a handoff dropped; steers the core took (`taken:<id>`);
+  // and the calls waiting for them (`tests/tla/durable/Inbox.tla`).
+  const durableInputs = new Map();
   const inputWaiters = new Map();
   const waitForInput = (key) => {
-    if (durableInputs.delete(key)) return Promise.resolve();
+    const error = durableInputs.get(key);
+    if (durableInputs.delete(key)) return error ? Promise.reject(error) : Promise.resolve();
     if (journalFailure) return Promise.reject(journalFailure);
     return new Promise((resolve, reject) => {
       const waiters = inputWaiters.get(key) ?? [];
@@ -1359,13 +1366,18 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       inputWaiters.set(key, waiters);
     });
   };
-  const settleInputs = (batch) => {
+  const settleInput = (key, error = null) => {
+    durableInputs.set(key, error);
+    for (const waiter of inputWaiters.get(key) ?? []) {
+      if (error) waiter.reject(error);
+      else waiter.resolve();
+    }
+    inputWaiters.delete(key);
+  };
+  const settleInputs = (batch, error) => {
     for (const event of batch) {
-      if (event.type !== "input_accepted" && event.type !== "input_withdrawn") continue;
-      const key = `${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`;
-      durableInputs.add(key);
-      for (const waiter of inputWaiters.get(key) ?? []) waiter.resolve();
-      inputWaiters.delete(key);
+      if (event?.type !== "input_accepted" && event?.type !== "input_withdrawn") continue;
+      settleInput(`${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`, error);
     }
   };
   const rejectInputWaiters = (keys, error) => {
@@ -1384,11 +1396,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const queueJournalEvents = (events, barrier = false) => {
     if (journalFailure || !Array.isArray(events) || events.length === 0) return;
     if (handedOff) {
-      // The agent that opens the session next decides about these inputs.
-      const dropped = events
-        .filter((event) => event?.type === "input_accepted" || event?.type === "input_withdrawn")
-        .map((event) => `${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`);
-      rejectInputWaiters(dropped, handedOffError());
+      // The agent that opens the session next decides about these inputs; a
+      // call waiting for one fails, now or once it starts to wait.
+      settleInputs(events, handedOffError());
       return;
     }
     journalQueue.push(...events);
@@ -1503,7 +1513,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
     : options.provider === "google"
-      ? createSubscriptionAuthorizer([googleApiKeySpec(() => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+      ? createSubscriptionAuthorizer(
+        [options.googlePlan === true ? googlePlanSpec(() => sessionId) : googleApiKeySpec(() => sessionId)],
+        { credentials: options.credentials, fetch: hostFetch },
+      )
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;
@@ -1767,14 +1780,21 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   runtime.exited.then((code) => {
     hookScopes.clear();
     closing = true;
-    // An agent whose core exited writes nothing more.
-    if (journal) void closeJournal().catch(() => {});
     const error = runtime.error ?? new Error(`fx-core exited with code ${code} before completing the ACP request`);
     coreExitError = error;
-    activeTurn?.failImagePrep(error);
+    // No turn starts after an exit, so a queued follow-up never runs.
+    for (const entry of followUps.splice(0)) entry.rejectTurn?.(error);
+    const turn = activeTurn;
+    turn?.failImagePrep(error);
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
     emit("runtime.exit", { code });
+    // An agent whose core exited writes nothing more. Once its turn and
+    // journal end, no input event can come.
+    void Promise.all([
+      turn?.result?.catch(() => {}),
+      journal ? closeJournal().catch(() => {}) : null,
+    ]).then(() => rejectInputWaiters([...inputWaiters.keys()], error));
   });
   runtime.setLineHandler((message, size) => {
     if (message.method === "libfx/hook") {
@@ -2276,44 +2296,77 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     // This turn's steers: whether each reached the core, or was withdrawn first.
     const steers = new Map();
     const withdrawnSteer = (id) => Object.assign(new Error("steer was withdrawn"), { code: "FX_STEER_WITHDRAWN", id });
+    // A steer settles once the core takes it, and with a journal once that is
+    // stored; the turn's end hands back one it never took
+    // (`tests/tla/sdk/DurableSteer.tla` HandBack).
+    const handedBackSteer = () => new Error("the turn ended before it took the steer");
+    const takenSteer = (id, local) => (
+      local.withdrawn ? Promise.reject(withdrawnSteer(id))
+        : local.taken ? Promise.resolve()
+          : finished ? Promise.reject(handedBackSteer())
+            : waitForInput(`taken:${id}`)
+    ).then(() => journal && waitForInput(`accepted:${id}`));
+    const forgetSteer = (id) => {
+      for (const kind of ["taken", "accepted", "withdrawn"]) durableInputs.delete(`${kind}:${id}`);
+    };
+    // A native core answers `libfx/steer` and `libfx/withdraw` after their
+    // journal events, maybe after the turn ended: what the journal stored for
+    // a steer stays until each call has read it.
+    const readsInputs = (id, local, call) => {
+      local.calls++;
+      return call.finally(() => {
+        if (--local.calls === 0 && finished) forgetSteer(id);
+      });
+    };
     const startSteer = (id, text) => {
       if (finished || cancelled || activeTurn !== turn) {
         return Promise.reject(new Error("no prompt is running"));
       }
       if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
-      const local = { sent: false, withdrawn: false };
+      // A steer id names one input of the turn, as the journal folds a turn's
+      // inputs (`src/core/agent/runtime/journal.zig` input_accepted): open,
+      // taken, or withdrawn, it is free again only in the next turn.
+      if (steers.has(id)) return Promise.reject(new Error("Invalid or repeated input id"));
+      const bytes = resolvePromptStart ? encoder.encode(text).length : 0;
+      if (resolvePromptStart && (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes)) {
+        return Promise.reject(new Error("steering queue is full"));
+      }
+      const local = { sent: false, withdrawn: false, taken: false, calls: 0 };
       steers.set(id, local);
+      // A steer refused before the core accepted it holds no id in the turn.
+      const refused = (error) => {
+        if (steers.get(id) === local) steers.delete(id);
+        throw error;
+      };
       const apply = () => {
-        if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
         if (finished || cancelled || activeTurn !== turn) {
           return Promise.reject(new Error("no prompt is running"));
         }
         if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
+        local.sent = true;
+        let sent;
         try {
-          local.sent = true;
-          const accepted = () => (journal ? waitForInput(`accepted:${id}`) : Promise.resolve());
-          if (typeof runtime.steer === "function") {
-            runtime.steer(text, id);
-            // The web core accepts it when it takes it at the next boundary,
-            // and shows where it joined the turn then.
-            return accepted().then(() => ({ id }), (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)));
-          }
-          return request("libfx/steer", { sessionId, text, id }).then(accepted).then(() => ({ id }));
+          sent = typeof runtime.steer === "function"
+            ? Promise.resolve(runtime.steer(text, id))
+            : request("libfx/steer", { sessionId, text, id });
         } catch (error) {
-          return Promise.reject(error);
+          sent = Promise.reject(error);
         }
+        return readsInputs(id, local, sent.then(() => takenSteer(id, local), refused).then(
+          () => ({ id }),
+          (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
+        ));
       };
       if (!resolvePromptStart) return apply();
-      const bytes = encoder.encode(text).length;
-      if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-        return Promise.reject(new Error("steering queue is full"));
-      }
       pendingSteeringCount++;
       pendingSteeringBytes += bytes;
       return promptStarted.then((started) => {
+        // Withdrawn during image preparation: it never reached the core.
+        if (local.withdrawn) return { id, withdrawn: true };
         if (coreExitError && !cancelled) throw coreExitError;
         return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
-      }).finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
+      }).catch((error) => (local.sent ? Promise.reject(error) : refused(error)))
+        .finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
     };
     const toolControllers = new Set();
     let finished = false;
@@ -2341,6 +2394,13 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // turn started with.
       id: resuming ? openTurnId : promptOptions.turnId ?? null,
       push(update, size = encoder.encode(JSON.stringify(update)).length) {
+        // The core names each steer it takes, also in a cancelled turn.
+        const takenId = update?.sessionUpdate === "user_message_chunk" && update._meta?.fx?.steering?.inputId;
+        const taken = steers.get(takenId);
+        if (taken) {
+          taken.taken = true;
+          settleInput(`taken:${takenId}`);
+        }
         if (cancelled || finished) { discardedBytes += size; return; }
         if (size > maxCoreMessageBytes) throw new RangeError("core output message exceeds 64 MiB");
         if (queue.length && (queue.length >= maxUnreadEvents || size > maxUnreadEventBytes - queuedBytes)) {
@@ -2369,8 +2429,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resolvePromptStart?.(true);
         resolvePromptStart = null;
       },
-      // Resolves `{ id }` once the steer is accepted: in a journaled session,
-      // once its acceptance is stored. The promise carries `id` at once.
+      // Resolves `{ id }` once the turn takes the steer, `{ id, withdrawn:
+      // true }` after `withdraw()`, and rejects when the turn ends first. The
+      // promise carries `id` at once.
       steer(text, id = `in_${crypto.randomUUID()}`) {
         const steered = startSteer(id, text).then((value) => value ?? { id });
         steered.id = id;
@@ -2384,17 +2445,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           local.withdrawn = true;
           return Promise.resolve("withdrawn");
         }
-        if (typeof runtime.withdrawSteering === "function") {
-          if (!runtime.withdrawSteering(id)) return Promise.resolve("already_placed");
+        const withdrawn = () => {
           local.withdrawn = true;
-          rejectInputWaiters([`accepted:${id}`], withdrawnSteer(id));
-          return Promise.resolve("withdrawn");
+          rejectInputWaiters([`taken:${id}`], withdrawnSteer(id));
+          return "withdrawn";
+        };
+        if (typeof runtime.withdrawSteering === "function") {
+          return Promise.resolve(runtime.withdrawSteering(id) ? withdrawn() : "already_placed");
         }
-        return request("libfx/withdraw", { sessionId, id }).then(async (response) => {
+        return readsInputs(id, local, request("libfx/withdraw", { sessionId, id }).then(async (response) => {
           if (response?.result !== "withdrawn") return "already_placed";
           if (journal) await waitForInput(`withdrawn:${id}`);
-          return "withdrawn";
-        });
+          return withdrawn();
+        }));
       },
       // Stops the turn at its next safe point: it ends "yielded", and resume()
       // or the next agent continues it. Resolves once the core has the request.
@@ -2432,7 +2495,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumeOutput = null;
         if (!closing) send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
         for (const controller of toolControllers) controller.abort();
-        runtime.abortHostEffects();
+        // The native core ends its side of the turn's open model request
+        // itself, once it takes the cancel and marks the turn cancelling, so
+        // the request's end ends the turn cancelled
+        // (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
+        // AbortFirst): the host aborts only its own fetch. The web core reads
+        // no message while its request is open, so the host ends the request.
+        if (!closing && runtime.cancelHostFetch) runtime.cancelHostFetch();
+        else runtime.abortHostEffects();
       },
       [Symbol.asyncIterator]() {
         if (iteratorTaken) throw new Error("a turn has only one event consumer");
@@ -2570,14 +2640,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumeOutput = null;
         signal?.removeEventListener("abort", abort);
         if (activeTurn === turn) activeTurn = null;
-        // A steer still queued when the turn ends never reached the model.
-        if (typeof runtime.withdrawSteering === "function") {
-          const untaken = [...steers.keys()].filter((id) => runtime.withdrawSteering(id));
-          rejectInputWaiters(untaken.map((id) => `accepted:${id}`), new Error("the turn ended before it took the steer"));
-        }
-        for (const id of steers.keys()) {
-          durableInputs.delete(`accepted:${id}`);
-          durableInputs.delete(`withdrawn:${id}`);
+        // A steer the turn never took never reached the model: it goes back.
+        for (const [id, local] of steers) {
+          runtime.withdrawSteering?.(id);
+          rejectInputWaiters([`taken:${id}`], handedBackSteer());
+          if (local.calls === 0) forgetSteer(id);
         }
         queueMicrotask(runNextFollowUp);
         queueMicrotask(() => { void maybeCheckpoint(); });

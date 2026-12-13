@@ -18,12 +18,14 @@ import unittest
 import warnings
 from unittest import mock
 
+from scripts import child_process
 from scripts.pgso import addon, qualify
 from scripts.pgso import repository_copy as repository_copy_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.toolchain import require_llvm_version
 from scripts.tests.git_env import PlainGitModule
+from scripts.tests.process_state import running
 
 # RepositoryCopyTests and the commit helpers run git in repositories of their
 # own; a GIT_DIR, GIT_INDEX_FILE or other repository variable from the
@@ -108,6 +110,29 @@ class CompileAndLinkTests(unittest.TestCase):
         for output in ("info(verbose): install -C a b\n", BUILD_OUTPUT + f"info(verbose): {COMPILE}\n"):
             with self.subTest(output=output[:30]), self.assertRaises(PgsoError):
                 addon.addon_compile_argv(output)
+
+    def test_finds_the_addon_compile_on_a_colored_line(self) -> None:
+        # Under CLICOLOR_FORCE=1, Zig 0.17.1 colors `info` and `(verbose): `
+        # even into a pipe.
+        colored = BUILD_OUTPUT.replace("info(verbose): ", "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m")
+        self.assertEqual(addon.addon_compile_argv(BUILD_OUTPUT), addon.addon_compile_argv(colored))
+
+    def test_the_control_build_runs_without_color(self) -> None:
+        # NO_COLOR wins over CLICOLOR_FORCE, so the compile that
+        # `addon_compile_argv` reads comes without color.
+        class Stop(Exception):
+            pass
+
+        seen: dict[str, str] = {}
+
+        def run_checked(*_args: object, env: dict[str, str], **_kwargs: object) -> None:
+            seen.update(env)
+            raise Stop
+
+        paths = addon.AddonPaths(pathlib.Path("/tmp/pgso-addon-test"))
+        with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}), mock.patch.object(addon, "run_checked", run_checked), self.assertRaises(Stop):
+            addon.build_control(mock.Mock(), paths, (), "stable")
+        self.assertEqual(("1", "1"), (seen.get("NO_COLOR"), seen.get("CLICOLOR_FORCE")))
 
     def test_an_addon_compile_that_is_not_release_safe_fails(self) -> None:
         with self.assertRaises(PgsoError):
@@ -251,7 +276,7 @@ class TrainingTests(unittest.TestCase):
             patches.enter_context(mock.patch.object(addon, "repository_copy", lambda *_args, **_kwargs: contextlib.nullcontext(root)))
             patches.enter_context(mock.patch.object(addon, "run_checked", run_scenario))
             patches.enter_context(mock.patch.object(addon, "_run", run_llvm))
-            patches.enter_context(mock.patch.object(addon, "sha256_file", return_value="s" * 64))
+            patches.enter_context(mock.patch.object(addon, "read_sha256", return_value="s" * 64))
             addon.train(tools, paths)
         return merges
 
@@ -837,15 +862,6 @@ else:
 """
 
 
-def running(pid: int) -> bool:
-    """Whether the process `pid` still runs."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
 class AddonRunTests(unittest.TestCase):
     """The #4229 deep review's cases, each a run of `python3 -m
     scripts.pgso.addon measure` in a repository of its own, so the test never
@@ -887,9 +903,21 @@ class AddonRunTests(unittest.TestCase):
 
     def run_measure(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str]:
         """The exit code and what the run printed; its progress goes to stdout."""
+        code, stdout, stderr = self.run_streams(control, candidate)
+        return code, stdout + stderr
+
+    def run_streams(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str, str]:
+        """The exit code, then what the run wrote to stdout and to stderr."""
         process = self.start(control, candidate)
         stdout, stderr = process.communicate(timeout=120)
-        return process.returncode, (stdout + stderr).decode()
+        return process.returncode, stdout.decode(), stderr.decode()
+
+    def assert_error_on_stderr(self, stdout: str, stderr: str, text: str) -> None:
+        """The run's error, which names `text`, is a diagnostic, so it is on
+        stderr and not on stdout (RULES.md R5.2)."""
+        self.assertIn("[pgso] error: ", stderr, stdout + stderr)
+        self.assertIn(text, stderr)
+        self.assertNotIn("[pgso] error: ", stdout)
 
     def assert_measured(self, code: int, output: str) -> None:
         """The run measured both addons; the gate's verdict on the fake
@@ -932,10 +960,10 @@ class AddonRunTests(unittest.TestCase):
         self.assert_left_alone(b"INSTALLED")
 
     def test_a_missing_candidate_fails_cleanly_and_leaves_the_installed_addon(self) -> None:
-        code, stderr = self.run_measure(self.control, self.root / "missing.node")
-        self.assertEqual(1, code, stderr)
-        self.assertIn("missing or empty", stderr)
-        self.assertNotIn("Traceback", stderr)
+        code, stdout, stderr = self.run_streams(self.control, self.root / "missing.node")
+        self.assertEqual(1, code, stdout + stderr)
+        self.assert_error_on_stderr(stdout, stderr, "missing or empty")
+        self.assertNotIn("Traceback", stdout + stderr)
         self.assert_left_alone(b"INSTALLED")
 
     def test_a_stale_backup_from_another_run_is_never_put_in_place(self) -> None:
@@ -957,6 +985,7 @@ class AddonRunTests(unittest.TestCase):
             with open(self.started) as started:
                 self.assertEqual("started", started.read())
             benchmark = int(self.pid.read_text())
+            stopped = time.monotonic()
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
@@ -971,9 +1000,12 @@ class AddonRunTests(unittest.TestCase):
                 os.kill(benchmark, signal.SIGKILL)
         # The benchmark the run started is gone with it.
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
+        # A benchmark that ignored SIGTERM ran on until the SIGKILL after the
+        # grace, and the run still ended as cancelled (FXC-4334).
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
-        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
         self.assert_left_alone(b"INSTALLED")
 
     def test_sigterm_while_the_snapshot_is_written_stops_git_archive_too(self) -> None:
@@ -1012,6 +1044,7 @@ class AddonRunTests(unittest.TestCase):
             os.close(reader)
             self.assertEqual(b"started", said)
             archive = int(archive_pid.read_text())
+            stopped = time.monotonic()
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
@@ -1022,9 +1055,10 @@ class AddonRunTests(unittest.TestCase):
             if outlived:
                 os.kill(archive, signal.SIGKILL)
         self.assertFalse(outlived, f"git archive {archive} outlived the run")
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
-        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
         self.assert_left_alone(b"INSTALLED")
 
 
