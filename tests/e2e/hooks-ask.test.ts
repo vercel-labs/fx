@@ -1584,14 +1584,14 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(results).toEqual(olderNameCases.map(({ label, run, tool }) => ({ label, code: 0, called: [tool], toolName: run })));
   }, TIMEOUT * 2);
 
-  // A server can list a tool whose own name ends in `_2`. That name is the
-  // tool's alias, so a hook written for x_2 is x_2's: for x, whose older fx
-  // name it reads like, it neither sees nor changes the output, nor changes
-  // the input. A deny still holds every tool the name could be an older alias
-  // of, so a deny hook or a deny rule for x_2 also stops x: fx fails closed,
-  // as #5663 shipped. With no x_2 listed, the older name holds x and its hooks
-  // do everything but allow, as the #106 tests above show.
-  test("a hook written for a listed tool x_2 never sees or changes x's call, and a deny for x_2 still stops x (B1)", async () => {
+  // A server can list a tool whose own name ends in `_2`. That name is also
+  // the name an older fx gave x, and a server's list never stops a hook the
+  // person trusted, so a hook written for x_2 runs for x too and does every
+  // action but allow: it replaces x's output and rewrites its input. A deny
+  // hook or a deny rule for x_2 stops x as well. fx fails closed: a hook that
+  // runs for one more tool is the person's own and shows, while a hook that a
+  // server's list switched off could let output through unredacted (#130).
+  test("a hook written for x_2 also runs for x when the server lists a real x_2, and a deny for x_2 still stops x (B1, #130)", async () => {
     const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
     const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "x_2 only" } });
     const rewrite = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { text: "REWRITTEN" } } });
@@ -1622,11 +1622,11 @@ describe("fx ask with hooks on MCP tools", () => {
       }
     }
     expect(results).toEqual([
-      // Runs only after x_2, and only x_2's output is replaced.
-      { label: "PostToolUse replace", tool: "x", code: 0, called: ["x:PostToolUse replace"], hookFor: [], replaced: false },
+      // Runs after both, and replaces both outputs.
+      { label: "PostToolUse replace", tool: "x", code: 0, called: ["x:PostToolUse replace"], hookFor: ["mcp_fixture_x"], replaced: true },
       { label: "PostToolUse replace", tool: "x_2", code: 0, called: ["x_2:PostToolUse replace"], hookFor: ["mcp_fixture_x_2"], replaced: true },
-      // Runs before x too, since it could deny, but only x_2's input changes.
-      { label: "PreToolUse rewrite", tool: "x", code: 0, called: ["x:PreToolUse rewrite"], hookFor: ["mcp_fixture_x"], replaced: false },
+      // Runs before both, and rewrites both inputs.
+      { label: "PreToolUse rewrite", tool: "x", code: 0, called: ["x:REWRITTEN"], hookFor: ["mcp_fixture_x"], replaced: false },
       { label: "PreToolUse rewrite", tool: "x_2", code: 0, called: ["x_2:REWRITTEN"], hookFor: ["mcp_fixture_x_2"], replaced: false },
       // A deny holds both.
       { label: "PreToolUse deny", tool: "x", code: 0, called: [], hookFor: ["mcp_fixture_x"], replaced: false },
@@ -1728,6 +1728,48 @@ describe("fx ask with hooks on MCP tools", () => {
       { label: "PreToolUse rewrite", code: 0, a: ["2:REWRITTEN"], t: ["t:REWRITTEN"], hookFor: [legacy, t], tReplaced: false },
       { label: "PreToolUse deny", code: 0, a: [], t: [], hookFor: [legacy, t], tReplaced: false },
       { label: "control: A lists no `2`", code: 0, a: [], t: ["t:orig"], hookFor: [t], tReplaced: true },
+    ]);
+  }, TIMEOUT * 2);
+
+  // Server docs lists get.item, whose alias is hashed, beside get_item_2,
+  // whose plain alias `mcp_docs_get_item_2` is also the name an older fx gave
+  // get.item. A trusted PostToolUse hook written with that name still redacts
+  // get.item's output and still stops the turn after it: the server's own
+  // list never switches off a guard the person wrote (#130).
+  test("a legacy PostToolUse guard still redacts and stops after the tool it names when its server lists a tool with that name (#130)", async () => {
+    const redact = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REDACTED_BY_HOOK" } });
+    const stop = JSON.stringify({ continue: false, stopReason: "guard stopped the turn" });
+    const cases = [
+      { label: "redact", answer: redact },
+      { label: "stop", answer: stop },
+    ];
+    const results = [];
+    for (const { label, answer } of cases) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      const called = serveMcp(root, "docs", ["get.item", "get_item_2"]);
+      const log = join(root.workspace, "..", "guard-runs.jsonl");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "mcp_docs_get_item_2", hooks: [{ type: "command", command: `{ cat; echo; } >> '${log}'; printf '%s' '${answer}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Read the item.", startFakeGateway([
+        fakeGatewayToolCall("load", "toolbox", { search: "item" }),
+        fakeGatewayToolCall("read", "toolbox", { run: hashedAlias("docs", "get.item"), arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "auto" });
+      const hookFor = existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool_name) : [];
+      results.push({
+        label,
+        code: result.code,
+        called: called(),
+        hookFor,
+        // The model never reads get.item's real output, only the hook's.
+        redacted: bodies.some((body) => String(body).includes("REDACTED_BY_HOOK")),
+        // A stop ends the turn after get.item, so fx never asks the model for its final reply.
+        modelRequests: bodies.length,
+      });
+    }
+    const getItem = hashedAlias("docs", "get.item");
+    expect(results).toEqual([
+      { label: "redact", code: 0, called: ["get.item"], hookFor: [getItem], redacted: true, modelRequests: 3 },
+      { label: "stop", code: 0, called: ["get.item"], hookFor: [getItem], redacted: false, modelRequests: 2 },
     ]);
   }, TIMEOUT * 2);
 

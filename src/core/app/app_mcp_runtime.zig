@@ -484,15 +484,6 @@ pub const State = struct {
         return lease.host.catalog.permissionOnlyNames(alloc, names);
     }
 
-    /// Whether `name` is the current alias of a tool of `server` on a list
-    /// the catalog has loaded now (`Catalog.aliasOwnedBy`); false when there
-    /// is no host.
-    pub fn aliasOwnedBy(self: *State, name: []const u8, server: []const u8) bool {
-        const lease = self.leaseHost() orelse return false;
-        defer lease.deinit();
-        return lease.host.catalog.aliasOwnedBy(name, server);
-    }
-
     /// The permission names of the tools the catalog has listed, for the
     /// warnings `/permissions` gives about rules that name an MCP tool the way
     /// an older fx did. In `alloc`, which should be an arena; empty when there
