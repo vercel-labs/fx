@@ -2504,10 +2504,11 @@ test("ACP shell previews cut at an escape or a link keep the cut marker whole an
   }
 }, 60000);
 
-test("ACP reply chunks keep only the text of a link whose address could hide part of it, and keep a valid link", async () => {
+test("ACP reply chunks keep only the text of a link whose address could hide part of it, and keep a valid link, live and after session/load", async () => {
   // FXC-4387: a model reply's links reach the client as Markdown. An address
   // with an escape byte, a control byte, or a character that turns text
-  // around keeps only its text (#6131); a valid one stays a link.
+  // around keeps only its text (#6131); a valid one stays a link. A reloaded
+  // chat replays the reply the same way (#6218).
   const reply = [
     "A \x1b]8;;a\x1bb\x07ESC_TEXT\x1b]8;;\x07",
     " B \x1b]8;;https://a.example/\x01x\x1b\\CTRL_TEXT\x1b]8;;\x1b\\",
@@ -2536,6 +2537,16 @@ test("ACP reply chunks keep only the text of a link whose address could hide par
     const prompt = await runPrompt(client, "Show the links.", TIMEOUT);
     expect(prompt.promptResult.result.stopReason).toBe("end_turn");
     expectShown(chunks(prompt.messages));
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    expectShown(chunks(client.rawLines.map(line => JSON.parse(line))));
     expect(client.stderr).toBe("");
   } finally {
     await client?.close();
