@@ -895,6 +895,65 @@ test "transcript window: Ctrl+O shows the cycle before the compaction with the n
     try std.testing.expect(runtime.transcript_archive == null);
 }
 
+test "transcript window: Home in Ctrl+O loads each older cycle in turn and lands on the oldest one's first entry" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime(alloc);
+    defer runtime.deinit(alloc);
+    try rawEntries(alloc, &runtime, &.{ "held one\n", "held two\n" });
+    runtime.transcript_archive_available = true;
+    try std.testing.expect(runtime.ctrlOJoinsPreviousCycle());
+    _ = runtime.requestFullTranscriptOpen();
+
+    // Home first needs the cycle the newest pages join, then each cycle
+    // before it, one at a time.
+    runtime.scrollFullTranscript(.up, .whole);
+    try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
+    try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n" }), false);
+    try std.testing.expectEqual(@as(?u32, 2), runtime.transcript_archive_request);
+    try runtime.installTranscriptArchive(alloc, 2, true, try archivedCycle(alloc, 2, &.{"old\n"}), false);
+    try std.testing.expectEqual(@as(?u32, 3), runtime.transcript_archive_request);
+    try runtime.installTranscriptArchive(alloc, 3, false, try archivedCycle(alloc, 3, &.{ "oldest one\n", "oldest two\n" }), false);
+    try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+    try std.testing.expect(!runtime.full_transcript_seeking_top);
+    try std.testing.expectEqual(@as(u32, 3), runtime.full_transcript_page_anchor.archive.back);
+    try std.testing.expectEqual(@as(usize, 0), runtime.full_transcript_page_anchor.archive.entry_index);
+    try std.testing.expectEqual(@as(?u32, runtime_mod.archiveEntryIdBase(3)), runtime.full_transcript.bookmark_entry_id);
+    try std.testing.expectEqual(@as(u32, 0), runtime.full_transcript.scroll_rows);
+    const oldest = try pageTexts(alloc, &runtime, runtime.full_transcript_page_anchor);
+    defer alloc.free(oldest);
+    try std.testing.expectEqualStrings("oldest one\noldest two\n", oldest);
+
+    // End goes back to the newest page and follows its tail.
+    runtime.scrollFullTranscript(.down, .whole);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+
+    // A cycle Home asked for that loads after End leaves the view at the tail.
+    runtime.scrollFullTranscript(.up, .whole);
+    try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
+    runtime.scrollFullTranscript(.down, .whole);
+    try runtime.installTranscriptArchive(alloc, 1, true, try archivedCycle(alloc, 1, &.{ "older one\n", "older two\n" }), false);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+    try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+
+    // Another scroll key ends the walk: the cycle on its way loads, and no
+    // older one is asked for.
+    runtime.scrollFullTranscript(.up, .whole);
+    try std.testing.expectEqual(@as(?u32, 2), runtime.transcript_archive_request);
+    runtime.scrollFullTranscript(.down, .page);
+    try std.testing.expect(!runtime.full_transcript_seeking_top);
+    try runtime.installTranscriptArchive(alloc, 2, true, try archivedCycle(alloc, 2, &.{"old\n"}), false);
+    try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+
+    // A cycle that fails to load ends the walk too.
+    runtime.scrollFullTranscript(.up, .whole);
+    try std.testing.expect(runtime.full_transcript_seeking_top);
+    runtime.failTranscriptArchive();
+    try std.testing.expect(!runtime.full_transcript_seeking_top);
+    try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+}
+
 test "transcript window: Ctrl+O pages older cycles from the log in a resumed session" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime(alloc);

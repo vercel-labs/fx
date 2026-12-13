@@ -16,6 +16,8 @@ pub fn Runtime(comptime App: type) type {
             redraw,
             wheel_scroll: input_action.MouseWheel,
             page_scroll: input_action.MouseWheel,
+            /// Home (up) and End (down): to the first or last row.
+            edge_scroll: input_action.MouseWheel,
         };
 
         fn requestActiveSurfaceFrame(app: *App) void {
@@ -160,6 +162,8 @@ pub fn Runtime(comptime App: type) type {
                 .mouse_wheel => |direction| .{ .wheel_scroll = direction },
                 .page_up => .{ .page_scroll = .up },
                 .page_down => .{ .page_scroll = .down },
+                .home => .{ .edge_scroll = .up },
+                .end => .{ .edge_scroll = .down },
                 .composer_shortcut => |shortcut| switch (shortcut) {
                     .redraw => .redraw,
                     else => null,
@@ -187,6 +191,10 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .page_scroll => |direction| {
                     app.shell.scrollFullTranscript(direction, .page);
+                    requestActiveSurfaceFrame(app);
+                },
+                .edge_scroll => |direction| {
+                    app.shell.scrollFullTranscript(direction, .whole);
                     requestActiveSurfaceFrame(app);
                 },
             }
