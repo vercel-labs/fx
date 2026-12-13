@@ -85,6 +85,17 @@ fn queuedInputBytes(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
     return @intCast(queued);
 }
 
+/// The type-ahead that the tty's queued byte count gives. A count fx could
+/// not read converts nothing, and a trace line says so.
+fn typeaheadFromQueue(found: cooked_typeahead.FoundMode, queued: error{QueueUnreadable}!usize) cooked_typeahead.Typeahead {
+    const count = queued catch |err| {
+        debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={s}", .{@errorName(err)});
+        return .{};
+    };
+    if (count > 0) debug_trace.logf("input", "event=typeahead_cooked bytes={d}", .{count});
+    return cooked_typeahead.Typeahead.start(found, count);
+}
+
 fn drainNonblockingPipe(fd: std.posix.fd_t) void {
     var buf: [64]u8 = undefined;
     while (true) {
@@ -219,12 +230,7 @@ pub const TerminalState = struct {
         };
         self.typeahead = .{};
         if (!found.canonical or !found.cr_to_nl) return;
-        const queued = queuedInputBytes(self.stdin_fd) catch |err| {
-            debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={s}", .{@errorName(err)});
-            return;
-        };
-        self.typeahead = cooked_typeahead.Typeahead.start(found, queued);
-        if (queued > 0) debug_trace.logf("input", "event=typeahead_cooked bytes={d}", .{queued});
+        self.typeahead = typeaheadFromQueue(found, queuedInputBytes(self.stdin_fd));
     }
 
     pub fn disableRawMode(self: *TerminalState) void {
@@ -994,6 +1000,79 @@ test "an Enter typed before raw mode reads as Enter, and a Ctrl+J or a paste typ
         len += try terminal.read(got[len..]);
     }
     try std.testing.expectEqualStrings("/new\r" ++ later, got[0..len]);
+}
+
+/// Queues "a\n" in a tty whose found mode `adjust` changed, turns raw mode
+/// on, and returns what fx reads.
+fn readTypeaheadInFoundMode(adjust: *const fn (*std.posix.termios) void, got: []u8) ![]const u8 {
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var attrs = try io_mod.tcgetattr(pty.slave);
+    adjust(&attrs);
+    try io_mod.tcsetattr(pty.slave, .NOW, attrs);
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+    try writeTestBytes(pty.master, "a\n");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    try std.testing.expectEqual(@as(usize, 0), terminal.typeahead.left);
+    var len: usize = 0;
+    while (len < 2) {
+        try waitTestInput(pty.slave);
+        len += try terminal.read(got[len..]);
+    }
+    return got[0..len];
+}
+
+test "a line feed typed before raw mode stays Ctrl+J when the tty fx found had ICRNL off" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    var got: [8]u8 = undefined;
+    const read = try readTypeaheadInFoundMode(struct {
+        fn adjust(attrs: *std.posix.termios) void {
+            attrs.iflag.ICRNL = false;
+        }
+    }.adjust, &got);
+    try std.testing.expectEqualStrings("a\n", read);
+}
+
+test "a line feed typed before raw mode stays Ctrl+J when the tty fx found was not canonical" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    var got: [8]u8 = undefined;
+    const read = try readTypeaheadInFoundMode(struct {
+        fn adjust(attrs: *std.posix.termios) void {
+            attrs.lflag.ICANON = false;
+        }
+    }.adjust, &got);
+    try std.testing.expectEqualStrings("a\n", read);
+}
+
+test "a queued count fx cannot read converts nothing and says so in the trace" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    try std.testing.expectError(error.QueueUnreadable, queuedInputBytes(-1));
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    const cooked: cooked_typeahead.FoundMode = .{ .canonical = true, .cr_to_nl = true };
+    try std.testing.expectEqual(@as(usize, 0), typeaheadFromQueue(cooked, error.QueueUnreadable).left);
+    try std.testing.expectEqual(@as(usize, 3), typeaheadFromQueue(cooked, 3).left);
+    debug_trace.resetForTest();
+
+    const zio = io_mod.getIo();
+    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    defer file.close(zio);
+    const text = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "event=typeahead_unconverted reason=queue_unreadable") != null);
 }
 
 fn testNonblockingPipe() ![2]std.posix.fd_t {
