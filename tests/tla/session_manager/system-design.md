@@ -2993,7 +2993,7 @@ not drop the cached prompt):
   rules before S; or copy the source's rules in each host that forks,
   which every new fork path would have to repeat.
 
-- **D116 Decision:** a question that a stop left open is asked again when
+- **D117 Decision:** a question that a stop left open is asked again when
   its turn goes on (FXC-3594). A question is an `ask_user_question` call,
   direct or through `toolbox`, whose result was not recorded when fx
   stopped, so a resume answers it as one that may have partly run (D28).
@@ -3015,11 +3015,12 @@ not drop the cached prompt):
     first request holds it, so a later stop keeps it and asks nothing. A
     stop while the question shows again leaves the call open, and the next
     resume asks again.
-  - **Count:** before the question shows again, the continuation writes the
-    turn as it stands, so its count of abrupt deaths reaches the log first,
-    and with it every answer the step already holds, such as a control dir
+  - **Count:** before each question shows again, the continuation writes
+    the turn as it stands, so its count of abrupt deaths reaches the log
+    first, and with it every answer the step already holds: a control dir
     answer to another question of the step, which is acked and deleted once
-    the turn is queued. A question that kills fx each time it shows still
+    the turn is queued, and the answer to a question of the step that
+    showed again before this one. A question that kills fx each time it shows still
     meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
     and a turn at the guard asks nothing. The continuation writes the whole
     turn (the copy format), since its answer replaces the one the stopped
@@ -3028,7 +3029,8 @@ not drop the cached prompt):
   - **Same call:** a question that `toolbox` ran is asked as the question
     itself, as the live loop runs it, and its answer comes back under the
     `toolbox` call. The answer gets a live answer's size limit and stored
-    body (`max_tool_result_bytes`).
+    body (`max_tool_result_bytes`), and so does a control dir answer that
+    waited for the call.
   - **Cancel:** Esc on the question cancels the turn, as it does live: the
     turn ends cancelled, and the next launch does not resume it. A turn
     cancelled before its question shows asks nothing and writes nothing.

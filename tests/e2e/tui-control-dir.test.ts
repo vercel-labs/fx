@@ -851,6 +851,85 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   test(
+    "an answer that waits in inbox/ while fx is down keeps the tool result size limit on resume, as a live answer does",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-limit-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const limit = 1024;
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: limit }));
+      const callId = "ctrl_ask_limit_1";
+      const note = `LIMIT_NOTE_START_${"x".repeat(3000)}_LIMIT_NOTE_END`;
+      const answeredBodies: string[] = [];
+      const resultsFor = (body: string) =>
+        ((JSON.parse(body).prompt ?? []) as Array<{ content: unknown }>)
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+          .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
+          .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
+          .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (resultsFor(body).length > 0) {
+          answeredBodies.push(body);
+          return fakeGatewayFinalText("CONTROL_LIMIT_OK");
+        }
+        if (body.includes("Ask for the long note")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [{ question: "Paste the note", options: [{ label: "Short" }, { label: "None" }] }],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask for the long note" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      await active!.kill();
+      active = null;
+
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-limit-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: [note],
+      });
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect((await waitForAck(second, sessionId, dir, "cmd-limit-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_LIMIT_OK", TIMEOUT);
+      expect(answeredBodies).toHaveLength(1);
+      // The model reads a bounded preview with a handle, not the whole answer.
+      const [result] = resultsFor(answeredBodies[0]!);
+      expect(result).toBeDefined();
+      expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
+      expect(result!.length).toBeLessThanOrEqual(limit);
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
     "after a quit with an ask open and no answer waiting, the resumed fx asks it again in a new wait.json, and a live answer by its wait_id continues the turn once",
     async () => {
       root = mkdtempSync(join(tmpdir(), "fx-control-dir-a-"));

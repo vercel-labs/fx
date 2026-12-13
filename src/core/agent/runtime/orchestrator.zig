@@ -1235,13 +1235,13 @@ fn endBeforeFirstStep(
 const AskedAgain = enum { none, answered, cancelled };
 
 /// Asks again each question the stop left open in a resumed turn's newest
-/// step, before the turn's first request (D116), and puts each answer in the
+/// step, before the turn's first request (D117), and puts each answer in the
 /// place of the one that says it may have partly run, in `within_turn_suffix`.
 /// The question goes through the host's own question path, as a live call
 /// does: the terminal's box, or the answer a host that asks no one gives.
-/// First the turn is written as it stands, so the continuation's count of
-/// abrupt deaths and every answer the step holds are in the log before
-/// anything shows (`tests/tla/recovery/Resume.tla` `Rerun`); the next save
+/// Before each question the turn is written as it stands, so the
+/// continuation's count of abrupt deaths and every answer the step holds are
+/// in the log before anything shows (`tests/tla/recovery/Resume.tla` `Rerun`); the next save
 /// writes the new answer, as a fresh copy of the continuation. A turn
 /// cancelled before this asks nothing and writes nothing, and a cancel while
 /// one shows stops there, with the answer its cancel gave.
@@ -1270,12 +1270,12 @@ fn askStoppedQuestionsAgain(
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
     };
-    // The turn as it stands, with every answer it holds, such as one the
-    // control dir gave before the turn was queued, so none is lost when fx
-    // stops while a question shows again.
-    try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
     for (step.tool_calls) |call| {
         const question = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
+        // The turn as it stands, with every answer it holds, such as one the
+        // control dir gave before the turn was queued or one to a question
+        // before this one, so none is lost when fx stops while this one shows.
+        try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
         debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
         const execution = deps.executeToolCall(.{
             .call_allocator = arena,
@@ -9574,7 +9574,7 @@ fn processQueuedPromptInner(
     };
 
     // A question the stop left open is asked again before anything goes to
-    // the model (D116); the crash-loop guard above came first.
+    // the model (D117); the crash-loop guard above came first.
     if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
         if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
