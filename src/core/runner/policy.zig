@@ -276,6 +276,14 @@ pub const Policy = struct {
         };
     }
 
+    /// Configured sandbox provider name or path (default `"vercel"`).
+    pub fn provider(self: *const Policy) []const u8 {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.provider,
+            .missing, .invalid => config.default_provider,
+        };
+    }
+
     /// Configured `copy` consent scope (`"all"` or folder list) for `fx sandbox status`.
     pub fn copyConfig(self: *const Policy) copy_scope.Copy {
         return switch (self.loaded) {
@@ -500,7 +508,7 @@ test "an invalid config refuses every command with its diagnostic" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectError(error.SandboxConfigInvalid, policy.place(arena.allocator(), "/Users/example/repo", "ls", null));
-    try testing.expect(std.mem.find(u8, policy.message(), "provider: unknown key") != null);
+    try testing.expect(std.mem.find(u8, policy.message(), "provider: must be a string") != null);
 }
 
 const FakeAsker = struct {

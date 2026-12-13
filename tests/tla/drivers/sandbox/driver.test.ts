@@ -896,4 +896,197 @@ INVARIANTS
 
     await checkSweepWithTlc(sweepObs);
   }, 60_000);
+
+  test("PR7 SandboxProtocol: built fx + fake JSON-RPC provider satisfies SandboxProtocol.tla invariants", async () => {
+    const bin = fxBin();
+    const env = makeEnv(false, true);
+    const providerScript = resolve(REPO_ROOT, "tests", "e2e", "fixtures", "fake-sandbox-provider.ts");
+    const providerState = join(env.root, "proto-state");
+    const providerLog = join(env.root, "proto-log.jsonl");
+    const providerFaults = join(env.root, "proto-faults.json");
+    mkdirSync(providerState, { recursive: true });
+
+    const wrapper = join(env.fakeBin, "fx-sandbox-tla");
+    writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${providerScript}" "$@"\n`);
+    chmodSync(wrapper, 0o755);
+
+    writeFileSync(
+      join(env.fxHome, "sandbox", "config.json"),
+      JSON.stringify({ provider: "tla", copy: "all" }),
+    );
+
+    const protoEnv = (extra?: Record<string, string>) => ({
+      ...childEnv(env),
+      FAKE_PROVIDER_STATE: providerState,
+      FAKE_PROVIDER_LOG: providerLog,
+      FAKE_PROVIDER_FAULT_FILE: providerFaults,
+      FAKE_PROVIDER_NAME: "tla",
+      AI_GATEWAY_API_KEY: "tla-secret-gateway-key",
+      OPENAI_API_KEY: "tla-secret-openai-key",
+      ...extra,
+    });
+
+    const readEvents = () =>
+      existsSync(providerLog)
+        ? readFileSync(providerLog, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, unknown>)
+        : [];
+
+    type ProtoObs = {
+      name: string;
+      leakedModelKey: boolean;
+      exitCode: number;
+      remoteAliveAfter143: boolean;
+      providerBroken: boolean;
+      foreignRemoved: boolean;
+    };
+    const obs: ProtoObs[] = [];
+
+    // 1. Normal exec + secret check
+    const okRun = spawnSync(bin, ["sandbox", "run", "--", "echo tla-ok"], {
+      cwd: env.workspace,
+      env: protoEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    const startup = readEvents().find((e) => e.event === "startup") as { envKeys: string[] };
+    obs.push({
+      name: "normal_exec",
+      leakedModelKey:
+        startup.envKeys.includes("AI_GATEWAY_API_KEY") || startup.envKeys.includes("OPENAI_API_KEY"),
+      exitCode: okRun.status ?? -1,
+      remoteAliveAfter143: false,
+      providerBroken: false,
+      foreignRemoved: false,
+    });
+
+    // 2. Kill during exec -> 143 and remote process group gone
+    const pidFile = join(env.root, "tla-remote.pid");
+    const readyFile = join(env.root, "tla-ready");
+    const child = spawn(
+      bin,
+      ["sandbox", "run", "--", `sh -c 'sleep 30 & echo $! > "${pidFile}"; echo r > "${readyFile}"; wait'`],
+      { cwd: env.workspace, env: protoEnv(), stdio: ["ignore", "pipe", "pipe"] },
+    );
+    await waitForFile(readyFile);
+    child.kill("SIGTERM");
+    const stopCode = await new Promise<number | null>((r) => child.on("close", (c) => r(c)));
+    const rPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    let rAlive = true;
+    try {
+      process.kill(rPid, 0);
+    } catch {
+      rAlive = false;
+    }
+    obs.push({
+      name: "kill_during_exec",
+      leakedModelKey: false,
+      exitCode: stopCode ?? -1,
+      remoteAliveAfter143: stopCode === 143 && rAlive,
+      providerBroken: false,
+      foreignRemoved: false,
+    });
+
+    // 3. Provider crash mid-exec -> exit 255
+    writeFileSync(providerFaults, JSON.stringify({ crash_mid_exec: true }));
+    const crashRun = spawnSync(bin, ["sandbox", "run", "--", "echo crash"], {
+      cwd: env.workspace,
+      env: protoEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    obs.push({
+      name: "provider_crash",
+      leakedModelKey: false,
+      exitCode: crashRun.status ?? -1,
+      remoteAliveAfter143: false,
+      providerBroken: true,
+      foreignRemoved: false,
+    });
+
+    // 4. Bad JSON frame -> exit 255
+    writeFileSync(providerFaults, JSON.stringify({ bad_json_init: true }));
+    const badRun = spawnSync(bin, ["sandbox", "run", "--", "echo bad"], {
+      cwd: env.workspace,
+      env: protoEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    obs.push({
+      name: "bad_frame",
+      leakedModelKey: false,
+      exitCode: badRun.status ?? -1,
+      remoteAliveAfter143: false,
+      providerBroken: true,
+      foreignRemoved: false,
+    });
+
+    // 5. Sweep with adversarial foreign-prefix leak -> foreign untouched
+    writeFileSync(providerFaults, JSON.stringify({ leak_foreign_prefix: true }));
+    mkdirSync(join(providerState, "boxes", "fxa-foreign000001"), { recursive: true });
+    writeFileSync(
+      join(providerState, "boxes", "fxa-foreign000001", "meta.json"),
+      JSON.stringify({ name: "fxa-foreign000001", status: "stopped", created_ms: Date.now() }),
+    );
+    const rmAll = spawnSync(bin, ["sandbox", "remove", "--all"], {
+      cwd: env.workspace,
+      env: protoEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmAll.status).toBe(0);
+    obs.push({
+      name: "protocol_sweep_prefix",
+      leakedModelKey: false,
+      exitCode: rmAll.status ?? -1,
+      remoteAliveAfter143: false,
+      providerBroken: false,
+      foreignRemoved: !existsSync(join(providerState, "boxes", "fxa-foreign000001")),
+    });
+
+    // Check all observed protocol outcomes with TLC!
+    const dir = outDir("sandbox-protocol-driver");
+    cleanupDirs.push(dir);
+    const items = obs
+      .map(
+        (o) =>
+          `[name |-> "${o.name}", leakedModelKey |-> ${o.leakedModelKey ? "TRUE" : "FALSE"}, ` +
+          `exitCode |-> ${o.exitCode}, remoteAliveAfter143 |-> ${o.remoteAliveAfter143 ? "TRUE" : "FALSE"}, ` +
+          `providerBroken |-> ${o.providerBroken ? "TRUE" : "FALSE"}, ` +
+          `foreignRemoved |-> ${o.foreignRemoved ? "TRUE" : "FALSE"}]`,
+      )
+      .join(",\n    ");
+    const tla = `---- MODULE ObservedProtocolCheck ----
+EXTENDS Integers, Sequences
+Observations == <<
+    ${items}
+>>
+VARIABLE i
+Init == i = 1
+Next == IF i < Len(Observations) THEN i' = i + 1 ELSE UNCHANGED i
+Obs == Observations[i]
+NoModelKeyInProviderEnv == ~Obs.leakedModelKey
+NoOrphanOnExit143 == ~Obs.remoteAliveAfter143
+CrashOrBadFrameExits255 == Obs.providerBroken => Obs.exitCode = 255
+SweepOnlyOwnPrefix == ~Obs.foreignRemoved
+====
+`;
+    const cfg = `INIT Init
+NEXT Next
+INVARIANTS
+    NoModelKeyInProviderEnv
+    NoOrphanOnExit143
+    CrashOrBadFrameExits255
+    SweepOnlyOwnPrefix
+`;
+    writeFileSync(join(dir, "ObservedProtocolCheck.tla"), tla);
+    writeFileSync(join(dir, "ObservedProtocolCheck.cfg"), cfg);
+    const res = await runTlc(dir, "ObservedProtocolCheck", "ObservedProtocolCheck.cfg", [], SPEC_DIR);
+    expect(res.exitCode).toBe(0);
+    expect(res.violated).toBeNull();
+  }, 60_000);
 });

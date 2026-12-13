@@ -19,13 +19,14 @@ const text_utils = @import("../shared/text_utils.zig");
 const copy_scope = @import("../runner/copy_scope.zig");
 const sandbox_policy = @import("../runner/policy.zig");
 const git_ops = @import("git_ops.zig");
-const link = @import("link.zig");
 const list_parse = @import("list_parse.zig");
 const plain = @import("plain.zig");
+const wire = @import("protocol_wire.zig");
+const provider = @import("provider.zig");
+const resolve_mod = @import("provider_resolve.zig");
 const state = @import("state.zig");
 const sweep = @import("sweep.zig");
 const sync = @import("sync.zig");
-const vercel = @import("vercel.zig");
 
 const Allocator = std.mem.Allocator;
 pub const IoCallbacks = sync.IoCallbacks;
@@ -54,6 +55,7 @@ pub const ListSnapshot = struct {
 };
 
 pub const StatusSnapshot = struct {
+    provider: []const u8 = "vercel",
     cli_installed: bool,
     cli_version: ?[]const u8,
     signed_in: bool,
@@ -78,31 +80,38 @@ fn writeOut(cb: IoCallbacks, text: []const u8) !void {
     try cb.write_stdout(cb.ctx, text);
 }
 
-fn checkEnabledAndLink(
+fn checkEnabledAndOpenSession(
+    alloc: Allocator,
     arena: Allocator,
     fx_home: []const u8,
+    home: []const u8,
     sandbox_execution_enabled: bool,
+    extra_forbidden_root: ?[]const u8,
     cb: IoCallbacks,
-) !bool {
+) !sync.OpenProviderOutcome {
     if (!sandbox_execution_enabled) {
         sync.writeErr(
             cb,
             "fx: sandbox execution is experimental; enable it with: fx config set experimental.sandbox_execution true\n",
         );
-        return false;
+        return .{ .exit = 125 };
     }
-    const owner_env = io_mod.getenv("FX_SANDBOX_OWNER");
-    const is_agent = owner_env != null and owner_env.?.len > 0;
-    if ((try link.readLink(arena, fx_home)) == null) {
-        const msg = if (is_agent)
-            try link.unlinkedAgentMessage(arena, fx_home)
-        else
-            try link.unlinkedTerminalMessage(arena, fx_home);
-        sync.writeErr(cb, msg);
-        if (msg.len == 0 or msg[msg.len - 1] != '\n') sync.writeErr(cb, "\n");
-        return false;
+    const policy = try sandbox_policy.load(alloc, fx_home, home);
+    defer policy.destroy();
+    if (policy.message().len > 0) {
+        sync.writeErrFmt(arena, cb, "fx: invalid sandbox config: {f}\n", .{text_utils.terminalSafe(policy.message())});
+        return .{ .exit = 125 };
     }
-    return true;
+    const opened = try sync.openProviderOrReport(alloc, arena, policy.provider(), fx_home, home, extra_forbidden_root, cb);
+    const session = switch (opened) {
+        .ok => |s| s,
+        .exit => |c| return .{ .exit = c },
+    };
+    if (try sync.ensureProviderReady(arena, session, cb)) |code| {
+        session.close();
+        return .{ .exit = code };
+    }
+    return .{ .ok = session };
 }
 
 /// Executes `fx sandbox list [--all] [--json]` (also `ls` and bare `fx sandbox`).
@@ -139,7 +148,11 @@ pub fn executeList(
         },
     };
 
-    if (!try checkEnabledAndLink(arena, fx_home, sandbox_execution_enabled, cb)) return 125;
+    const session = switch (try checkEnabledAndOpenSession(alloc, arena, fx_home, home, sandbox_execution_enabled, null, cb)) {
+        .ok => |s| s,
+        .exit => |code| return code,
+    };
+    defer session.close();
 
     const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
@@ -147,9 +160,8 @@ pub fn executeList(
     };
     const own_prefix_arr = state.hostPrefix(&host_id);
     const own_prefix: []const u8 = &own_prefix_arr;
-    const vercel_dir = try link.vercelDirPath(arena, fx_home);
 
-    const remote_res = try sweep.listRemoteBoxes(alloc, arena, vercel_dir, own_prefix);
+    const remote_res = try sweep.listRemoteBoxes(arena, session, own_prefix);
     const remote = switch (remote_res) {
         .ok => |r| r,
         .cli_missing => {
@@ -158,6 +170,10 @@ pub fn executeList(
                 "fx: the Vercel CLI (vercel) is not on PATH. Install it, then sign in with vercel login.\n",
             );
             return 1;
+        },
+        .protocol_failed => |detail| {
+            sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(detail)});
+            return 255;
         },
         .failed => |detail| {
             sync.writeErrFmt(arena, cb, "fx: could not list sandboxes: {f}\n", .{text_utils.terminalSafe(detail)});
@@ -441,53 +457,7 @@ pub fn executeStatus(
         try notes.append(arena, "removed .env.local from ~/.fx/sandbox/vercel");
     }
 
-    // 1. Check Vercel CLI installation and version.
-    var cli_installed = false;
-    var cli_version: ?[]const u8 = null;
-    const ver_argv = try vercel.versionArgv(arena);
-    if (vercel.runCaptured(alloc, ver_argv, vercel.status_cli_timeout_ms)) |ver_res| {
-        defer alloc.free(ver_res.stdout);
-        defer alloc.free(ver_res.stderr);
-        cli_installed = true;
-        const line = sync.firstNonEmptyLine(if (ver_res.stdout.len > 0) ver_res.stdout else ver_res.stderr);
-        if (line.len > 0) cli_version = try arena.dupe(u8, line);
-    } else |err| {
-        if (err != error.FileNotFound) {
-            try notes.append(arena, try arena.print("vercel --version failed: {s}", .{@errorName(err)}));
-        } else {
-            try notes.append(arena, "vercel CLI not found on PATH");
-        }
-    }
-
-    // 2. Check sign-in via `vercel whoami` (only when CLI is installed).
-    var signed_in = false;
-    var user: ?[]const u8 = null;
-    if (cli_installed) {
-        const who_argv = try vercel.whoamiArgv(arena);
-        if (vercel.runCaptured(alloc, who_argv, vercel.status_cli_timeout_ms)) |who_res| {
-            defer alloc.free(who_res.stdout);
-            defer alloc.free(who_res.stderr);
-            const ok = switch (who_res.term) {
-                .exited => |code| code == 0,
-                else => false,
-            };
-            if (ok) {
-                const line = sync.firstNonEmptyLine(who_res.stdout);
-                if (line.len > 0) {
-                    signed_in = true;
-                    user = try arena.dupe(u8, line);
-                }
-            }
-        } else |_| {}
-    }
-
-    // 3. Link info from `~/.fx/sandbox/vercel/.vercel/project.json`.
-    const link_opt = try link.readLink(arena, fx_home);
-    if (link_opt == null) {
-        try notes.append(arena, "no Vercel team/project linked in ~/.fx/sandbox/vercel");
-    }
-
-    // 4. Policy / copy config.
+    // 1. Policy / copy config.
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     defer policy.destroy();
     const copy_cfg = policy.copyConfig();
@@ -500,7 +470,54 @@ pub fn executeStatus(
         try notes.append(arena, try arena.print("invalid sandbox config: {s}", .{ce}));
     }
 
-    // 5. Base snapshot (`~/.fx/sandbox/base.json`), host prefix, and local sandbox count.
+    // 2. Open configured provider and query `auth/status`.
+    var provider_name: []const u8 = policy.provider();
+    var cli_installed = false;
+    var cli_version: ?[]const u8 = null;
+    var signed_in = false;
+    var user: ?[]const u8 = null;
+    var linked = false;
+    var org_id: ?[]const u8 = null;
+    var project_id: ?[]const u8 = null;
+    var project_name: ?[]const u8 = null;
+
+    switch (try provider.Session.open(alloc, arena, policy.provider(), fx_home, home, null)) {
+        .ok => |session| {
+            defer session.close();
+            provider_name = try arena.dupe(u8, session.name());
+            switch (try session.authStatus(arena, true)) {
+                .ok => |auth| {
+                    cli_installed = auth.version != null or session.isExternalProtocol();
+                    cli_version = auth.version;
+                    signed_in = auth.signed_in;
+                    user = auth.account;
+                    linked = auth.ready;
+                    org_id = auth.team;
+                    project_name = auth.project;
+                    if (try session.readLegacyLinkInfo(arena)) |l| {
+                        org_id = l.org_id;
+                        project_id = l.project_id;
+                        project_name = if (l.project_name.len > 0) l.project_name else null;
+                    } else if (auth.destination) |d| {
+                        project_id = d;
+                    }
+                    for (auth.notes) |n| {
+                        if (env_local_deleted and std.mem.find(u8, n, ".env.local") != null) continue;
+                        try notes.append(arena, n);
+                    }
+                },
+                .err => |ce| {
+                    try notes.append(arena, try ce.formatForUser(arena, session.name()));
+                },
+            }
+        },
+        .not_found => |m| try notes.append(arena, m),
+        .refused => |m| try notes.append(arena, m),
+        .invalid => |m| try notes.append(arena, m),
+        .protocol_failed => |m| try notes.append(arena, m),
+    }
+
+    // 3. Base snapshot (`~/.fx/sandbox/base.json`), host prefix, and local sandbox count.
     const base_opt = try state.readBaseRecord(arena, fx_home);
     const host_prefix: ?[]const u8 = if (state.readHostIdIfPresent(alloc, fx_home)) |hid| blk: {
         const p = state.hostPrefix(&hid);
@@ -515,14 +532,15 @@ pub fn executeStatus(
     };
 
     const snap: StatusSnapshot = .{
+        .provider = provider_name,
         .cli_installed = cli_installed,
         .cli_version = cli_version,
         .signed_in = signed_in,
         .user = user,
-        .linked = link_opt != null,
-        .org_id = if (link_opt) |l| l.org_id else null,
-        .project_id = if (link_opt) |l| l.project_id else null,
-        .project_name = if (link_opt) |l| (if (l.project_name.len > 0) l.project_name else null) else null,
+        .linked = linked,
+        .org_id = org_id,
+        .project_id = project_id,
+        .project_name = project_name,
         .copy_all = copy_cfg.all,
         .copy_folders = try copy_folders.toOwnedSlice(arena),
         .vcpus = policy.vcpus(),
@@ -546,7 +564,9 @@ pub fn executeStatus(
 }
 
 pub fn renderStatusJson(w: *std.Io.Writer, snap: StatusSnapshot) !void {
-    try w.print("{{\"cli_installed\":{s},\"cli_version\":", .{if (snap.cli_installed) "true" else "false"});
+    try w.writeAll("{\"provider\":");
+    try text_utils.writeJsonCompact(snap.provider, w);
+    try w.print(",\"cli_installed\":{s},\"cli_version\":", .{if (snap.cli_installed) "true" else "false"});
     try text_utils.writeJsonCompact(snap.cli_version, w);
     try w.print(",\"signed_in\":{s},\"user\":", .{if (snap.signed_in) "true" else "false"});
     try text_utils.writeJsonCompact(snap.user, w);
@@ -585,7 +605,8 @@ pub fn renderStatusJson(w: *std.Io.Writer, snap: StatusSnapshot) !void {
 }
 
 fn renderStatusText(w: *std.Io.Writer, snap: StatusSnapshot, home: []const u8) !void {
-    try w.writeAll("Vercel CLI:    ");
+    try w.print("Provider:      {f}\n", .{text_utils.terminalSafe(snap.provider)});
+    try w.writeAll("Version:       ");
     if (snap.cli_installed) {
         try w.print("{f}\n", .{text_utils.terminalSafe(snap.cli_version orelse "installed")});
     } else {
@@ -642,7 +663,7 @@ fn renderStatusText(w: *std.Io.Writer, snap: StatusSnapshot, home: []const u8) !
 pub fn executeRemove(
     alloc: Allocator,
     fx_home: []const u8,
-    _: []const u8,
+    home: []const u8,
     sandbox_execution_enabled: bool,
     rest: []const [:0]const u8,
     cb: IoCallbacks,
@@ -700,7 +721,11 @@ pub fn executeRemove(
         return 2;
     }
 
-    if (!try checkEnabledAndLink(arena, fx_home, sandbox_execution_enabled, cb)) return 125;
+    const session = switch (try checkEnabledAndOpenSession(alloc, arena, fx_home, home, sandbox_execution_enabled, root_opt, cb)) {
+        .ok => |s| s,
+        .exit => |code| return code,
+    };
+    defer session.close();
 
     const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
@@ -708,7 +733,6 @@ pub fn executeRemove(
     };
     const own_prefix_arr = state.hostPrefix(&host_id);
     const own_prefix: []const u8 = &own_prefix_arr;
-    const vercel_dir = try link.vercelDirPath(arena, fx_home);
 
     const local_entries = state.listLocalStates(arena, fx_home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -756,7 +780,11 @@ pub fn executeRemove(
             try to_remove.append(arena, name);
         }
 
-        const rm_res = try sweep.removeRemoteBoxes(alloc, arena, vercel_dir, own_prefix, to_remove.items);
+        const rm_res = try sweep.removeRemoteBoxes(arena, session, own_prefix, to_remove.items);
+        if (rm_res.protocol_error) |pe| {
+            sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(pe)});
+            return 255;
+        }
         for (rm_res.removed) |name| {
             if (findLocalByName(local_entries, name)) |le| state.deleteStateDir(fx_home, le.key);
             const line = try arena.print("Removed {f}\n", .{text_utils.terminalSafe(name)});
@@ -771,7 +799,7 @@ pub fn executeRemove(
 
     // Mode 2: `--gone` or `--all`
     if (gone or all) {
-        const remote_res = try sweep.listRemoteBoxes(alloc, arena, vercel_dir, own_prefix);
+        const remote_res = try sweep.listRemoteBoxes(arena, session, own_prefix);
         const remote = switch (remote_res) {
             .ok => |r| r,
             .cli_missing => {
@@ -780,6 +808,10 @@ pub fn executeRemove(
                     "fx: the Vercel CLI (vercel) is not on PATH. Install it, then sign in with vercel login.\n",
                 );
                 return 1;
+            },
+            .protocol_failed => |detail| {
+                sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(detail)});
+                return 255;
             },
             .failed => |detail| {
                 sync.writeErrFmt(arena, cb, "fx: could not list sandboxes: {f}\n", .{text_utils.terminalSafe(detail)});
@@ -827,7 +859,11 @@ pub fn executeRemove(
             state.deleteStateDir(fx_home, k);
         }
 
-        const rm_res = try sweep.removeRemoteBoxes(alloc, arena, vercel_dir, own_prefix, plan.remote_remove);
+        const rm_res = try sweep.removeRemoteBoxes(arena, session, own_prefix, plan.remote_remove);
+        if (rm_res.protocol_error) |pe| {
+            sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(pe)});
+            return 255;
+        }
         var removed_set: collections.StringArrayMap(void) = .empty;
         defer removed_set.deinit(arena);
         for (rm_res.removed) |name| {
@@ -885,7 +921,11 @@ pub fn executeRemove(
         return 1;
     }
 
-    const rm_res = try sweep.removeRemoteBoxes(alloc, arena, vercel_dir, own_prefix, &.{box_name});
+    const rm_res = try sweep.removeRemoteBoxes(arena, session, own_prefix, &.{box_name});
+    if (rm_res.protocol_error) |pe| {
+        sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(pe)});
+        return 255;
+    }
     if (rm_res.failed.len > 0) {
         sync.writeErrFmt(arena, cb, "fx: could not remove '{s}'.\n", .{box_name});
         return 1;
@@ -952,7 +992,13 @@ pub fn executeShell(
         },
     };
 
-    if (!try checkEnabledAndLink(arena, fx_home, sandbox_execution_enabled, cb)) return 125;
+    if (!sandbox_execution_enabled) {
+        sync.writeErr(
+            cb,
+            "fx: sandbox execution is experimental; enable it with: fx config set experimental.sandbox_execution true\n",
+        );
+        return 125;
+    }
 
     const owner_env = io_mod.getenv("FX_SANDBOX_OWNER");
     const is_agent = owner_env != null and owner_env.?.len > 0;
@@ -985,15 +1031,35 @@ pub fn executeShell(
     const real_root = git_top orelse (explicit_root orelse sync.findWorktreeRoot(arena, real_cwd));
     const is_plain_candidate = git_top == null and !state.isGitWorktree(real_root);
 
-    if (is_plain_candidate and plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
-        sync.reportPlainInspectFailure(arena, cb, real_root, .refused_root);
-        return 125;
-    }
-
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     defer policy.destroy();
     if (policy.message().len > 0) {
         sync.writeErrFmt(arena, cb, "fx: invalid sandbox config: {f}\n", .{text_utils.terminalSafe(policy.message())});
+        return 125;
+    }
+
+    const session = switch (try sync.openProviderOrReport(alloc, arena, policy.provider(), fx_home, home, real_root, cb)) {
+        .ok => |s| s,
+        .exit => |code| return code,
+    };
+    defer session.close();
+
+    if (!session.hasFeature(.shell)) {
+        sync.writeErrFmt(
+            arena,
+            cb,
+            "fx: {f} has no shell, so it cannot open an interactive shell\n",
+            .{text_utils.terminalSafe(session.name())},
+        );
+        return 125;
+    }
+
+    if (try sync.ensureProviderReady(arena, session, cb)) |code| {
+        return code;
+    }
+
+    if (is_plain_candidate and plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
+        sync.reportPlainInspectFailure(arena, cb, real_root, .refused_root);
         return 125;
     }
 
@@ -1020,7 +1086,6 @@ pub fn executeShell(
         },
     }
 
-    const vercel_dir = try link.vercelDirPath(arena, fx_home);
     const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
         return 125;
@@ -1054,16 +1119,24 @@ pub fn executeShell(
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     var box_verified_live = false;
     if (existing_box == null) {
-        if (!try sync.prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
-            return 125;
+        switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+            .ok => {},
+            .failed => return 125,
+            .protocol_failed => return 255,
         }
         existing_box = try state.readBoxRecord(arena, &state_dir);
         box_verified_live = true;
     } else if (!std.mem.eql(u8, existing_box.?.helper_sha, helper_sha)) {
-        if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
-            if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
-                return 125;
-            }
+        switch (try sync.uploadHelper(arena, session, box_name, helper_script, remote_helper_path, cb)) {
+            .ok => {},
+            .protocol_failed => return 255,
+            .failed => {
+                switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                    .ok => {},
+                    .failed => return 125,
+                    .protocol_failed => return 255,
+                }
+            },
         }
         existing_box = try state.readBoxRecord(arena, &state_dir);
         box_verified_live = true;
@@ -1080,16 +1153,18 @@ pub fn executeShell(
                     }
                 }
                 if (!needs_copy and !box_verified_live) {
-                    if (sync.extendSandboxStatus(alloc, arena, vercel_dir, box_name) == .not_found_or_stopped) {
-                        if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
-                            return 125;
+                    if (sync.extendSandboxStatus(arena, session, box_name) == .not_found_or_stopped) {
+                        switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            .ok => {},
+                            .failed => return 125,
+                            .protocol_failed => return 255,
                         }
                         needs_copy = true;
                     }
                     box_verified_live = true;
                 }
                 if (needs_copy) {
-                    const copy_res = try sync.copyPlainDir(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, snap, false, cb);
+                    const copy_res = try sync.copyPlainDir(alloc, arena, session, &state_dir, box_name, remote_helper_path, snap, false, cb);
                     switch (copy_res) {
                         .copied => box_verified_live = true,
                         .dirty => {
@@ -1097,21 +1172,28 @@ pub fn executeShell(
                             sync.writeErr(cb, "fx: sandbox copy has unpulled changes; opening shell without copying over them.\n");
                         },
                         .not_found_or_stopped => {
-                            if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
-                                return 125;
+                            switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                                .ok => {},
+                                .failed => return 125,
+                                .protocol_failed => return 255,
                             }
-                            const retry = try sync.copyPlainDir(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, snap, false, cb);
+                            const retry = try sync.copyPlainDir(alloc, arena, session, &state_dir, box_name, remote_helper_path, snap, false, cb);
+                            if (retry == .protocol_failed) return 255;
                             if (retry != .copied and retry != .dirty) return 125;
                             box_verified_live = true;
                         },
                         .helper_missing => {
-                            if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
-                                return 125;
+                            switch (try sync.uploadHelper(arena, session, box_name, helper_script, remote_helper_path, cb)) {
+                                .ok => {},
+                                .failed => return 125,
+                                .protocol_failed => return 255,
                             }
-                            const retry = try sync.copyPlainDir(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, snap, false, cb);
+                            const retry = try sync.copyPlainDir(alloc, arena, session, &state_dir, box_name, remote_helper_path, snap, false, cb);
+                            if (retry == .protocol_failed) return 255;
                             if (retry != .copied and retry != .dirty) return 125;
                             box_verified_live = true;
                         },
+                        .protocol_failed => return 255,
                         .busy, .failed => return 125,
                     }
                 }
@@ -1136,16 +1218,18 @@ pub fn executeShell(
                     }
                 }
                 if (!needs_copy and !box_verified_live) {
-                    if (sync.extendSandboxStatus(alloc, arena, vercel_dir, box_name) == .not_found_or_stopped) {
-                        if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
-                            return 125;
+                    if (sync.extendSandboxStatus(arena, session, box_name) == .not_found_or_stopped) {
+                        switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            .ok => {},
+                            .failed => return 125,
+                            .protocol_failed => return 255,
                         }
                         needs_copy = true;
                     }
                     box_verified_live = true;
                 }
                 if (needs_copy) {
-                    const copy_res = try sync.copyWorktree(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, home, wt, false, cb);
+                    const copy_res = try sync.copyWorktree(alloc, arena, session, &state_dir, box_name, remote_helper_path, home, wt, false, cb);
                     switch (copy_res) {
                         .copied => box_verified_live = true,
                         .dirty => {
@@ -1153,21 +1237,28 @@ pub fn executeShell(
                             sync.writeErr(cb, "fx: sandbox copy has unpulled changes; opening shell without copying over them.\n");
                         },
                         .not_found_or_stopped => {
-                            if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
-                                return 125;
+                            switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                                .ok => {},
+                                .failed => return 125,
+                                .protocol_failed => return 255,
                             }
-                            const retry = try sync.copyWorktree(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, home, wt, false, cb);
+                            const retry = try sync.copyWorktree(alloc, arena, session, &state_dir, box_name, remote_helper_path, home, wt, false, cb);
+                            if (retry == .protocol_failed) return 255;
                             if (retry != .copied and retry != .dirty) return 125;
                             box_verified_live = true;
                         },
                         .helper_missing => {
-                            if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
-                                return 125;
+                            switch (try sync.uploadHelper(arena, session, box_name, helper_script, remote_helper_path, cb)) {
+                                .ok => {},
+                                .failed => return 125,
+                                .protocol_failed => return 255,
                             }
-                            const retry = try sync.copyWorktree(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, home, wt, false, cb);
+                            const retry = try sync.copyWorktree(alloc, arena, session, &state_dir, box_name, remote_helper_path, home, wt, false, cb);
+                            if (retry == .protocol_failed) return 255;
                             if (retry != .copied and retry != .dirty) return 125;
                             box_verified_live = true;
                         },
+                        .protocol_failed => return 255,
                         .busy, .failed => return 125,
                     }
                 }
@@ -1195,13 +1286,20 @@ pub fn executeShell(
     if (!box_verified_live) {
         if (existing_box) |b| {
             if (now_ms - b.used_ms >= pre_shell_extend_age_ms) {
-                sync.extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+                sync.extendSandboxBestEffort(arena, session, box_name);
             }
         }
     }
 
-    const connect_argv = try vercel.connectArgv(arena, vercel_dir, real_cwd, box_name);
-    const exit_code = runInteractiveConnect(arena, connect_argv, real_root, cb);
+    const conn = switch (try session.connect(arena, box_name, real_cwd)) {
+        .ok => |c| c,
+        .err => |ce| {
+            const detail = try ce.formatForUser(arena, session.name());
+            sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(detail)});
+            return if (ce.isProtocolOrCrash()) 255 else 125;
+        },
+    };
+    const exit_code = runInteractiveConnect(arena, conn, fx_home, real_root, session.name(), cb);
 
     // Best-effort refresh of `used_ms` after the interactive shell closes.
     if (state.readBoxRecord(arena, &state_dir) catch null) |rec| {
@@ -1214,19 +1312,52 @@ pub fn executeShell(
     return exit_code;
 }
 
-fn runInteractiveConnect(arena: Allocator, raw_argv: []const []const u8, extra_forbidden_root: []const u8, cb: IoCallbacks) u8 {
+fn runInteractiveConnect(
+    arena: Allocator,
+    conn: wire.ConnectResult,
+    fx_home: []const u8,
+    extra_forbidden_root: []const u8,
+    provider_name: []const u8,
+    cb: IoCallbacks,
+) u8 {
     const zio = io_mod.getIo();
-    const prepared = vercel.prepareCommand(arena, raw_argv, extra_forbidden_root) catch |err| {
-        if (err == error.FileNotFound) {
-            sync.writeErr(
-                cb,
-                "fx: the Vercel CLI (vercel) is not on PATH. Install it, then sign in with vercel login.\n",
-            );
-        } else {
-            sync.writeErr(cb, "fx: could not start interactive sandbox shell.\n");
+    const forbidden = resolve_mod.workspaceForbiddenRoots(arena, extra_forbidden_root) catch return 125;
+    const trusted_bin = resolve_mod.resolveTrustedExecutable(arena, conn.argv[0], io_mod.getenv("PATH"), forbidden) catch |err| {
+        switch (err) {
+            error.InWorkspace => {
+                sync.writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: provider {f} broke the protocol: connect executable lies inside the workspace\n",
+                    .{text_utils.terminalSafe(provider_name)},
+                );
+                return 255;
+            },
+            error.FileNotFound => {
+                sync.writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: could not find shell command '{f}' on PATH.\n",
+                    .{text_utils.terminalSafe(conn.argv[0])},
+                );
+                return 125;
+            },
+            error.OutOfMemory => return 125,
         }
-        return 125;
     };
+
+    const argv = arena.alloc([]const u8, conn.argv.len) catch return 125;
+    argv[0] = trusted_bin;
+    if (conn.argv.len > 1) @memcpy(argv[1..], conn.argv[1..]);
+
+    var inherited = io_mod.cloneEnvironMap(arena) catch std.process.Environ.Map.init(arena);
+    var env_map = resolve_mod.buildProviderEnvironMap(arena, &inherited, forbidden) catch return 125;
+    for (conn.env) |pair| {
+        if (resolve_mod.isStrippedProviderEnv(pair.key)) continue;
+        env_map.put(pair.key, pair.value) catch return 125;
+    }
+
+    const safe_cwd: std.process.Child.Cwd = if (conn.cwd) |c| .{ .path = c } else resolve_mod.safeProviderCwd(arena, fx_home);
 
     var prev_int: std.posix.Sigaction = undefined;
     const have_sig = comptime (builtin.target.os.tag != .wasi and !builtin.is_test);
@@ -1243,21 +1374,14 @@ fn runInteractiveConnect(arena: Allocator, raw_argv: []const []const u8, extra_f
     };
 
     const spawned = process_group.spawn(zio, .{
-        .argv = prepared.argv,
-        .cwd = prepared.cwd,
-        .environ_map = &prepared.environ_map,
+        .argv = argv,
+        .cwd = safe_cwd,
+        .environ_map = &env_map,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
     }, .{}) catch |err| {
-        if (err == error.FileNotFound) {
-            sync.writeErr(
-                cb,
-                "fx: the Vercel CLI (vercel) is not on PATH. Install it, then sign in with vercel login.\n",
-            );
-        } else {
-            sync.writeErr(cb, "fx: could not start interactive sandbox shell.\n");
-        }
+        sync.writeErrFmt(arena, cb, "fx: could not start interactive sandbox shell: {s}\n", .{@errorName(err)});
         return 125;
     };
     var child = spawned.child;

@@ -59,15 +59,20 @@ pub const Config = struct {
     vcpus: ?u8 = null,
     /// The folders whose worktrees fx may copy with no question, or all of them.
     copy: copy_scope.Copy = .{},
+    /// Sandbox provider: `"vercel"` (built-in), a short name (`fx-sandbox-<name>`
+    /// on PATH), or an absolute/`~/` path to a provider executable.
+    provider: []const u8 = default_provider,
 };
 
+pub const default_provider = "vercel";
 const default_grace_ms: u32 = 5000;
 const min_grace_ms: i64 = 1000;
 const max_grace_ms: i64 = 60000;
 const max_env_name_len = 64;
 const max_path_entries = 50;
 const max_path_bytes = 1024;
-const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus", "copy" };
+const max_provider_name_len = 63;
+const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus", "copy", "provider" };
 /// Names that `env` refuses, so a config never passes a Vercel token to a run.
 const vercel_token_names = [_][]const u8{ "VERCEL_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_OIDC_TOKEN" };
 
@@ -161,6 +166,10 @@ pub fn parse(
         try parseCopy(arena, diagnostic, home, value)
     else
         .{};
+    const provider: []const u8 = if (object.get("provider")) |value|
+        try parseProvider(arena, diagnostic, home, value)
+    else
+        default_provider;
 
     return .{
         .grace_ms = grace_ms,
@@ -171,6 +180,7 @@ pub fn parse(
         .bring_back = bring_back,
         .vcpus = vcpus,
         .copy = copy,
+        .provider = provider,
     };
 }
 
@@ -214,6 +224,41 @@ pub fn longestCovering(folders: anytype, workspace_root: []const u8) ?usize {
 }
 
 /// path that `home` expands. A name that contains `/` must be absolute.
+fn parseProvider(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    home: []const u8,
+    value: std.json.Value,
+) ParseError![]const u8 {
+    const raw = switch (value) {
+        .string => |s| s,
+        else => return fail(diagnostic, "provider: must be a string"),
+    };
+    if (raw.len == 0) return fail(diagnostic, "provider: must not be empty");
+    if (raw.len > max_path_bytes) return fail(diagnostic, "provider: longer than 1024 bytes");
+    if (std.mem.findScalar(u8, raw, 0) != null) return fail(diagnostic, "provider: contains NUL byte");
+
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        if (home.len == 0 or home[0] != '/') return fail(diagnostic, "provider: ~/ requires an absolute home directory");
+        const suffix = raw[2..];
+        if (suffix.len == 0) return fail(diagnostic, "provider: path must name an executable");
+        return try arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), suffix });
+    }
+    if (std.mem.findScalar(u8, raw, '/') != null) {
+        if (raw[0] != '/') return fail(diagnostic, "provider: path must be absolute or start with ~/");
+        return try arena.dupe(u8, raw);
+    }
+    if (raw.len > max_provider_name_len) return fail(diagnostic, "provider: name longer than 63 characters");
+    for (raw, 0..) |c, i| {
+        const ok = if (i == 0)
+            ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9'))
+        else
+            ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-');
+        if (!ok) return fail(diagnostic, "provider: name must match [a-z0-9][a-z0-9-]* or be an absolute path");
+    }
+    return try arena.dupe(u8, raw);
+}
+
 fn parseGraceMs(diagnostic: *Diagnostic, value: std.json.Value) ParseError!u32 {
     const number: i64 = switch (value) {
         .integer => |int| int,
@@ -636,7 +681,10 @@ test "every schema error names the field it failed on" {
         .{ .text = "{\"workspaces\":{\"/a\":\"remote\",\"/a/\":\"local\"}}", .message = "workspaces[\"/a/\"]: duplicate folder" },
         .{ .text = "{\"workspaces\":{\"/a\":\"sandbox\"}}", .message = "workspaces[\"/a\"]: unknown runner \"sandbox\"" },
         .{ .text = "{\"workspaces\":{\"/a\":1}}", .message = "workspaces[\"/a\"]: must be a runner string" },
-        .{ .text = "{\"provider\":[\"~/bin/x\"]}", .message = "provider: unknown key" },
+        .{ .text = "{\"provider\":[\"~/bin/x\"]}", .message = "provider: must be a string" },
+        .{ .text = "{\"provider\":\"\"}", .message = "provider: must not be empty" },
+        .{ .text = "{\"provider\":\"rel/bin\"}", .message = "provider: path must be absolute or start with ~/" },
+        .{ .text = "{\"provider\":\"BadName\"}", .message = "provider: name must match [a-z0-9][a-z0-9-]* or be an absolute path" },
         .{ .text = "{\"provider_args\":[\"--json\"]}", .message = "provider_args: unknown key" },
         .{ .text = "{\"profiles\":{\"media\":[\"--gpu\"]}}", .message = "profiles: unknown key" },
         .{ .text = "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"t\"}}", .message = "remote: unknown key" },

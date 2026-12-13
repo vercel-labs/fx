@@ -1,21 +1,20 @@
 //! Remote sandbox listing (with cursor pagination), snapshot-deleting removal,
-//! and the throttled automatic pre-create cleanup sweep (`tests/tla/sandbox/SandboxSweep.tla`).
+//! and the throttled automatic pre-create cleanup sweep
+//! (`tests/tla/sandbox/SandboxSweep.tla`, `tests/tla/sandbox/SandboxProtocol.tla`).
 //!
-//! Kept separate from `sync.zig` and `manage.zig` so the `src/core/sandbox/`
-//! import graph stays strictly acyclic (`RULES.md` R1.7).
+//! Talks to the active provider only through `provider.Session`, while always
+//! enforcing client-side `list_parse.isOwnSandboxName` prefix filtering.
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const list_parse = @import("list_parse.zig");
-const markers = @import("markers.zig");
+const provider = @import("provider.zig");
+const client_mod = @import("provider_client.zig");
 const state = @import("state.zig");
-const vercel = @import("vercel.zig");
 
 const Allocator = std.mem.Allocator;
 
-const max_list_stdout_bytes: usize = 2 * 1024 * 1024;
-const max_list_stderr_bytes: usize = 256 * 1024;
 const max_sweep_pages: usize = 3;
 
 pub const RemoteList = struct {
@@ -26,39 +25,30 @@ pub const RemoteList = struct {
 pub const ListRemoteResult = union(enum) {
     ok: RemoteList,
     cli_missing,
+    protocol_failed: []const u8,
     failed: []const u8,
 };
 
 pub const RemoveBatchResult = struct {
     removed: []const []const u8,
     failed: []const []const u8,
+    protocol_error: ?[]const u8 = null,
 };
 
-fn firstNonEmptyLine(text: []const u8) []const u8 {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r");
-        if (trimmed.len > 0) return trimmed;
-    }
-    return "";
-}
-
-/// Lists all remote sandboxes matching `own_prefix`, following `--cursor`
-/// pagination hints up to `list_parse.max_list_pages` (1 CLI call per page).
-/// Enforces client-side prefix filtering in `list_parse.parseListPage`.
+/// Lists all remote sandboxes matching `own_prefix`, following pagination cursors
+/// up to `list_parse.max_list_pages`. Always enforces client-side prefix filtering
+/// (`SandboxSweep.tla` `OnlyOwnPrefixRemoved`, `SandboxProtocol.tla` `SweepOnlyOwnPrefix`).
 pub fn listRemoteBoxes(
-    alloc: Allocator,
     arena: Allocator,
-    vercel_dir: []const u8,
+    session: *provider.Session,
     own_prefix: []const u8,
 ) Allocator.Error!ListRemoteResult {
-    return listRemoteBoxesBounded(alloc, arena, vercel_dir, own_prefix, vercel.list_timeout_ms, list_parse.max_list_pages);
+    return listRemoteBoxesBounded(arena, session, own_prefix, client_mod.list_timeout_ms, list_parse.max_list_pages);
 }
 
 fn listRemoteBoxesBounded(
-    alloc: Allocator,
     arena: Allocator,
-    vercel_dir: []const u8,
+    session: *provider.Session,
     own_prefix: []const u8,
     timeout_ms: i64,
     max_pages: usize,
@@ -73,35 +63,33 @@ fn listRemoteBoxesBounded(
     var truncated = false;
     var page_idx: usize = 0;
     while (page_idx < max_pages) : (page_idx += 1) {
-        const argv = try vercel.listArgv(arena, vercel_dir, own_prefix, cursor);
-        const res = vercel.runCapturedLimited(
-            alloc,
-            argv,
-            timeout_ms,
-            max_list_stdout_bytes,
-            max_list_stderr_bytes,
-        ) catch |err| {
-            if (err == error.FileNotFound) return .cli_missing;
-            return .{ .failed = try arena.dupe(u8, @errorName(err)) };
+        const res = try session.list(arena, own_prefix, true, 50, cursor, timeout_ms);
+        const page = switch (res) {
+            .ok => |p| p,
+            .err => |ce| {
+                if (ce.isProtocolOrCrash()) {
+                    return .{ .protocol_failed = try ce.formatForUser(arena, session.name()) };
+                }
+                if (ce == .rpc and std.mem.eql(u8, ce.rpc.message, "cli_missing")) {
+                    return .cli_missing;
+                }
+                return .{ .failed = try ce.formatForUser(arena, session.name()) };
+            },
         };
-        defer alloc.free(res.stdout);
-        defer alloc.free(res.stderr);
 
-        const ok = switch (res.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!ok) {
-            const detail = firstNonEmptyLine(if (res.stderr.len > 0) res.stderr else res.stdout);
-            return .{ .failed = try arena.dupe(u8, if (detail.len > 0) detail else "vercel sandbox list failed") };
-        }
-
-        const page = try list_parse.parseListPage(arena, res.stdout, res.stderr, own_prefix);
         if (page.truncated) truncated = true;
-        for (page.boxes) |b| {
+        var page_kept: usize = 0;
+        for (page.sandboxes) |b| {
+            // Client-side host-prefix guard even if the provider ignores `prefix`.
+            if (!list_parse.isOwnSandboxName(own_prefix, b.name)) continue;
             if (seen_boxes.contains(b.name)) continue;
+            if (page_kept >= list_parse.max_boxes_per_page) {
+                truncated = true;
+                break;
+            }
+            page_kept += 1;
             try seen_boxes.put(arena, b.name, {});
-            try all_boxes.append(arena, b);
+            try all_boxes.append(arena, .{ .name = b.name, .status = b.status });
         }
 
         const next_c = page.next_cursor orelse break;
@@ -120,23 +108,20 @@ fn listRemoteBoxesBounded(
     } };
 }
 
-/// Removes own-prefix sandboxes on Vercel using `--delete-orphan-snapshots`.
-/// Enforces `isOwnSandboxName` client-side before any CLI call (`SandboxSweep.tla`
-/// OnlyOwnPrefixRemoved, NoOrphanSnapshots). Treats 404/not-found as removed.
+/// Removes own-prefix sandboxes through `session.remove` with `deleteOrphanSnapshots = true`.
+/// Enforces `isOwnSandboxName` client-side before any RPC call.
 pub fn removeRemoteBoxes(
-    alloc: Allocator,
     arena: Allocator,
-    vercel_dir: []const u8,
+    session: *provider.Session,
     own_prefix: []const u8,
     names: []const []const u8,
 ) Allocator.Error!RemoveBatchResult {
-    return removeRemoteBoxesWithTimeout(alloc, arena, vercel_dir, own_prefix, names, vercel.remove_timeout_ms);
+    return removeRemoteBoxesWithTimeout(arena, session, own_prefix, names, client_mod.remove_timeout_ms);
 }
 
 fn removeRemoteBoxesWithTimeout(
-    alloc: Allocator,
     arena: Allocator,
-    vercel_dir: []const u8,
+    session: *provider.Session,
     own_prefix: []const u8,
     names: []const []const u8,
     timeout_ms: i64,
@@ -156,52 +141,32 @@ fn removeRemoteBoxesWithTimeout(
         return .{ .removed = &.{}, .failed = try failed.toOwnedSlice(arena) };
     }
 
-    const batch_argv = try vercel.removeManyArgv(arena, vercel_dir, valid.items);
-    const batch_res = vercel.runCaptured(alloc, batch_argv, timeout_ms) catch null;
-    if (batch_res) |r| {
-        defer alloc.free(r.stdout);
-        defer alloc.free(r.stderr);
-        const batch_ok = switch (r.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (batch_ok) {
+    const res = try session.remove(arena, valid.items, true, timeout_ms);
+    switch (res) {
+        .ok => |rm| {
+            var removed: std.ArrayList([]const u8) = .empty;
+            for (rm.removed) |n| {
+                if (list_parse.isOwnSandboxName(own_prefix, n)) {
+                    try removed.append(arena, n);
+                }
+            }
+            for (rm.failed) |f| {
+                try failed.append(arena, f.name);
+            }
             return .{
-                .removed = try valid.toOwnedSlice(arena),
+                .removed = try removed.toOwnedSlice(arena),
                 .failed = try failed.toOwnedSlice(arena),
             };
-        }
-        if (valid.items.len == 1 and markers.classifyCliError(r.stderr) == .not_found_or_stopped) {
+        },
+        .err => |ce| {
+            for (valid.items) |n| try failed.append(arena, n);
             return .{
-                .removed = try valid.toOwnedSlice(arena),
+                .removed = &.{},
                 .failed = try failed.toOwnedSlice(arena),
+                .protocol_error = if (ce.isProtocolOrCrash()) try ce.formatForUser(arena, session.name()) else null,
             };
-        }
+        },
     }
-
-    var removed: std.ArrayList([]const u8) = .empty;
-    for (valid.items) |name| {
-        const one_argv = try vercel.removeArgv(arena, vercel_dir, name);
-        const one_res = vercel.runCaptured(alloc, one_argv, timeout_ms) catch {
-            try failed.append(arena, name);
-            continue;
-        };
-        defer alloc.free(one_res.stdout);
-        defer alloc.free(one_res.stderr);
-        const ok = switch (one_res.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (ok or markers.classifyCliError(one_res.stderr) == .not_found_or_stopped) {
-            try removed.append(arena, name);
-        } else {
-            try failed.append(arena, name);
-        }
-    }
-    return .{
-        .removed = try removed.toOwnedSlice(arena),
-        .failed = try failed.toOwnedSlice(arena),
-    };
 }
 
 pub fn buildSweepInputs(
@@ -223,12 +188,12 @@ pub fn buildSweepInputs(
 }
 
 /// Throttled (every 10 minutes), non-blocking automatic cleanup sweep invoked
-/// before `vercel sandbox create`. Never fails or blocks the run.
+/// before `sandbox/create`. Never fails or blocks the run.
 pub fn maybeSweepBeforeCreate(
     alloc: Allocator,
     arena: Allocator,
+    session: *provider.Session,
     fx_home: []const u8,
-    vercel_dir: []const u8,
     own_prefix: []const u8,
     current_box_name: []const u8,
 ) void {
@@ -240,11 +205,15 @@ pub fn maybeSweepBeforeCreate(
     if (!sweep_lock.isSweepDue(alloc, now_ms)) return;
     sweep_lock.touchStamp(alloc, now_ms);
 
-    const remote_res = listRemoteBoxesBounded(alloc, arena, vercel_dir, own_prefix, vercel.sweep_timeout_ms, max_sweep_pages) catch return;
+    const remote_res = listRemoteBoxesBounded(arena, session, own_prefix, client_mod.sweep_timeout_ms, max_sweep_pages) catch return;
     const remote = switch (remote_res) {
         .ok => |r| r,
         .cli_missing => {
             debug_trace.logf("sandbox", "event=sweep_list_skipped detail=cli_missing", .{});
+            return;
+        },
+        .protocol_failed => |detail| {
+            debug_trace.logf("sandbox", "event=sweep_list_skipped detail={s}", .{detail});
             return;
         },
         .failed => |detail| {
@@ -275,7 +244,7 @@ pub fn maybeSweepBeforeCreate(
         return;
     }
 
-    const rm_res = removeRemoteBoxesWithTimeout(alloc, arena, vercel_dir, own_prefix, plan.remote_remove, vercel.sweep_timeout_ms) catch return;
+    const rm_res = removeRemoteBoxesWithTimeout(arena, session, own_prefix, plan.remote_remove, client_mod.sweep_timeout_ms) catch return;
     var removed_set: collections.StringArrayMap(void) = .empty;
     defer removed_set.deinit(arena);
     for (rm_res.removed) |n| {

@@ -50,4 +50,9 @@ SandboxSweep sandbox-sweep-mutant-live-worktree LiveWorktreeProtected
 SandboxSweep sandbox-sweep-mutant-other-prefix OnlyOwnPrefixRemoved
 SandboxSweep sandbox-sweep-mutant-leaves-snapshots NoOrphanSnapshots
 SandboxSweep sandbox-sweep-mutant-removes-busy BusyProtected
+SandboxProtocol sandbox-protocol-design -
+SandboxProtocol sandbox-protocol-mutant-kill-leaves-running NoOrphanOnExit143
+SandboxProtocol sandbox-protocol-mutant-crash-reports-zero CrashOrBadFrameExits255
+SandboxProtocol sandbox-protocol-mutant-leaks-model-key NoModelKeyInProviderEnv
+SandboxProtocol sandbox-protocol-mutant-sweep-foreign SweepOnlyOwnPrefix
 VERDICTS

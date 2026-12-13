@@ -1945,8 +1945,7 @@ fn placeRunStart(
                     },
                     .allowed => {},
                 }
-                if ((try sandbox_mod.readLink(arena, policy_ptr.fxHome())) == null) {
-                    const msg = try sandbox_mod.unlinkedAgentMessage(arena, policy_ptr.fxHome());
+                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome())) |msg| {
                     tool_admission.traceRefusal("sandbox_unlinked", msg);
                     return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, msg) } };
                 }

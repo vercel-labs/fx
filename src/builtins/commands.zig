@@ -505,17 +505,25 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sandbox,
         .token = "sandbox",
-        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove] ...",
-        .summary = "Run commands in a Vercel Sandbox and manage sandboxes (experimental)",
+        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove|provider] ...",
+        .summary = "Run commands in a cloud sandbox through any sandbox provider (experimental)",
         .subcommands = &.{
             .{ .usage = "list [--all] [--json]", .description = "List this machine's sandboxes (alias: ls, or bare `fx sandbox`)" },
-            .{ .usage = "status [--json]", .description = "Show Vercel CLI, sign-in, linked team/project, copy config, and base snapshot" },
+            .{ .usage = "status [--json]", .description = "Show provider, sign-in, team/project, copy config, and base snapshot" },
             .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
             .{ .usage = "push [--force]", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox without running a command" },
             .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
             .{ .usage = "pull [--force] [--to <dir>] [<path>...]", .description = "Apply sandbox changes to this worktree (and copy bring_back paths), or copy named paths back" },
             .{ .usage = "shell", .description = "Open an interactive shell in this worktree's sandbox (opens even when the sandbox copy has changes)" },
             .{ .usage = "remove [<name>...] [--gone] [--all]", .description = "Remove this worktree's sandbox, named own sandboxes, gone/stopped ones, or all own ones (alias: rm)" },
+            .{
+                .usage = "provider <test|serve> ...",
+                .description = "Check a sandbox provider against the fx sandbox protocol, or run a built-in provider over stdio",
+                .subcommands = &.{
+                    .{ .usage = "test <program> [--json]", .description = "Run the fx sandbox protocol conformance suite against a provider program" },
+                    .{ .usage = "serve <name>", .description = "Run a built-in sandbox provider (such as vercel) over stdin/stdout JSON-RPC 2.0" },
+                },
+            },
         },
         .options = &sandbox_option_docs,
         .details = &.{

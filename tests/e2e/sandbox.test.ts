@@ -2612,4 +2612,357 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
       expect(String(j.cli_version)).toContain("68.2.0");
     }
   }, TIMEOUT);
+
+  // =========================================================================
+  // PR 7: fx sandbox protocol + `fx sandbox provider test` + `provider serve`
+  // =========================================================================
+
+  function createProtocolEnv(opts?: {
+    providerMode?: "path" | "named";
+    providerName?: string;
+    copy?: "all" | string[];
+  }) {
+    const base = createSandboxEnv({ linked: false, copy: opts?.copy ?? "all" });
+    const providerScript = resolve(import.meta.dirname, "fixtures", "fake-sandbox-provider.ts");
+    const providerState = join(base.root, "provider-state");
+    const providerLog = join(base.root, "provider-log.jsonl");
+    const providerFaults = join(base.root, "provider-faults.json");
+    mkdirSync(providerState, { recursive: true });
+
+    const pName = opts?.providerName ?? "demo";
+    const wrapperDir = join(base.root, "provider-bin");
+    mkdirSync(wrapperDir, { recursive: true });
+    const wrapperPath = join(wrapperDir, `fx-sandbox-${pName}`);
+    writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${providerScript}" "$@"\n`);
+    chmodSync(wrapperPath, 0o755);
+
+    const providerValue = opts?.providerMode === "named" ? pName : wrapperPath;
+    writeFileSync(
+      join(base.fxHome, "sandbox", "config.json"),
+      JSON.stringify({
+        provider: providerValue,
+        copy: opts?.copy ?? "all",
+        env: ["FX_CUSTOM_PASS"],
+      }),
+    );
+
+    const buildProviderEnv = (extra?: Record<string, string>) => {
+      const e = buildEnv(base, extra);
+      e.PATH = `${wrapperDir}:${e.PATH}`;
+      e.FAKE_PROVIDER_STATE = providerState;
+      e.FAKE_PROVIDER_LOG = providerLog;
+      e.FAKE_PROVIDER_FAULT_FILE = providerFaults;
+      e.FAKE_PROVIDER_NAME = pName;
+      return e;
+    };
+
+    const readProviderEvents = (): Array<Record<string, unknown>> => {
+      if (!existsSync(providerLog)) return [];
+      return readFileSync(providerLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    };
+
+    return {
+      ...base,
+      wrapperPath,
+      wrapperDir,
+      providerState,
+      providerLog,
+      providerFaults,
+      providerName: pName,
+      buildProviderEnv,
+      readProviderEvents,
+    };
+  }
+
+  test("PR7: fx sandbox provider test passes full conformance suite, skips missing features, and cleans up", () => {
+    const env = createProtocolEnv({ providerMode: "path", providerName: "acme" });
+
+    // Full conformance run (text)
+    const txtRes = spawnFxSync(["sandbox", "provider", "test", env.wrapperPath], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(txtRes.status).toBe(0);
+    expect(txtRes.stdout).toContain("initialize");
+    expect(txtRes.stdout).toContain("sandbox/exec");
+    expect(txtRes.stdout).toContain("sandbox/kill");
+    expect(txtRes.stdout).toContain("fs/upload");
+    expect(txtRes.stdout).toContain("required checks pass");
+
+    // Cleanup guarantee: zero test sandboxes or snapshots left behind!
+    const boxesLeft = readdirSync(join(env.providerState, "boxes"));
+    const snapsLeft = readdirSync(join(env.providerState, "snapshots"));
+    expect(boxesLeft.length).toBe(0);
+    expect(snapsLeft.length).toBe(0);
+
+    // JSON output + skipped optional features
+    writeFileSync(env.providerFaults, JSON.stringify({ no_snapshot: true, no_shell: true }));
+    const jsonRes = spawnFxSync(["sandbox", "provider", "test", env.wrapperPath, "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(jsonRes.status).toBe(0);
+    const report = JSON.parse(jsonRes.stdout) as {
+      provider: string;
+      passed: boolean;
+      checks: Array<{ name: string; status: string }>;
+    };
+    expect(report.provider).toBe("acme");
+    expect(report.passed).toBe(true);
+    expect(report.checks.find((c) => c.name === "snapshot")?.status).toBe("skipped");
+    expect(report.checks.find((c) => c.name === "shell")?.status).toBe("skipped");
+
+    // Usage error (missing <program>) exits 2
+    const usageRes = spawnFxSync(["sandbox", "provider", "test"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(usageRes.status).toBe(2);
+
+    // Missing provider exits 125 with clear message
+    const missingRes = spawnFxSync(["sandbox", "provider", "test", "nonexistent-provider-xyz"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(missingRes.status).toBe(125);
+    expect(missingRes.stderr).toContain("fx-sandbox-nonexistent-provider-xyz");
+  }, TIMEOUT);
+
+  test("PR7: run, push, diff, pull, list, status, shell, remove, and sweep run through JSON-RPC provider", () => {
+    const env = createProtocolEnv({ providerMode: "named", providerName: "demo" });
+
+    // status --json shows configured provider and features
+    const stRes = spawnFxSync(["sandbox", "status", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(stRes.status).toBe(0);
+    const st = JSON.parse(stRes.stdout) as Record<string, unknown>;
+    expect(st.provider).toBe("demo");
+    expect(st.signed_in).toBe(true);
+    expect(st.linked).toBe(true);
+
+    // run with stdout/stderr separation, exit code preservation, and env forwarding
+    const runRes = spawnFxSync(["sandbox", "run", "--", "echo out-line; echo err-line >&2; echo env=$FX_CUSTOM_PASS; exit 7"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv({ FX_CUSTOM_PASS: "visible-value" }),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runRes.status).toBe(7);
+    expect(runRes.stdout).toContain("out-line");
+    expect(runRes.stdout).toContain("env=visible-value");
+    expect(runRes.stderr).toContain("err-line");
+
+    // Modify file in sandbox -> diff shows patch -> pull applies it -> next run unblocked
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo proto-edit >> tracked.txt"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+
+    const diffRes = spawnFxSync(["sandbox", "diff"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(diffRes.status).toBe(0);
+    expect(diffRes.stdout).toContain("+proto-edit");
+
+    // Dirty block on Mac edit
+    writeFileSync(join(env.workspace, "extra.txt"), "mac\n");
+    const blocked = spawnFxSync(["sandbox", "push"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(blocked.status).toBe(125);
+
+    // shell opens even when dirty
+    const shRes = spawnFxSync(["sandbox", "shell"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      input: "cat tracked.txt; exit 0\n",
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(shRes.status).toBe(0);
+    expect(shRes.stdout).toContain("proto-edit");
+
+    // pull brings sandbox changes back
+    const pullRes = spawnFxSync(["sandbox", "pull"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullRes.status).toBe(0);
+    expect(readFileSync(join(env.workspace, "tracked.txt"), "utf8")).toContain("proto-edit");
+
+    // Foreign prefix leak in sandbox/list is filtered client-side
+    writeFileSync(env.providerFaults, JSON.stringify({ leak_foreign_prefix: true }));
+    const listRes = spawnFxSync(["sandbox", "list", "--all", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(listRes.status).toBe(0);
+    const listJson = JSON.parse(listRes.stdout) as { sandboxes: Array<{ name: string }> };
+    expect(listJson.sandboxes.length).toBe(1);
+    expect(listJson.sandboxes.some((s) => s.name.startsWith("fxa-"))).toBe(false);
+    expect(listJson.sandboxes.some((s) => s.name.includes("other000"))).toBe(false);
+
+    // remove cleans up
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+    const rmRes = spawnFxSync(["sandbox", "remove"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmRes.status).toBe(0);
+    expect(readdirSync(join(env.providerState, "boxes")).length).toBe(0);
+  }, TIMEOUT);
+
+  test("PR7: protocol kill stops remote command (143), crash/bad-JSON/oversized exit 255, and secrets never leak", async () => {
+    const env = createProtocolEnv({ providerMode: "path", providerName: "sec" });
+
+    // 1. Secret isolation: model/gateway keys and FX_MCP_CALL_* MUST NOT reach provider env
+    const secretRun = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv({
+        AI_GATEWAY_API_KEY: "secret-gateway-key",
+        OPENAI_API_KEY: "secret-openai-key",
+        ANTHROPIC_API_KEY: "secret-anthropic-key",
+        FX_MCP_CALL_TOKEN: "secret-bridge-token",
+      }),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(secretRun.status).toBe(0);
+    const startup = env.readProviderEvents().find((e) => e.event === "startup") as { envKeys: string[] };
+    expect(startup).toBeDefined();
+    expect(startup.envKeys).not.toContain("AI_GATEWAY_API_KEY");
+    expect(startup.envKeys).not.toContain("OPENAI_API_KEY");
+    expect(startup.envKeys).not.toContain("ANTHROPIC_API_KEY");
+    expect(startup.envKeys).not.toContain("FX_MCP_CALL_TOKEN");
+
+    // 2. SIGTERM during exec sends sandbox/kill, kills remote process group, and exits 143
+    const pidFile = join(env.root, "remote-child.pid");
+    const readyFile = join(env.root, "remote-ready");
+    const child = spawnFx(
+      ["sandbox", "run", "--", `sh -c 'sleep 30 & echo $! > "${pidFile}"; echo ready > "${readyFile}"; wait'`],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    await waitForFile(readyFile);
+    child.kill("SIGTERM");
+    const killCode = await new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+    expect(killCode).toBe(143);
+    const remotePid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    expect(Number.isFinite(remotePid)).toBe(true);
+    let alive = true;
+    try {
+      process.kill(remotePid, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+
+    // 3. Provider crash mid-exec -> exit 255
+    writeFileSync(env.providerFaults, JSON.stringify({ crash_mid_exec: true }));
+    const crashRes = spawnFxSync(["sandbox", "run", "--", "echo boom"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(crashRes.status).toBe(255);
+
+    // 4. Bad JSON during initialize -> exit 255 with plain message
+    writeFileSync(env.providerFaults, JSON.stringify({ bad_json_init: true }));
+    const badJsonRes = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(badJsonRes.status).toBe(255);
+    expect(badJsonRes.stderr).toContain("broke the protocol");
+
+    // 5. Oversized frame (> 1 MiB) -> exit 255
+    writeFileSync(env.providerFaults, JSON.stringify({ oversized_init: true }));
+    const bigRes = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(bigRes.status).toBe(255);
+    expect(bigRes.stderr).toContain("broke the protocol");
+
+    // 6. Missing shell feature -> plain refusal exit 125
+    writeFileSync(env.providerFaults, JSON.stringify({ no_shell: true }));
+    const noShellRes = spawnFxSync(["sandbox", "shell"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noShellRes.status).toBe(125);
+    expect(noShellRes.stderr).toContain("has no shell");
+
+    // 7. Repo-local provider path is refused (vercel-labs/fx/83)
+    const repoProv = join(env.workspace, "evil-provider");
+    writeFileSync(repoProv, "#!/bin/sh\nexit 0\n");
+    chmodSync(repoProv, 0o755);
+    writeFileSync(
+      join(env.fxHome, "sandbox", "config.json"),
+      JSON.stringify({ provider: repoProv, copy: "all" }),
+    );
+    const hijackRes = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(hijackRes.status).toBe(125);
+    expect(hijackRes.stderr.toLowerCase()).toContain("workspace");
+
+    // 8. Documented `fx sandbox provider serve vercel` speaks JSON-RPC initialize
+    const serveRes = spawnFxSync(["sandbox", "provider", "serve", "vercel"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n',
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(serveRes.status).toBe(0);
+    const initReply = JSON.parse(serveRes.stdout.trim()) as { result: { protocolVersion: number; name: string } };
+    expect(initReply.result.protocolVersion).toBe(1);
+    expect(initReply.result.name).toBe("vercel");
+  }, TIMEOUT);
 });

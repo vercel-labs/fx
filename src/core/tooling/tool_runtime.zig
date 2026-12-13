@@ -2934,12 +2934,11 @@ fn toolRunCommand(
                     },
                     .allowed => {},
                 }
-                if ((try sandbox_mod.readLink(arena, policy_ptr.fxHome())) == null) {
-                    const msg = try sandbox_mod.unlinkedAgentMessage(arena, policy_ptr.fxHome());
+                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome())) |msg| {
                     tool_admission.traceRefusal("tool_run_command_unlinked", msg);
                     return .{
                         .status = .failure,
-                        .model_output = msg,
+                        .model_output = try arena.dupe(u8, msg),
                     };
                 }
                 remote_launch = .{

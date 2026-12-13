@@ -3215,8 +3215,8 @@ pub fn shellRunRefusalTexts(
     return switch (try active.ensureCopyConsent(arena, workspace_root, consent_ctx)) {
         .refused => |texts| texts,
         .allowed => blk: {
-            if ((try sandbox_mod.readLink(arena, active.fxHome())) == null) {
-                break :blk .{ .model = try sandbox_mod.unlinkedAgentMessage(arena, active.fxHome()) };
+            if (try sandbox_mod.checkReadyForAdmission(arena, active.fxHome())) |msg| {
+                break :blk .{ .model = try arena.dupe(u8, msg) };
             }
             break :blk null;
         },
@@ -3398,7 +3398,7 @@ fn placementDestination(
     if (comptime host_target.is_wasm) return .{ .project = "" };
     if (command.placement == .local) return .{ .project = "" };
     const active = sandbox_pol orelse return .{ .project = "" };
-    const dest = try sandbox_mod.readLinkDestination(arena, active.fxHome());
+    const dest = try sandbox_mod.readDestinationForAdmission(arena, active.fxHome());
     return .{ .project = dest };
 }
 
