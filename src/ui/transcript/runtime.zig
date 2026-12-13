@@ -12707,10 +12707,10 @@ pub const TranscriptRuntime = struct {
             .stable => |value| value,
             .invalid, .recovering => return null,
         };
-        // Only the append's own states seed the paint, as before the proof
-        // kept one. The proof's state is at any visual row, also inside a
-        // wrapped line, and a paint resumed from there carries that row's
-        // style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
+        // Only the append's own states seed the projection resume, as before
+        // the proof kept one. The proof's state is at any visual row, also
+        // inside a wrapped line, and a paint resumed from there carries that
+        // row's style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
         // "TTY tables on a four-column pane keep their styles and links out
         // of the text after them").
         var append_states = anchor.flow_boundaries;
@@ -13394,10 +13394,10 @@ pub const TranscriptRuntime = struct {
         replay_displaced_footer_history: bool,
     ) !TranscriptScrollFacts {
         switch (self.transcript_commit_state) {
-            // The projection resumes at the top of the visible rows, at or
-            // after where the last append started: seed that kept state so
-            // it advances from there instead of feeding the flow from 0.
-            .stable => if (prepared.projection_resume_flow_offset == null) {
+            // Seed the kept state where the last append started, so a
+            // projection resume at or after it advances from there instead
+            // of feeding the flow from 0.
+            .stable => if (prepared.projection_seed == null) {
                 if (self.keptProjectionSeed(prepared.bytes)) |kept| {
                     try transcript_painter.seedPreparedPresentationBoundary(alloc, prepared, kept.offset, kept.presentation());
                 }

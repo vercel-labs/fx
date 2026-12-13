@@ -2171,6 +2171,113 @@ test "streamed H1 keeps bold underline through shrink and grow" {
     try std.testing.expect(wide_cell.style.flags.underline);
 }
 
+/// Streams plain lines that fill the screen, then `span_line`, in pieces of
+/// a few bytes until just after `cut_after` inside its span, so the frame
+/// ends with the span open. One piece then closes the span, ends the line,
+/// and adds a plain line, so that append starts inside the span and the
+/// stream scrolls; the rest goes in small pieces, so later frames scroll
+/// past it. After each frame, every row that shows a plain line must draw
+/// with no style and no link: the span's style belongs only to its row.
+fn expectStreamedSpanLeavesPlainRowsPlain(span_line: []const u8, cut_after: []const u8) !void {
+    const piece_bytes = 5;
+    const plain_line_count = 16;
+    const tail_line_count = 6;
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    for (0..plain_line_count) |index| try source.print(alloc, "- plain {d}\n", .{index});
+    try source.print(alloc, "\n{s}\n\n", .{span_line});
+    for (0..tail_line_count) |index| try source.print(alloc, "- plain tail {d}\n", .{index});
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var formatted: std.ArrayList(u8) = .empty;
+    defer formatted.deinit(alloc);
+    try processor.push(alloc, source.items, &formatted);
+    try processor.flush(alloc, &formatted);
+    const cut_start = std.mem.find(u8, formatted.items, cut_after) orelse return error.TestMissingCut;
+    const cut = cut_start + cut_after.len;
+    const first_tail_line = "plain tail 0";
+    const first_tail_start = std.mem.findPos(u8, formatted.items, cut, first_tail_line) orelse return error.TestMissingTail;
+    const span_piece_end = first_tail_start + first_tail_line.len;
+
+    var start: usize = 0;
+    var plain_rows_checked: usize = 0;
+    while (start < formatted.items.len) {
+        const end = if (start < cut)
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, cut))
+        else if (start < span_piece_end)
+            span_piece_end
+        else
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, formatted.items.len));
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, formatted.items[start..end]);
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        start = end;
+        plain_rows_checked += try expectPlainRowsUnstyled(&h);
+    }
+    try std.testing.expect(plain_rows_checked > 0);
+}
+
+/// `wanted`, moved past any escape sequence or UTF-8 sequence it would cut,
+/// as a model's stream never cuts either.
+fn nextPieceEnd(bytes: []const u8, start: usize, wanted: usize) usize {
+    var end = wanted;
+    var scan = start;
+    while (scan < end) {
+        if (bytes[scan] == 0x1b) {
+            scan = display_width.ansiSequenceEnd(bytes, scan);
+            end = @max(end, scan);
+        } else scan += 1;
+    }
+    while (end < bytes.len and bytes[end] & 0xc0 == 0x80) end += 1;
+    return end;
+}
+
+/// Fails when a row that shows a plain list item has a cell with a style or
+/// a link in its gutter or from its text to the row's end; only its bullet
+/// is dim. Returns how many such rows it checked.
+fn expectPlainRowsUnstyled(h: *Harness) !usize {
+    const gutter_cols = 2;
+    var checked: usize = 0;
+    var row: u16 = 1;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(h.alloc);
+        try h.vt.rowTextTrimmed(row, &text);
+        const text_start = std.mem.find(u8, text.items, "plain ") orelse continue;
+        checked += 1;
+        const text_col: u16 = @intCast(display_width.visibleWidth(text.items[0..text_start]) + 1);
+        var col: u16 = 1;
+        while (col <= h.vt.cols) : (col += 1) {
+            if (col > gutter_cols and col < text_col) continue;
+            const cell = h.vt.cellAt(row, col) orelse return error.TestMissingCell;
+            errdefer std.debug.print("row {d} col {d} \"{s}\" drew with another row's style\n", .{ row, col, text.items });
+            try std.testing.expect(cell.style.eql(.{}));
+        }
+    }
+    return checked;
+}
+
+test "a heading streamed on a full screen leaves the plain rows above it without underline" {
+    try expectStreamedSpanLeavesPlainRowsPlain("### Short heading", "Short he");
+}
+
+test "bold text streamed on a full screen leaves the plain rows above it without bold" {
+    try expectStreamedSpanLeavesPlainRowsPlain("1. **Bold *and italic* span.** Then.", "and ita");
+}
+
+test "a link streamed on a full screen leaves the plain rows above it without its style or link" {
+    try expectStreamedSpanLeavesPlainRowsPlain("See [the doc](https://example.com/doc) end.", "the d");
+}
+
 test "streamed link with parenthesized destination keeps the full URL" {
     var h = try Harness.init(std.testing.allocator, 40, 40, 4);
     defer h.deinit();
