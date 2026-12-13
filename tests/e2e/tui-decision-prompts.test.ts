@@ -39,7 +39,7 @@ import { startFakeHerdr } from "./fake-herdr";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { writtenBytesThroughEcho } from "./tape-writes";
-import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
+import { waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -2840,6 +2840,68 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("late paste rest handled", TIMEOUT);
       expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste can pause in transit for any length of time, so no timer can
+  // tell a paused paste from an ended one. A paste over an approval stays a
+  // paste until its end marker, and a digit it sends after a long pause
+  // never decides (vercel-labs/fx/163).
+  test(
+    "a paste over an approval that pauses past every timer answers nothing when it goes on",
+    async () => {
+      const ctx = await openApprovalPrompt("paused paste");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      // The pause is the input: longer than a stall and a late rest together.
+      await sleep(3000);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await sleep(100);
+      await ctx.session.sendHexBytes(PASTE_END);
+      expect(
+        await waitForCondition(
+          () => existsSync(accepted) || readTrace(ctx.tracePath).includes("reason=late_end_marker"),
+          TIMEOUT,
+        ),
+      ).toBe(true);
+      expect(existsSync(accepted)).toBe(false);
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused paste handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // The bytes that come in the same read as a paste's end marker came with
+  // the paste: a person cannot type into a delivery already in flight. After
+  // a pause, an end marker and a digit in one delivery never decide
+  // (vercel-labs/fx/164).
+  test(
+    "a digit in the same delivery as a paused paste's end marker answers nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late end marker");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(concatHex(PASTE_END, textHex("1")));
+      expect(
+        await waitForCondition(
+          () => existsSync(accepted) || /decision prompt paste (late input )?dropped bytes=\d+ reason=(decision_prompt_active|late_end_marker)/.test(readTrace(ctx.tracePath)),
+          TIMEOUT,
+        ),
+      ).toBe(true);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late end marker handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,

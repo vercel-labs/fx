@@ -2544,6 +2544,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
+    const run_paste_mode = beginRunPasteMode();
+    defer if (run_paste_mode) ask_presentation.endPasteMode();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -5396,6 +5398,12 @@ fn readAskMcpAnswers(
     for (entries) |entry| {
         // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
+        // A choice, such as yes or no, a confirm step, or opening a URL, is
+        // made only by keys typed after it showed: what waits before it
+        // shows is dropped, and a pasted line chooses nothing. A free-text
+        // answer takes pasted text.
+        const choice = entry.options.len > 0;
+        if (choice) dropWaitingDecisionInput("before a choice");
         try ctx.writeStderr("\n");
         try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
@@ -5418,33 +5426,28 @@ fn readAskMcpAnswers(
             try ctx.writeStderr("Enter a value: ");
         }
         ctx.dispatchAttentionRequired(.question);
-        // A choice, such as yes or no, a confirm step, or opening a URL, is
-        // never made by a paste alone; a free-text answer takes pasted text.
-        const choice = entry.options.len > 0;
-        const paste_mode = choice and beginDecisionPasteMode();
-        const line = readAskTerminalLine(
+        const line = (try readAskTerminalLine(
             ctx,
             alloc,
             deadline_ms,
             lifecycle_cancel_flag,
-        ) catch |err| {
-            if (paste_mode) ask_presentation.endPasteMode();
-            return err;
-        } orelse {
-            if (paste_mode) ask_presentation.endPasteMode();
+        )) orelse {
             if (askAwakeMillis() >= deadline_ms) return error.McpInputTimedOut;
             return false;
         };
-        if (paste_mode) ask_presentation.endPasteMode();
         defer alloc.free(line);
-        if (choice and cameInPaste(line)) {
+        const pasted = ask_presentation.paste_marks.fx_ask_stdin.feedAll(line);
+        // The rest of a paste, such as its end marker after the line's end,
+        // is read now, so the tracker sees it before anything else reads
+        // the terminal, and no later prompt takes it.
+        if (pasted) dropWaitingDecisionInput("rest of a paste");
+        if (choice and pasted) {
             // The question ends with no answer, as when input ends: nothing
             // is chosen. Never its bytes: they may be a secret someone pasted.
             debug_trace.logf("cli_ask", "choice line came in a paste: bytes={d} answers nothing", .{line.len});
-            dropRestOfPaste();
             return false;
         }
-        answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
+        answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, ask_presentation.paste_marks.withoutMarkers(line));
         answered.* += 1;
     }
     return true;
@@ -6283,6 +6286,9 @@ fn promptRealPermissionApproval(
     if (!stdin_tty) return .unavailable;
     if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
+    // Only keys typed after the prompt showed approve: what waits now came
+    // before it (vercel-labs/fx/160).
+    dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
     try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
@@ -6306,70 +6312,71 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
-    const paste_mode = beginDecisionPasteMode();
-    defer if (paste_mode) ask_presentation.endPasteMode();
     var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return err;
     };
     if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-    if (line) |answer| if (cameInPaste(answer)) {
+    if (line) |answer| if (ask_presentation.paste_marks.fx_ask_stdin.feedAll(answer)) {
         // A paste never approves by itself: the line counts as the default
         // "N". Never its bytes: they may be a secret someone pasted.
         debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
-        dropRestOfPaste();
+        dropWaitingDecisionInput("rest of a paste");
         return "";
     };
     return line;
 }
 
-/// The longest wait for the rest of a paste after a pasted line.
-const rest_of_paste_limit_ms: i64 = 2000;
-/// How long the input must stay quiet for the rest of a paste to be over.
-const rest_of_paste_quiet_ms: i64 = 150;
+/// The most bytes one drop of a decision's waiting input reads, so input
+/// that never stops cannot hold the prompt.
+const decision_drop_max_bytes = 64 * 1024;
 
-/// After a pasted line, drops the rest of that paste, which can hold a bare
-/// "y" line, so it decides no later prompt: what waits now, then what comes
-/// until the input is quiet, for at most `rest_of_paste_limit_ms`. A Ctrl+C
-/// ends the wait. Never its bytes in the trace.
-fn dropRestOfPaste() void {
+/// Drops the input that waits when a decision prompt shows, or after a line
+/// from a paste, reading it through fx ask's paste tracker. Input that waits
+/// came before the person saw the prompt (vercel-labs/fx/160), or it is the
+/// rest of a paste, which may leave the paste open across prompts: then the
+/// tracker keeps it open, and its later lines decide nothing however long it
+/// pauses (vercel-labs/fx/166). It reads with line editing off, so a line
+/// the input left unfinished is read too, and it never waits, so no timer
+/// decides anything: input that comes later is a delivery of its own. The
+/// terminal's mode goes back on every path. Never its bytes in the trace.
+fn dropWaitingDecisionInput(reason: []const u8) void {
     if (comptime host_target.is_wasm) return;
     const fd = std.posix.STDIN_FILENO;
-    const started = io_mod.milliTimestamp();
-    var quiet_since = started;
-    var drops: usize = 1;
-    io_mod.dropUnreadInput(fd);
-    while (true) {
-        const now = io_mod.milliTimestamp();
-        if (now - quiet_since >= rest_of_paste_quiet_ms or now - started >= rest_of_paste_limit_ms) break;
-        if (ctrlCRequested()) break;
+    const own = io_mod.tcgetattr(fd) catch return;
+    var reading = own;
+    reading.lflag.ICANON = false;
+    reading.lflag.ECHO = false;
+    reading.cc[@backingInt(std.posix.V.MIN)] = 0;
+    reading.cc[@backingInt(std.posix.V.TIME)] = 0;
+    io_mod.tcsetattr(fd, .NOW, reading) catch return;
+    defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
+        debug_trace.logf("cli_ask", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
+    };
+    const marks = &ask_presentation.paste_marks.fx_ask_stdin;
+    var dropped: usize = 0;
+    while (dropped < decision_drop_max_bytes) {
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const polled = poll_once.pollOnce(&fds, 25) catch break;
-        if (polled != .ready) continue;
-        // The next read reports a terminal that hung up.
-        if (fds[0].revents & std.posix.POLL.IN == 0) break;
-        io_mod.dropUnreadInput(fd);
-        drops += 1;
-        quiet_since = io_mod.milliTimestamp();
+        const ready = std.posix.poll(&fds, 0) catch break;
+        if (ready == 0 or fds[0].revents & std.posix.POLL.IN == 0) break;
+        var bytes: [4096]u8 = undefined;
+        const n = std.posix.read(fd, &bytes) catch break;
+        if (n == 0) break;
+        _ = marks.feedAll(bytes[0..n]);
+        dropped += n;
     }
-    // A line the paste left unfinished never wakes the poll.
-    io_mod.dropUnreadInput(fd);
-    debug_trace.logf("cli_ask", "rest of a paste dropped: drops={d} ms={d}", .{ drops, io_mod.milliTimestamp() - started });
+    if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s}", .{ dropped, reason });
+    if (marks.inside) debug_trace.logf("cli_ask", "a paste is still open: its lines decide nothing until its end marker", .{});
 }
 
-/// Whether fx ask's Ctrl+C came (`headless_interrupt`).
-fn ctrlCRequested() bool {
-    if (comptime !supports_headless_interrupt) return false;
-    return headless_interrupt.cancel_requested.load(.seq_cst);
-}
-
-/// Turns bracketed paste mode on while the approval prompt or an MCP
-/// question's choice waits for its line, so a paste comes between markers
-/// and never decides by itself (`cameInPaste`); a key typed by the person is
-/// needed (vercel-labs/fx/141). The mode goes to the terminal on stderr,
-/// where the prompt is, or on stdout. Returns whether it turned the mode on.
-fn beginDecisionPasteMode() bool {
+/// Turns bracketed paste mode on for fx ask's whole run on a terminal, so a
+/// paste comes between markers whenever it comes, and the paste tracker
+/// (`paste_marks.zig`) knows it at every prompt. The mode goes to the
+/// terminal on stderr, where the prompts are, or on stdout. The give-back
+/// turns it off at a close signal and a Ctrl+Z, and on again at the resume.
+/// Returns whether it turned the mode on.
+fn beginRunPasteMode() bool {
     if (comptime host_target.is_wasm) return false;
     if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return false;
     const terminal: std.posix.fd_t = if (std.Io.File.stderr().isTty(io_mod.getIo()) catch false)
@@ -6380,13 +6387,6 @@ fn beginDecisionPasteMode() bool {
         return false;
     ask_presentation.beginPasteMode(terminal);
     return true;
-}
-
-/// Whether a line came in a bracketed paste: it holds a paste's start or
-/// end marker. A decision reads one line, so a paste that starts while it
-/// waits shows its start marker in that line.
-fn cameInPaste(line: []const u8) bool {
-    return std.mem.find(u8, line, "\x1b[200~") != null or std.mem.find(u8, line, "\x1b[201~") != null;
 }
 
 const ApprovalReadEvent = union(enum) {

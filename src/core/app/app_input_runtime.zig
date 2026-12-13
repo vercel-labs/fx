@@ -861,7 +861,7 @@ pub fn Runtime(comptime App: type) type {
                     .remapped_byte => |byte| byte == ctrl_c_byte,
                     .paste_end => {
                         late.keepEvent();
-                        try endLatePaste(app, .late_end_marker);
+                        if (late.noteEndMarker()) try endLatePaste(app, .late_end_marker);
                         return true;
                     },
                     .paste_start => {
@@ -878,6 +878,15 @@ pub fn Runtime(comptime App: type) type {
             }
             late.dropEvent();
             return true;
+        }
+
+        /// Ends a decision's late drop at the end of the delivery that carried
+        /// its paste's end marker: every byte in that delivery came with the
+        /// paste, and only a later delivery holds the person's key
+        /// (`paste_framing.LateRest`, vercel-labs/fx/164).
+        pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
+            if (!app.input_runtime.late_paste.endsAtDelivery()) return;
+            try endLatePaste(app, .late_end_marker);
         }
 
         /// Ends the drop of a stalled paste's late bytes once none came for
@@ -1269,6 +1278,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             input_limits: paste_framing.InputLimits,
         ) !void {
+            try settleLatePasteAtDeliveryEnd(app);
             const paste_was_active = terminalPasteActive(app);
             if (!paste_was_active) return;
             defer if (!terminalPasteActive(app)) {
@@ -20787,7 +20797,7 @@ test "a bracketed paste that stalls over a compact command menu ends, says so on
     }
 }
 
-test "a bracketed paste that stalls over an approval ends, says the prompt takes no paste, traces its bytes, and gives the keys back" {
+test "a bracketed paste that stalls over an approval ends, says the prompt takes no paste, traces its bytes, and gives the keys back after its end marker" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20812,6 +20822,14 @@ test "a bracketed paste that stalls over an approval ends, says the prompt takes
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
     try std.testing.expectEqualStrings(input_paste_runtime.no_text_notice, app.notice_body.items);
+
+    // Until its end marker, the paste may only have paused: an arrow and an
+    // Enter are dropped, however long the gap (vercel-labs/fx/163).
+    try feedRoutingBytes(&app, "\x1b[C\r");
+    try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try feedRoutingBytes(&app, "\x1b[201~");
+    try std.testing.expect(!app.input_runtime.late_paste.active());
 
     // An arrow moves the choice, and Enter answers the prompt.
     try feedRoutingBytes(&app, "\x1b[C");
@@ -20861,7 +20879,7 @@ fn stallRoutingPasteAt(app: *RoutingFakeApp, at: i64) !i64 {
 /// and without text before its Enter, and an Enter whose end marker never comes.
 const late_paste_tails = [_][]const u8{ "part2\rpart3\x1b[201~", "\r\x1b[201~", "\r" };
 
-test "the late rest of a stalled paste never answers an approval, and keys after a quiet gap do" {
+test "the late rest of a stalled paste never answers an approval, and keys after its end marker's delivery do, however long the gap" {
     const alloc = std.testing.allocator;
     for (late_paste_tails) |tail| {
         errdefer std.log.err("tail={f}", .{std.ascii.hexEscape(tail, .lower)});
@@ -20875,8 +20893,16 @@ test "the late rest of a stalled paste never answers an approval, and keys after
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
 
-        // A quiet gap ends whatever the paste left.
+        // A quiet gap ends nothing: only the paste's end marker does, with
+        // its delivery (vercel-labs/fx/163).
         at = try stallRoutingPasteAt(&app, at + 1);
+        if (std.mem.find(u8, tail, "\x1b[201~") == null) {
+            try feedRoutingBytes(&app, "\x1b[C\r");
+            try std.testing.expect(app.agent().worker.submitted_permission == null);
+            try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+            try feedRoutingBytes(&app, "\x1b[201~");
+        }
+        try std.testing.expect(!app.input_runtime.late_paste.active());
         try std.testing.expect(!app.input_runtime.paste.active());
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -20914,7 +20940,7 @@ test "the late rest of a stalled paste never sends an approval's amendment, and 
     }
 }
 
-test "the late rest of a stalled paste never answers a question, and keys after a quiet gap do" {
+test "the late rest of a stalled paste never answers a question, and keys after a quiet gap, or a choice's end marker, do" {
     const alloc = std.testing.allocator;
     const opts = [_]types.QuestionOption{
         .{ .label = "Alpha", .description = null },
@@ -20937,7 +20963,16 @@ test "the late rest of a stalled paste never answers a question, and keys after 
             var at = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
             try feedRoutingBytes(&app, tail);
             at = try stallRoutingPasteAt(&app, at + 1);
+            // A choice is a decision: only its paste's end marker ends the
+            // drop (vercel-labs/fx/163). A free-form answer takes text, and
+            // a quiet gap ends its drop.
+            if (!freeform and std.mem.find(u8, tail, "\x1b[201~") == null) {
+                try feedRoutingBytes(&app, "2");
+                try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
+                try feedRoutingBytes(&app, "\x1b[201~");
+            }
 
+            try std.testing.expect(!app.input_runtime.late_paste.active());
             try std.testing.expect(!app.input_runtime.paste.active());
             try std.testing.expect(app.agent().question_prompt.isActive());
             try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
