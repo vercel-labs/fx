@@ -1303,6 +1303,14 @@ pub fn Runtime(comptime App: type) type {
                 agent.cancel_notice = null;
                 parkEarlierCancelNotice(agent, notice);
             };
+            // The turn that began last says it first, on its own line or
+            // rows: an earlier turn's "Cancelled" then goes below them, and
+            // written first it would be the last line, which the own line's
+            // replace needs to be.
+            if (agent.cancel_notice) |notice| if (agent.worker.turnFinal(notice.turn.id())) {
+                agent.cancel_notice = null;
+                try showCancelled(app, agent, notice);
+            };
             if (comptime @hasField(AppAgent, "closing_cancel_notices")) {
                 // Every earlier notice whose turn is final says it, oldest
                 // first (`tests/tla/turn_cancel/TurnCancel.tla` NoticeKept).
@@ -1317,10 +1325,6 @@ pub fn Runtime(comptime App: type) type {
                     try showEarlierTurnCancelled(app, agent, waiting.turn.id());
                 }
             }
-            const notice = agent.cancel_notice orelse return;
-            if (!agent.worker.turnFinal(notice.turn.id())) return;
-            agent.cancel_notice = null;
-            try showCancelled(app, agent, notice);
         }
 
         /// Says "Cancelled" for an earlier turn `turn_id` whose "Cancelling…"
@@ -6971,17 +6975,29 @@ const NoticeApp = struct {
     shell: struct {
         cancelled_lines: usize = 0,
         below_lines: usize = 0,
+        /// The "Cancelled" writes in order: 'o' for a turn's own line, 'b'
+        /// for a line below.
+        order: [8]u8 = undefined,
+        order_len: usize = 0,
         render_requests: struct {
             fn request(_: *@This(), _: anytype) void {}
         } = .{},
 
         pub fn finishTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
             self.cancelled_lines += 1;
+            self.note('o');
         }
 
         pub fn writeCancelledBelow(self: *@This(), _: std.mem.Allocator, _: anytype) !void {
             self.cancelled_lines += 1;
             self.below_lines += 1;
+            self.note('b');
+        }
+
+        fn note(self: *@This(), kind: u8) void {
+            if (self.order_len == self.order.len) return;
+            self.order[self.order_len] = kind;
+            self.order_len += 1;
         }
     } = .{},
 
@@ -7067,6 +7083,33 @@ test "an earlier turn's cancel whose log turn a later turn's write closed says C
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
     try std.testing.expectEqual(@as(usize, 1), app.shell.below_lines);
+    try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
+    agent.worker.finishProcessing();
+}
+
+test "when the current turn and an earlier waiting turn are final in one tick, the current turn's line says Cancelled first and the earlier one goes below it (D108)" {
+    // #5962's deep review, follow-up 3: turn 42 is cancelled before its
+    // first write while turn 41's notice waits below it. That write closes
+    // turn 41's log turn and carries turn 42's mark, so both turns are final
+    // at once. Turn 41's "Cancelled" written first became the last line, and
+    // turn 42's "Cancelling…" could no longer be replaced
+    // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
+    var app: NoticeApp = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    takeCancelNotice(agent, testNotice(41, .line));
+    try app.endCancelledTurn(41);
+    try std.testing.expect(agent.worker.beginDirectProcessing(42));
+    takeCancelNotice(agent, testNotice(42, .line));
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+    agent.worker.turn_marks.noteFinal(41);
+    agent.worker.turn_marks.noteFinal(42);
+    try Runtime(NoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqualStrings("ob", app.shell.order[0..app.shell.order_len]);
+    try std.testing.expect(agent.cancel_notice == null);
     try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
     agent.worker.finishProcessing();
 }
