@@ -579,9 +579,13 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// Mode captured at prompt dispatch.
     captured_mode: ?[]const u8 = null,
+    /// The permission mode of a context that brings its own: a subagent's
+    /// admission, or an `fx mcp call` request's. Null for a prompt's own
+    /// context, which reads the session's live mode (`permissionMode`), so
+    /// a change the client makes during the turn applies at its next tool
+    /// step.
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
     observer: ?*observation.Observer = null,
@@ -1131,6 +1135,15 @@ const AcpContext = struct {
         try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .failed, err_text, command_result_json);
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
+    }
+
+    /// The permission mode this context's actions run under now: its own
+    /// when it brings one, else the session's live mode. A session that is no
+    /// longer active gets ask. Takes `subagent_authority_mutex`, so a caller
+    /// that holds it reads `captured_permission_mode orelse
+    /// session.permission_mode` itself, as `toolContext` does.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.livePermissionMode(self.state, self.session_id) orelse .ask;
     }
 
     /// Copies the route this turn sends as `alloc`'s, in one step under the
@@ -1906,11 +1919,12 @@ const TurnSignIn = struct {
     }
 };
 
-/// Runs a prompt turn under the mode and permission policy captured at
-/// dispatch. Mid-turn session/set_mode changes only affect later prompts.
-/// `usage_total` gets the usage of every turn the prompt runs, its own and
-/// each report turn after it, as each ends: the response reports the whole
-/// prompt's usage (`publishPromptOutcome` in `server.zig`).
+/// Runs a prompt turn under the mode captured at dispatch. Each tool step
+/// takes the session's permission mode as it is then, so a change during the
+/// turn applies at its next tool step. `usage_total` gets the usage of every
+/// turn the prompt runs, its own and each report turn after it, as each ends:
+/// the response reports the whole prompt's usage (`publishPromptOutcome` in
+/// `server.zig`).
 pub fn handlePrompt(
     state: *server.ServerState,
     alloc: Allocator,
@@ -2087,7 +2101,6 @@ fn handleManualCompact(
         .session_id = session.session_id,
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
-        .captured_permission_mode = captured_permission_mode,
     };
     defer ctx.deinitPublishedToolCalls();
 
@@ -2578,7 +2591,6 @@ pub fn handlePromptWithInputId(
         .session_id = session.session_id,
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
-        .captured_permission_mode = captured_permission_mode,
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
@@ -2695,8 +2707,9 @@ pub fn handlePromptWithInputId(
             session.model,
             if (found.yielded) .yielded else .interrupted,
         );
-        // The log holds the turn's own pieces; the continuation writes only the notice.
-        try session.sink.store(try session.sink.continueTurn(&entry.execution, found.crashes));
+        // The log holds the turn's own pieces; the continuation writes only the
+        // notice, or the whole turn when it asks an open question again (D116).
+        try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
@@ -3202,7 +3215,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.state.context_limits,
         .unrestricted,
         &session.cancel_flag,
@@ -3774,6 +3787,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .snapshot_root_permission_mode = snapshotSessionPermissionMode,
         .instruction_read_allowed = if (ctx.state.cfg.allowsNativeTools()) instructionReadAllowed else null,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = if (ctx.state.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
@@ -3782,6 +3796,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .mcp_permission_for_call = mcpPermissionForCall,
+        .mcp_alias_owned_by = mcpAliasOwnedBy,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -3798,7 +3813,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .cancel_intent = &session.cancel_intent,
+        .turn_cancel = .{ .marks = &session.turn_marks, .turn = session.prompt_turn },
         .recovery_checkpoint = if (session.sink.keeps(.checkpoints))
             .{
                 .set = SessionCallbacks.requestCheckpoint,
@@ -3833,6 +3848,13 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     };
     if (ctx.state.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
     return deps;
+}
+
+/// The permission mode at this tool step, so a mode the client chose during
+/// the turn applies at its next one (`AcpContext.permissionMode`).
+fn snapshotSessionPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return ctx.permissionMode();
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending
@@ -4190,12 +4212,11 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*active| active else unreachable;
     try ctx.state.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.state.workspace_root,
         .access_scope = ctx.state.workspace_access.scope(ctx.state.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        .permission_mode = ctx.permissionMode(),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -4650,6 +4671,17 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
         advertised_dynamic_tool_names,
     );
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
+}
+
+fn mcpAliasOwnedBy(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, owner: []const u8) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = ctx.toolContext(arena) catch |err| {
+        // With no tool context fx cannot ask the catalog, so the name counts as no listed tool's, as before
+        // fx asked: the hooks still deny or ask for every tool it could name.
+        debug_trace.logf("hooks", "could not ask the MCP catalog about a hook's tool name: {s}", .{@errorName(err)});
+        return false;
+    };
+    return tool_runtime.mcpAliasOwnedBy(tool_ctx, name, owner);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -9374,6 +9406,32 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+}
+
+test "a prompt's own context follows the session's permission mode, and a captured mode wins" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .yolo);
+    defer state.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var prompt_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id };
+    const deps = agentRuntimeDeps(&prompt_ctx);
+    const snapshot = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(PermissionMode.yolo, snapshot(deps.ctx));
+
+    // The client lowers the mode while the turn runs.
+    state.active_session.?.permission_mode = .ask;
+    try std.testing.expectEqual(PermissionMode.ask, snapshot(deps.ctx));
+    try std.testing.expectEqual(PermissionMode.ask, (try prompt_ctx.toolContext(arena)).permission_mode);
+
+    var child_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id, .captured_permission_mode = .auto };
+    try std.testing.expectEqual(PermissionMode.auto, child_ctx.permissionMode());
+
+    var gone_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "closed_session" };
+    state.active_session.?.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.ask, gone_ctx.permissionMode());
 }
 
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {

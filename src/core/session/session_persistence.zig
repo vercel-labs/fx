@@ -2321,7 +2321,7 @@ pub const Persistence = struct {
     /// the ids.
     switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
-    /// no session log keeps, for its notice in the opened session.
+    /// the switch withdrew from the session log, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
     /// How many prompts the last switch's stopped subagents' workers had
     /// queued and not started, for the same notice. A subagent's session does
