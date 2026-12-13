@@ -1105,7 +1105,7 @@ test "a reload that runs out of memory at any allocation keeps the servers it ha
     try std.testing.expect(fail_index > 0);
 }
 
-test "a reload whose drop fails at any slot leaves each slot in one list, and deinit frees each once" {
+test "a reload whose drop fails at any slot retires the ones dropped before it and keeps it and the rest listed, each slot once" {
     const argv = [_][]const u8{"x"};
     const servers = [_]Config{
         .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } },
@@ -1113,12 +1113,24 @@ test "a reload whose drop fails at any slot leaves each slot in one list, and de
         .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } } },
         .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } } },
     };
-    // The reload keeps "b" and drops the other three. Each drop writes its
-    // trace line, so a trace with `room` bytes left fails the drop step at
-    // the slot whose line does not fit; the sweep grows `room` until the
+    // The reload keeps "d" and drops "a", "b", and "c", in that order. Each
+    // drop writes one trace line, so a trace with `room` bytes left fails the
+    // drop step at the slot whose line does not fit, and the whole lines
+    // written count the drops before it; the sweep grows `room` until the
     // reload succeeds.
+    const drop_order = [_][]const u8{ "a", "b", "c" };
+    const Lists = struct {
+        fn nameAt(list: []const *Slot, at: usize) []const u8 {
+            return list[at].config.name;
+        }
+        fn holds(list: []const *Slot, name: []const u8) bool {
+            for (list) |slot| if (std.mem.eql(u8, slot.config.name, name)) return true;
+            return false;
+        }
+    };
     var room: usize = 0;
     while (true) : (room += 1) {
+        errdefer std.debug.print("room: {d}\n", .{room});
         var buffer: [8192]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         var tracer: trace.Writer = .init(&out);
@@ -1126,14 +1138,42 @@ test "a reload whose drop fails at any slot leaves each slot in one list, and de
         options.trace = &tracer;
         var e: Engine = undefined;
         try e.init(std.testing.io, std.testing.allocator, oom_test_host, options, &servers);
+        const before = out.end;
         out.buffer = buffer[0 .. out.end + room];
-        const reloaded = e.reload(servers[1..2]);
+        const reloaded = e.reload(servers[3..4]);
+        const dropped = std.mem.count(u8, buffer[before..out.end], "\n");
         for (e.slots.items) |slot| {
             try std.testing.expect(std.mem.findScalar(*Slot, e.retired.items, slot) == null);
         }
         try std.testing.expectEqual(@as(usize, 4), e.slots.items.len + e.retired.items.len);
+        if (reloaded) |_| {
+            // Every drop is done: the dropped slots are retired in drop order,
+            // and the kept one is listed alone.
+            try std.testing.expectEqual(drop_order.len, dropped);
+            try std.testing.expectEqual(drop_order.len, e.retired.items.len);
+            for (drop_order, 0..) |name, at| try std.testing.expectEqualStrings(name, Lists.nameAt(e.retired.items, at));
+            try std.testing.expectEqual(@as(usize, 1), e.slots.items.len);
+            try std.testing.expectEqualStrings("d", Lists.nameAt(e.slots.items, 0));
+        } else |err| {
+            try std.testing.expectEqual(error.WriteFailed, err);
+            try std.testing.expect(dropped < drop_order.len);
+            // The slots dropped before the failure are retired, in order, and
+            // no longer listed.
+            try std.testing.expectEqual(dropped, e.retired.items.len);
+            for (drop_order[0..dropped], 0..) |name, at| {
+                try std.testing.expectEqualStrings(name, Lists.nameAt(e.retired.items, at));
+                try std.testing.expect(!Lists.holds(e.slots.items, name));
+            }
+            // The slot whose drop failed, the ones after it, and the kept one
+            // are still listed, and none is retired.
+            for (drop_order[dropped..]) |name| {
+                try std.testing.expect(Lists.holds(e.slots.items, name));
+                try std.testing.expect(!Lists.holds(e.retired.items, name));
+            }
+            try std.testing.expect(Lists.holds(e.slots.items, "d"));
+        }
         e.deinit();
-        if (reloaded) |_| break else |err| try std.testing.expectEqual(error.WriteFailed, err);
+        if (reloaded) |_| break else |_| {}
     }
     try std.testing.expect(room > 0);
 }
