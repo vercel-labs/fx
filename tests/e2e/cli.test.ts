@@ -1706,13 +1706,14 @@ describe("cli: closed terminal", () => {
         chmodSync(join(bin, name), 0o700);
       }
       try {
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the model list still waits.
+        // The terminal closes once fx asks for the model list, after the login
+        // is saved, while that answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["login", "codex"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: {
             HOME: home,
@@ -1791,13 +1792,14 @@ describe("cli: closed terminal", () => {
       });
       try {
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the model list still waits.
+        // The terminal closes once fx asks for the model list, while that
+        // answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["models"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "models-fake-key" },
         });
@@ -1838,13 +1840,14 @@ describe("cli: closed terminal", () => {
       });
       try {
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the credits lookup still waits.
+        // The terminal closes once fx asks for the credits, while that answer
+        // is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["credits"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "credits-fake-key" },
         });
@@ -1897,13 +1900,14 @@ describe("cli: closed terminal", () => {
       try {
         writeSeededFxAuth(home, "team_old", base);
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the pick's check still waits.
+        // The terminal closes once fx sends the pick's own check, while that
+        // answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
         });
