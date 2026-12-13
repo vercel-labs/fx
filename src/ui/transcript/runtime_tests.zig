@@ -8739,6 +8739,27 @@ test "writeTranscriptClassified records raw entry class" {
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
 }
 
+test "a pinned line takes no replaceable line's place, so a later trailing replace leaves it as it is" {
+    // #6146's deep review: the pinned line kept the replaceable state of the
+    // line before it, so the next trailing replace, such as a status line's,
+    // overwrote Esc's "Cancelling…".
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    _ = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const pinned = try runtime.appendPinnedLine(alloc, "PINNED_LINE\n", .turn_cancellation);
+    try std.testing.expect(!runtime.notebook.replaceable_last_line);
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    try std.testing.expect(try runtime.settlePinnedLine(alloc, pinned, "SETTLED_LINE\n"));
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "SETTLED_LINE") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
+}
+
 test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, wherever later lines put it (D108)" {
     const alloc = std.testing.allocator;
     var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
