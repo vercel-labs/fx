@@ -2049,6 +2049,7 @@ test(
       "the reply's outcome",
     );
     expect(ptyText(beforeReply)).toContain(KEY_FIELD_IMAGE_NOTICE);
+    expect(ptyScreen().join("\n")).toContain(KEY_FIELD_IMAGE_NOTICE);
 
     // Keys typed after the reply still go to the masked field.
     const beforeTyped = ptyOutput.length;
