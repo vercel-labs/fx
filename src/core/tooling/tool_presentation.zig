@@ -2304,11 +2304,6 @@ fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) 
     try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
 }
 
-/// The columns of the query that a web search progress line shows.
-pub const web_search_progress_query_width: usize = 120;
-/// The columns of the address that a web fetch progress line shows.
-pub const web_fetch_progress_url_width: usize = 96;
-
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
     var query_buf: [160]u8 = undefined;
@@ -2318,6 +2313,21 @@ pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchP
     };
     return formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&query_buf, query, web_search_progress_query_width));
 }
+
+/// The caller owns the returned allocation and must free it with `alloc`.
+pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
+    var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    return switch (progress) {
+        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+    };
+}
+
+/// The columns of the query that a web search progress line shows.
+pub const web_search_progress_query_width: usize = 120;
+/// The columns of the address that a web fetch progress line shows, as
+/// `formatWebFetchProgressPlain` clips it.
+pub const web_fetch_progress_url_width: usize = 96;
 
 /// The line of `formatWebSearchProgressPlain` with `shown` in place of the
 /// query, for a caller that clips the query itself. The caller owns the
@@ -2330,15 +2340,6 @@ pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchP
             .{ entry.result_count, if (entry.result_count == 1) "" else "s", shown },
         ),
     };
-}
-
-/// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
-    var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
-    const url = switch (progress) {
-        .fetching, .converting => |value| value,
-    };
-    return formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&url_buf, url, web_fetch_progress_url_width));
 }
 
 /// The line of `formatWebFetchProgressPlain` with `shown` in place of the
@@ -2596,6 +2597,28 @@ test "tool presentation reads labels from the supplied registry" {
     defer alloc.free(label);
 
     try std.testing.expectEqualStrings("Inspecting registry metadata", label);
+}
+
+// ACP clips the label itself and writes its line with the `Shown` formatters,
+// so each must write what its `Plain` formatter writes, at its width.
+test "the web progress Shown formatters at their widths write the Plain lines" {
+    const alloc = std.testing.allocator;
+    const long = "a" ++ text_utils.repeat("b", 200);
+    var label_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    for ([_]types.WebSearchProgress{ .{ .query_started = long }, .{ .results_received = .{ .query = long, .result_count = 3 } } }) |progress| {
+        const plain = try formatWebSearchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_search_progress_query_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
+    for ([_]types.WebFetchProgress{ .{ .fetching = long }, .{ .converting = long } }) |progress| {
+        const plain = try formatWebFetchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_fetch_progress_url_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
 }
 
 test "tool presentation formats plain web progress variants" {
