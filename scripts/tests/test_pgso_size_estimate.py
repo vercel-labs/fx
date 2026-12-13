@@ -32,18 +32,22 @@ def permissions_grant_actions_read(text: str, indent: str) -> bool | None:
     Actions artifacts, or None when `text` has no such key. The key's block
     runs from its whole header line, which may end in a comment after
     whitespace, to the next line with content at `indent` or less that is not
-    a comment, and must hold `actions: read` as a whole line two spaces
-    deeper. A one-line value grants it only as `read-all` or `write-all`."""
+    a comment, and must hold `actions: read` or `actions: write`, which
+    GitHub counts as read too, as a whole line two spaces deeper. A one-line
+    value grants it only as `read-all` or `write-all`, with a comment after
+    whitespace. Any other line that starts with the key, such as
+    `permissions:#note`, which YAML does not read as the key, grants
+    nothing, so the workflow's permissions do not stand in for it."""
     header = re.search(rf"(?m)^{indent}permissions:(?:[ \t]+(.*?))?[ \t]*$\n?", text)
     if header is None:
-        return None
+        return False if re.search(rf"(?m)^{indent}permissions:", text) else None
     value = header.group(1)
-    if value is not None and not value.startswith("#"):
-        return value.split(" #")[0].strip() in ("read-all", "write-all")
+    if value and not value.startswith("#"):
+        return re.split(r"[ \t]+#", value, maxsplit=1)[0].strip() in ("read-all", "write-all")
     rest = text[header.end() :]
     end = re.search(rf"(?m)^ {{0,{len(indent)}}}[^ #\n]", rest)
     block = rest if end is None else rest[: end.start()]
-    return has_line(block, "actions: read", f"{indent}  ")
+    return any(has_line(block, f"actions: {level}", f"{indent}  ") for level in ("read", "write"))
 
 
 def estimate_job_reads_actions(workflow: str) -> bool:
@@ -378,7 +382,7 @@ class DeadlineTests(unittest.TestCase):
 
     def test_the_budget_ends_before_the_step_timeout(self) -> None:
         step = workflow_step((WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8"), "      - name: Estimate the PGSO size\n")
-        minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", step).group(1))
+        minutes = int(re.search(r"(?m)^        timeout-minutes: ([0-9]+)$", step).group(1))
         # The rest of the step (Python start, the summary) needs well under a minute.
         self.assertLessEqual(estimator.TOTAL_SECONDS, minutes * 60 - 60)
 
@@ -499,6 +503,15 @@ class WorkflowTests(unittest.TestCase):
             "permissions:\n  contents: read\njobs:\n  compare:\n": False,
             "permissions: # all\n  # actions: read\n  actions: read\njobs:\n  compare:\n": True,
             "jobs:\n  compare:\n    permissions: read-all # wide\n": True,
+            # The gate of #6193: GitHub counts write as read, a tab may come
+            # before a comment, and a line YAML does not read as the job's
+            # key must not hand the job the workflow's permissions.
+            "jobs:\n  compare:\n    permissions:\n      actions: write\n": True,
+            "jobs:\n  compare:\n    permissions: read-all\t# wide\n": True,
+            "jobs:\n  compare:\n    permissions: read-all#wide\n": False,
+            "jobs:\n  compare:\n    permissions:\n      actions: write#x\n": False,
+            "permissions:\n  actions: read\njobs:\n  compare:\n    permissions:#x\n      actions: read\n": False,
+            "jobs:\n  compare:\n    permissions:\t\n      actions: read\n": True,
             "jobs:\n  compare:\n    permissions: {}\n": False,
             "jobs:\n  compare:\n": False,
         }

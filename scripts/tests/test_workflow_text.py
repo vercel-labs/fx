@@ -14,6 +14,7 @@ from scripts.tests.workflow_text import (
     read_workflow,
     run_script,
     step_index,
+    trigger_blocks,
     workflow_files,
     workflow_jobs,
     workflow_step,
@@ -155,12 +156,36 @@ class WorkflowJobsTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     workflow_jobs(workflow)
 
-    def test_a_hash_glued_to_the_colon_is_no_job_header(self) -> None:
-        # The deep review of #6161: `  b:#note` read as job b. YAML reads a
-        # `#` with no whitespace before it as part of the key, as has_line does.
-        workflow = "on: push\njobs:\n  a:\n    runs-on: x\n  b:#note\n  c: # note\n    runs-on: y\n"
-        self.assertEqual(["a", "c"], list(workflow_jobs(workflow)))
-        self.assertIn("  b:#note\n", workflow_jobs(workflow)["a"])
+    def test_a_line_left_of_the_job_keys_must_be_a_job_header(self) -> None:
+        # The deep review of #6161: `  b:#note` read as job b, which YAML
+        # does not. The gate of #6193: read as part of job a, it hid b's
+        # lines, so a check that b has a key passed on a's.
+        head = "on: push\njobs:\n  a:\n    runs-on: x\n"
+        for line in ("  b:#note", "  b :", '  "b":', "   b:", " b:", "\tb:", "  - b", "  b: {runs-on: y}"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(AssertionError, "no job header"):
+                    workflow_jobs(f"{head}{line}\n    runs-on: y\n")
+        workflow = f"{head}  # b:#note\n  c: # note\n    runs-on: y\n  d:"
+        self.assertEqual(["a", "c", "d"], list(workflow_jobs(workflow)))
+        self.assertEqual("  # b:#note\n", workflow_jobs(workflow)["a"][-len("  # b:#note\n") :])
+
+
+class TriggerBlocksTests(unittest.TestCase):
+    def test_each_trigger_maps_to_the_lines_below_its_header(self) -> None:
+        workflow = (
+            "on:\n  workflow_call:\n    secrets:\n      TOKEN:\n        required: false\n"
+            "  # A comment at the trigger indent stays in the block above.\n"
+            "  workflow_dispatch: {}\n    # deeper workflow_dispatch:\npermissions: {}\n"
+        )
+        blocks = trigger_blocks(workflow)
+        self.assertEqual(["workflow_call", "workflow_dispatch"], list(blocks))
+        self.assertIn("      TOKEN:\n", blocks["workflow_call"])
+        self.assertNotIn("TOKEN", blocks["workflow_dispatch"])
+
+    def test_a_trigger_it_cannot_read_raises(self) -> None:
+        for on in ("on: push\n", "on:\n  push:\n  push:\n", "on:\n    push:\n", "on:\n  push: [main]\n", "on:\n  push:{}\n"):
+            with self.subTest(on=on), self.assertRaises(AssertionError):
+                trigger_blocks(on + "jobs:\n")
 
 
 class WorkflowStepTests(unittest.TestCase):

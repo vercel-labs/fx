@@ -106,7 +106,7 @@ class CiJobLimitTests(unittest.TestCase):
         for case, workflow in with_decoy_drivers(CI.read_text(encoding="utf-8")).items():
             with self.subTest(case):
                 start, end = workflow_job_span(workflow, "drivers")
-                limit = re.compile(r"(?m)^    timeout-minutes: \d+\n")
+                limit = re.compile(r"(?m)^    timeout-minutes: [0-9]+\n")
                 found = limit.search(workflow, start, end)
                 self.assertIsNotNone(found)
                 broken = workflow[: found.start()] + workflow[found.end() :]
@@ -150,6 +150,18 @@ class CiJobLimitTests(unittest.TestCase):
             with self.subTest(limit=limit):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: {limit}\n    steps: []\n"
                 self.assertEqual(["a"], unlimited_jobs(workflow))
+
+    def test_a_job_header_with_a_glued_hash_does_not_join_the_job_above(self) -> None:
+        # The gate of #6193: `  lint-scripts:#note` joined the job above, so
+        # that job's limit stood in for the one removed from lint-scripts.
+        ci = CI.read_text(encoding="utf-8")
+        start, end = workflow_job_span(ci, "lint-scripts")
+        job = ci[start:end]
+        self.assertTrue(has_line(job, "timeout-minutes: 10", "    "))
+        broken = ci[:start].replace("\n  lint-scripts:\n", "\n  lint-scripts:#note\n") + job.replace("    timeout-minutes: 10\n", "", 1) + ci[end:]
+        self.assertIn("\n  lint-scripts:#note\n", broken)
+        with self.assertRaisesRegex(AssertionError, "no job header"):
+            unlimited_jobs(broken)
 
     def test_a_limit_with_a_comment_after_whitespace_is_read(self) -> None:
         for line in ("timeout-minutes: 30 # note", "timeout-minutes: 30\t#note", "timeout-minutes: 30  "):

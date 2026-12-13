@@ -17,9 +17,11 @@ from scripts.tests.workflow_text import (
     has_line,
     read_workflow,
     run_script,
+    step_end,
     step_index,
     step_start,
     top_level_block,
+    trigger_blocks,
     workflow_job,
     workflow_job_span,
     workflow_step,
@@ -63,6 +65,22 @@ def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
     if before and not before.endswith("\n"):
         before += "\n"
     return before + step + workflow[job_end:]
+
+
+def publish_env_moved_to_trailing_step(workflow: str) -> str:
+    """`workflow` with the npm publish step's `env:` block, from its whole line
+    at the step key indent to the next line at that indent or less, moved
+    into a new unnamed step after it, as a test's broken workflow. A step with
+    no such line of its own, such as one with only a deeper copy, raises."""
+    body_start = step_index(workflow, LIBFX_PUBLISH_STEP_NAME) + len(LIBFX_PUBLISH_STEP_NAME)
+    stop = step_end(workflow, body_start)
+    header = re.compile(r"(?m)^        env:(?:[ \t]+#.*)?\n").search(workflow, body_start, stop)
+    if header is None:
+        raise ValueError("the publish step has no env: line")
+    after = re.compile(r"(?m)^ {0,8}[^ \n]").search(workflow, header.end(), stop)
+    env_end = stop if after is None else after.start()
+    without_env = workflow[: header.start()] + workflow[env_end:]
+    return insert_after_libfx_publish_step(without_env, "      - run: echo done\n" + workflow[header.start() : env_end])
 
 
 GOOGLE_CLIENT_SECRET_ONLY = (
@@ -852,16 +870,42 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         self,
     ) -> None:
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
-        publish_start = step_index(workflow, LIBFX_PUBLISH_STEP_NAME)
-        env_start = workflow.index("        env:\n", publish_start)
-        env_end = workflow.index("        run: |\n", env_start)
-        env_block = workflow[env_start:env_end]
-        without_env = workflow[:env_start] + workflow[env_end:]
+        broken = publish_env_moved_to_trailing_step(workflow)
+        trailing = broken[broken.index("      - run: echo done\n") :]
+        for line in ("        env:\n", "          NPM_TAG: ${{ needs.metadata.outputs.npm_tag }}\n", "          CHANNEL: ${{ needs.metadata.outputs.channel }}\n"):
+            self.assertIn(line, trailing)
 
-        with self.assertRaises(AssertionError):
-            self.assert_libfx_publish_step_is_guarded(
-                insert_after_libfx_publish_step(without_env, "      - run: echo done\n" + env_block)
-            )
+        # The guard fails on the missing env: line itself, not on a cut that
+        # broke the workflow some other way.
+        with self.assertRaisesRegex(AssertionError, r"^1 != 0 : "):
+            self.assert_libfx_publish_step_is_guarded(broken)
+
+    def test_moving_the_publish_env_moves_only_its_block(self) -> None:
+        # The gate of #6193: with env: after run: |, the move cut from env:
+        # to the next `        run: |` text, in a later job, and the guard
+        # still failed on that cut, so assertRaises passed on a wrong match.
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
+        env = step[step.index("        env:\n") : step.index("        run: |\n")]
+        reordered = workflow.replace(step, step.replace(env, "", 1).rstrip("\n") + "\n" + env + "\n", 1)
+        self.assert_libfx_publish_step_is_guarded(reordered)
+        expected = insert_after_libfx_publish_step(reordered.replace(env, "", 1), "      - run: echo done\n" + env)
+        # Blank lines may move with the block; every other line must match.
+        self.assertEqual(
+            [line for line in expected.splitlines() if line.strip()],
+            [line for line in publish_env_moved_to_trailing_step(reordered).splitlines() if line.strip()],
+        )
+
+    def test_moving_the_publish_env_needs_the_steps_own_env_line(self) -> None:
+        # The gate of #6193: the move read the first `        env:` text after
+        # the step's name, a deeper copy too, so it cut a step with no env:
+        # of its own, and the guard failed on that cut instead.
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
+        broken = workflow.replace(step, step.replace("        env:\n", "        with:\n          env:\n", 1), 1)
+        self.assertNotEqual(workflow, broken)
+        with self.assertRaisesRegex(ValueError, "no env: line"):
+            publish_env_moved_to_trailing_step(broken)
 
     def assert_libfx_publish_step_is_guarded(self, publish_libfx: str) -> None:
         publish_job = workflow_job(publish_libfx, "publish")
@@ -975,7 +1019,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
             release,
         )
-        workflow_call = pgso.split("  workflow_dispatch:\n", 1)[0]
+        workflow_call = trigger_blocks(pgso)["workflow_call"]
         aggregate = workflow_job(pgso, "aggregate")
         self.assertIn(
             "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
