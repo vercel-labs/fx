@@ -221,6 +221,6 @@ test "an agent's close on the input loop whose running command is the bridge's l
     input_loop_guard.leave();
     try std.testing.expectEqual(reports, after);
     // The bridge's own task stops it and removes the socket.
-    mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
+    try std.testing.expect(mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }

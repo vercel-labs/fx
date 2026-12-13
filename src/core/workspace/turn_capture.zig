@@ -685,9 +685,11 @@ fn freeLeftCopiesDone() void {
 }
 
 /// Tests only: holds every fork copy's task until `release`, and lets it go at
-/// the first wait the input loop guard reports, so a teardown that waits for
-/// a held copy fails its test instead of hanging.
+/// the first wait the input loop guard reports, or after `bound_ms`, so a
+/// teardown that waits for a held copy fails its test instead of hanging.
 pub const TestHold = struct {
+    const bound_ms: i64 = 10_000;
+
     event: std.Io.Event = .unset,
     stop: std.atomic.Value(bool) = .init(false),
     reports: u32 = 0,
@@ -700,8 +702,8 @@ pub const TestHold = struct {
     }
 
     fn watch(self: *TestHold) void {
-        var spins: u64 = 0;
-        while (!self.stop.load(.acquire) and input_loop_guard.reportCountForTest() == self.reports and spins < 1 << 34) : (spins += 1) std.atomic.spinLoopHint();
+        const until_ms = io_mod.awakeMilliTimestamp() + bound_ms;
+        while (!self.stop.load(.acquire) and input_loop_guard.reportCountForTest() == self.reports and io_mod.awakeMilliTimestamp() < until_ms) std.atomic.spinLoopHint();
         self.event.set(io_mod.getIo());
     }
 
@@ -2064,11 +2066,21 @@ test "the process's end awaits every fork copy an owner left" {
     try hold.begin();
     const first = try ForkCopy.startEmptyForTest();
     const second = try ForkCopy.startEmptyForTest();
+    // Owners' teardowns on the input loop leave both copies while they run.
+    // A teardown that waited for one would be reported, which lets the held
+    // copies go, so the test fails instead of hanging.
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
     first.leave();
     second.leave();
-    try std.testing.expect(left_copies.first == second);
+    const reports_after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    // Read before the release, while both still run.
+    const both_left = left_copies.first == second and second.left_next == first;
     hold.release();
     finishLeftForkCopies();
+    try std.testing.expectEqual(reports, reports_after);
+    try std.testing.expect(both_left);
     try std.testing.expect(left_copies.first == null);
 }
 

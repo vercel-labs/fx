@@ -456,10 +456,67 @@ pub fn awaitLeft() void {
     left_warmers.mutex.unlock(io);
     while (left) |warmer| {
         left = warmer.left_next;
+        _ = left_awaits.fetchAdd(1, .release);
         if (warmer.task) |*task| task.await(io);
         warmer.free();
     }
 }
+
+/// The left warmers `awaitLeft` started to await. A test waits for one.
+var left_awaits: std.atomic.Value(u32) = .init(0);
+
+/// Tests only: how many left warmers `awaitLeft` started to await.
+pub fn leftAwaitsForTest() u32 {
+    if (comptime !builtin.is_test) @compileError("leftAwaitsForTest is for tests");
+    return left_awaits.load(.acquire);
+}
+
+/// Tests only: a closed agent's warmer whose ping holds on the wire until
+/// `release`, whatever its cancel says, so a teardown's test sees whether the
+/// teardown waits for it. The ping logs `event=held_ping_returned` as it
+/// returns.
+pub const LeftHeldPingForTest = struct {
+    released: std.atomic.Value(bool) = .init(false),
+    pinged: std.atomic.Value(bool) = .init(false),
+
+    /// Arms a warmer whose first ping is due at once, returns once that ping
+    /// holds, and leaves the warmer as an agent's close does (`Warmer.leave`).
+    pub fn start(self: *LeftHeldPingForTest) !void {
+        if (comptime !builtin.is_test) @compileError("LeftHeldPingForTest is for tests");
+        const warmer = try Warmer.create();
+        warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+        warmer.arm(.{
+            .provider = .{ .context = self, .stream_fn = stream },
+            .model = "anthropic/claude-opus-5.5",
+            .session_id = "held",
+            .agent_trace = .{ .kind = .main },
+            .body = test_body,
+            .api_key = "key",
+            .credential_source = .ai_gateway_api_key,
+            .account_id = null,
+            .gateway_team = null,
+            .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+        });
+        var spins: u64 = 0;
+        while (!self.pinged.load(.acquire) and spins < 1 << 34) : (spins += 1) std.atomic.spinLoopHint();
+        warmer.leave();
+        if (!self.pinged.load(.acquire)) return error.TestUnexpectedResult;
+    }
+
+    pub fn release(self: *LeftHeldPingForTest) void {
+        self.released.store(true, .release);
+    }
+
+    fn stream(context: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+        const self: *LeftHeldPingForTest = @ptrCast(@alignCast(context.?));
+        try request.admission.admit();
+        request.delivery.markPossiblySent();
+        self.pinged.store(true, .release);
+        while (!self.released.load(.acquire)) std.atomic.spinLoopHint();
+        debug_trace.logf("cache_warming", "event=held_ping_returned", .{});
+        return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 1, .cache_write_tokens = 0, .output_tokens = 1 } } } };
+    }
+};
 
 const Answer = struct {
     outcome: cache_warming.Outcome,

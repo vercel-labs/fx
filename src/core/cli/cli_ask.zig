@@ -990,9 +990,6 @@ const AskContext = struct {
             self.mcp_call_ended.store(true, .release);
             const mcp_call_agent_id = self.mcp_call_agent_id.load(.acquire);
             if (mcp_call_agent_id != 0) mcp_call_bridge.agentEnded(mcp_call_agent_id);
-            // The bridge stops in a task of its own once its last command
-            // went, so a clean end waits for that stop to remove the socket.
-            mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         }
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
@@ -1003,6 +1000,10 @@ const AskContext = struct {
         self.v2_children = null;
         self.managed_executions.deinit();
         self.terminal_client.deinit();
+        // The ends above, the agent's, its subagents', and its commands', can
+        // end the bridge's last command, whose own task then stops it: the
+        // run's end collects that task, and the socket goes with it.
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
