@@ -206,7 +206,10 @@ function styledRows(escapes: string): StyledCell[][] {
       if (line[index] === "\x1b") {
         const rest = line.slice(index);
         const sgr = /^\x1b\[([0-9;:]*)m/.exec(rest);
-        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ?? /^\x1b\[[0-9;?]*[A-Za-z]/.exec(rest);
+        // An OSC, any other CSI, and every other ECMA-35 escape, such as
+        // ESC 7 or ESC ( B, go whole, so no byte of one is left as a cell.
+        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ??
+          /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) ?? /^\x1b[ -/]*[0-~]/.exec(rest);
         if (sgr) style = applyCapturedSgr(style, sgr[1]!);
         index += other ? other[0].length : 1;
         continue;
@@ -230,6 +233,14 @@ function styleOfWord(escapes: string, word: string): CellStyle | null {
 function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
   return got !== null && got.fg === want.fg && got.bg === want.bg && got.bold === want.bold;
 }
+
+// FXC-4280: styledRows left all but the ESC of an escape it did not read, so
+// ESC 7, ESC ( B, or a CSI with an intermediate byte showed as cells.
+test("styledRows leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
+  const rows = styledRows("\x1b[1mab\x1b7c\x1b(Bd\x1b[2 qe\x1b[?25lf");
+  expect(rows.map((cells) => cells.map((cell) => cell.ch).join(""))).toEqual(["abcdef"]);
+  expect(rows[0]!.every((cell) => cell.style.bold)).toBe(true);
+});
 
 /**
  * Checks every cell of the span of words `<prefix>01` to `<prefix><count>`:
