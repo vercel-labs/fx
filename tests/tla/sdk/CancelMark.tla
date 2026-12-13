@@ -23,11 +23,18 @@
 (* core has the cancel (planted AbortFirst, engine.js before), lets the   *)
 (* failed request end the turn as a finished turn ("a", `AbortedEnd`)     *)
 (* with no mark, and the core finds no open turn to mark when the cancel  *)
-(* arrives. A reply that completes before the core takes the cancel is    *)
-(* not modeled: that turn ended before its cancel. A cancel can also     *)
-(* come after the core stopped the turn at its yield (`LateCancel`): the  *)
-(* core is idle and writes nothing, so the engine ends the turn with a    *)
-(* cancelled resume (`EndYielded`).                                       *)
+(* arrives. With Web, the turn runs on fx-core.wasm, which reads no ACP    *)
+(* message while a prompt runs: its host closes steering and aborts the   *)
+(* open request in one step as it cancels, and the core takes the read    *)
+(* that fails with steering closed as the cancel (`HearAtAbortedRead`,    *)
+(* prompt.zig `WebModelStream`): it sends the mark, sets its cancel       *)
+(* flags, and the turn ends cancelled. A web core that ends that turn as  *)
+(* a finished one (planted WebReadEndsFinished, fx-core.wasm before)      *)
+(* writes no mark. A reply that completes before the core takes the       *)
+(* cancel is not modeled: that turn ended before its cancel. A cancel can *)
+(* also come after the core stopped the turn at its yield (`LateCancel`): *)
+(* the core is idle and writes nothing, so the engine ends the turn with  *)
+(* a cancelled resume (`EndYielded`).                                     *)
 (* The engine says "cancelled" (`SayCancelled`) only for a turn that      *)
 (* ended, once every event it sent is stored (engine.js                   *)
 (* `journalSettled`), so the mark is stored first. A snapshot is refused  *)
@@ -47,11 +54,14 @@
 (*   HostCancel, HearCancel, CancelEnd (AbortFirst): server.zig "a host's *)
 (*     cancel aborts its open request only after fx marks the turn        *)
 (*     cancelling and sets its cancel flags", and test-journal.mjs "a     *)
-(*     cancel the native core takes late still ends the turn cancelled,   *)
-(*     with its mark ahead of its end"                                    *)
+(*     cancel while the turn's model request is open ends it cancelled,   *)
+(*     with its mark ahead of its end, on both cores, even one the native *)
+(*     core takes late"                                                   *)
+(*   HearAtAbortedRead (WebReadEndsFinished): the same test-journal.mjs   *)
+(*     test and the next one, on wasm                                     *)
 (*   Store, SayCancelled (ResultSkipsSettle): test-journal.mjs "a turn's  *)
 (*     result says cancelled only once its cancel is stored, ahead of its *)
-(*     end on the native core"                                            *)
+(*     end, on both cores"                                                *)
 (*   Snapshot (SnapshotDropsMark): libfx_journal.zig "a journal refuses a *)
 (*     snapshot of a turn that yielded after its cancel"                  *)
 (*   Crash, the fold: journal.zig "a journal's cancel mark stands until   *)
@@ -84,14 +94,18 @@ CONSTANTS
                         \* events are stored
     SayAtYield,         \* planted: the result says cancelled for a turn the core
                         \* kept open at its yield (engine.js before)
-    AbortFirst          \* planted: the host aborts the core's open request as it
+    AbortFirst,         \* planted: the host aborts the core's open request as it
                         \* cancels, before the core has the cancel (engine.js before)
+    Web,                \* the turn runs on fx-core.wasm, whose host aborts the
+                        \* open request as it cancels
+    WebReadEndsFinished \* planted: the web core ends a turn whose read its host's
+                        \* cancel aborted as a finished one (fx-core.wasm before)
 
 ASSUME Durable \in BOOLEAN
 ASSUME MaxSends \in Nat /\ MaxCrashes \in Nat
 ASSUME NoMark \in BOOLEAN /\ ResumeIgnoresMark \in BOOLEAN /\ ResumeThenCancel \in BOOLEAN
 ASSUME SnapshotDropsMark \in BOOLEAN /\ ResultSkipsSettle \in BOOLEAN /\ SayAtYield \in BOOLEAN
-ASSUME AbortFirst \in BOOLEAN
+ASSUME AbortFirst \in BOOLEAN /\ Web \in BOOLEAN /\ WebReadEndsFinished \in BOOLEAN
 
 \* "a" is the end of a turn that finished, not cancelled.
 Events == {"p", "y", "m", "e", "a"}
@@ -185,13 +199,14 @@ HostCancel ==
     /\ phase = "running" /\ ~asked
     /\ ~Durable \/ worldCancel
     /\ asked' = TRUE
-    /\ aborted' = (AbortFirst /\ ~heard)
+    /\ aborted' = ((AbortFirst \/ Web) /\ ~heard)
     /\ act' = "host_cancel"
     /\ UNCHANGED <<phase, heard, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
-\* The running core gets the host's cancel, and sends the mark at once.
+\* The running native core gets the host's cancel on its reader, and sends
+\* the mark at once. The web core reads no message while the turn runs.
 HearCancel ==
-    /\ phase = "running" /\ ~heard /\ asked
+    /\ phase = "running" /\ ~heard /\ asked /\ ~Web
     /\ heard' = TRUE
     /\ IF ~NoMark /\ ~marked
        THEN Send("m") /\ marked' = TRUE
@@ -213,11 +228,25 @@ CancelEnd ==
 \* core ends the turn as a finished one: no cancel flag is set yet.
 AbortedEnd ==
     /\ phase = "running" /\ aborted /\ ~heard
+    /\ ~Web \/ WebReadEndsFinished
     /\ phase' = "ended"
     /\ marked' = FALSE
     /\ Send("a")
     /\ act' = "aborted_end"
     /\ UNCHANGED <<asked, aborted, heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+
+\* The web core's read fails, aborted by its host's cancel, with steering
+\* closed: the core takes that as the cancel and sends the mark at once,
+\* before the turn ends.
+HearAtAbortedRead ==
+    /\ phase = "running" /\ aborted /\ ~heard
+    /\ Web /\ ~WebReadEndsFinished
+    /\ heard' = TRUE
+    /\ IF ~NoMark /\ ~marked
+       THEN Send("m") /\ marked' = TRUE
+       ELSE UNCHANGED <<pending, marked>>
+    /\ act' = "hear_at_aborted_read"
+    /\ UNCHANGED <<phase, asked, aborted, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
 \* The turn stops at its time, before its next model request; it may have
 \* the cancel already, when the yield raced it.
@@ -305,8 +334,8 @@ Resume ==
 
 Next ==
     \/ Start \/ ModelRequest \/ DurableCancel \/ HostCancel \/ HearCancel
-    \/ CancelEnd \/ AbortedEnd \/ Yield \/ LateCancel \/ EndYielded \/ Store
-    \/ SayCancelled \/ Snapshot \/ Crash \/ Resume
+    \/ CancelEnd \/ AbortedEnd \/ HearAtAbortedRead \/ Yield \/ LateCancel
+    \/ EndYielded \/ Store \/ SayCancelled \/ Snapshot \/ Crash \/ Resume
 
 Spec == Init /\ [][Next]_vars
 

@@ -595,6 +595,8 @@ const AcpContext = struct {
     /// never opened steering cancels nothing this way.
     saw_host_steering_open: bool = false,
     closed_host_steering: bool = false,
+    /// The web core's model stream for this turn (`WebModelStream`).
+    web_model_stream: if (host_target.is_wasm) WebModelStream else void = undefined,
     /// The MCP host a subagent's turn uses, read once with its mode under the
     /// authority lock, since a reload that keeps the subagent running may set
     /// the session's host. Null for a prompt's own context: a reload joins
@@ -3768,7 +3770,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     var deps: agent_runtime.AgentRuntimeDeps = .{
         .ctx = @ptrCast(ctx),
         .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.state, ctx.state.active_session.?.provider),
+        .agent_stream_provider = webModelStream(ctx, server.streamProviderFor(ctx.state, ctx.state.active_session.?.provider)),
         .report_usage = reportUsage,
         .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
         .render_assistant_text = false,
@@ -3961,6 +3963,48 @@ fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (session.cancel_flag.swap(true, .seq_cst)) return;
     debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
 }
+
+/// The turn's model stream: on the web core, `WebModelStream` over `inner`.
+fn webModelStream(ctx: *AcpContext, inner: agent_stream_provider.Provider) agent_stream_provider.Provider {
+    if (comptime !host_target.is_wasm) return inner;
+    ctx.web_model_stream = .{ .inner = inner, .ctx = ctx };
+    return ctx.web_model_stream.provider();
+}
+
+/// The web core's model stream. Its host closes steering and aborts the open
+/// request in one step when the user cancels, so the read fails before any
+/// pulse sees the closed steering. A read that fails as cancelled, with no
+/// cancel set and the host's steering closed, is that cancel: the turn's mark
+/// and cancel flags go before the error does, so the turn ends cancelled, not
+/// as a finished turn with an empty reply (`tests/tla/sdk/CancelMark.tla`
+/// `HearAtAbortedRead`). A read that fails for another reason, or while
+/// steering is open, fails as before.
+const WebModelStream = struct {
+    inner: agent_stream_provider.Provider,
+    ctx: *AcpContext,
+
+    fn provider(self: *WebModelStream) agent_stream_provider.Provider {
+        var wrapped = self.inner;
+        wrapped.context = self;
+        wrapped.stream_fn = stream;
+        if (self.inner.build_request_fn != null) wrapped.build_request_fn = buildRequest;
+        return wrapped;
+    }
+
+    fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+        const self: *WebModelStream = @ptrCast(@alignCast(raw.?));
+        return self.inner.stream(alloc, request) catch |err| {
+            if (err == error.Cancelled and !request.cancel_flag.load(.seq_cst) and js_host_steering.state() == .closed)
+                cancelOnHostSteeringClosed(self.ctx);
+            return err;
+        };
+    }
+
+    fn buildRequest(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        const self: *WebModelStream = @ptrCast(@alignCast(raw.?));
+        return self.inner.build_request_fn.?(self.inner.context, alloc, request);
+    }
+};
 
 /// The web core's cooperative pulse while a model reply streams: steering its
 /// host holds interrupts the reply under the same rule as the native kernel's.
