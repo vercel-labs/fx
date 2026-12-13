@@ -486,8 +486,12 @@ fn wrapAssistantTextWithBaseGutter(
                     literal,
                 );
                 link_due = hyperlink != null;
+                // The row goes on with the line, so a space on it after the
+                // line's word is still a break: a word that does not fit
+                // after a run of tabs and marks wraps whole, as it does when
+                // the run stays on one row. The breaks before are the last
+                // row's (FXC-4327).
                 word_breaks = .{};
-                has_word_on_row = false;
                 row_has_content = true;
                 zero_width_run_bytes = 0;
                 try row_starts.add(alloc, i);
@@ -3970,6 +3974,27 @@ test "a wrap bounds a row of tabs and zero-width characters and keeps no span fo
         const prose = try wrapAssistantText(alloc, text.items, cols);
         defer alloc.free(prose);
         try std.testing.expectEqual(spans, test_tab_spans);
+    };
+}
+
+// From #6138's ship gate (FXC-4327): since a tab that draws no cell keeps a
+// run of zero-width characters going, the run's row bound can start a row
+// inside a run of tabs and marks. That row took no word from the line, so
+// the space before the next word was no break, and a word that did not fit
+// after the run's tabs was cut in two.
+test "a row that the zero-width bound starts keeps the space before the next word a break" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "\t\u{200b}", "\u{200b}" }) |unit| for ([_]bool{ true, false }) |tool| for ([_]u16{ 40, 80, 100 }) |cols| {
+        text.clearRetainingCapacity();
+        try text.append(alloc, 'a');
+        for (0..600) |_| try text.appendSlice(alloc, unit);
+        try text.appendSlice(alloc, " TAILMARK\n");
+        const out = if (tool) try wrapLiteralToolOutput(alloc, text.items, cols) else try wrapLiteralCommandOutput(alloc, text.items, cols);
+        defer alloc.free(out);
+        errdefer std.debug.print("{f} at {d} columns ({s}):\n{f}\n", .{ std.zig.fmtString(unit), cols, if (tool) "tool" else "command", std.zig.fmtString(out) });
+        try std.testing.expect(std.mem.find(u8, out, "TAILMARK") != null);
     };
 }
 
