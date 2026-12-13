@@ -15,7 +15,7 @@ from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
-from scripts.tests.imported_helpers import covered, imported_helpers, scripts_run_by
+from scripts.tests.imported_helpers import covered, imported_helpers, local_actions, scripts_run_by
 
 PGSO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -784,12 +784,16 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 "schedule": [],
                 "pull_request": [
                     "scripts/pgso/**",
+                    "scripts/__init__.py",
                     "scripts/child_process.py",
+                    "scripts/download-verified.sh",
                     "scripts/release_dry_run.py",
                     "scripts/smoke-binary.sh",
                     "scripts/zig_imports.py",
                     "scripts/zig_verbose.py",
                     "build.zig",
+                    ".github/actions/setup-llvm/**",
+                    ".github/actions/setup-pgso/**",
                     ".github/workflows/pgso-stale-linux-arm64.yml",
                 ],
                 "workflow_dispatch": [],
@@ -807,11 +811,24 @@ class StaleWorkflowRulesTests(unittest.TestCase):
 
     def test_linux_runs_on_pull_requests_for_every_script_the_check_runs(self) -> None:
         # The candidate job runs scripts/smoke-binary.sh, so a change to it
-        # alone starts the check (FXC-4348).
+        # alone starts the check (FXC-4348), and setup-pgso and setup-llvm
+        # run scripts/download-verified.sh (FXC-4384).
         text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
         runs = scripts_run_by("pgso-stale-linux-arm64.yml")
-        self.assertEqual({"scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
+        self.assertEqual(
+            {"scripts/__init__.py", "scripts/download-verified.sh", "scripts/pgso/__init__.py", "scripts/pgso/stale.py", "scripts/smoke-binary.sh"},
+            runs,
+        )
         self.assertEqual([], sorted(script for script in runs if not covered(script, triggers(text)["pull_request"])))
+
+    # From #6162's gate (FXC-4384): the check sets up its tools with
+    # setup-pgso, which uses setup-llvm, and a change to either alone did not
+    # start it.
+    def test_linux_runs_on_pull_requests_for_every_local_action_the_check_uses(self) -> None:
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        actions = local_actions("pgso-stale-linux-arm64.yml")
+        self.assertEqual({".github/actions/setup-llvm", ".github/actions/setup-pgso"}, actions)
+        self.assertEqual([], sorted(action for action in actions if not covered(f"{action}/action.yml", triggers(text)["pull_request"])))
 
     def test_only_the_report_job_may_write_and_only_issues(self) -> None:
         for check in stale.TARGETS.values():

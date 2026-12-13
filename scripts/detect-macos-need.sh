@@ -157,6 +157,10 @@ fi
 while IFS= read -r -d '' path; do
   [ -n "$path" ] || continue
   case "$path" in
+    # Every `python3 -m scripts...` that the macOS checks run, such as
+    # unit_test_shards, runs the package's __init__.py first.
+    scripts/__init__.py)
+      require "$path: the macOS checks changed" ;;
     .github/workflows/macos.yml)
       require_sdk_native "$path: the macOS checks changed" ;;
     scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/child_process.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | scripts/unit_test_shards.py | scripts/unit_test_weights.json | scripts/zig_imports.py | scripts/zig_text.py | scripts/download-tla2tools.sh | scripts/download-verified.sh | .github/actions/setup-zig/action.yml | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)

@@ -13,6 +13,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/fuzz.yml
+      - ".github/actions/setup-zig/**"
+      - scripts/__init__.py
       - scripts/fuzz_nightly.py
       - scripts/child_process.py
       - scripts/zig_imports.py

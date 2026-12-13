@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
-from scripts.tests.imported_helpers import covered, imported_helpers, pull_request_paths, scripts_run_by
+from scripts.tests.imported_helpers import covered, imported_helpers, local_actions, pull_request_paths, scripts_run_by
 from scripts.fuzz_nightly import (
     COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
@@ -1106,8 +1106,16 @@ class WorkflowPathTests(unittest.TestCase):
         for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
             with self.subTest(workflow=workflow):
                 runs = scripts_run_by(workflow)
-                self.assertEqual({"scripts/fuzz_nightly.py"}, runs)
+                self.assertEqual({"scripts/__init__.py", "scripts/fuzz_nightly.py"}, runs)
                 self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
+
+    def test_each_fuzz_workflow_starts_for_every_local_action_it_uses(self) -> None:
+        # Both set up Zig with setup-zig (FXC-4384).
+        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+            with self.subTest(workflow=workflow):
+                actions = local_actions(workflow)
+                self.assertEqual({".github/actions/setup-zig"}, actions)
+                self.assertEqual([], sorted(action for action in actions if not covered(f"{action}/action.yml", pull_request_paths(workflow))))
 
 
 if __name__ == "__main__":
