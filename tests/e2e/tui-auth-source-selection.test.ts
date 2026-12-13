@@ -16010,7 +16010,8 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
     await session!.waitForText("TEST-CODE", TIMEOUT);
     const linked = (await session!.capturePaneEscapes()).match(/\x1b\]8;id=fx-vercel-auth;([^\x1b]+)\x1b/);
     expect(new URL(linked![1]!).searchParams.get("team_id")).toBe(PLAYGROUND.id);
-    await session!.waitForPane(() => existsSync(opener.log), TIMEOUT);
+    // The opener creates its log before it writes the URL line in it.
+    await session!.waitForPane(() => existsSync(opener.log) && readFileSync(opener.log, "utf8").includes("\n"), TIMEOUT);
     const opened = new URL(readFileSync(opener.log, "utf8").trim().split("\n")[0]!);
     expect(opened.searchParams.get("team_id")).toBe(PLAYGROUND.id);
     expect(opened.searchParams.get("code")).toBe("TEST-CODE");

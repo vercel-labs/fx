@@ -2971,7 +2971,9 @@ describe("MCP login", () => {
     const report = await traceOfSignIn(root, async (session) => {
       await session.waitForText("fixture needs login · /mcp", 15_000);
       await session.sendText("/mcp login fixture");
-      expect(await waitForFile(root.openLog, 20_000)).toBe(true);
+      // The opener creates the log before it writes the URL in it, so wait for
+      // the whole line, not only for the file (FXC-4318).
+      expect(await waitForFileText(root.openLog, "\n", 20_000)).toBe(true);
       // The user denies it at the authorization server, which sends the browser back with an error.
       const approved = await fetch(readFileSync(root.openLog, "utf8").trim(), { redirect: "manual" });
       const back = new URL(approved.headers.get("location")!);
