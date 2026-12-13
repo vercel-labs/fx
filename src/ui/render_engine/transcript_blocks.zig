@@ -1991,6 +1991,8 @@ fn appendCodePanelLine(
         if (firstCodeGlyph(prefix) == null) {
             const rune = firstCodeGlyph(remaining) orelse {
                 style.apply(remaining);
+                // Reading the escapes is work too.
+                try build_checkpoint.consume(checkpoint, remaining.len);
                 break;
             };
             if (rune.width > available_width) {
@@ -2063,6 +2065,8 @@ fn renderUnboxedCode(
             if (firstCodeGlyph(prefix) == null) {
                 const rune = firstCodeGlyph(remaining) orelse {
                     style.apply(remaining);
+                    // Reading the escapes is work too.
+                    try build_checkpoint.consume(checkpoint, remaining.len);
                     break;
                 };
                 if (rune.width > available_width) {
@@ -4442,6 +4446,52 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
             return error.TestExpectedError;
         } else |err| try std.testing.expectEqual(error.InputPending, err);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// From #5949's review (FXC-4279): a code line that held only escapes was
+// read whole and counted as no work, so a key pressed meanwhile stopped
+// nothing (R2.1).
+test "a pending key stops a code block whose line holds only escapes" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    var escapes: std.ArrayList(u8) = .empty;
+    defer escapes.deinit(alloc);
+    // More bytes than the checkpoint's work between two polls.
+    for (0..2 * 4096) |_| try escapes.appendSlice(alloc, "\x1b[0m");
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = escapes.items } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
     }
 }
 
