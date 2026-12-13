@@ -394,8 +394,9 @@ fn holdUntilEnd(claim: i32, claimed: i32) void {
 /// Saves every request in flight marked clean and marks every open session
 /// turn as closed, so a close during a tool is not read as a crash
 /// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops every process
-/// fx started (`stopEveryProcess`). Returns how many records it saved. A
-/// terminal that hangs up closes through this on the main thread.
+/// fx started (`stopEveryProcess`), and last removes the host's own files
+/// (`setRemoveFiles`). Returns how many records it saved. A terminal that
+/// hangs up closes through this on the main thread.
 pub fn saveAndStop() usize {
     // This thread ends fx after the save, so it must never hold for it.
     close_latch.enterClose();
@@ -411,7 +412,20 @@ pub fn saveAndStop() usize {
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
     stopEveryProcess();
+    if (remove_files.load(.acquire)) |remove| remove();
     return saved;
+}
+
+/// The step a host sets that removes the files only its own run needs, such
+/// as the tool images its terminal draws from
+/// (`tool_image_display.removeFolderForClose`). Every close and the exit's
+/// own end run it, after the stop. Safe from any thread.
+pub const RemoveFiles = *const fn () void;
+var remove_files: std.atomic.Value(?RemoveFiles) = .init(null);
+
+/// Sets the host's `RemoveFiles`, once, before a close can run.
+pub fn setRemoveFiles(remove: RemoveFiles) void {
+    remove_files.store(remove, .release);
 }
 
 /// Stops every child fx started and every connection it holds, through the
@@ -647,6 +661,7 @@ pub fn resetForTest() void {
     exit_notice_after_ms.store(0, .seq_cst);
     signal_children.store(null, .seq_cst);
     signalled_left.store(null, .seq_cst);
+    remove_files.store(null, .seq_cst);
     started = false;
     end_claim.store(open, .seq_cst);
     held_claims_for_test.store(0, .seq_cst);
@@ -1104,4 +1119,36 @@ test "a close's stop asks the host's children to end, once, before it kills what
     resetAll();
     _ = saveAndStop();
     try std.testing.expectEqual(@as(u32, 1), Signal.calls.load(.seq_cst));
+}
+
+test "every close and the exit's own end remove the host's files, after the children stop" {
+    resetAll();
+    defer resetAll();
+    const Steps = struct {
+        var order: std.atomic.Value(u32) = .init(0);
+        var signalled_at: std.atomic.Value(u32) = .init(0);
+        var removed_at: std.atomic.Value(u32) = .init(0);
+        fn signal() void {
+            signalled_at.store(order.fetchAdd(1, .seq_cst) + 1, .seq_cst);
+        }
+        fn left() usize {
+            return 0;
+        }
+        fn remove() void {
+            removed_at.store(order.fetchAdd(1, .seq_cst) + 1, .seq_cst);
+        }
+    };
+    setSignalChildren(Steps.signal, Steps.left);
+    setRemoveFiles(Steps.remove);
+    _ = saveAndStop();
+    try std.testing.expectEqual(@as(u32, 1), Steps.signalled_at.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 2), Steps.removed_at.load(.seq_cst));
+
+    // The host's exit that finishes in time ends through the same step.
+    resetAll();
+    Steps.order.store(0, .seq_cst);
+    Steps.removed_at.store(0, .seq_cst);
+    setRemoveFiles(Steps.remove);
+    _ = finishExit();
+    try std.testing.expectEqual(@as(u32, 1), Steps.removed_at.load(.seq_cst));
 }
