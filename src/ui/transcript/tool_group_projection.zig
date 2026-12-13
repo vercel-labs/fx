@@ -2161,13 +2161,14 @@ fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) 
 }
 
 /// The command a monitor call runs, read as the monitor tool reads it
-/// (`tool_args.monitorStartCommand`): only a start runs one, and a start
+/// (`tool_args.monitorStartCommand`): only a start runs one, a call with no
+/// action runs none, and a start
 /// whose command is a null placeholder such as "null", or only spaces, sets
 /// a reminder.
 fn monitorCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
-    if (storyArgString(scratch, record, "action")) |action| {
-        if (!std.mem.eql(u8, action, "start")) return null;
-    }
+    // The tool refuses a call with no action, so it runs nothing.
+    const action = storyArgString(scratch, record, "action") orelse return null;
+    if (!std.mem.eql(u8, action, "start")) return null;
     const command = storyArgString(scratch, record, "command") orelse return null;
     if (tool_args.isNullPlaceholderText(command)) return null;
     if (std.mem.trim(u8, command, &std.ascii.whitespace).len == 0) return null;
@@ -6573,6 +6574,13 @@ test "a reminder sent with a null placeholder command groups as a reminder, not 
         errdefer std.debug.print("{s}\n=> {s}\nexpected {s}\n", .{ field, text, plain });
         try std.testing.expectEqualStrings(plain, text);
     }
+    // A call with no action is refused before it runs, whatever command it names.
+    const no_action = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Failed monitor request\n", .class = .tool_status } }};
+    const refused = try groupTextForTest(alloc, &no_action, &.{.{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .failed, .arguments_json = @constCast("{\"command\":\"sleep 614\"}") }});
+    defer alloc.free(refused);
+    const named_none = try groupTextForTest(alloc, &no_action, &.{.{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .failed, .arguments_json = @constCast("{}") }});
+    defer alloc.free(named_none);
+    try std.testing.expectEqualStrings(named_none, refused);
 }
 
 /// A running subagent call's identity by the agent its status names, such
