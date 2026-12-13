@@ -13,8 +13,11 @@ profile records are renamed to synthetic `__pgso_cold_pad_<idx>` entries so the
 `pgo-instr-use` skips matching cold functions with zero hash warnings.
 
 Convergence rule:
-1. Seed `cold_mark` from `(cold_reachable(base_min | startup_cold_callees) &
-   all_defined) - keep_cone(base_hot | base_opt | protected)`.
+1. On shipped `fx`, verify every prefix in `RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES`
+   matches at least one defined function in the post-prep module (otherwise fall
+   back to the base path), then seed `cold_mark` from
+   `(cold_reachable(base_min | startup_cold_callees) & all_defined) -
+   keep_cone(base_hot | base_opt | protected | prefix_kept)`.
 2. Each round keeps `drop_prof == cold_mark`, verifies `ProfileSummary` is
    unchanged, marks `cold_mark` functions `minsize` + `cold`, and runs post-prep
    `pgo-instr-use`.
@@ -295,15 +298,35 @@ def nearest_cold_callers(
     return set()
 
 
+def validate_keep_prefixes(
+    all_defined: Iterable[str],
+    prefixes: Iterable[str],
+) -> None:
+    """Raise PgsoError if any keep prefix matches zero defined functions."""
+    defined = set(all_defined)
+    missing = [
+        prefix for prefix in prefixes if not any(fn.startswith(prefix) for fn in defined)
+    ]
+    if missing:
+        raise PgsoError(
+            "cold pre-minsize keep prefix matched no defined functions: "
+            + ", ".join(missing)
+        )
+
+
 def initial_cold_mark(
     base_hot: set[str],
     base_opt: set[str],
     base_min: set[str],
     protected: set[str],
     prep_info: Mapping[str, Any],
+    *,
+    require_keep_prefixes: bool = False,
 ) -> tuple[set[str], set[str]]:
     """Compute `(k_roots, initial_cold_mark)` from baseline and post-prep IR."""
     all_defined = set(prep_info["all_defined"])
+    if require_keep_prefixes:
+        validate_keep_prefixes(all_defined, RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES)
     prep_callees = prep_info["callees"]
     prep_insns = prep_info["insns"]
     resume_full_transcript = {

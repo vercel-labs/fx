@@ -2207,7 +2207,14 @@ def _prepare_cold_pre_minsize_context(
         stage_dir / "prep-inspect.json",
         "cold-pre-minsize-prep-inspect.json",
     )
-    k_roots, cold_mark = initial_cold_mark(base_hot, base_opt, base_min, protected, prep_info)
+    k_roots, cold_mark = initial_cold_mark(
+        base_hot,
+        base_opt,
+        base_min,
+        protected,
+        prep_info,
+        require_keep_prefixes=(paths.selector == "fx"),
+    )
     orig_proftext = stage_dir / "merged.proftext"
     orig_summary = ""
     profiled_names: set[str] = set()

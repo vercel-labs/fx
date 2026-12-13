@@ -514,6 +514,11 @@ class PipelineColdPreMinsizeFailClosedTests(unittest.TestCase):
         self.paths = PipelinePaths.create(self.root / "run")
         self.paths.bitcode.write_bytes(b"BC\xc0\xdeseed")
         self.paths.merged_profile.write_bytes(b"prof")
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        patcher = mock.patch.object(mod, "RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES", ())
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -2450,6 +2455,8 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
         self,
         case: str,
         *,
+        selector: str = "fx",
+        omit_keep_prefix: str | None = None,
         opt_stderr: str = "",
         summary_changes: bool = False,
         cand_hot: list[str] | None = None,
@@ -2457,11 +2464,21 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
         public_after: str | None = None,
         never_converges: bool = False,
     ) -> tuple[bytes, bytes, dict[str, object], str]:
-        from scripts.pgso import platforms
+        from scripts.pgso import ir_cold_pre_minsize as mod, platforms
+
+        keep_stubs = (
+            [
+                f"{prefix}stub"
+                for prefix in mod.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES
+                if prefix != omit_keep_prefix
+            ]
+            if selector == "fx"
+            else []
+        )
 
         def build_one(subdir: str, *, skip_refine: bool) -> tuple[bytes, pathlib.Path, str]:
             run_root = self.root / f"{case}-{subdir}"
-            paths = PipelinePaths.create(run_root, selector="fx")
+            paths = PipelinePaths.create(run_root, selector=selector)
             paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
             paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed-module-bytes")
             paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
@@ -2480,9 +2497,9 @@ out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
 if "cold-pre-minsize" in str(out) and out.name == "candidate.bc":
     out.write_bytes(b"BC\\xc0\\xde" + b"MUTATED-CANDIDATE")
     sys.stderr.write({opt_err!r})
-elif out.name == "fx.profile-use.bc":
+elif out.name == {paths.profile_use_base_bitcode.name!r}:
     out.write_bytes(b"BC\\xc0\\xde" + b"BASE-PROFILE-USE")
-elif out.name == "fx.bc":
+elif out.name == {paths.profile_use_bitcode.name!r} or out.name.endswith(".outlined.bc"):
     src = pathlib.Path(sys.argv[-3])
     out.write_bytes(b"BC\\xc0\\xde" + b"CLEAN:" + src.read_bytes())
 else:
@@ -2539,6 +2556,9 @@ print('{"pass": "merge-similar-cold"}')
             )
             c_hot = cand_hot if cand_hot is not None else ["hot_a"]
             c_opt = cand_optsize if cand_optsize is not None else []
+            extra_min = ["cold_a", *keep_stubs]
+            base_callees = {fn: [] for fn in ["hot_a", *extra_min]}
+            base_insns = {"hot_a": 50, "cold_a": 300, **{fn: 200 for fn in keep_stubs}}
             ir_cold = self._write_exec(
                 f"ir-cold-{case}-{subdir}",
                 f"""import json, pathlib, sys
@@ -2555,11 +2575,11 @@ elif cmd == "inspect":
         payload = {{
             "hot": {c_hot!r},
             "optsize": {c_opt!r},
-            "minsize": ["cold_a"],
-            "cold": ["cold_a"],
-            "all_defined": sorted(set({c_hot!r}) | set({c_opt!r}) | {{"cold_a"}}),
-            "callees": {{"hot_a": [], "cold_a": []}},
-            "insns": {{"hot_a": 50, "cold_a": 300}},
+            "minsize": {extra_min!r},
+            "cold": {extra_min!r},
+            "all_defined": sorted(set({c_hot!r}) | set({c_opt!r}) | set({extra_min!r})),
+            "callees": {base_callees!r},
+            "insns": {base_insns!r},
         }}
     elif "cold-pre-minsize" in bc and "after-prep" in bc:
         payload = {{
@@ -2567,19 +2587,19 @@ elif cmd == "inspect":
             "optsize": [],
             "minsize": [],
             "cold": [],
-            "all_defined": ["hot_a", "cold_a"],
-            "callees": {{"hot_a": [], "cold_a": []}},
-            "insns": {{"hot_a": 50, "cold_a": 300}},
+            "all_defined": sorted(["hot_a", *{extra_min!r}]),
+            "callees": {base_callees!r},
+            "insns": {base_insns!r},
         }}
     else:
         payload = {{
             "hot": ["hot_a"],
             "optsize": [],
-            "minsize": ["cold_a"],
-            "cold": ["cold_a"],
-            "all_defined": ["hot_a", "cold_a"],
-            "callees": {{"hot_a": [], "cold_a": []}},
-            "insns": {{"hot_a": 50, "cold_a": 300}},
+            "minsize": {extra_min!r},
+            "cold": {extra_min!r},
+            "all_defined": sorted(["hot_a", *{extra_min!r}]),
+            "callees": {base_callees!r},
+            "insns": {base_insns!r},
         }}
     pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
     print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
@@ -2613,9 +2633,9 @@ elif cmd == "inspect":
             with contextlib.redirect_stdout(buf):
                 if skip_refine:
                     with mock.patch("scripts.pgso.pipeline._refine_cold_pre_minsize", return_value=()):
-                        out_bc = apply_profile(tc, paths, sha256_file(paths.bitcode))
+                        out_bc = apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
                 else:
-                    out_bc = apply_profile(tc, paths, sha256_file(paths.bitcode))
+                    out_bc = apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
             return out_bc.read_bytes(), paths.logs / "cold-pre-minsize.json", buf.getvalue()
 
         base_bytes, _, _ = build_one("base", skip_refine=True)
@@ -2780,6 +2800,36 @@ elif cmd == "inspect":
         self.assertNotIn("small_resume_helper", cold_mark)
         self.assertIn("large_cold_helper", cold_mark)
         self.assertIn("cold_other", cold_mark)
+
+    def test_missing_keep_prefix_falls_back_with_prefix_named_in_reason(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair(
+            "missing_prefix", omit_keep_prefix="ui.full_transcript_screen."
+        )
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertFalse(summary["applied"])
+        self.assertEqual(0, summary["attempts"])
+        self.assertIn("ui.full_transcript_screen.", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_all_keep_prefixes_present_passes_prefix_guard_and_applies(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair("all_prefixes_ok")
+        self.assertNotEqual(base_b, cand_b)
+        self.assertFalse(summary["fallback"])
+        self.assertTrue(summary["applied"])
+        self.assertIsNone(summary["fallback_reason"])
+        self.assertEqual(1, summary["marked_cold"])
+        self.assertNotIn("cold pre-minsize fallback", out)
+
+    def test_non_fx_selector_does_not_require_fx_keep_prefixes(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair(
+            "non_fx_ok", selector="file_index"
+        )
+        self.assertNotEqual(base_b, cand_b)
+        self.assertFalse(summary["fallback"])
+        self.assertTrue(summary["applied"])
+        self.assertIsNone(summary["fallback_reason"])
+        self.assertNotIn("cold pre-minsize fallback", out)
 
 
 if __name__ == "__main__":
