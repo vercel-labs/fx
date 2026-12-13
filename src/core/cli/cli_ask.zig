@@ -5940,7 +5940,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
-            try text_utils.writeJsonCompact(completion.url(), writer);
+            try text_utils.writeJsonCompact(completion.exitUrl(), writer);
             try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
@@ -10668,6 +10668,46 @@ test "cli json records built in web_search completion" {
     const web_search = parsed.value.object.get("tool_calls").?.array.items[0].object.get("web_search").?.object;
     try std.testing.expectEqual(@as(i64, 3), web_search.get("searches").?.integer);
     try std.testing.expectEqual(@as(i64, 42), web_search.get("duration_ms").?.integer);
+}
+
+test "fx ask --json writes a fetch's final URL masked whole before it is cut, so the cut keeps no secret" {
+    const alloc = std.testing.allocator;
+    // The cut at 192 bytes keeps the password and drops the `@host` after it,
+    // which makes it one.
+    const across_cut = "https://example.com/" ++ text_utils.repeat("a", 141) ++ "?next=https://user:tok_test_cut@other.example/x";
+    // The cut ends inside a token, whose shape the cut copy no longer has.
+    const token_cut = "https://example.com/" ++ text_utils.repeat("b", 150) ++ "/ghp_" ++ text_utils.repeat("Z", 36) ++ "/x";
+    for ([_][]const u8{ across_cut, token_cut }) |url| {
+        var completion: types.WebFetchCompletion = .{ .bytes = 12, .status = 200 };
+        completion.setUrl(url);
+        // The person's own screen gets the URL as written, cut to fit.
+        try std.testing.expect(std.mem.startsWith(u8, url, completion.url()));
+        const records = try alloc.alloc(ToolCallRecord, 1);
+        records[0] = .{
+            .name = try alloc.dupe(u8, "web_fetch"),
+            .status = try alloc.dupe(u8, "success"),
+            .web_fetch_completion = completion,
+        };
+        const result = PromptRunResult{
+            .exit_code = 0,
+            .assistant_output = try alloc.dupe(u8, ""),
+            .tool_calls = records,
+        };
+        defer result.deinit(alloc);
+        const rendered = try renderFinalJsonResult(alloc, result);
+        defer alloc.free(rendered);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        // What fx ask writes: the JSON through its exit door.
+        const written = try exitDoorText(arena_state.allocator(), rendered);
+        try std.testing.expect(std.mem.find(u8, written, "tok_test_cut") == null);
+        try std.testing.expect(std.mem.find(u8, written, "ZZZZZZZZZZ") == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, written, .{});
+        defer parsed.deinit();
+        const web_fetch = parsed.value.object.get("tool_calls").?.array.items[0].object.get("web_fetch").?.object;
+        try std.testing.expect(web_fetch.get("url").?.string.len > 0);
+        try std.testing.expectEqual(@as(i64, 200), web_fetch.get("status").?.integer);
+    }
 }
 
 test "fx ask JSON captures HTTP 413 prompt-too-long blocker" {

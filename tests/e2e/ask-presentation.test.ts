@@ -3755,6 +3755,58 @@ describe("fx ask shell startup files", () => {
     },
     TIMEOUT,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "/trace hides a fetch URL with no scheme that the screen shows as the model wrote it, valid or refused by validation",
+    async () => {
+      // No free-text mask reads such a URL as one, so /trace hides the call's target itself, in its status entries
+      // and in the screen's rows that it copies.
+      const root = createRoot();
+      const clipboardBin = join(root.root, "clipboard-bin");
+      mkdirSync(clipboardBin);
+      writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
+      chmodSync(join(clipboardBin, "osascript"), 0o755);
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "tr_valid", toolName: "web_fetch", input: { url: "user:tok_test_TR1@example.com/p" } },
+          { type: "tool-call", toolCallId: "tr_rejected", toolName: "web_fetch", input: { url: "user:tok_test_TR2@example.com/p", extra: 1 } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("SCHEMELESS_TRACE_DONE"),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        cwd: root.workspace,
+        width: 160,
+        height: 40,
+        stderrPath: join(root.root, "stderr.log"),
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          FX_PERMISSION_MODE: "full-access",
+          FX_AUTO_UPGRADE: "0",
+          PATH: `${clipboardBin}:${process.env.PATH}`,
+          TMPDIR: root.root,
+        },
+      });
+      let screen = "";
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Fetch the pages.");
+        await session.waitForReplyAndTurnEnd("SCHEMELESS_TRACE_DONE", TIMEOUT);
+        screen = await session.captureFullScrollback();
+        await session.sendText("/trace");
+        await session.waitForText("Trace saved at", TIMEOUT);
+      } finally {
+        await session.kill();
+      }
+      // The person's own screen shows the target as the model wrote it.
+      expect(screen).toContain("user:tok_test_TR1@example.com/p");
+      const report = readTraceReport(latestTraceReportPath(root.root));
+      expect(report.text).toContain("[redacted URL]");
+      expect(report.text).not.toContain("tok_test_TR");
+    },
+    TIMEOUT,
+  );
 });
 
 describe("fx ask web_fetch URLs", () => {

@@ -1726,8 +1726,9 @@ pub const SecretValues = struct {
         }
     }
 
-    /// `put` without the `Bearer` split.
-    fn keep(self: *SecretValues, arena: std.mem.Allocator, value: []const u8) !void {
+    /// `put` without the `Bearer` split, also for a value a caller knows is
+    /// secret whole, such as a fetch target that `/trace` hides.
+    pub fn keep(self: *SecretValues, arena: std.mem.Allocator, value: []const u8) !void {
         // `[redacted]` is what masking writes, and a bare `Bearer` is a word, not
         // a token: `TOKEN=Bearer xoxb-...` collects it. Keeping either would make
         // every occurrence of it a piece of a secret.

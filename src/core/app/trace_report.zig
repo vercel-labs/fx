@@ -438,6 +438,7 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const exit_door = @import("../shared/exit_door.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const toolbox = @import("../tooling/toolbox.zig");
@@ -1135,7 +1136,10 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     var secrets: text_utils.SecretValues = .{};
     // One budget and one set of drop logs for the whole trace, shared by the
     // transcript and the visible rows.
-    var masking: PieceMasking = .{};
+    var masking: PieceMasking = .{ .fetch_targets = try hiddenFetchTargets(arena, notebook.tool_details.items) };
+    // A row that wraps a fetch target holds a piece of it, which the visible
+    // rows mask with the pieces of every value kept here.
+    for (masking.fetch_targets) |target| try secrets.keep(arena, target);
     const transcript = try prepareTranscript(r, notebook.entries.items, &command_lines, &secrets, &masking);
     try writeRendererState(r, app, &secrets, &masking);
     try writeRendererEvents(r);
@@ -3522,7 +3526,7 @@ noinline fn writeRendererState(
             var row_text: std.ArrayList(u8) = .empty;
             defer row_text.deinit(grid.alloc);
             try grid.rowTextTrimmed(row, &row_text);
-            const trimmed = std.mem.trimEnd(u8, row_text.items, " \t\r");
+            const trimmed = try hideFetchTargets(r.arena, std.mem.trimEnd(u8, row_text.items, " \t\r"), masking.fetch_targets);
             if (trimmed.len == 0) continue;
             try r.beginItem();
             try r.number("row", row);
@@ -3593,6 +3597,8 @@ const PieceMasking = struct {
     /// The bytes that `maskSecretPieces` may still compare across this trace.
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
+    /// The fetch targets that rows and entries hide (`hideFetchTargets`).
+    fetch_targets: []const []const u8 = &.{},
 
     const Drop = enum { no_line, own_values_overflow, own_values_inexact, budget_spent, visible_rows_overflow, visible_rows_inexact };
 
@@ -3603,6 +3609,80 @@ const PieceMasking = struct {
         debug_trace.logf("trace", detail, args);
     }
 };
+
+/// The URLs that the fetch calls in `details` name and that the URL rule does
+/// not show as written, such as a user, a password, an `@` and a host with no
+/// scheme, which the free-text mask does not read as a URL. The person's
+/// screen shows them as written, in rows and status entries that the trace
+/// copies, so the trace hides them there itself (`hideFetchTargets`). Each
+/// lives in `arena` or in `details`.
+fn hiddenFetchTargets(arena: std.mem.Allocator, details: anytype) ![]const []const u8 {
+    var targets: std.ArrayList([]const u8) = .empty;
+    for (details) |detail| {
+        var name: []const u8 = detail.tool_name;
+        var arguments: []const u8 = detail.arguments_json orelse continue;
+        if (try toolbox.carriedCall(arena, name, arguments)) |carried| {
+            name = carried.name;
+            arguments = carried.arguments_json;
+        }
+        if (!diagnostics.omitsToolPayloads(name)) continue;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (parsed != .object) continue;
+        const url = parsed.object.get("url") orelse continue;
+        if (url != .string or url.string.len == 0 or url_reader.showsAsWritten(url.string)) continue;
+        try targets.append(arena, url.string);
+    }
+    return targets.items;
+}
+
+/// The fewest bytes of a fetch target that a cut copy must keep for
+/// `hideFetchTargets` to hide it.
+const min_cut_fetch_target_bytes = 8;
+
+/// `text` with each of `targets` hidden. A whole copy shows as the URL rule
+/// shows it. A copy that a label or a row cut short, one that ends at the end
+/// of `text`, an ellipsis, white space or an escape, reads `[redacted URL]`:
+/// the cut can drop the part that makes the rest a password, and a mask of
+/// the cut copy would then show it. Returns `text` itself when no target is
+/// in it; otherwise the result lives in `arena`.
+fn hideFetchTargets(arena: std.mem.Allocator, text: []const u8, targets: []const []const u8) ![]const u8 {
+    var current = text;
+    for (targets) |target| {
+        const lead = target[0..@min(target.len, min_cut_fetch_target_bytes)];
+        if (std.mem.find(u8, current, lead) == null) continue;
+        var out: std.ArrayList(u8) = .empty;
+        var at: usize = 0;
+        var from: usize = 0;
+        while (std.mem.findPos(u8, current, at, lead)) |start| {
+            const rest = current[start..];
+            var kept: usize = 0;
+            while (kept < rest.len and kept < target.len and rest[kept] == target[kept]) kept += 1;
+            const after = rest[kept..];
+            const cut = kept < target.len and kept >= min_cut_fetch_target_bytes and
+                (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '\n' or after[0] == 0x1b or
+                    std.mem.startsWith(u8, after, "\u{2026}"));
+            if (kept != target.len and !cut) {
+                at = start + 1;
+                continue;
+            }
+            try out.appendSlice(arena, current[from..start]);
+            if (cut) {
+                try out.appendSlice(arena, url_reader.unreadable_text);
+            } else {
+                try out.appendSlice(arena, try url_reader.displayAlloc(arena, target));
+            }
+            from = start + kept;
+            at = from;
+        }
+        if (from == 0) continue;
+        try out.appendSlice(arena, current[from..]);
+        current = out.items;
+    }
+    return current;
+}
 
 /// The command output lines of each entry id, in the order fx shows them. See
 /// `commandLines`.
@@ -3679,7 +3759,7 @@ fn writeTranscriptEntry(
         .question_answers => "question_answers",
         .semantic_notice => "semantic_notice",
     };
-    const text = try entryText(arena, entry);
+    const text = try hideFetchTargets(arena, try entryText(arena, entry), masking.fetch_targets);
     if (text.len == 0) return;
 
     const body = switch (entry) {
@@ -8454,6 +8534,47 @@ test "trace interrupted toolbox run of web_fetch carries no URL, even one with n
             try expectAbsent(record, "in_flight_args_bytes");
         }
     }
+}
+
+test "trace hides a fetch target that no free-text mask reads as a URL, in status entries, rows, and a copy a label cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A cut at 192 bytes keeps the password and drops the `@host` that makes
+    // it one, as a fetch's completion row cuts its URL.
+    const nested = "https://example.com/" ++ text_utils.repeat("a", 141) ++ "?next=https://user:tok_test_cut@other.example/x";
+    const Detail = struct { tool_name: []const u8, arguments_json: ?[]const u8 };
+    const details = [_]Detail{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"user:tok_test_pw@example.com/p\"}" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ nested ++ "\"}}" },
+        // The URL rule shows these as written, and other tools name no URL.
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/docs\"}" },
+        .{ .tool_name = "read_file", .arguments_json = "{\"path\":\"user:pw@example.com\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = null },
+    };
+    const targets = try hiddenFetchTargets(arena, &details);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 1_700_000_000_000, .bytes = "Failed: Fetching user:tok_test_pw@example.com/p (field extra is not allowed)", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 1_700_000_000_000, .bytes = "Fetched " ++ nested[0..192] ++ " 12 bytes", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 1_700_000_000_000, .bytes = "Fetched https://example.com/docs 12 bytes", .class = .tool_status } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{ .fetch_targets = targets };
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    const written = w.out.written();
+    try expectNotIn(written, "tok_test_");
+    try std.testing.expect(std.mem.find(u8, written, "Failed: Fetching [redacted URL] (field extra") != null);
+    try std.testing.expect(std.mem.find(u8, written, "Fetched [redacted URL] 12 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, written, "Fetched https://example.com/docs 12 bytes") != null);
+
+    // A screen row that a wrap cuts at its right edge.
+    const row = try hideFetchTargets(arena, "Fetching user:tok_test_pw@exa", targets);
+    try std.testing.expectEqualStrings("Fetching [redacted URL]", row);
 }
 
 test "a report does not say an MCP server is signed out before fx has read the saved logins" {

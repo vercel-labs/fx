@@ -2034,6 +2034,17 @@ pub fn doorLabelValue(alloc: Allocator, door: LabelDoor, kind: tool_dispatch.Lab
     return url_reader.displayAlloc(alloc, value);
 }
 
+/// `call` as `door` labels it. An exit door masks its arguments whole first
+/// (`text_utils.maskToolSecrets`): a label cuts a long command, and a cut
+/// inside a token leaves a part that the writer's mask no longer knows as
+/// one. `alloc` owns what is masked.
+fn doorCall(alloc: Allocator, door: LabelDoor, call: ToolCall) Allocator.Error!ToolCall {
+    if (door == .screen) return call;
+    var masked = call;
+    masked.arguments_json = try text_utils.maskToolSecrets(alloc, call.arguments_json);
+    return masked;
+}
+
 /// `statusLabelValue` as a person's lines show it: a toolbox run or open of
 /// an MCP tool names the tool in words, from `mcp_tool` when a host named
 /// it, never by its alias, which `--json` targets keep. Lives in `alloc`.
@@ -2051,7 +2062,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
     // A toolbox run of a built-in tool reads as a direct call of that tool.
-    const call = try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call;
+    const call = try doorCall(shown_state.allocator(), input.door, try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call);
     if (input.tool_registry.lookup(call.name) != null) {
         if (try formatSubagentPlainAction(alloc, call, .active)) |line| return line;
     }
@@ -2136,7 +2147,7 @@ pub fn formatMcpCallPlainAction(alloc: Allocator, registry: tool_dispatch.Regist
 pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
-    const call = try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call;
+    const call = try doorCall(shown_state.allocator(), input.door, try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call);
     if (input.tool_registry.lookup(call.name) != null) {
         if (try subagentAction(shown_state.allocator(), call, .active)) |action| {
             const encoded = try text_utils.encodeTerminalSafe(
@@ -2321,12 +2332,21 @@ pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchP
     };
 }
 
-/// The caller owns the returned allocation and must free it with `alloc`.
+/// The plain progress line `fx ask` writes where it leaves the screen. The
+/// URL rule masks the whole URL before the line is cut: a cut can drop the
+/// `@host` that makes the bytes before it a password. The caller owns the
+/// returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    const shown = try url_reader.displayAlloc(alloc, url);
+    defer alloc.free(shown);
     var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    const label = text_utils.clippedLabel(&url_buf, shown, 96);
     return switch (progress) {
-        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
-        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .fetching => alloc.print("Fetching {s}", .{label}),
+        .converting => alloc.print("Converting {s}", .{label}),
     };
 }
 
@@ -2595,6 +2615,39 @@ test "tool presentation formats plain web progress variants" {
         };
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.text, text);
+    }
+}
+
+test "an exit door masks a command whole before its label cuts it, and a screen shows it as written" {
+    const alloc = std.testing.allocator;
+    // The label's cut at 120 bytes falls inside the token, whose kept part no
+    // mask knows as a token.
+    const token_body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    const command = "echo " ++ text_utils.repeat("x", 95) ++ " ghp_" ++ token_body;
+    const arguments = try alloc.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
+    defer alloc.free(arguments);
+    const call: ToolCall = .{ .id = "run", .name = "shell", .arguments_json = arguments };
+    for ([_]LabelDoor{ .screen, .exit }) |door| {
+        const target = try formatShortSafeTarget(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call, .door = door });
+        defer alloc.free(target);
+        const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call, .door = door });
+        defer alloc.free(line);
+        const kept = "ghp_" ++ token_body[0..4];
+        try std.testing.expectEqual(door == .screen, std.mem.find(u8, target, kept) != null);
+        if (door == .exit) try std.testing.expect(std.mem.find(u8, line, kept) == null);
+    }
+}
+
+test "fx ask's plain fetch progress line masks the whole URL before it cuts the line" {
+    const alloc = std.testing.allocator;
+    // A cut at 96 bytes would keep the password and drop the `@host` that
+    // makes it one.
+    const url = "https://example.com/" ++ text_utils.repeat("a", 45) ++ "?next=https://user:tok_test_cut@other.example/x";
+    for ([_]types.WebFetchProgress{ .{ .fetching = url }, .{ .converting = url } }) |progress| {
+        const line = try formatWebFetchProgressPlain(alloc, progress);
+        defer alloc.free(line);
+        try std.testing.expect(std.mem.find(u8, line, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, line, url_reader.unreadable_text) != null);
     }
 }
 
