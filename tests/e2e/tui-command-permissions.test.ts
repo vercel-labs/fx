@@ -2213,6 +2213,50 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI copies and cuts a composer selection with Cmd+C and Cmd+X while the input loop guard is strict",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      // Each copy appends what the clipboard tool read, and a line break.
+      const copied = join(root.root, "copied.txt");
+      installClipboardFixture(root, `#!/bin/sh\ncat >> '${copied}'\nprintf '\\n' >> '${copied}'\n`);
+      const gateway = startDynamicFakeGateway(async () => finalText("unused"));
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      const copies = () => (existsSync(copied) ? readFileSync(copied, "utf8") : "");
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("composer selection text");
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+C, as a terminal with the kitty keyboard protocol sends them.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      expect(await waitForCondition(() => copies() === "composer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+X: the text goes to the clipboard and leaves the composer.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
+      expect(await waitForCondition(() => copies() === "composer selection text\ncomposer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForPane((pane) => !pane.includes("composer selection text"), TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps a failed call whole after later calls fill the window",
     async () => {
       const configuredShell = userInfo().shell ?? "";
