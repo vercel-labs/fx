@@ -3029,7 +3029,6 @@ test "steering yield returns a captured command running and keeps it running" {
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "managed-execution");
     defer debug_trace.resetForTest();
-    defer debug_trace.shutdown();
     const Trace = struct {
         fn has(trace_alloc: std.mem.Allocator, path: []const u8, line: []const u8) !bool {
             var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
@@ -3072,10 +3071,14 @@ test "steering yield returns a captured command running and keeps it running" {
     try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    // A follow-up wait yields too, and the command still runs.
+    // A follow-up wait yields too, once its own grace has passed and within
+    // as many polls, and the command still runs.
+    const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
+    const wait_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - wait_timeouts_before;
+    try std.testing.expect(wait_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try std.testing.expectEqual(SnapshotState.running, followed.snapshot.state);
     try runtime.commitDelivery(followed.snapshot.execution_id, followed.reservation_id);
 
