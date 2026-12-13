@@ -682,7 +682,11 @@ export interface FxEngine {
   prompt(input: FxPromptInput, options?: FxEnginePromptOptions): FxEngineTurn;
   /** Continues the turn the last process left open, or the next held follow-up; null when there is none. */
   resume(options?: FxResumeOptions): FxEngineTurn | null;
-  /** Queues text to run as its own turn once the current turn ends, or at once when none is running. */
+  /**
+   * Queues text to run as its own turn once the current turn ends, or at once when none is running. When no turn can
+   * start for it, because `close()` began, the core exited, or a journal write failed, it rejects with that error, and
+   * so does `accepted` unless a journal stored it already.
+   */
   followUp(input: FxSteeringInput): FxFollowUp;
   /** The conversation as opaque, bounded, versioned bytes, when no prompt is running. */
   checkpoint(): Promise<Uint8Array>;
