@@ -9,11 +9,11 @@
 import { expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -50,12 +50,9 @@ function rowOf(pane: string, title: string): string {
 }
 
 async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(10);
+  if (!(await waitForCondition(() => existsSync(path), timeout, 10))) {
+    throw new Error(`Timed out after ${timeout} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT): Promise<string> {
