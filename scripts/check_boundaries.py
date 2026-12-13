@@ -1234,26 +1234,26 @@ class Tree:
         of Zig's parser; with `code`, each file's code view too, with `calls`,
         its calls, with `strings`, its strings view, and with `names`, its
         names, functions, and bindings. A file read again keeps the views it
-        had, and only the views it lacks are read."""
+        had, and only the views it lacks are read: a view is read only when
+        a file of the run lacks it."""
+        wanted = [view for view, asked in (("code", code), ("calls", calls), ("strings", strings), ("names", names)) if asked]
 
-        def lacks(path: str) -> bool:
+        def lacking(path: str) -> list[str]:
             facts = self.facts.get(path)
             if facts is None:
-                return True
+                # Not read yet: the default facts and every view asked for.
+                return [*wanted, ""]
             if facts.error is not None:
-                return False
-            return (
-                (code and facts.code is None)
-                or (calls and facts.calls is None)
-                or (strings and facts.strings is None)
-                or (names and facts.names is None)
-            )
+                return []
+            return [view for view in wanted if getattr(facts, view) is None]
 
-        missing = [path for path in dict.fromkeys(paths) if lacks(path)]
+        lacked = {path: lacking(path) for path in dict.fromkeys(paths)}
+        missing = [path for path, views in lacked.items() if views]
         if not missing:
             return
+        views = {view for path in missing for view in lacked[path]}
         try:
-            read = zig_facts.read(self.root, missing, code, calls, strings, names)
+            read = zig_facts.read(self.root, missing, "code" in views, "calls" in views, "strings" in views, "names" in views)
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
         for path, facts in read.items():
