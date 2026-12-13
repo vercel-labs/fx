@@ -5462,13 +5462,14 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
             continue;
         }
         if (i + 1 < display.len and display[i + 1] == ']') {
-            const end = std.mem.findAnyPos(u8, display, i + 2, "\x07\x1b") orelse display.len;
-            const osc = display[i + 2 .. end];
-            if (std.mem.startsWith(u8, osc, "8;")) {
-                const uri_start = (std.mem.findScalarPos(u8, osc, 2, ';') orelse osc.len - 1) + 1;
-                style = if (uri_start < osc.len) style | (1 << 63) else style & ~@as(u64, 1 << 63);
-            }
-            i = if (end < display.len and display[end] == 0x1b) end + 2 else end + 1;
+            // The OSC ends where the terminal ends it, and an OSC 8 that it
+            // reads as no link changes nothing (R1.8).
+            const end = display_width.ansiSequenceEnd(display, i);
+            if (link_rows.linkSequence(display[i..end])) |effect| switch (effect) {
+                .open => style |= 1 << 63,
+                .close => style &= ~@as(u64, 1 << 63),
+            };
+            i = end;
             continue;
         }
         if (i + 1 < display.len and display[i + 1] == '[') {
@@ -5485,6 +5486,30 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
         i += 1;
     }
     return out.toOwnedSlice(alloc);
+}
+
+// From #6088's review (FXC-4340): the helper found an OSC's end at its first
+// ESC and its address after a second `;` that need not be there.
+test "the shown cells of a reply link only where the terminal reads an OSC 8 link" {
+    const link: u64 = 1 << 63;
+    const cases = [_]struct { display: []const u8, text: []const u8, linked: []const bool }{
+        // No BEL or ST ends it, so the terminal reads the rest as the OSC.
+        .{ .display = "x\x1b]8;;https://a.example\x1b[31mred", .text = "x", .linked = &.{false} },
+        // An ESC inside it is part of it, up to its BEL.
+        .{ .display = "\x1b]8;;https://a.example\x1b[31m\x07a\x1b]8;;\x07b", .text = "ab", .linked = &.{ true, false } },
+        // With no second `;`, it is no link, and no close either.
+        .{ .display = "\x1b]8;;https://a.example\x07a\x1b]8;id=1\x07b\x1b]8;;\x1b\\c", .text = "abc", .linked = &.{ true, true, false } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.display)});
+        const cells = try styledBytes(std.testing.allocator, case.display);
+        defer std.testing.allocator.free(cells);
+        try std.testing.expectEqual(case.text.len, cells.len);
+        for (cells, case.text, case.linked) |cell, byte, linked| {
+            try std.testing.expectEqual(byte, cell.byte);
+            try std.testing.expectEqual(linked, cell.style & link != 0);
+        }
+    }
 }
 
 /// Checks that what a reader sees after a push, the committed text and then the
