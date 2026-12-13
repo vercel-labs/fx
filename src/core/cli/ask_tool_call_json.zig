@@ -340,7 +340,7 @@ fn fieldValueAt(text: []const u8, key_at: usize, at: usize) ?FieldValue {
     const quote_len = quoteLenAt(text, at);
     if (quote_len > 0) {
         const start = at + quote_len;
-        const close = quotedEnd(text, start, text[at..start]);
+        const close = quotedEnd(text, start, text[at..start], .at_value_end);
         var end = close.end;
         if (!close.closed) {
             if (indentedBlockAfter(text, key_at, end)) |block| end = block.end;
@@ -363,16 +363,22 @@ fn fieldValueAt(text: []const u8, key_at: usize, at: usize) ?FieldValue {
 /// closes, at the end of its first line.
 const QuoteEnd = struct { end: usize, closed: bool };
 
-/// Where the string that `quote` opened before `start` closes. A quote
-/// closes it only where a value can end (`endsValueAt`), so the opening
-/// quote of a field after an unclosed value never does. Its own line is
+/// Which quote closes a string. A field's value closes only where a value
+/// can end; inside a JSON object or array, which also holds keys, any
+/// quote that no escape hides closes it, as JSON reads it.
+const Closing = enum { at_value_end, at_any_quote };
+
+/// Where the string that `quote` opened before `start` closes. For a field's
+/// value (`.at_value_end`), a quote closes it only where a value can end
+/// (`endsValueAt`), so the opening quote of a field after an unclosed value
+/// never does. Its own line is
 /// read whole; a YAML quoted value may run over lines, folded or after a
 /// backslash, so the lines after are searched too, within `text_max_bytes`
 /// of the first line's end, and a value that closes there is one value
 /// whatever its lines read like. In `"` a backslash escapes the byte after
 /// it; in `'`, as YAML and TOML read it, a backslash is a byte and `''` is
 /// a quote.
-fn quotedEnd(text: []const u8, start: usize, quote: []const u8) QuoteEnd {
+fn quotedEnd(text: []const u8, start: usize, quote: []const u8, closing: Closing) QuoteEnd {
     if (quote.len == 2) {
         const end = innerQuotedEnd(text, start);
         return .{ .end = end, .closed = std.mem.startsWith(u8, text[end..], quote) };
@@ -390,7 +396,7 @@ fn quotedEnd(text: []const u8, start: usize, quote: []const u8) QuoteEnd {
                 end += 2;
                 continue;
             }
-            if (endsValueAt(text, end + 1)) return .{ .end = end, .closed = true };
+            if (closing == .at_any_quote or endsValueAt(text, end + 1)) return .{ .end = end, .closed = true };
             end += 1;
             continue;
         }
@@ -456,7 +462,7 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
     while (end < text.len) {
         const quote_len = quoteLenAt(text, end);
         if (quote_len > 0) {
-            const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len]);
+            const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len], .at_any_quote);
             end = if (close.closed) @min(text.len, close.end + quote_len) else @max(close.end, end + quote_len);
             continue;
         }
@@ -838,6 +844,25 @@ test "maskSecretFields hides a closed multi-line quoted secret whole, also when 
     }
 }
 
+test "maskSecretFields hides a whole secret object whose child object holds strings, and its siblings" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"secrets\": {\"child\": {\"a\": \"b\"}, \"other\": \"opaque-x\"}, \"name\": \"demo\"}",
+        "{\n  \"client_secrets\": {\n    \"child\": {\"a\": \"b\"},\n    \"other\": \"opaque-y\"\n  },\n  \"name\": \"demo\"\n}\n",
+        "{'secrets': {'child': {'a': 'b'}, 'other': 'opaque-z'}, 'name': 'demo'}",
+        "{\\\"secrets\\\": {\\\"child\\\": {\\\"a\\\": \\\"b\\\"}, \\\"other\\\": \\\"opaque-w\\\"}, \\\"name\\\": \\\"demo\\\"}",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{masked});
+            return err;
+        };
+        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
+    }
+}
+
 test "maskSecretFields masks an unclosed quoted secret's first line and the lines indented under its key" {
     const alloc = std.testing.allocator;
     const masked = try maskSecretFields(alloc, "client_secret: \"opaque-g\n  opaque-h\nname: demo\n");
@@ -910,6 +935,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "1\tapi_key: \"open\\\n2\tpublic: x\n",
             "secret_path: 'C:\\x\\'\napi_key: 'y'\nclient_secret: \"a\\\n  b\"\nname: 'it''s'\n",
             "client_secret: 'a\n  token: b c\n  d'\nx: \"e\n  y: f\nname: g\n",
+            "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }

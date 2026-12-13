@@ -16011,24 +16011,27 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d"];
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b"];
       writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
       // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
       writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
       // Closed multi-line quoted secrets with a line inside that reads like a field.
       writeFileSync(join(workspace, "multi.yaml"), `client_secret: 'part-one\n  token: ${opaque[7]} ${opaque[8]}\n  tail'\nsession_token: "part-two\n  api_key: ${opaque[9]} ${opaque[10]}"\nowner: demo\n`, "utf8");
+      // A secret object whose child object holds strings, and an opaque sibling after it.
+      const nested = (value: string) => `{"secrets": {"child": {"a": "b"}, "other": "${value}"}, "owner": "demo"}`;
+      writeFileSync(join(workspace, "nested.json"), `${nested(opaque[12])}\n`, "utf8");
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        const turn = step % 5;
+        const turn = step % 6;
         if (turn === 1) {
           return fakeGatewaySse([
             {
               type: "tool-call",
               toolCallId: "call_args",
               toolName: "read_file",
-              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" } },
+              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]) },
             },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
@@ -16048,6 +16051,12 @@ describe("cli: ask stream events", () => {
         if (turn === 4) {
           return fakeGatewaySse([
             { type: "tool-call", toolCallId: "call_multi", toolName: "read_file", input: { path: "multi.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 5) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_nested", toolName: "read_file", input: { path: "nested.json" } },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
@@ -16078,6 +16087,8 @@ describe("cli: ask stream events", () => {
           expect(byId("call_json").result.text).toContain('"name": "demo"');
           expect(byId("call_yaml").result.text).toContain("region: us-east-1");
           expect(byId("call_multi").result.text).toContain("owner: demo");
+          expect(byId("call_args").arguments.note).toContain('"owner": "demo"');
+          expect(byId("call_nested").result.text).toContain('"owner": "demo"');
           if (mode === "--stream-events") {
             const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
             expect(start.arguments.api_token).toBe("[redacted]");
