@@ -9,7 +9,7 @@ import re
 import unittest
 
 from scripts import ci_check_inventory as inventory
-from scripts.tests.workflow_text import workflow_job, workflow_job_span, workflow_step
+from scripts.tests.workflow_text import header_line, step_index, step_start, workflow_job, workflow_job_span, workflow_step
 
 
 def workflow() -> str:
@@ -23,17 +23,19 @@ def pinned() -> dict:
 def cut_step(text: str, name: str) -> tuple[str, str]:
     """`text` without the step named `name`, and that step's text."""
     line = f"      - name: {name}\n"
-    assert text.count(line) == 1, name
-    start = text.index(line)
+    start = step_index(text, line)
     end = start + len(line) + len(workflow_step(text, line))
+    assert step_start(text[end:], line) == -1, name
     return text[:start] + text[end:], text[start:end]
 
 
 def insert_step(text: str, job: str, step: str) -> str:
     """`text` with `step` as the first step of `job`."""
     start, end = workflow_job_span(text, job)
-    steps = text.index("    steps:\n", start, end) + len("    steps:\n")
-    return text[:steps] + step + text[steps:]
+    steps = header_line("    ", "steps").search(text, start, end)
+    if steps is None:
+        raise AssertionError(f"the {job} job has no steps: line")
+    return text[: steps.end()] + step + text[steps.end() :]
 
 
 def replace_once(text: str, old: str, new: str) -> str:
@@ -159,6 +161,24 @@ class PlantedBugTests(unittest.TestCase):
         planted = insert_step(text, "checks", "      - run: planted\n")
         self.assertIn(decoy, planted)
         self.assertEqual("    runs-on: ubuntu-24.04\n    steps:\n      - run: planted\n      - run: real\n", workflow_job(planted, "checks"))
+
+    def test_a_plant_goes_under_the_jobs_own_steps_line(self) -> None:
+        # The deep review of #5976: a deeper `steps:` line, as in a block
+        # scalar, took the plant.
+        job = "    env:\n      DOC: |\n        steps:\n    steps:\n      - run: real\n"
+        planted = insert_step(f"on: push\njobs:\n  checks:\n{job}", "checks", "      - run: planted\n")
+        self.assertEqual(job.replace("      - run: real\n", "      - run: planted\n      - run: real\n"), workflow_job(planted, "checks"))
+
+    def test_a_plant_into_a_job_without_steps_fails_clearly(self) -> None:
+        text = "on: push\njobs:\n  checks:\n    env:\n      DOC: |\n        steps:\n    uses: ./.github/workflows/other.yml\n"
+        with self.assertRaisesRegex(AssertionError, "the checks job has no steps: line"):
+            insert_step(text, "checks", "      - run: planted\n")
+
+    def test_a_cut_takes_the_step_not_a_deeper_copy_of_its_name(self) -> None:
+        doc = "      - name: Doc\n        run: |\n          - name: Check\n"
+        step = "      - name: Check\n        run: real\n"
+        text = f"on: push\njobs:\n  checks:\n    steps:\n{doc}{step}"
+        self.assertEqual((f"on: push\njobs:\n  checks:\n    steps:\n{doc}", step), cut_step(text, "Check"))
 
 
 class ReadingTests(unittest.TestCase):
