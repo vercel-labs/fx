@@ -1036,6 +1036,10 @@ pub const WorkerRuntime = struct {
     /// stops the turn clears it. Guarded by `worker_mutex`.
     turn_wait: wait.TurnWait = .{},
     active_turn_id: u64 = 0,
+    /// The turn that began last, kept after it ends, so the screen knows
+    /// whether a later turn's rows follow a cancel's notice. Guarded by
+    /// `worker_mutex`.
+    last_begun_turn_id: u64 = 0,
     active_tool_calls: collections.StringArrayMap(void) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
@@ -1645,6 +1649,22 @@ pub const WorkerRuntime = struct {
         return self.turn_marks.isFinal(turn_id);
     }
 
+    /// Whether a turn other than `turn_id` began after it: its rows and
+    /// lines follow `turn_id`'s on the screen, so a notice of `turn_id` says
+    /// "Cancelled" below them, never on them
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
+    pub fn laterTurnBegan(self: *WorkerRuntime, turn_id: u64) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
+    }
+
+    /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
+        self.active_turn_id = turn_id;
+        self.last_begun_turn_id = turn_id;
+    }
+
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
         return self.worker_cancel_requested.load(.seq_cst);
     }
@@ -2132,7 +2152,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.active_turn_id = turn_id;
+        self.beginActiveTurnLocked(turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -3647,7 +3667,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.active_turn_id = task.turn_id;
+            self.beginActiveTurnLocked(task.turn_id);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -3727,7 +3747,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.active_turn_id = job.turn_id;
+        self.beginActiveTurnLocked(job.turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -3799,7 +3819,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.active_turn_id = turn_id;
+        self.beginActiveTurnLocked(turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });

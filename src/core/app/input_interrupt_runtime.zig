@@ -179,11 +179,11 @@ pub fn InterruptRuntime(comptime App: type) type {
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
-                if (mark_due) agent.cancel_notice = .{
+                if (mark_due) app_worker_runtime.takeCancelNotice(agent, .{
                     .turn_id = cancelled_turn_id,
                     .shown_on = if (tool_active) .tool_rows else .line,
                     .asks = question == .ask,
-                };
+                });
             }
             if (tool_active) {
                 app.shell.render_requests.request(.footer);

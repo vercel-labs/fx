@@ -153,7 +153,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                     const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
                     defer app.alloc.free(text);
                     _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
-                    agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question };
+                    app_worker_runtime.takeCancelNotice(agent, .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question });
                     app.shell.render_requests.request(.modal);
                     return;
                 }
