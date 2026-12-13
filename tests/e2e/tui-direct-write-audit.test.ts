@@ -89,6 +89,28 @@ function failedFixtures(fixtures: Fixture[]): string[] {
   return failed;
 }
 
+/**
+ * A stdout write on the line of an acquisition, in the code that `entry`
+ * covers: the first function that its pattern names, or the top level.
+ */
+function acquisitionWriteFixture(entry: AllowRule): Fixture {
+  const pattern = entry.functionName.source.slice(1, -1);
+  const plain = pattern === "<top-level>" || /^[A-Za-z_][A-Za-z0-9_]*$/.test(pattern);
+  const functionName = entry.names?.[0] ?? (plain ? pattern : undefined);
+  if (functionName === undefined) throw new Error(`no fixture for the function pattern ${pattern} of ${entry.path}`);
+  const line = functionName === "<top-level>"
+    ? `const out = std.Io.File.stdout(); const leak = out.writeStreamingAll(std.testing.io, "leak") catch {};`
+    : `pub fn ${functionName}(io: std.Io) void { const out = std.Io.File.stdout(); out.writeStreamingAll(io, "leak") catch {}; }`;
+  return {
+    name: `a stdout write on the line of an acquisition in ${entry.path} ${functionName}`,
+    path: entry.path,
+    accepted: false,
+    functionName,
+    primitives: ["stdio_acquisition_write"],
+    source: [`const std = @import("std");`, line].join("\n"),
+  };
+}
+
 // The .zig files under `root` whose text holds one of `needles`, each with
 // its text. A search of the raw bytes skips the other files before any
 // decoding (FXC-4260); each needle is ASCII, so it finds the same files.
@@ -1470,19 +1492,13 @@ describe("tui: direct-write audit", () => {
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   // A rule for an acquisition alone allows no write: an acquisition and a
-  // write on one line are one site, `stdio_acquisition_write`.
+  // write on one line are one site, `stdio_acquisition_write`. Every such
+  // rule, one whose pattern names `stdio_acquisition` and no write, gets a
+  // fixture, so a rule that also matches the write fails here, a new rule too.
   test("allows no write on an acquisition's line under a rule for the acquisition alone", () => {
-    expect(failedFixtures([{
-      name: "a stdout write on the line of the ask presenter init's acquisition",
-      path: "src/ui/ask_presentation.zig",
-      accepted: false,
-      functionName: "init",
-      primitives: ["stdio_acquisition_write"],
-      source: [
-        `const std = @import("std");`,
-        `pub fn init(io: std.Io) void { const out = std.Io.File.stdout(); out.writeStreamingAll(io, "leak") catch {}; }`,
-      ].join("\n"),
-    }])).toEqual([]);
+    const acquisitionOnly = allowlist.filter((entry) => entry.primitive.test("stdio_acquisition") && !entry.primitive.source.includes("write"));
+    expect(acquisitionOnly.length).toBeGreaterThan(0);
+    expect(failedFixtures(acquisitionOnly.map(acquisitionWriteFixture))).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("reads a switch in a return type as part of the type", () => {
