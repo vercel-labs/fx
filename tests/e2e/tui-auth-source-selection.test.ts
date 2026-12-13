@@ -14552,6 +14552,42 @@ profileStoredKeyTmuxTest(
 );
 
 profileStoredKeyTmuxTest(
+  "an API key pasted while the gateway endpoint's key file cannot be used is still saved for when the setting is removed",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-key-paste-unusable-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const endpoint = startEndpointGateway();
+    gateway = endpoint.fake;
+    writeEndpointSettings(home, gateway.baseUrl);
+    // Other users can read the key file, so fx refuses it.
+    chmodSync(join(home, ".fx", "endpoint.key"), 0o644);
+
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_DISABLE_KEYCHAIN: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    // With no key to list, the api-key method opens the key field at once.
+    await session.sendText("/provider vercel api-key");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText("vck_pasted_key_for_later");
+    await session.sendKeys("Enter");
+    await session.waitForText("Saved the API key to profile file.", TIMEOUT);
+    await session.waitForText(ENDPOINT_IN_USE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("could not make it active");
+    expect(savedCredentialSource(home)).toBe("stored_key");
+    expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toContain("vck_pasted_key_for_later");
+    // With no usable key, fx may ask for the public model list; no credential goes with it.
+    expect(endpoint.bearers.filter((bearer) => bearer !== "none")).toEqual([]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+profileStoredKeyTmuxTest(
   "a saved key chosen while a gateway endpoint is set is kept for when the setting is removed",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-saved-key-"));

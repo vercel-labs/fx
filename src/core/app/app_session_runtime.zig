@@ -3160,8 +3160,8 @@ pub fn Runtime(comptime App: type) type {
         fn resumeHandoffPending(app: *const App) bool {
             if (comptime !@hasField(App, "shell")) return false;
             const Shell = @TypeOf(app.shell);
-            if (comptime @hasField(Shell, "installed_flow_unwritten")) {
-                if (app.shell.installed_flow_unwritten) return true;
+            if (comptime @hasField(Shell, "flow_unwritten")) {
+                if (app.shell.flow_unwritten) return true;
             }
             if (comptime @hasDecl(Shell, "transcriptCommitDiagnostic")) {
                 if (app.shell.transcriptCommitDiagnostic().state == .recovering) return true;
@@ -12410,6 +12410,48 @@ test "upgrade notice body identifies stable notes and dev changes" {
     }
 }
 
+test "an upgrade notice underlines its notes link and nothing after it, on every row the notice wraps to" {
+    // From #5865's deep review (FXC-4189): the notes label is the notice
+    // body that fx builds with styles inside a link, its own underline on
+    // and off (`update_notes.Destination.writeHyperlinkLabel`).
+    const alloc = std.testing.allocator;
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const vt_emulator = @import("../terminal/engine.zig");
+    const upgrades = [_]struct { upgrade: UpgradeNotice, label: []const u8 }{
+        .{ .upgrade = .{ .version = "9.9.9", .channel = .stable, .previous_revision = "", .revision = "" }, .label = "notes" },
+        .{ .upgrade = .{ .version = "9.9.9", .channel = .dev, .previous_revision = "", .revision = "abcdef0123456789abcdef0123456789abcdef01" }, .label = "changes" },
+    };
+    const styles = [_]transcript_blocks.Styles{
+        .{},
+        .{ .system_notice_text_style = "\x1b[38;5;250m", .notice_information_style = "\x1b[36m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
+    };
+    for (upgrades) |case| for (styles) |style| for ([_]u16{ 12, 16, 24, 31, 33, 40, 80 }) |cols| {
+        errdefer std.debug.print("{s} at {d} columns\n", .{ case.label, cols });
+        var body: std.Io.Writer.Allocating = .init(alloc);
+        defer body.deinit();
+        try writeUpgradeNoticeBody(&body.writer, case.upgrade);
+        const notice = try transcript_blocks.renderSemanticNotice(alloc, .{ .topic = "", .tone = .information, .body = body.writer.buffered() }, style, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        // The linked cells spell the label, every one underlined, and no
+        // other cell is underlined.
+        var linked: std.ArrayList(u8) = .empty;
+        defer linked.deinit(alloc);
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            try std.testing.expectEqual(cell.style.hyperlink_id != 0, cell.style.flags.underline);
+            if (cell.style.hyperlink_id != 0) try linked.append(alloc, @intCast(cell.codepoint));
+        };
+        try std.testing.expectEqualStrings(case.label, linked.items);
+    };
+}
+
 test "execution replay projects answered questions as a semantic card and retains detail" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
@@ -17786,7 +17828,7 @@ test "eb03: restore result is held while recovering and applied on first poll af
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
     // The first frame's commit ends the unwritten state; next poll applies it at once.
-    app.shell.installed_flow_unwritten = false;
+    app.shell.flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);
