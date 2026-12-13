@@ -1670,7 +1670,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn resolvedSlashSubmission(app: *App, agent: *AppAgent, text: []const u8) []const u8 {
             if (completion_rt.visibleSlashCompletionCount(app, agent) == 0) return text;
-            return resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.draft.slash_completion_index);
+            return command_specs.resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.draft.slash_completion_index);
         }
 
         fn enqueuePromptForSubmit(
@@ -2480,13 +2480,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 source_cursor = occurrence.span.end;
             }
             return std.math.add(usize, output_cursor, source_offset - source_cursor) catch null;
-        }
-
-        fn resolveSlashSubmission(registry: command_specs.SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
-            const count = command_specs.slashCompletionCount(registry, text);
-            if (count == 0) return text;
-            const idx = selected_index % count;
-            return command_specs.nthSlashCompletion(registry, text, idx) orelse text;
         }
 
         const Span = struct {

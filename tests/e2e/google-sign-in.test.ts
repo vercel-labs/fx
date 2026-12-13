@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { createInterface } from "node:readline";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -20,6 +21,7 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import {
+  composerContains,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   isComposerLine,
@@ -297,14 +299,14 @@ function startFakeGoogleOAuth(options: {
 
 function spawnFxLoginGoogle(
   env: Record<string, string | undefined>,
-  options: { pipeStdin?: boolean } = {},
+  options: { pipeStdin?: boolean; args?: string[] } = {},
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete childEnv[k];
     else childEnv[k] = v;
   }
-  const proc = spawnFx(["login", "google"], {
+  const proc = spawnFx(options.args ?? ["login", "google"], {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [options.pipeStdin ? "pipe" : "ignore", "pipe", "pipe"],
@@ -363,6 +365,108 @@ afterEach(async () => {
     await cleanups.pop()!();
   }
 });
+
+function googleEditor(home: string, env: Record<string, string | undefined>) {
+  const args = ["acp", "--provider", "google"];
+  const child = spawnFx(args, { cwd: home, env: fxChildEnv({ HOME: home, GEMINI_API_KEY: undefined, ...env }), stdio: ["pipe", "pipe", "pipe"] });
+  const reader = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+  const exit = new Promise(resolve => child.on("close", resolve));
+  cleanups.push(async () => {
+    child.stdin!.end();
+    await exit;
+  });
+  let sequence = 0;
+  async function call(method: string, params: object) {
+    const id = ++sequence;
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    for (;;) {
+      const next = await reader.next();
+      if (next.done) throw new Error(`fx closed before ${method} returned`);
+      const reply = JSON.parse(next.value);
+      if (reply.id === id) return reply;
+    }
+  }
+  return { args, call };
+}
+
+test("Google editor offers terminal sign-in only to a capable client and reads the new login without restarting ACP", async () => {
+  const home = createIsolatedTestHome("fx-google-editor-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "editor@example.com", sub: "editor" });
+  cleanups.push(() => google.stop());
+  const open = { cwd: home, mcpServers: [] };
+  const legacy = googleEditor(home, google.env);
+  const legacyInit = await legacy.call("initialize", { protocolVersion: 1, clientCapabilities: { terminal: true } });
+  expect(legacyInit.error).toBeUndefined();
+  expect(legacyInit.result.authMethods).toEqual([]);
+  expect((await legacy.call("session/new", open)).error.code).toBe(-32000);
+  const expectedMethods = [
+    { type: "terminal", id: "google", name: "Sign in with Google (AI Ultra)", args: ["login", "google"] },
+    { type: "terminal", id: "google-api-key", name: "Gemini API key", args: ["login", "google", "--api-key"] },
+  ];
+  const editor = googleEditor(home, google.env);
+  const init = await editor.call("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } });
+  expect(init.error).toBeUndefined();
+  expect(init.result.authMethods).toEqual(expectedMethods);
+  const metaEditor = googleEditor(home, google.env);
+  const metaInit = await metaEditor.call("initialize", { protocolVersion: 1, clientCapabilities: { _meta: { "terminal-auth": true } } });
+  expect(metaInit.error).toBeUndefined();
+  expect(metaInit.result.authMethods).toEqual(expectedMethods);
+  expect((await editor.call("session/new", open)).error.code).toBe(-32000);
+  expect((await editor.call("authenticate", { methodId: "google" })).error.code).toBe(-32000);
+  expect((await editor.call("authenticate", { methodId: "terminal-login" })).error.code).toBe(-32602);
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env }, { args: [...editor.args, ...init.result.authMethods[0].args] });
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const session = await editor.call("session/new", open);
+  expect(session.error).toBeUndefined();
+  expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
+  expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "model", currentValue: "gemini-4-hydrogen" }));
+  const authed = await metaEditor.call("authenticate", { methodId: "google" });
+  expect(authed.error).toBeUndefined();
+  expect(authed.result).toEqual({});
+  const metaSession = await metaEditor.call("session/new", open);
+  expect(metaSession.error).toBeUndefined();
+  expect(metaSession.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
+}, TIMEOUT);
+
+test("Google editor reads only the active session's monthly allowance on demand", async () => {
+  const home = createIsolatedTestHome("fx-google-editor-usage-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "editor@example.com", sub: "editor" });
+  cleanups.push(() => google.stop());
+  const requests: string[] = [];
+  const usage = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    requests.push(`${req.method} ${new URL(req.url).pathname}`);
+    return Response.json({ remainingPercentage: 75, modelUsages: [{ modelId: "gemini-4-hydrogen", usedPercentage: 100 }] });
+  } });
+  cleanups.push(() => usage.stop(true));
+  const env = { HOME: home, ...google.env, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${usage.port}` };
+  const login = spawnFxLoginGoogle(env);
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const { call } = googleEditor(home, env);
+  const init = await call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  expect(init.result.authMethods).toEqual([]);
+  const session = await call("session/new", { cwd: home, mcpServers: [] });
+  const { sessionId } = session.result;
+  expect((await call("_fx/session/usage", { sessionId: "unrelated" })).error).toBeDefined();
+  expect(requests).toEqual([]);
+  const report = await call("_fx/session/usage", { sessionId });
+  expect(report.error).toBeUndefined();
+  expect(requests).toEqual(["GET /v1alpha:getUsagePerUserQuota"]);
+  expect(report.result.source).toBe("google");
+  expect(report.result.google.remaining_percent).toBe(75);
+  expect(report.result.google.used_percent).toBe(25);
+  expect(report.result.google.models).toEqual([{ model_id: "gemini-4-hydrogen", used_percent: 100 }]);
+  expect(init.result.agentCapabilities._meta.fx.sessionUsage).toBe(true);
+  google.setAccount("other@example.com", "other");
+  const other = spawnFxLoginGoogle(env);
+  expect((await fetch(await other.urlPromise)).status).toBe(200);
+  expect((await other.closePromise).code).toBe(0);
+  expect((await call("_fx/session/usage", { sessionId })).error).toBeDefined();
+  expect(requests).toHaveLength(1);
+}, TIMEOUT);
 
 test("fx login google completes via loopback callback, verifies PKCE and code-hash DPoP jti, and saves google-auth.json", async () => {
   const home = createIsolatedTestHome("fx-google-login-");
@@ -788,7 +892,41 @@ test("fx ask on the Google plan stops at the monthly allowance once, with its re
   expect(gemini.modelRequests()).toBe(1);
 }, TIMEOUT);
 
-test("fx usage on the Google plan says Google reports no plan usage, in text and in JSON", async () => {
+test("direct Google rejects a key-only model on the plan before sending", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-model-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "models@example.com", sub: "models" });
+  cleanups.push(() => google.stop());
+  const gemini = startScriptedGemini([], "unexpected");
+  gemini.succeed();
+  cleanups.push(() => gemini.stop());
+  const env = { HOME: home, ...google.env, FX_TEST_GEMINI_BASE_URL: gemini.baseUrl };
+  const login = spawnFxLoginGoogle(env);
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const result = await runFx(["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "hello"], { cwd: home, env, timeoutMs: TIMEOUT });
+  expect(gemini.bodies).toHaveLength(0);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("not available on the Google AI Ultra plan");
+}, TIMEOUT);
+
+test("Google diagnostics distinguish the built-in plan list from a verified login", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-doctor-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "doctor@example.com", sub: "sub-doctor" });
+  cleanups.push(() => google.stop());
+  const env = { HOME: home, ...google.env };
+  const login = spawnFxLoginGoogle(env);
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const result = await runFx(["doctor", "auth", "--json"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  const { checks } = JSON.parse(result.stdout);
+  expect(checks).toContainEqual(expect.objectContaining({ name: "auth", status: "warn", detail: expect.stringContaining("not verified") }));
+  expect(result.stdout).not.toContain("accepted the credential");
+  expect(result.stdout).not.toContain("is available");
+}, TIMEOUT);
+
+test("fx usage and /usage on the Google plan read the monthly allowance and model shares", async () => {
   const home = createIsolatedTestHome("fx-google-plan-usage-");
   cleanups.push(() => cleanupIsolatedTestHome(home));
   const google = startFakeGoogleOAuth({ email: "usage@example.com", sub: "sub-usage-1" });
@@ -798,16 +936,135 @@ test("fx usage on the Google plan says Google reports no plan usage, in text and
   expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
   expect((await login.closePromise).code).toBe(0);
 
-  const env = { HOME: home, ...google.env };
+  const usageRequests: Array<{
+    method: string;
+    path: string;
+    authorization: string | null;
+    dpop: string | null;
+    team: string | null;
+    apiKey: string | null;
+  }> = [];
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1alpha:getUsagePerUserQuota") {
+        usageRequests.push({
+          method: request.method,
+          path: url.pathname,
+          authorization: request.headers.get("authorization"),
+          dpop: request.headers.get("dpop"),
+          team: request.headers.get("x-vercel-ai-gateway-team"),
+          apiKey: request.headers.get("x-goog-api-key"),
+        });
+        return Response.json({
+          remainingPercentage: 94.9,
+          resetTime: "2027-01-01T08:00:00Z",
+          modelUsages: [
+            { modelId: "gemini-4-hydrogen", usedPercentage: 30.0 },
+            { modelId: "gemini-4-neon", usedPercentage: 70.0 },
+          ],
+        });
+      }
+      if (url.pathname === "/v1beta/models") {
+        return Response.json({
+          models: [{ name: "models/gemini-4-hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true }],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const gatewayHits: string[] = [];
+  const gatewayTrap = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request) {
+      gatewayHits.push(new URL(request.url).pathname);
+      return new Response("unexpected gateway hit", { status: 500 });
+    },
+  });
+  cleanups.push(() => gatewayTrap.stop(true));
+
+  const env = {
+    HOME: home,
+    TZ: "UTC",
+    FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+    FX_GATEWAY_BASE_URL: `http://127.0.0.1:${gatewayTrap.port}`,
+    FX_AUTO_UPGRADE: "0",
+    ...google.env,
+  };
+
   const text = await runFx(["usage"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
-  expect(text.stdout).toContain(
-    "Google doesn't report how much of your monthly Google AI Ultra plan allowance is left. fx tells you when you reach it.",
-  );
-  expect(text.stdout).not.toContain("isn't shown for this provider yet");
+  expect(text.code).toBe(0);
+  expect(text.stderr).toBe("");
+  expect(text.stdout).toContain("Usage: Google AI Ultra plan");
+  expect(text.stdout).toContain("5.1% used, 94.9% left this month, resets Jan 1, 2027 08:00 UTC");
+  expect(text.stdout).toContain("Share of usage by model");
+  expect(text.stdout).toContain("gemini-4-neon");
+  expect(text.stdout).toContain("70%");
+  expect(text.stdout).toContain("gemini-4-hydrogen");
+  expect(text.stdout).toContain("30%");
+  expect(text.stdout).not.toContain("AI Gateway");
+  expect(usageRequests.length).toBeGreaterThanOrEqual(1);
+  expect(usageRequests[0]).toEqual({
+    method: "GET",
+    path: "/v1alpha:getUsagePerUserQuota",
+    authorization: "Bearer ya29.fake-access-1",
+    dpop: null,
+    team: null,
+    apiKey: null,
+  });
+  expect(gatewayHits).toEqual([]);
 
   const json = await runFx(["usage", "--json"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
-  expect(JSON.parse(json.stdout).reason).toBe("google_plan");
-}, TIMEOUT);
+  expect(json.code).toBe(0);
+  expect(json.stderr).toBe("");
+  const payload = JSON.parse(json.stdout) as Record<string, unknown>;
+  expect(payload).toMatchObject({
+    kind: "usage",
+    schema_version: 2,
+    source: "google",
+    status: "ready",
+    reason: null,
+    codex: null,
+    grok: null,
+    google: {
+      remaining_percent: 94.9,
+      used_percent: 5.1,
+      reset_time: "2027-01-01T08:00:00Z",
+      models: [
+        { model_id: "gemini-4-neon", used_percent: 70 },
+        { model_id: "gemini-4-hydrogen", used_percent: 30 },
+      ],
+    },
+  });
+  expect(typeof payload.fetched_at_ms).toBe("number");
+  expect(gatewayHits).toEqual([]);
+
+  if (HAS_TMUX) {
+    const session = await TmuxSession.create({ width: 120, height: 40, env });
+    cleanups.push(() => session.kill());
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/usage");
+    const pane = await session.waitForText("5.1% used, 94.9% left this month", TIMEOUT);
+    expect(pane).toContain("Usage: Google AI Ultra plan");
+    expect(pane).toContain("Share of usage by model");
+    expect(pane).toContain("gemini-4-neon");
+    expect(pane).toContain("70%");
+    expect(pane).toContain("gemini-4-hydrogen");
+    expect(pane).toContain("30%");
+    expect(pane).toContain("ctrl+r refresh");
+    expect(pane).toContain("esc close");
+    expect(pane).not.toContain("tab period");
+    expect(pane).not.toContain("AI Gateway");
+    await session.sendKeys("Escape");
+    await session.waitForPane((p) => !p.includes("5.1% used, 94.9% left this month"), TIMEOUT);
+    expect(gatewayHits).toEqual([]);
+  }
+}, TIMEOUT * 2);
 
 test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
   const home = createIsolatedTestHome("fx-google-plan-review-");
@@ -1023,7 +1280,7 @@ test("fx ask on the Google plan resends a 503 or 504 twice, 2 s and then 4 s lat
 }, TIMEOUT);
 
 tmuxTest(
-  "TUI on the Google plan stops at the monthly allowance with no retry, offers only the API key, and opens /provider google api-key",
+  "TUI on the Google plan stops at the monthly allowance with no retry, offers the API key and no other model, and opens /provider google api-key",
   async () => {
     const home = createIsolatedTestHome("fx-google-tui-monthly-");
     cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -1107,6 +1364,84 @@ tmuxTest(
   },
   60_000,
 );
+
+// The plan's allowance covers every Gemini model, so the way out is another
+// provider: "Switch provider" opens /provider while the request waits, and the
+// switch ends the wait with the prompt back. Google gets nothing more.
+for (const retryAfter of ["30", "86400"] as const) {
+  tmuxTest(
+    `TUI on the Google plan: Switch provider at the monthly allowance (Retry-After ${retryAfter}) sends the prompt to AI Gateway alone`,
+    async () => {
+      const home = createIsolatedTestHome("fx-google-allowance-switch-");
+      cleanups.push(() => cleanupIsolatedTestHome(home));
+      const stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")]);
+      cleanups.push(() => gateway.stop());
+      const google = startFakeGoogleOAuth({ email: "allowance-switch@example.com", sub: "sub-allowance-switch-1" });
+      cleanups.push(() => google.stop());
+      const gemini = startMonthlyAllowanceGemini(retryAfter);
+      const geminiServer = gemini.server;
+      cleanups.push(() => geminiServer.stop(true));
+
+      const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+      expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+      expect((await login.closePromise).code).toBe(0);
+
+      const session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "test-gateway-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+          FX_AUTO_UPGRADE: "0",
+          ...google.env,
+        },
+        stderrPath,
+        width: 110,
+        height: 30,
+      });
+      cleanups.push(() => session.kill());
+
+      await session.waitForComposer(TIMEOUT);
+      const prompt = "Answer after the allowance runs out";
+      await session.sendText(prompt);
+      const question = await session.waitForPane(
+        (value) => value.includes("Monthly Google AI Ultra plan allowance used up. What should fx do?"),
+        TIMEOUT,
+      );
+      expect(question).toContain("Switch provider");
+      expect(question).not.toContain("Switch to another model");
+      expect(gemini.modelRequests()).toBe(1);
+
+      // The second choice: API key, another provider, cancel.
+      await session.sendKeys("2");
+      await session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+      // AI Gateway with the key the environment holds.
+      await session.sendLiteral("vercel api-key");
+      await session.waitForText("/provider vercel api-key", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to", TIMEOUT);
+      await session.waitForPane((value) => composerContains(value, prompt), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("GATEWAY_AFTER_ALLOWANCE", TIMEOUT);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("Provider switching is unavailable");
+      expect(gemini.modelRequests()).toBe(1);
+      expect(gateway.requests.filter((request) => request.body.includes(prompt))).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+}
 
 // The last case's draft reads as a `/provider` line itself, so no image
 // goes before it. Enter and Ctrl+U reach fx in one write, so the edit lands

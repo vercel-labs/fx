@@ -914,6 +914,8 @@ pub fn appendPinnedToolStatusAtomic(
 /// Appends `text` as a line of `class` that stays live, so it can change in
 /// place wherever later lines put it, until its pin is released
 /// (`settlePinnedLineAtomic`, `releasePinnedLineAtomic`). Returns its entry id.
+/// The line is no replaceable line: a replaceable line before it stays as it
+/// is, and a later trailing replace never takes the pinned line.
 pub fn appendPinnedLineAtomic(
     self: anytype,
     alloc: Allocator,
@@ -939,6 +941,8 @@ pub fn appendPinnedLineAtomic(
     const entry_index = rawEntryIndex(&shadow, entry_id) orelse
         return error.MissingLifecycleTranscriptEntry;
     shadow.notebook.entries.items[entry_index].raw_bytes.lifecycle_pinned = true;
+    shadow.notebook.replaceable_last_line = false;
+    shadow.notebook.replaceable_start = 0;
     try pruneOrphanedCommandState(&shadow, alloc);
     try rebuildTranscriptCacheFromEntries(
         &shadow,
@@ -952,10 +956,25 @@ pub fn appendPinnedLineAtomic(
         self,
         &shadow,
         alloc,
-        "atomic_pinned_tool_status_append",
+        pinnedLineAppendReason(class),
         .preserve_same_epoch,
     );
     return entry_id;
+}
+
+/// The trace reason of `appendPinnedLineAtomic` for a line of `class`.
+fn pinnedLineAppendReason(class: RawEntryClass) []const u8 {
+    return switch (class) {
+        .welcome => "atomic_pinned_welcome_append",
+        .turn_summary => "atomic_pinned_turn_summary_append",
+        .tool_status => "atomic_pinned_tool_status_append",
+        .command_output => "atomic_pinned_command_output_append",
+        .diff_block => "atomic_pinned_diff_block_append",
+        .question_resolution => "atomic_pinned_question_resolution_append",
+        .turn_cancellation => "atomic_pinned_turn_cancellation_append",
+        .subagent_status => "atomic_pinned_subagent_status_append",
+        .unknown_raw => "atomic_pinned_line_append",
+    };
 }
 
 fn appendSemanticNoticeEntry(
@@ -1242,6 +1261,36 @@ pub fn writeRecordedCommandOutputChunkAtomic(
     return entry_id;
 }
 
+// Once the stored replay owns a finished command's tail, its empty rows
+// have no display or block identity. Compact only the mutation shadow so a
+// failed publication leaves the live notebook and its anchors untouched.
+fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
+    const entries = &shadow.notebook.entries;
+    // Page selection counts source positions before filtering hidden rows.
+    // Keep one full page per run so no page can span a previously wider gap.
+    const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
+    var hidden: usize = 0;
+    var kept: usize = 0;
+    for (entries.items, 0..) |*entry, index| {
+        if (entry.* == .raw_bytes and entry.raw_bytes.class == .command_output and
+            entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
+            !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor)
+        {
+            hidden += 1;
+            if (hidden > page_size) {
+                if (kept == index) derived.noteMoved(&shadow.notebook, index);
+                entry.deinit(alloc);
+                continue;
+            }
+        } else hidden = 0;
+        if (kept != index) entries.items[kept] = entry.*;
+        kept += 1;
+    }
+    if (kept == entries.items.len) return false;
+    entries.items.len = kept;
+    return true;
+}
+
 pub fn flushRecordedCommandOutputSummaryAtomic(
     self: anytype,
     alloc: Allocator,
@@ -1265,6 +1314,9 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         lifecycle_id,
         true,
     );
+    const anchor = if (comptime @hasDecl(@TypeOf(self.*), "fullTranscriptAnchorEntryId")) self.fullTranscriptAnchorEntryId() else null;
+    const compacted = compactTrimmedOutput(&shadow, alloc, anchor);
+    if (compacted) try shadow.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildCommandOutputTranscriptCache(
         &shadow,
         alloc,
@@ -1277,7 +1329,7 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         alloc,
         "command output consolidation",
         .preserve_same_epoch,
-        if (retention_changed) null else dirty_entry_id,
+        if (retention_changed or compacted) null else dirty_entry_id,
     );
 }
 

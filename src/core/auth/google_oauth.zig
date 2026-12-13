@@ -1428,6 +1428,11 @@ fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
     return alloc.dupe(u8, err_val.string) catch null;
 }
 
+pub fn clientConfigured() bool {
+    _ = configuredClientCredentials() catch return false;
+    return true;
+}
+
 fn configuredClientCredentials() !ClientCredentials {
     const token_override = io_mod.getenv(e2e_token_url_env);
     const has_loopback_token_override = if (token_override) |url| blk: {

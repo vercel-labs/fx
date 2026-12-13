@@ -30,7 +30,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
-import { writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 const TIMEOUT = 90_000;
 
@@ -2277,7 +2277,13 @@ test.skipIf(!tmuxAvailable())(
     // writes, so fx's writes are searched joined, and the whole file too
     // (FXC-4196).
     const noOutputEscapes = async (recorded: string) => {
-      const written = (await writtenBytes(recorded, TIMEOUT)).toString("latin1");
+      const written = await recordedText(recorded, "each failed row's reason", (text) => {
+        const after = (name: string, reason: string) => {
+          const at = text.lastIndexOf(name);
+          return at >= 0 && text.indexOf(reason, at) > at;
+        };
+        return after("styled-build.sh", "Build failed") && after(" linked-check.sh", "Problems found") && after("bel-linked-check.sh", "Problems found");
+      });
       const file = readFileSync(recorded).toString("latin1");
       for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) {
         expect(written).not.toContain(escape);

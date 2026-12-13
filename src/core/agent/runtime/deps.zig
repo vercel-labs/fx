@@ -195,6 +195,9 @@ pub const DailyLimitChoice = enum {
     /// "Use a Gemini API key": end the turn with the prompt back in the
     /// composer and `/provider google api-key` open.
     use_api_key,
+    /// "Switch provider": open the provider picker while the request waits.
+    /// A switch ends the turn with the prompt back in the composer.
+    switch_provider,
     /// "Cancel this turn", or Esc.
     cancel,
 };

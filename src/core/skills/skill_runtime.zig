@@ -4752,6 +4752,54 @@ test "skill refresh publishes one generation and coalesces one latest request" {
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
 }
 
+test "skill refresh reports links added to a clean managed root without following them, and forgets them once removed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "home/.fx/skills/real-one/SKILL.md", "---\nname: real-one\ndescription: real\n---\nbody\n");
+    try writeTempFile(&tmp, "home/src/orc-worker/SKILL.md", "---\nname: orc-worker\ndescription: linked\n---\nbody\n");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+
+    // The folder's old mtime goes back after the links land, as on a file
+    // system with coarse timestamps, so only the candidate digest sees them.
+    const before = try tmp.dir.statFile(io_mod.getIo(), "home/.fx/skills", .{});
+    try createTempSymlinkOrSkip(&tmp, "../../src/orc-worker", "home/.fx/skills/orc-worker");
+    try createTempSymlinkOrSkip(&tmp, "../../src/missing", "home/.fx/skills/dangling");
+    try tmp.dir.setTimestamps(io_mod.getIo(), "home/.fx/skills", .{ .modify_timestamp = .{ .new = before.mtime } });
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("real-one", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 2), runtime.diagnostics.len);
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ managed, "dangling" });
+    defer alloc.free(dangling_path);
+    const linked_path = try std.Io.Dir.path.join(alloc, &.{ managed, "orc-worker" });
+    defer alloc.free(linked_path);
+    try std.testing.expectEqualStrings(dangling_path, runtime.diagnostics[0].path);
+    try std.testing.expectEqualStrings(linked_path, runtime.diagnostics[1].path);
+    for (runtime.diagnostics) |diagnostic| {
+        try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, diagnostic.cause);
+    }
+
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/skills/orc-worker");
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/skills/dangling");
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+}
+
 test "a prompt being written starts one draft refresh while no agent works, and an empty composer forgets it" {
     var runtime = Runtime{};
     try std.testing.expect(!runtime.draftRefreshWanted(false, false));

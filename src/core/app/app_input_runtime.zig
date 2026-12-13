@@ -272,7 +272,7 @@ test "chord unregistered command text is unknown and never routed" {
 /// own handler (Ctrl+O, Ctrl+X, Esc), and typed text, Ctrl+V, Ctrl+D,
 /// and Tab are ignored so they never reach the view's agent. Composer
 /// shortcuts and pastes are dropped where they are routed.
-pub const WaitCardKey = union(enum) {
+const WaitCardKey = union(enum) {
     choose: usize,
     run: void,
     cancel: void,
@@ -280,7 +280,7 @@ pub const WaitCardKey = union(enum) {
     pass_through: void,
 };
 
-pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
+fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     if (action) |typed| switch (typed) {
         .cancel => return .cancel,
         // The decoder submits only on Enter; Ctrl+J has no action, so it
@@ -1127,7 +1127,7 @@ pub fn Runtime(comptime App: type) type {
             return app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
         }
 
-        pub fn flushPendingEscape(app: *App, agent: *AppAgent, input_escape_timeout_ms: i64) !void {
+        fn flushPendingEscape(app: *App, agent: *AppAgent, input_escape_timeout_ms: i64) !void {
             const now = io_mod.milliTimestamp();
             try expireTerminalInputGestures(app, agent, now);
             const ingress = flushQuietTerminalAction(app, now, input_escape_timeout_ms);
@@ -1199,7 +1199,7 @@ pub fn Runtime(comptime App: type) type {
             return delivered;
         }
 
-        pub fn handleTerminalByte(app: *App, byte: u8, max_input_len: usize, max_prompt_history: usize) !void {
+        fn handleTerminalByte(app: *App, byte: u8, max_input_len: usize, max_prompt_history: usize) !void {
             return handleTerminalByteWithLimits(
                 app,
                 byte,
@@ -1462,7 +1462,7 @@ pub fn Runtime(comptime App: type) type {
         pub const holdFrameForFileListing = completion_rt.holdFrameForFileListing;
         pub const fileListingHoldPending = completion_rt.fileListingHoldPending;
 
-        pub fn handleByte(app: *App, byte: u8, max_input_len: usize, max_prompt_history: usize) !void {
+        fn handleByte(app: *App, byte: u8, max_input_len: usize, max_prompt_history: usize) !void {
             return handleTerminalByteWithLimits(
                 app,
                 byte,

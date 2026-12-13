@@ -1278,8 +1278,10 @@ fn askStoppedQuestionsAgain(
         if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
     } else return .none;
     // A turn cancelled before it got here asks nothing and writes nothing:
-    // its first cancel check ends it (RULES.md R2.4).
-    if (config.cancel_flag.load(.seq_cst)) return .cancelled;
+    // its first cancel check ends it (RULES.md R2.4). A resumed turn's image
+    // snapshot reads come just before it, host waits that a one-thread host
+    // does not pulse.
+    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) return .cancelled;
     const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
@@ -1419,7 +1421,16 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
 
-    for ([_]bool{ true, false }) |cancelled| {
+    // FXC-4370: a cancel only the one-thread host's pulse has read counts too.
+    const CancellingPulse = struct {
+        fn run(raw: *anyopaque) anyerror!void {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            flag.store(true, .seq_cst);
+        }
+    };
+    for ([_]enum { set, in_pulse, none }{ .set, .in_pulse, .none }) |cancel| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(cancel)});
+        const cancelled = cancel != .none;
         var sink: Sink = .{};
         defer {
             for (sink.ran.items) |name| std.testing.allocator.free(name);
@@ -1433,7 +1444,8 @@ test "a resumed turn asks its open question as the question tool itself, and a c
         deps.execute_tool_call = Sink.execute;
         deps.tool_registry = .{ .tools = &.{question_tool} };
         var fixture: support.PromptFixture = .{};
-        fixture.cancel_flag.store(cancelled, .seq_cst);
+        fixture.cancel_flag.store(cancel == .set, .seq_cst);
+        if (cancel == .in_pulse) deps.cooperative_transport_pulse = .{ .ctx = &fixture.cancel_flag, .run = CancellingPulse.run };
         var job = fixture.job();
         job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
         var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
@@ -7542,6 +7554,12 @@ fn waitForUser(
         return switch (choice) {
             .switch_model => .switch_model,
             .use_api_key => .use_gemini_api_key,
+            // As for credits: the request waits while the provider picker is
+            // open, and a switch ends it with the prompt back.
+            .switch_provider => {
+                try deps.push_event(deps.ctx, .open_provider_picker);
+                return waitForAnswer(request_recovery);
+            },
             .cancel => .cancelled,
         };
     };
@@ -10724,6 +10742,20 @@ fn compactWithProgress(
     return result;
 }
 
+/// What the person reads when the provider writes no compaction block: fx's
+/// own summary of every turn follows, which takes longer than the block.
+fn providerBlockFailedNotice(reason: compactor.FailureReason) []const u8 {
+    const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+    return switch (reason) {
+        .transport => "The provider's compaction request failed, " ++ after,
+        .provider => "The provider wrote no compaction block, " ++ after,
+        .overflow => "The conversation is too long for the provider to compact, " ++ after,
+        .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
+        .incomplete => "The provider's compaction reply stopped early, " ++ after,
+        .truncated => "The provider's compaction reply was not valid text, " ++ after,
+    };
+}
+
 /// Shows compaction progress. The activity starts once fx-compactor has chosen
 /// what to compact, unless the caller started it already.
 const CompactionProgress = struct {
@@ -10735,7 +10767,14 @@ const CompactionProgress = struct {
     before_summary: ?BeforeSummary,
 
     fn interface(self: *CompactionProgress) compactor.Progress {
-        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked };
+        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked, .provider_failed_fn = providerFailed };
+    }
+
+    fn providerFailed(context: *anyopaque, reason: compactor.FailureReason) void {
+        const self: *CompactionProgress = @ptrCast(@alignCast(context));
+        self.deps.pushWarningNotice(providerBlockFailedNotice(reason)) catch |err| {
+            debug_trace.logf("compaction", "provider block failure notice dropped: {s}", .{@errorName(err)});
+        };
     }
 
     fn asked(context: *anyopaque) void {
@@ -12158,6 +12197,7 @@ fn processQueuedPromptLoop(
                 &gateway_messages,
                 recovery_strategy,
             );
+            for (gateway_messages.items, 0..) |*message, index| message.request_source = @intCast(index);
             const recovery_source_messages = gateway_messages.items;
             // One image decision per request, read from one capability
             // snapshot: the core asks for capabilities first when it must,
@@ -12585,6 +12625,7 @@ fn processQueuedPromptLoop(
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
                         },
+                        .conversation_source = recovery_source_messages,
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
@@ -15548,7 +15589,9 @@ fn processQueuedPromptLoop(
                         .provider_executed => unreachable,
                         .ready => {},
                     }
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    // A call before the group can end with a cancel that only
+                    // the one-thread host's pulse has read.
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15605,7 +15648,7 @@ fn processQueuedPromptLoop(
                 const executable_classification_complete = &parallel_scope.executable_classification_complete;
                 for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) continue;
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,

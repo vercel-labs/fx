@@ -5593,6 +5593,9 @@ test "gateway_system_prompt: evidence-led scoped execution" {
 test "gateway_system_prompt: source routing" {
     try expectDefaultPromptContains("Use local files, local search, and local git for current checkout facts");
     try expectDefaultPromptContains("Use remote sources only for facts that are not available from the current checkout.");
+    // A repository named after the app an MCP server connects to must not
+    // pull the request into local files (tests/evals/mcp-routing.test.ts).
+    try expectDefaultPromptContains("When a request names a connected MCP server, or the app or service it connects to, act through that server's tools, also when a local folder or file has the same name.");
     try expectDefaultPromptContains("questions about fx");
     try expectDefaultPromptContains("https://fx.sh/llms.txt");
     try expectDefaultPromptContains("(dev channel only, ships in v...)");

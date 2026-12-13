@@ -64,6 +64,7 @@ import { expectPermissionModeContext } from "./permission-mode-context";
 import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
+import { writtenBytesHolding } from "./tape-writes";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -1969,10 +1970,10 @@ function heldReadResponse(
 
 /// The cursor's visibility after the last paint that drew `draft`: the last
 /// `ESC[?25h` or `ESC[?25l` from that draw to the next paint's start, or null
-/// when no paint drew it. It reads fx's stdout writes joined, so a draft or a
-/// marker that two writes split reads whole (FXC-4165).
-function cursorAfterLastDraw(frames: TapeFrame[], draft: string): "h" | "l" | null {
-  const text = joinStdout(frames).text;
+/// when no paint drew it. It reads `text`, fx's stdout writes joined, one
+/// character for each byte, so a draft or a marker that two writes split reads
+/// whole (FXC-4165).
+function cursorAfterLastDraw(text: string, draft: string): "h" | "l" | null {
   const drawn = text.lastIndexOf(Buffer.from(draft, "utf8").toString("binary"));
   if (drawn < 0) return null;
   const nextPaint = text.indexOf("\x1b[?2026h", drawn);
@@ -1993,7 +1994,7 @@ test("the cursor check after a typed draft reads a paint that two writes split",
       for (let cut = 1; cut < paint.length; cut += 1) {
         const tapePath = join(dir, `${cursor}-${cut}.fxtape`);
         writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]));
-        expect({ cut, cursor: cursorAfterLastDraw(readTapeFrames(tapePath), "my draft") }).toEqual({ cut, cursor });
+        expect({ cut, cursor: cursorAfterLastDraw(joinStdout(readTapeFrames(tapePath)).text, "my draft") }).toEqual({ cut, cursor });
       }
     }
   } finally {
@@ -6163,7 +6164,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendLiteral(draft);
       const pane = await waitForAllText(session, [draft, "Working"]);
 
-      const cursor = cursorAfterLastDraw(await readWholeStdoutFrames(tapePath, TIMEOUT), draft);
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the draw the screen shows.
+      const written = await writtenBytesHolding(tapePath, "the draft's draw and its cursor", (bytes) =>
+        cursorAfterLastDraw(bytes.toString("binary"), draft) !== null, TIMEOUT);
+      const cursor = cursorAfterLastDraw(written.toString("binary"), draft);
 
       expect(pane).toContain("Working");
       expect(cursor).toBe("h");
@@ -11642,6 +11647,74 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // restore when the link is the row's first content.
       expect(line).toContain("\x1b[38;5;75m");
       expect(line).toContain("\x1b[4m");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a link label shows its bold and code as styles in a paragraph and a table cell",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-link-label-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const stderrPath = join(root, "stderr.log");
+
+      const labelGateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "Opened [**PR #536**](https://example.com/536) end\n\n" +
+            "| Link | Note |\n" +
+            "| --- | --- |\n" +
+            "| [`fx ask --json` tool calls](https://example.com/ask) | code |\n",
+        ),
+      ]);
+      gateway = labelGateway;
+      session = await TmuxSession.create({
+        cwd: workspace,
+        width: 100,
+        height: 30,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-link-label-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: labelGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: labelGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: labelGateway.chatUrl,
+          FX_MODEL: MODEL,
+        },
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("link labels please");
+      await session.waitForText("Note", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const escapes = await session.captureFullScrollbackEscapes();
+      const shown = (line: string) =>
+        line.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+      const rows = escapes.split("\n");
+
+      const opened = rows.find((row) => row.includes("Opened")) ?? "";
+      expect(shown(opened)).toBe("  Opened PR #536 end");
+      expect(opened).toContain("\x1b]8;id=fx-");
+      expect(opened).toContain("https://example.com/536");
+      // tmux writes a cell's SGR before the link that holds it.
+      const beforeLabel = opened.slice(opened.indexOf("Opened"), opened.indexOf("PR #536"));
+      const labelSgr = [...beforeLabel.matchAll(/\x1b\[([0-9;]*)m/g)];
+      expect(labelSgr.some((sgr) => sgr[1].split(";").includes("1"))).toBe(true);
+
+      // The column is as wide as the label as shown, without its backticks.
+      const label = "fx ask --json tool calls";
+      const header = rows.find((row) => row.includes("Note")) ?? "";
+      expect(shown(header)).toBe(`  │ ${"Link".padEnd(label.length)} │ Note │`);
+      const cell = rows.find((row) => row.includes("tool calls")) ?? "";
+      expect(shown(cell)).toBe(`  │ ${label} │ code │`);
+      expect(cell).toContain("https://example.com/ask");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
   );

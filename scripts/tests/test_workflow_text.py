@@ -14,6 +14,7 @@ from scripts.tests.workflow_text import (
     read_workflow,
     run_script,
     step_index,
+    trigger_blocks,
     workflow_files,
     workflow_jobs,
     workflow_step,
@@ -155,6 +156,37 @@ class WorkflowJobsTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     workflow_jobs(workflow)
 
+    def test_a_line_left_of_the_job_keys_must_be_a_job_header(self) -> None:
+        # The deep review of #6161: `  b:#note` read as job b, which YAML
+        # does not. The gate of #6193: read as part of job a, it hid b's
+        # lines, so a check that b has a key passed on a's.
+        head = "on: push\njobs:\n  a:\n    runs-on: x\n"
+        for line in ("  b:#note", "  b :", '  "b":', "   b:", " b:", "\tb:", "  - b", "  b: {runs-on: y}"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(AssertionError, "no job header"):
+                    workflow_jobs(f"{head}{line}\n    runs-on: y\n")
+        workflow = f"{head}  # b:#note\n  c: # note\n    runs-on: y\n  d:"
+        self.assertEqual(["a", "c", "d"], list(workflow_jobs(workflow)))
+        self.assertEqual("  # b:#note\n", workflow_jobs(workflow)["a"][-len("  # b:#note\n") :])
+
+
+class TriggerBlocksTests(unittest.TestCase):
+    def test_each_trigger_maps_to_the_lines_below_its_header(self) -> None:
+        workflow = (
+            "on:\n  workflow_call:\n    secrets:\n      TOKEN:\n        required: false\n"
+            "  # A comment at the trigger indent stays in the block above.\n"
+            "  workflow_dispatch: {}\n    # deeper workflow_dispatch:\npermissions: {}\n"
+        )
+        blocks = trigger_blocks(workflow)
+        self.assertEqual(["workflow_call", "workflow_dispatch"], list(blocks))
+        self.assertIn("      TOKEN:\n", blocks["workflow_call"])
+        self.assertNotIn("TOKEN", blocks["workflow_dispatch"])
+
+    def test_a_trigger_it_cannot_read_raises(self) -> None:
+        for on in ("on: push\n", "on:\n  push:\n  push:\n", "on:\n    push:\n", "on:\n  push: [main]\n", "on:\n  push:{}\n"):
+            with self.subTest(on=on), self.assertRaises(AssertionError):
+                trigger_blocks(on + "jobs:\n")
+
 
 class WorkflowStepTests(unittest.TestCase):
     STEP = "      - name: Build\n"
@@ -251,6 +283,16 @@ class FirstCodeLineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a line start"):
             first_code_line("foo bar\nbaz\n", "baz", 0, 3)
         self.assertEqual(0, first_code_line("foo bar\n", "bar", 0, 8))
+
+    def test_an_offset_outside_the_text_is_refused(self) -> None:
+        # The deep review of #6161: -1, which step_start returns for a missing
+        # step, wrapped around to the text's end, and an offset past the end
+        # raised IndexError.
+        for start, end in ((-1, None), (0, -1), (99, None), (0, 99), (-9, None)):
+            with self.subTest(start=start, end=end):
+                with self.assertRaisesRegex(ValueError, "not a line start"):
+                    first_code_line("foo\n\n", "foo", start, end)
+        self.assertEqual(-1, first_code_line("foo\n\n", "foo", 5))
 
     def test_it_reads_only_between_start_and_end(self) -> None:
         sign = self.TEXT.index("      - name: Sign")

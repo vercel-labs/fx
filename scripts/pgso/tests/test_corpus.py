@@ -34,8 +34,9 @@ from scripts.tests.workflow_text import workflow_job, workflow_job_span
 
 def job_timeout_minutes(workflow: str, job: str) -> int:
     """The `timeout-minutes:` of job `job` itself: its whole line at the job's
-    key indent. A comment, or a step's own timeout, is not the job's."""
-    found = re.search(r"(?m)^    timeout-minutes: (\d+)[ \t]*(?:#.*)?$", workflow_job(workflow, job))
+    key indent. A comment, or a step's own timeout, is not the job's, and a
+    `#` glued to the digits makes the value a string, as YAML reads it."""
+    found = re.search(r"(?m)^    timeout-minutes: ([0-9]+)(?:[ \t]+(?:#.*)?)?$", workflow_job(workflow, job))
     if found is None:
         raise AssertionError(f"job {job} has no timeout-minutes")
     return int(found.group(1))
@@ -2004,6 +2005,20 @@ class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
         behavior = workflow_job(broken, "behavior")
         self.assertIn("# timeout-minutes: 9999", behavior)
         self.assertEqual(1, job_timeout_minutes(broken, "behavior"))
+
+    def test_a_hash_glued_to_the_digits_is_no_timeout(self) -> None:
+        # The deep review of #6161: `90#note` read as 90, but YAML reads it as
+        # the string "90#note", which GitHub refuses as a timeout.
+        # The gate of #6193: `\d` read Unicode digits as 90, but YAML reads
+        # them as a string.
+        for value in ("90#note", "90\t#note", "90 # note", "\u0669\u0660", "\uff19\uff10"):
+            with self.subTest(value=value):
+                workflow = f"on: push\njobs:\n  behavior:\n    timeout-minutes: {value}\n"
+                if not value.startswith("90") or value == "90#note":
+                    with self.assertRaisesRegex(AssertionError, "no timeout-minutes"):
+                        job_timeout_minutes(workflow, "behavior")
+                else:
+                    self.assertEqual(90, job_timeout_minutes(workflow, "behavior"))
 
 
 class PgsoTmuxCleanupTests(unittest.TestCase):

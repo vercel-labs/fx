@@ -56,7 +56,7 @@ def runs_on_main(workflow: str) -> bool:
     return re.search(r"(?m)^  (?:push|schedule|workflow_run):", triggers) is not None
 
 
-CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)[ \t]*(?:#.*)?$")
+CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflows_main_runs(workflows: dict[str, str]) -> set[str]:
@@ -374,6 +374,17 @@ class ZigCacheTests(unittest.TestCase):
         restorer = "on:\n  pull_request:\njobs:\n" + job(SETUP.format(key="dev-release-linux-x86_64"))
         self.assertEqual(
             [], zig_cache_problems({"dev-release.yml": dev_release, "dev-build.yml": build, "tla.yml": restorer})
+        )
+
+    def test_a_call_with_a_glued_hash_names_another_file(self) -> None:
+        # A `#` glued to the path is part of it, as YAML reads it, so the
+        # call names no workflow here; a comment after whitespace does not.
+        build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        caller = "on:\n  push:\njobs:\n  build:\n    uses: ./.github/workflows/dev-build.yml{}\n"
+        workflows = {"dev-build.yml": build}
+        self.assertEqual({"dev-release.yml"}, workflows_main_runs({**workflows, "dev-release.yml": caller.format("#x")}))
+        self.assertEqual(
+            {"dev-release.yml", "dev-build.yml"}, workflows_main_runs({**workflows, "dev-release.yml": caller.format(" # x")})
         )
 
     def test_a_key_saved_only_by_a_workflow_no_main_run_calls_fails(self) -> None:

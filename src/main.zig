@@ -794,6 +794,10 @@ const App = struct {
     /// subagent is on screen points it at `main_agent`. Read only through
     /// `screenAgent`.
     screen_owner: ?*agents.Agent = null,
+    /// The loop pass whose drain budget every agent's tick shares, while
+    /// `tickAgentsInOnePass` runs; outside it each tick has its own budget.
+    drain_pass: ?app_worker_runtime.DrainPass = null,
+    drain_pass_count: u64 = 0,
     /// Every agent the app runs besides the first instance: the other
     /// instances, in launch order, and the subagents, in the order they
     /// started, each marked by its role. Owned by
@@ -4654,10 +4658,7 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             if (self.monitor_enabled) MonitorAppRuntime.tick(self);
         }
-        try tickAgentInContext({}, self, self.screenAgent());
-        // Every other agent keeps working while it is hidden, each handled in
-        // its own context.
-        try AgentsAppRuntime.tickChildren(self, {}, tickAgentInContext);
+        try self.tickAgentsInOnePass(app_worker_runtime.interactive_drain_budget_ns);
         AgentsAppRuntime.noteFinishedTurns(self);
         self.releaseHeldNotifications();
         AgentsAppRuntime.settleChildRuns(self);
@@ -4956,10 +4957,10 @@ const App = struct {
         return AgentsAppRuntime.waitingNote(self, buf);
     }
 
-    /// The footer note for hidden subagents working, such as
+    /// How many hidden subagents work, which the footer shows as
     /// "1 subagent working".
-    pub fn hiddenAgentWorkingNote(self: *App, buf: []u8) []const u8 {
-        return AgentsAppRuntime.workingNote(self, buf);
+    pub fn hiddenSubagentsWorking(self: *App) usize {
+        return AgentsAppRuntime.workingCount(self);
     }
 
     /// The activity row while the agent on screen waits on its subagents.
@@ -4982,8 +4983,29 @@ const App = struct {
         } else {
             // Past the budget the drain puts the rest back, so the loop reads
             // keys and paints before applying them.
-            try WorkerAppRuntime.tickWithinBudget(self, agent, handlers, app_worker_runtime.interactive_drain_budget_ns);
+            const allowance: app_worker_runtime.DrainAllowance = if (self.drain_pass) |pass|
+                pass.allowanceFor(io_mod.nanoTimestamp(), @intFromPtr(agent))
+            else
+                .{ .budget_ns = app_worker_runtime.interactive_drain_budget_ns };
+            try WorkerAppRuntime.tickWithinAllowance(self, agent, handlers, allowance);
         }
+    }
+
+    /// Ticks the agent on screen, then every hidden agent in its own context,
+    /// sharing one drain budget of `budget_ns` among them.
+    fn tickAgentsInOnePass(self: *App, budget_ns: i128) anyerror!void {
+        self.drain_pass = .begin(
+            io_mod.nanoTimestamp(),
+            budget_ns,
+            @intFromPtr(self.screenAgent()),
+            AgentsAppRuntime.guaranteedDrainKey(self, self.drain_pass_count),
+        );
+        self.drain_pass_count +%= 1;
+        defer self.drain_pass = null;
+        try tickAgentInContext({}, self, self.screenAgent());
+        // Every other agent keeps working while it is hidden, each handled in
+        // its own context.
+        try AgentsAppRuntime.tickChildren(self, {}, tickAgentInContext);
     }
 
     /// Handles the events and paced text of the agent in context.
@@ -5498,25 +5520,7 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
     app_entry_runtime.armCrashRecord(cfg, cli_args);
     const before = try app_entry_runtime.runBeforeInteractive(alloc, cli_args, cfg);
     switch (before) {
-        .interactive => |launch| {
-            const env_block = environBlockFromRaw(raw_env);
-            const process_args = argsFromRaw(raw_args);
-            var threaded = std.Io.Threaded.init(alloc, processIoOptions(process_args, env_block));
-            io_mod.setIo(threaded.io());
-
-            var owned_launch = launch;
-            // Interactive shutdown has already persisted the session and
-            // terminated child processes. What remains is freeing memory and
-            // joining threads that can still be waiting on DNS, the network,
-            // or a disk scan, so end the process here. The app is declared in
-            // this scope because those threads still reference it.
-            var app: App = undefined;
-            const outcome = app_entry_runtime.runInteractive(App, &app, alloc, &owned_launch, auth_mode) catch exitFast(1);
-            exitFast(switch (outcome) {
-                .returned => 0,
-                .exit => |code| code,
-            });
-        },
+        .interactive => |launch| runInteractiveToExit(alloc, raw_args, raw_env, launch, auth_mode),
         .returned => {
             if (comptime !build_options.libfx) command_auth.shutdown();
             exitFast(0);
@@ -5526,6 +5530,27 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
             exitFast(code);
         },
     }
+}
+
+// Keep the interactive app's stack space off noninteractive command paths.
+noinline fn runInteractiveToExit(
+    alloc: Allocator,
+    raw_args: []const [*:0]const u8,
+    raw_env: RawEnviron,
+    launch: cli_surface.InteractiveLaunch,
+    auth_mode: credentials.AuthMode,
+) noreturn {
+    var threaded = std.Io.Threaded.init(alloc, processIoOptions(argsFromRaw(raw_args), environBlockFromRaw(raw_env)));
+    io_mod.setIo(threaded.io());
+    var owned_launch = launch;
+    // Shutdown already saved the session and ended child processes. Keep the
+    // app alive until exit because background threads may still reference it.
+    var app: App = undefined;
+    const outcome = app_entry_runtime.runInteractive(App, &app, alloc, &owned_launch, auth_mode) catch exitFast(1);
+    exitFast(switch (outcome) {
+        .returned => 0,
+        .exit => |code| code,
+    });
 }
 
 fn rawArgs(c_argc: c_int, c_argv: [*][*:0]c_char) []const [*:0]const u8 {
@@ -5688,6 +5713,7 @@ fn needsFullEntryConfig(args: []const [:0]const u8) bool {
 }
 
 fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
+    if (cli_surface.plainCommandHelp(builtin_commands.top_level_registry, args) != null) return false;
     if (needsFullEntryConfig(args)) return true;
     const effective_args = cli_surface.argsAfterGlobalLaunchArgs(args);
     if (effective_args.len == 0) return false;
@@ -5846,6 +5872,15 @@ test "full entry config commands also use early threaded io" {
         @as([:0]const u8, "--no-additional-dirs"),
         @as([:0]const u8, "acp"),
     }));
+}
+
+test "plain command help does not request early threaded io" {
+    for ([_][:0]const u8{ "usage", "ask", "acp", "login", "models", "doctor" }) |command| {
+        try std.testing.expect(!needsEarlyThreadedIo(&.{ command, "--help" }));
+        try std.testing.expect(!needsEarlyThreadedIo(&.{ command, "-h" }));
+    }
+    try std.testing.expect(needsEarlyThreadedIo(&.{ "usage", "--json" }));
+    try std.testing.expect(needsEarlyThreadedIo(&.{ "mcp", "add", "local", "--", "app", "-h" }));
 }
 
 test "lightweight local commands do not request early threaded io" {
@@ -10672,6 +10707,47 @@ test "visiting a child agent puts its context, transcript, and pacer on the scre
     try std.testing.expectEqualStrings("child text\n", child.screen.transcript.notebook.transcript.items);
     try std.testing.expect(app.pacer.hasPending());
     try std.testing.expect(child.screen.pacer.hasPending());
+}
+
+fn queueTestPhaseUpdates(agent: *agents.Agent, count: usize) !void {
+    for (0..count) |_| try agent.worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .generating } });
+}
+
+fn testQueuedEvents(agent: *agents.Agent) usize {
+    return agent.worker.worker_events.pending().len;
+}
+
+test "one loop pass shares its drain budget among every agent, and each hidden agent drains in turn" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    var children: [3]*app_agents_runtime.ChildAgent = undefined;
+    for (&children, 0..) |*child, index| {
+        child.* = try addTestChildAgent(&app, &.{'a' + @as(u8, @intCast(index))});
+        try queueTestPhaseUpdates(&child.*.agent, 3);
+    }
+    try queueTestPhaseUpdates(&app.main_agent, 3);
+
+    // A spent budget: the agent on screen and one hidden agent apply one
+    // event each, and the other hidden agents keep their queues.
+    try app.tickAgentsInOnePass(0);
+    try std.testing.expectEqual(@as(usize, 2), testQueuedEvents(&app.main_agent));
+    var drained: usize = 0;
+    for (children) |child| drained += 3 - testQueuedEvents(&child.agent);
+    try std.testing.expectEqual(@as(usize, 1), drained);
+
+    // Each later pass guarantees another hidden agent, so none waits forever.
+    try app.tickAgentsInOnePass(0);
+    try app.tickAgentsInOnePass(0);
+    for (children) |child| try std.testing.expect(testQueuedEvents(&child.agent) < 3);
+
+    // Outside a pass, a tick keeps its own budget and drains its queue.
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 0), testQueuedEvents(&app.main_agent));
 }
 
 test "a hidden main agent's assistant tail lands in its own transcript while a child is on screen" {

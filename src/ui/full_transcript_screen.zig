@@ -5967,12 +5967,19 @@ const PagedLiteralCommandRecord = struct {
         if (!try self.walker.append(self.styles.dim_style)) return error.WindowFilled;
         if (!try self.walker.append(detail_indent[0..self.gutterWidth()])) return error.WindowFilled;
         // The tabs at the row's last column draw nothing, as in the shared
-        // wrap, so the row goes on without them.
-        self.walker.beginText();
-        var pieces = std.mem.splitScalar(u8, self.pending_row.items, '\t');
-        while (pieces.next()) |piece| {
-            if (!try self.walker.appendTextPiece(piece, "")) return error.WindowFilled;
+        // wrap, so the row goes on without them. The walker measures the row
+        // as the screen gets it, joined, in one text: a character after such
+        // a tab can join the one before it, as U+FE0F makes a keycap's base
+        // or an emoji wide (FXC-4373). The row is cleared next, so its tabs
+        // go in place.
+        var kept: usize = 0;
+        for (self.pending_row.items) |byte| {
+            if (byte == '\t') continue;
+            self.pending_row.items[kept] = byte;
+            kept += 1;
         }
+        self.pending_row.shrinkRetainingCapacity(kept);
+        if (!try self.walker.append(self.pending_row.items)) return error.WindowFilled;
         if (!try self.walker.append(self.styles.reset_style)) return error.WindowFilled;
         if (!try self.walker.append("\n")) return error.WindowFilled;
         self.pending_row.clearRetainingCapacity();
@@ -6757,6 +6764,76 @@ test "a pending key stops a paged command record in a long run of tabs past the 
         try std.testing.expectError(error.InputPending, projector.append(alloc, text));
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
+}
+
+// From #6053's deep review (FXC-4373): the record sent a row it held to the
+// walker in pieces cut at its tabs at the row's last column, which draw
+// nothing, but the screen got the pieces joined. A keycap's base or an emoji
+// before such a tab joins the U+FE0F after it into one wide character, which
+// the walker measured as narrow ones: it counted a row too few, or kept the
+// wide one at one column, where it draws as `?`, so Ctrl+O lost its tail.
+test "a paged command record measures each row it emits as the screen draws it, joined across the tabs that draw nothing" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "1\t\u{fe0f}\u{20e3}", "\u{2764}\t\u{fe0f}" }) |joined| for ([_]u16{ 1, 6, 80 }) |cols| {
+        errdefer std.debug.print("{f} at {d} columns\n", .{ std.zig.fmtString(joined), cols });
+        var measure = ProjectionRowWalker.initMeasure(cols, null);
+        var paged = PagedLiteralCommandRecord{ .walker = &measure, .styles = plain };
+        defer paged.deinit(alloc);
+        // Each line puts the base at its row's last column, where the tab
+        // draws nothing, and goes on past the row with no space, so the
+        // record holds the row and emits it when the next row starts. Past
+        // the exact limit, so the record walks its text.
+        const content_cols = paged.contentCols();
+        text.clearRetainingCapacity();
+        while (text.items.len <= command_record_exact_bytes) {
+            try text.appendNTimes(alloc, 'x', content_cols - 1);
+            try text.appendSlice(alloc, joined);
+            try text.appendNTimes(alloc, 'y', content_cols + 3);
+            try text.append(alloc, '\n');
+        }
+        // The last row holds text, so the terminal touches each row the
+        // walker counts.
+        text.shrinkRetainingCapacity(text.items.len - 1);
+        try paged.append(alloc, text.items);
+        try paged.finish(alloc);
+        // The shared wrap of the whole record, as the walker measures it.
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, plain, text.items, cols);
+        defer alloc.free(expected);
+        var shared = ProjectionRowWalker.initMeasure(cols, null);
+        _ = try shared.append(expected);
+        try std.testing.expectEqual(shared.totalRows(), measure.totalRows());
+        // The rows are the bytes the walker draws for the shared wrap, with a
+        // `?` for a wide character at one column, and fx's terminal engine
+        // draws them on as many rows as the walker counts.
+        var shared_window = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer shared_window.deinit();
+        _ = try shared_window.append(expected);
+        const shared_rows = try shared_window.toOwnedSlice();
+        defer alloc.free(shared_rows);
+        var window = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer window.deinit();
+        var drawn = PagedLiteralCommandRecord{ .walker = &window, .styles = plain };
+        defer drawn.deinit(alloc);
+        try drawn.append(alloc, text.items);
+        try drawn.finish(alloc);
+        const rows = try window.toOwnedSlice();
+        defer alloc.free(rows);
+        try std.testing.expectEqualStrings(shared_rows, rows);
+        var grid = try vt_emulator.Grid.init(alloc, cols, @intCast(window.totalRows() + 2));
+        defer grid.deinit();
+        var stats: vt_emulator.FeedStats = .{};
+        try grid.feedWithStats(rows, &stats);
+        try std.testing.expectEqual(window.totalRows(), stats.max_row_touched);
+    };
 }
 
 // FXC-4139: a tab at the row's last column starts no row, so a record walked a

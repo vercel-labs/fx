@@ -2107,6 +2107,16 @@ export class TmuxSession {
     rmSync(this.launchScriptPath, { force: true });
   }
 
+  /// Ends the session by name on its own server, for a kill() that threw.
+  /// tmux stops a server with its last session, so this stops the shared
+  /// test server or an isolated one only when nothing else runs on it.
+  endAfterFailedKill(): void {
+    liveSessions.delete(this);
+    try {
+      this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
+    } catch {}
+  }
+
   /// The names of the sessions the server runs: none when the server is
   /// gone, and null when tmux failed for another reason or listed nothing,
   /// which say nothing about them: a server that runs no session exits.
@@ -2156,9 +2166,20 @@ export class TmuxSession {
 /// than a hundred, so each server is listed once and only the sessions still
 /// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
 /// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
+/// A kill that throws still ends its session by name, the later sessions
+/// still end, and the errors are thrown together at the end (FXC-4349).
 export async function killLiveTmuxSessions(): Promise<void> {
   const running = new Map<string, ReadonlySet<string> | null>();
-  for (const session of [...liveSessions]) await session.killAtRunEnd(running);
+  const failures: unknown[] = [];
+  for (const session of [...liveSessions]) {
+    try {
+      await session.killAtRunEnd(running);
+    } catch (error) {
+      session.endAfterFailedKill();
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
 }
 
 export function shellQuote(value: string): string {

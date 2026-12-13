@@ -313,6 +313,11 @@ test "a question's cancel in a later turn parks the notice of an earlier turn th
         }
 
         pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+
+        /// Its own agent is the one on its screen (`agents.screenAgentOf`).
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
     };
     var app: App = .{ .alloc = alloc };
     const agent = &app.main_agent;
@@ -358,6 +363,11 @@ test "a question's cancel that reached no turn keeps no notice and says Cancelle
         }
 
         pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+
+        /// Its own agent is the one on its screen (`agents.screenAgentOf`).
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
     };
     var app: App = .{ .alloc = alloc };
     const agent = &app.main_agent;

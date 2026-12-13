@@ -1831,10 +1831,30 @@ const AcpElicitationResponderContext = struct {
 /// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
 pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.findScalar(u8, text, 0x1b) == null) return text;
+    return (try stripAnsiPrefixAlloc(alloc, text, std.math.maxInt(usize))).text;
+}
+
+/// What `stripAnsiPrefixAlloc` keeps of a text, and whether it left text out.
+pub const StrippedPrefix = struct { text: []const u8, cut: bool };
+
+/// `stripAnsiAlloc`, kept to the first `max_bytes` bytes of the text it shows,
+/// cut before a character that would pass them. The escapes come out before
+/// the cut, so the cut never splits one, and a link the cut leaves open closes
+/// with its target, so text that fx puts after the result, such as a cut
+/// marker, is never read as part of an escape or a link. `cut` is true when
+/// shown text was left out; escapes left out are not counted. Returns a prefix
+/// of `text` when it holds no escape byte; callers free the result only when
+/// it does not start where `text` does.
+pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize) !StrippedPrefix {
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
+        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes);
+        return .{ .text = prefix, .cut = prefix.len < text.len };
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var open_link_uri: ?[]const u8 = null;
+    var kept: usize = 0;
+    var cut = false;
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
@@ -1854,14 +1874,23 @@ pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
             }
             index = end;
         } else {
-            try out.append(alloc, text[index]);
+            // A character's first byte admits the whole character, so the
+            // cut falls between two characters.
+            const byte = text[index];
+            const units: usize = if (byte & 0xc0 == 0x80) 1 else std.unicode.utf8ByteSequenceLength(byte) catch 1;
+            if (units > max_bytes - kept) {
+                cut = true;
+                break;
+            }
+            try out.append(alloc, byte);
+            kept += 1;
             index += 1;
         }
     }
-    // A link left open by a chunk boundary still closes with its target so
-    // the emitted Markdown stays balanced.
+    // A link left open by a chunk boundary or the cut still closes with its
+    // target so the emitted Markdown stays balanced.
     if (open_link_uri) |uri| try appendMarkdownLinkClose(alloc, &out, uri);
-    return try out.toOwnedSlice(alloc);
+    return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
 }
 
 fn appendMarkdownLinkClose(alloc: Allocator, out: *std.ArrayList(u8), uri: []const u8) !void {
@@ -2012,7 +2041,7 @@ pub fn isManualCompactParams(
 
 const rename_command = "/rename";
 
-fn commandOfText(trimmed: []const u8) ?PromptCommand {
+pub fn commandOfText(trimmed: []const u8) ?PromptCommand {
     if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
     if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
     const after = trimmed[rename_command.len..];
@@ -2330,13 +2359,50 @@ fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why:
     defer current.deinit(alloc);
     const info = try session.sink.info(alloc);
     defer if (info) |saved| if (saved.title) |title| alloc.free(title);
-    var note: std.Io.Writer.Allocating = .init(alloc);
-    defer note.deinit();
     const title = if (info) |saved| saved.title orelse current.title else current.title;
-    try note.writer.print("Kept \"{s}\": {s}", .{ title, why });
-    if (detail.len > 0) try note.writer.print(" ({s})", .{detail});
+    const note = try keptTitleNote(alloc, title, why, detail);
+    defer alloc.free(note);
+    sendRenameNote(ctx, .warning, note);
+}
+
+/// `Kept "<title>": <why> (<detail>).` Caller owns the result. The title can
+/// come from the first prompt and the detail from a provider's reply, so each
+/// loses its escapes on its own, before fx's words follow it, and the strip of
+/// the whole note never reads those words as part of an escape or a link.
+fn keptTitleNote(alloc: Allocator, title: []const u8, why: []const u8, detail: []const u8) ![]u8 {
+    const shown_title = try stripAnsiAlloc(alloc, title);
+    defer if (shown_title.ptr != title.ptr) alloc.free(shown_title);
+    const shown_detail = try stripAnsiAlloc(alloc, detail);
+    defer if (shown_detail.ptr != detail.ptr) alloc.free(shown_detail);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    errdefer note.deinit();
+    try note.writer.print("Kept \"{s}\": {s}", .{ shown_title, why });
+    if (shown_detail.len > 0) try note.writer.print(" ({s})", .{shown_detail});
     try note.writer.writeAll(".");
-    sendRenameNote(ctx, .warning, note.written());
+    return note.toOwnedSlice();
+}
+
+// From #6151's review (FXC-4416): a title taken from the first prompt, or a
+// detail from a provider's reply, came before fx's words in the note, and the
+// strip of the whole note read those words into an escape or a link that the
+// title or the detail left open.
+test "a kept-title note keeps fx's words out of the title's and the detail's escapes" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { title: []const u8, detail: []const u8, shown: []const u8 }{
+        // The title's link closes in the title, before fx's words.
+        .{ .title = "\x1b]8;;https://a.example\x1b\\pasted", .detail = "", .shown = "Kept \"[pasted](https://a.example)\": why." },
+        .{ .title = "abc\x1b]8;;htt", .detail = "", .shown = "Kept \"abc\": why." },
+        .{ .title = "plain", .detail = "HTTP 500 \x1b[31", .shown = "Kept \"plain\": why (HTTP 500 )." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f} {f}\n", .{ std.zig.fmtString(case.title), std.zig.fmtString(case.detail) });
+        const note = try keptTitleNote(alloc, case.title, "why", case.detail);
+        defer alloc.free(note);
+        // What `sendNotice` and `sendNoticeAsText` send.
+        const shown = try stripAnsiAlloc(alloc, note);
+        defer if (shown.ptr != note.ptr) alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
 }
 
 fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
@@ -2358,8 +2424,13 @@ fn titleFromRecentMessages(
     session: *server.ActiveSessionState,
 ) !RecentTitle {
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
-        return .{ .kept = .{ .why = "nothing to name yet: send a message first" } };
+        return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
     defer alloc.free(excerpt);
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| signed_in: {
+        if (server.signInRequiredError(err, session.provider) == null) return err;
+        break :signed_in false;
+    };
+    if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     const call = switch (acpTitleCall(state, session)) {
         .ready => |ready| ready,
         .unavailable => |why| return .{ .kept = .{ .why = why } },
@@ -2470,14 +2541,22 @@ pub fn handlePromptWithInputId(
         .unused_v2_input_id = v2_input_id,
     };
     defer scope.release();
-    const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
-        return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
-    if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
-    if (!ultrafastPromptAllowed(state, session)) {
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Ultrafast mode requires a verified compatible Gateway model",
-        } };
+    const classified: Preclassified = preclassified orelse
+        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
+    // `/rename` sends no turn, so the turn's sign-in and Ultrafast checks do
+    // not hold it up: a typed title needs no model, and a bare one checks
+    // the sign-in for its own title request (`titleFromRecentMessages`).
+    const renames = classified == .command and classified.command == .rename;
+    if (!renames) {
+        const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
+            return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
+        if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
+        if (!ultrafastPromptAllowed(state, session)) {
+            return .{ .rpc_error = .{
+                .code = ErrorCode.invalid_request,
+                .message = "Ultrafast mode requires a verified compatible Gateway model",
+            } };
+        }
     }
 
     const params = msg.params_raw orelse {
@@ -2556,8 +2635,6 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    const classified: Preclassified = preclassified orelse
-        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
     switch (classified) {
         .turn => {},
         .command => |command| {
@@ -3001,7 +3078,7 @@ const AcpTitleCall = union(enum) {
 };
 
 fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
-    const no_model: AcpTitleCall = .{ .unavailable = "this provider has no title model" };
+    const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };
     const bundle = state.cfg.provider_set.select(session.provider);
     const provider_title_model = bundle.title_model orelse return no_model;
     // A Token Pass session of a team with Token Pass titles itself with a
@@ -3013,7 +3090,7 @@ fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSession
     const agent_stream = bundle.agent_stream orelse return no_model;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
-        return .{ .unavailable = "the title model needs a sign-in that this provider takes" };
+        return .{ .unavailable = session_title_generation.needs_sign_in_text };
     }
     return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
 }
@@ -4874,14 +4951,36 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
+/// The query and the address are the model's words, so they lose their
+/// escapes (`stripAnsiAlloc`) before the label clips them and adds fx's
+/// "...", which a link or an escape left open would otherwise take.
 fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
-    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, progress);
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
+    };
+    const plain_query = try stripAnsiAlloc(alloc, query);
+    defer if (plain_query.ptr != query.ptr) alloc.free(plain_query);
+    const plain: types.WebSearchProgress = switch (progress) {
+        .query_started => .{ .query_started = plain_query },
+        .results_received => |entry| .{ .results_received = .{ .query = plain_query, .result_count = entry.result_count } },
+    };
+    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, plain);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
 
 fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebFetchProgress) !void {
-    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, progress);
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    const plain_url = try stripAnsiAlloc(alloc, url);
+    defer if (plain_url.ptr != url.ptr) alloc.free(plain_url);
+    const plain: types.WebFetchProgress = switch (progress) {
+        .fetching => .{ .fetching = plain_url },
+        .converting => .{ .converting = plain_url },
+    };
+    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, plain);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
@@ -7428,6 +7527,80 @@ test "ACP command progress joins characters split per call and stream and escape
     try std.testing.expectEqualStrings("go \xe2\x82\xac\\xf0\\x90", second_text);
 }
 
+/// The text of a parsed `tool_call_update`'s first content, or null when it
+/// has none. Borrows from `update`.
+fn contentText(update: std.json.Value) ?[]const u8 {
+    const content = update.object.get("content") orelse return null;
+    return content.array.items[0].object.get("content").?.object.get("text").?.string;
+}
+
+// From #6151's review (FXC-4417): a web search's query and a fetch's address
+// are the model's words, and their progress updates sent them with their
+// escapes. They lose them before the label clips them, so fx's "..." is never
+// read into a link that the clip left open.
+test "ACP web progress updates show the query and the address without escapes, with fx's ellipsis outside any link" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const Case = struct { progress: union(enum) { search: types.WebSearchProgress, fetch: types.WebFetchProgress }, shown: []const u8 };
+    for ([_]Case{
+        .{ .progress = .{ .search = .{ .query_started = "\x1b[31mred\x1b[0m query" } }, .shown = "Searching red query" },
+        .{ .progress = .{ .search = .{ .results_received = .{ .query = link ++ "docs\x1b]8;;\x1b\\", .result_count = 2 } } }, .shown = "Found 2 results for [docs](https://a.example)" },
+        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 116) ++ "..." },
+        .{ .progress = .{ .fetch = .{ .fetching = "https://a.example/\x1b[31mpage" } }, .shown = "Fetching https://a.example/page" },
+        .{ .progress = .{ .fetch = .{ .converting = "https://a.example/\x1b[1mpage\x1b[0m" } }, .shown = "Converting https://a.example/page" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.shown});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        switch (case.progress) {
+            .search => |progress| try writeWebSearchProgressUpdate(alloc, &out.writer, "call_web", progress),
+            .fetch => |progress| try writeWebFetchProgressUpdate(alloc, &out.writer, "call_web", progress),
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.shown, contentText(parsed.value).?);
+    }
+}
+
+// #6151's review (FXC-4417): its final updates had tests only for completed
+// shell output.
+test "ACP final tool updates lose their escapes when they fail, hold only escapes, or hold no text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    try ctx.sendToolCallErrorWithCommandResult("call_failed", "\x1b[31mfailed\x1b[0m \x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07", null);
+    try ctx.sendToolCallCompletedWithCommandResult("call_escapes", "\x1b[31m\x1b[0m", null);
+    try ctx.sendToolCallCompletedWithCommandResult("call_none", null, null);
+
+    const Want = struct { id: []const u8, status: []const u8, text: ?[]const u8 };
+    const wants = [_]Want{
+        .{ .id = "call_failed", .status = "failed", .text = "failed docs" },
+        .{ .id = "call_escapes", .status = "completed", .text = "" },
+        .{ .id = "call_none", .status = "completed", .text = null },
+    };
+    var frames = std.mem.splitScalar(u8, capture.out.items, '\n');
+    var seen: usize = 0;
+    while (frames.next()) |frame| {
+        if (frame.len == 0) continue;
+        try std.testing.expect(std.mem.find(u8, frame, "\\u001b") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?;
+        const want = wants[seen];
+        try std.testing.expectEqualStrings(want.id, update.object.get("toolCallId").?.string);
+        try std.testing.expectEqualStrings(want.status, update.object.get("status").?.string);
+        if (want.text) |expected| try std.testing.expectEqualStrings(expected, contentText(update).?) else try std.testing.expect(contentText(update) == null);
+        seen += 1;
+    }
+    try std.testing.expectEqual(wants.len, seen);
+}
+
 test "ACP command output from a worker thread keeps its own lock beside the turn's cards" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -8544,6 +8717,30 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
 
 // From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
 // never ends for a link's opener, which no terminal does (`link_rows`).
+test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two characters" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
+    for ([_]Case{
+        // Escapes count for nothing.
+        .{ .text = "\x1b[31mab\x1b[0mcd", .max = 3, .shown = "abc", .cut = true },
+        // A character that would pass the limit stays out whole.
+        .{ .text = "a\x1b[1m\u{e9}", .max = 2, .shown = "a", .cut = true },
+        // Escapes alone after the limit leave no text out.
+        .{ .text = "ab\x1b[0m", .max = 2, .shown = "ab", .cut = false },
+        // A link the cut leaves open closes with its target.
+        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 4, .shown = "[link](https://a.example)", .cut = true },
+        // With no escape, a prefix of the text, cut between two characters.
+        .{ .text = "a\u{e9}", .max = 2, .shown = "a", .cut = true },
+        .{ .text = "abc", .max = 3, .shown = "abc", .cut = false },
+    }) |case| {
+        errdefer std.debug.print("{f} max={d}\n", .{ std.zig.fmtString(case.text), case.max });
+        const result = try stripAnsiPrefixAlloc(alloc, case.text, case.max);
+        defer if (result.text.ptr != case.text.ptr) alloc.free(result.text);
+        try std.testing.expectEqualStrings(case.shown, result.text);
+        try std.testing.expectEqual(case.cut, result.cut);
+    }
+}
+
 test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
     const alloc = std.testing.allocator;
     const cut = try stripAnsiAlloc(alloc, "see \x1b]8;;https://example.com");
