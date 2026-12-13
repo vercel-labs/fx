@@ -46,6 +46,10 @@ const ImageBlocks = kill_ring.ImageBlocks;
 /// (`provider_picker_runtime.openGoogleApiKeyPrompt`).
 pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
 
+/// The footer panels a typed command opens in the composer's place:
+/// `/statusline`, the info panel, and `/workspace`.
+pub const CompactCommandMenu = enum { statusline, info_panel, workspace };
+
 /// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {
     picker: ModelPicker,
@@ -96,6 +100,15 @@ pub const Runtime = struct {
     /// (`giveBack`), until the app takes it to make the `$` list follow that
     /// draft as if it were typed (`app_input_runtime.syncSkillListToGivenBackDraft`).
     draft_given_back: bool = false,
+
+    /// The compact command menu that shows, if any. Each draws in the
+    /// composer's place and takes no text.
+    pub fn activeCompactCommandMenu(self: *const Runtime) ?CompactCommandMenu {
+        if (self.statusline_menu.active) return .statusline;
+        if (self.info_panel.active) return .info_panel;
+        if (self.workspace_menu.active) return .workspace;
+        return null;
+    }
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
