@@ -2450,6 +2450,60 @@ test("ACP shell's completed and replayed updates hold no escape byte and no link
   }
 }, 45000);
 
+test("ACP shell previews cut at an escape or a link keep the cut marker whole and outside any link, live and after session/load", async () => {
+  // FXC-4416: the 200-byte preview was cut on the raw output and lost its
+  // escapes only after the cut marker followed it, so an escape or a link at
+  // the cut read the marker as part of itself.
+  const zeros = (count: number) => `head -c ${count} /dev/zero | tr '\\0' 0`;
+  const link = (text: string) => `printf '\\033]8;;https://example.com\\033\\\\${text}\\033]8;;\\033\\\\'`;
+  const marker = "\n... output truncated ...";
+  const cases = [
+    { command: [zeros(197), "printf '\\033[31mred'", zeros(100)], shown: "0".repeat(197) + "red" + marker },
+    { command: [zeros(190), link("link"), zeros(100)], shown: "0".repeat(190) + "[link](https://example.com)" + "0".repeat(6) + marker },
+    { command: [zeros(165), link("click here"), zeros(100)], shown: "0".repeat(165) + "[click here](https://example.com)" + "0".repeat(25) + marker },
+    { command: [zeros(199), "printf '\\033[31m'", zeros(100)], shown: "0".repeat(200) + marker },
+  ];
+  const fixture = createConfiguredProviderFixture(body => {
+    const last = body.messages[body.messages.length - 1];
+    if (last?.role === "tool") return configuredCompletion(body.model, "done");
+    const turn = Number(/Run case (\d)/.exec(JSON.stringify(last))?.[1]);
+    return configuredToolCompletion(body.model, "shell", { request: { action: "run", command: cases[turn].command.join("; ") } }, `call_cut_${turn}`);
+  });
+  const completedText = (lines: any[], turn: number) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === `call_cut_${turn}`)
+    .map((message: any) => message.params.update)
+    .filter((update: any) => update.status === "completed")
+    .map((update: any) => update.content?.[0]?.content?.text);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    for (const [turn, { shown }] of cases.entries()) {
+      const prompt = await runPrompt(client, `Run case ${turn}.`, TIMEOUT);
+      expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+      expect(completedText(prompt.messages, turn)).toEqual([shown]);
+    }
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    const replayed = client.rawLines.map(line => JSON.parse(line));
+    for (const [turn, { shown }] of cases.entries()) expect(completedText(replayed, turn)).toEqual([shown]);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 60000);
+
 test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
