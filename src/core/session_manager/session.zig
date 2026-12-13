@@ -3795,7 +3795,7 @@ const session_tests = struct {
         try testing.expectEqualSlices(schema.Kind, &.{ .item, .turn_cancelling }, kinds[kinds.len - 2 ..]);
     }
 
-    test "a sync that failed leaves the log's bytes unknown, so a later refusal on the full disk takes no mark after it (D40, D117)" {
+    test "a sync that failed after the full disk's clean refusal leaves the log's bytes unknown, so the reserve takes no mark (D40, D117)" {
         if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{});
@@ -3804,15 +3804,20 @@ const session_tests = struct {
         _ = try s.append(&.{ .turn_started, item });
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
-        // A batch that needs its sync lands, and its sync fails.
-        t.fault.fail_next_sync = true;
-        try testing.expectError(error.Io, s.append(&.{.{ .set = .{ .key = .usage, .value = "{}" } }}));
-        // Then the disk fills, and the next piece is refused.
+        // A piece lands and waits for a sync.
+        _ = try s.append(&.{item});
+        // The disk fills, and the next piece is refused before it touches
+        // the log: the session is failed cleanly, with room for the mark.
         t.fault.disk_full = true;
         const large = try largeItem(200 * 1024);
         defer gpa.free(large.data);
-        try testing.expectError(error.Io, s.append(&.{large.event}));
-        try testing.expectError(error.Io, s.append(&.{.turn_cancelling}));
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{large.event}));
+        // Then the sync of the piece before it fails, as another thread's
+        // sync outside the session's lock does.
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, s.syncThrough(s.state.last_seq));
+        // The bytes the log holds are unknown now, so the mark stays out.
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_cancelling}));
         crash(&t, s);
         const kinds = try t.kinds(id);
         defer gpa.free(kinds);
