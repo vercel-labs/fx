@@ -68,6 +68,20 @@ def read_exactly(fd: int, count: int, seconds: float) -> bytes:
     return data
 
 
+@contextlib.contextmanager
+def default_sigterm():
+    """Gives SIGTERM its default action, which a run from a terminal has,
+    while the block starts a child. A test run started with SIGTERM ignored,
+    as `trap '' TERM` starts one, starts each child with it ignored, and a
+    shell cannot undo that, so the child outlived the timeout's SIGTERM
+    until its SIGKILL (FXC-4211)."""
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 class SteppedClock:
     """A monotonic clock that moves only when a test moves it: by setting
     `now`, or by `stall_after_next_read`, which moves it right after the next
@@ -1060,7 +1074,7 @@ class PgsoRunnerTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with self.assertRaisesRegex(PgsoError, "timed out after 0.5 seconds"):
+            with self.assertRaisesRegex(PgsoError, "timed out after 0.5 seconds"), default_sigterm():
                 run_checked(
                     ["/bin/sh", str(script)],
                     cwd=root,

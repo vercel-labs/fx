@@ -846,11 +846,50 @@ fn takeWiped(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) std.mem.Allocator
 /// never read. `std.http` reads such an answer to its end to keep the
 /// connection, and one without a length runs until the server closes it, so
 /// that read could wait forever; Zig 0.17.0 closed the connection instead.
+/// A connection kept for the next request is wiped of what it holds of `req`.
 fn endRequest(req: *std.http.Client.Request) void {
     if (req.method.requestHasBody() and req.reader.state == .received_head) {
         if (req.connection) |connection| connection.closing = true;
     }
+    const client = req.client;
+    const kept_node: ?*std.DoublyLinkedList.Node = if (req.connection) |connection| &connection.pool_node else null;
     req.deinit();
+    if (kept_node) |node| wipeIfIdle(client, node);
+}
+
+/// A connection kept for the next request holds the last request's head and
+/// body, with their credentials, and the last answer, such as a token
+/// endpoint's, so those bytes are wiped while it waits (`RULES.md` R4.8).
+/// `std.http` reads the rest of the answer and puts the connection back in
+/// the pool inside `deinit`, and another request can take it from there at
+/// once, so the wipe runs after `deinit`, under the pool's lock, and only on
+/// a connection still waiting there. The node is only compared: a connection
+/// closed instead of kept is freed, and is never read. The engine imports
+/// only `std`, so it keeps this copy of `src/core/shared/http_pool.zig`'s.
+fn wipeIfIdle(client: *std.http.Client, kept_node: *std.DoublyLinkedList.Node) void {
+    const pool = &client.connection_pool;
+    pool.mutex.lockUncancelable(client.io);
+    defer pool.mutex.unlock(client.io);
+    var next = pool.free.first;
+    while (next) |node| : (next = node.next) {
+        if (node != kept_node) continue;
+        wipeSpent(@alignCast(@fieldParentPtr("pool_node", node)));
+        return;
+    }
+}
+
+/// Zeroes what an idle connection's plaintext buffers hold that no read or
+/// write needs again: all that its writer sent, and all that its reader
+/// handed out or holds past what it read. Bytes read but not yet handed out
+/// stay for the next read, where `closedByServer` looks, and the buffer
+/// positions do not change. Under TLS these are the buffers before
+/// encryption and after decryption.
+fn wipeSpent(connection: *std.http.Client.Connection) void {
+    const writer = connection.writer();
+    std.crypto.secureZero(u8, writer.buffer[writer.end..]);
+    const reader = connection.reader();
+    std.crypto.secureZero(u8, reader.buffer[0..reader.seek]);
+    std.crypto.secureZero(u8, reader.buffer[reader.end..]);
 }
 
 fn now(io: Io) i64 {
@@ -2275,6 +2314,78 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));
     }
+}
+
+/// Answers one request after another on one kept connection, with `bodies`
+/// in order as JSON, then holds the connection open, unanswered, until the
+/// client closes it or the test ends.
+fn serveKeptBodies(server: *Io.net.Server, bodies: []const []const u8) !void {
+    const stream = try server.accept(testing.io);
+    defer stream.close(testing.io);
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(testing.io, &in);
+    var out: [1024]u8 = undefined;
+    var w = stream.writer(testing.io, &out);
+    for (bodies) |body| {
+        try readRequest(&r.interface);
+        try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{body.len});
+        try w.interface.writeAll(body);
+        try w.interface.flush();
+    }
+    // This read only holds the connection open, unanswered. It ends with an
+    // error when the client closes the connection or the test ends, and the
+    // test checks the client, not how this read ends.
+    readRequest(&r.interface) catch {};
+}
+
+test "a kept connection waits idle holding none of a token request, its credentials or its answer, and carries the next request" {
+    const token = "SECRET_MARK-mcp-token";
+    const token_answer = "{\"access_token\":\"" ++ token ++ "\",\"token_type\":\"Bearer\"}";
+    const rpc_answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    // One connection only: a request sent on another would get no answer.
+    var serving = try testing.io.concurrent(serveKeptBodies, .{ &server, &[_][]const u8{ token_answer, rpc_answer } });
+    // The test checks what the client got and holds; an error the server task
+    // returns once it is cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    const port = server.socket.address.getPort();
+    var mcp_url_buffer: [64]u8 = undefined;
+    const mcp_url = try std.mem.print(&mcp_url_buffer, "http://127.0.0.1:{d}/mcp", .{port});
+    var token_url_buffer: [64]u8 = undefined;
+    const token_url = try std.mem.print(&token_url_buffer, "http://127.0.0.1:{d}/token", .{port});
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = mcp_url });
+    defer c.deinit();
+
+    // A token request: its refresh token and client secret go in the body and
+    // the head, and its answer is an access token.
+    try c.fetch(1, .post, token_url, "grant_type=refresh_token&refresh_token=" ++ token, "application/x-www-form-urlencoded", &.{
+        .{ .name = "authorization", .value = "Basic " ++ token },
+    });
+    while (true) switch (try c.next(test_wait_ms)) {
+        .fetched => |f| {
+            try testing.expectEqual(@as(u16, 200), f.status);
+            try testing.expectEqualStrings(token_answer, f.body);
+            break;
+        },
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
+    // The host is done with the answer it read, so only the kept connection
+    // could still hold the token.
+    c.release();
+    try testing.expectEqual(@as(usize, 1), c.http.connection_pool.free_len);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+
+    try c.send(2, .post, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"note\":\"" ++ token ++ "\"}}", &.{
+        .{ .name = "authorization", .value = "Bearer " ++ token },
+    });
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    try testing.expectEqual(@as(usize, 1), c.http.connection_pool.free_len);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 
 test "a URL with a space or control character is refused before it connects, as the server's URL and in a fetch" {

@@ -11,6 +11,7 @@ const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const openai_codex = @import("openai_codex.zig");
 const openai_codex_models = @import("openai_codex_models.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -57,7 +58,8 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
         .body => |body| body,
         .failure => |failure| return .{ .failure = failure },
     };
-    defer alloc.free(body);
+    // The host sent the account's token, which the answer can quote.
+    defer secret.zeroAndFree(alloc, body);
     return openai_codex_models.catalogFromBody(alloc, body);
 }
 
@@ -256,6 +258,27 @@ test "host Codex catalog sends the pinned client version through the host" {
     try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex/models?client_version=" ++ versions.codex_client_version, fake.urls[0]);
     try std.testing.expectEqualStrings("[{\"name\":\"originator\",\"value\":\"fx\"}]", fake.headers[0]);
     try std.testing.expectEqualStrings("gpt-6.1-sol", catalog.items[0].id);
+}
+
+test "FXC-4107: host Codex catalog gives back wiped every block of an answer that quotes a secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The answer outgrows the 16 KiB read, and quotes the secret in a field
+    // the catalog does not keep.
+    const padding: [40_000]u8 = @splat('x');
+    const models = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"models\":[" ++
+        "{\"slug\":\"gpt-6.1-sol\",\"visibility\":\"list\",\"supported_in_api\":true,\"priority\":1,\"supported_reasoning_levels\":[{\"effort\":\"low\"}],\"additional_speed_tiers\":[],\"input_modalities\":[\"text\"],\"context_window\":272000}," ++
+        "{\"slug\":\"gpt-5.6-luna\",\"visibility\":\"list\",\"supported_in_api\":true,\"priority\":2,\"supported_reasoning_levels\":[{\"effort\":\"low\"}],\"additional_speed_tiers\":[],\"input_modalities\":[\"text\"],\"context_window\":272000}]}";
+    var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = models }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try modelCatalogProvider(&context).fetch_fn(&context, scan.allocator(), .{
+        .access = .host_managed,
+        .endpoint = "",
+        .view = .picker,
+    });
+    if (result == .catalog) model_catalog.freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+    try scan.expectWiped();
 }
 
 test "host Codex catalog refuses access the host does not manage" {
