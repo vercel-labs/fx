@@ -4,6 +4,8 @@ const assistant_presentation = @import("../core/agent/assistant_presentation.zig
 const diff_mod = @import("../core/output/diff.zig");
 const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
+const display_width = @import("../core/shared/display_width.zig");
+const link_rows = @import("../core/shared/link_rows.zig");
 const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
@@ -2039,11 +2041,11 @@ fn expectNoStyleOpens(bytes: []const u8) !void {
     var index: usize = 0;
     while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
         const rest = bytes[escape..];
-        if (std.mem.startsWith(u8, rest, "\x1b]8;")) {
-            const params_end = std.mem.findScalarPos(u8, rest, 4, ';') orelse return error.TestUnexpectedResult;
-            const uri = rest[params_end + 1 ..];
-            if (!std.mem.startsWith(u8, uri, "\x1b\\") and !std.mem.startsWith(u8, uri, "\x07")) {
-                std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0..@min(rest.len, 40)]) });
+        if (std.mem.startsWith(u8, rest, link_rows.osc8_prefix)) {
+            const sequence = bytes[escape..display_width.ansiSequenceEnd(bytes, escape)];
+            const effect = link_rows.linkSequence(sequence) orelse continue;
+            if (effect == .open) {
+                std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(sequence[0..@min(sequence.len, 40)]) });
                 return error.TestUnexpectedResult;
             }
             continue;
@@ -2057,6 +2059,16 @@ fn expectNoStyleOpens(bytes: []const u8) !void {
         std.debug.print("style opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0 .. end + 1]) });
         return error.TestUnexpectedResult;
     }
+}
+
+// From #5970's review (FXC-4269): it looked for an OSC 8's second `;` in all
+// the bytes after it, so an OSC 8 that opens no link failed it, or took a `;`
+// of the text after it for its own.
+test "expectNoStyleOpens reads each OSC 8 by itself" {
+    try expectNoStyleOpens("\x1b]8;\x1b\\plain; text");
+    try expectNoStyleOpens("\x1b]8;\x07plain");
+    try expectNoStyleOpens("\x1b]8;id=1;\x07closed");
+    try std.testing.expectError(error.TestUnexpectedResult, expectNoStyleOpens("\x1b]8;id=1;https://example.com\x07docs"));
 }
 
 test "fx ask under no_color appends a reply taller than the screen with no style, and proves its rows" {

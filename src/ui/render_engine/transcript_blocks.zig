@@ -1767,10 +1767,19 @@ fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
         return end;
     }
-    if (!std.mem.startsWith(u8, sequence, "\x1b]8;")) return null;
-    const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else return null;
+    if (link_rows.linkSequence(sequence) == null) return null;
+    const terminator: usize = if (sequence[sequence.len - 1] == 0x07) 1 else 2;
     if (!text_utils.isLinkAddressText(sequence[2 .. sequence.len - terminator])) return null;
     return end;
+}
+
+// From #5970's review (FXC-4269): it kept an OSC 8 with no second `;`, which
+// the terminal reads as no link.
+test "a table cell keeps an OSC 8 only when it opens or closes a link" {
+    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd("\x1b]8;https://example.com\x1b\\", 0));
+    for ([_][]const u8{ "\x1b]8;id=1;https://example.com\x07", "\x1b]8;;\x1b\\" }) |sequence| {
+        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
+    }
 }
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
@@ -9703,6 +9712,13 @@ fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assi
     return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
 }
 
+// From #5970's review (FXC-4269): it took any OSC 8 with a terminator for a
+// link, also one with no second `;`.
+test "expectOnlyTableEscapes refuses an OSC 8 that opens no link" {
+    try expectOnlyTableEscapes("a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x1b\\");
+    try std.testing.expectError(error.TestUnexpectedResult, expectOnlyTableEscapes("a\x1b]8;https://example.com\x1b\\b"));
+}
+
 /// `out` is UTF-8, every escape in it is a style with only parameter and
 /// intermediate bytes between `ESC [` and `m`, or a link with no control
 /// between its introducer and its end, as `styleEscapeEnd` keeps them, and
@@ -9717,9 +9733,9 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
             const end = display_width.ansiSequenceEnd(out, index);
             const sequence = out[index..end];
             const sgr = isCompleteSgr(sequence);
-            const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else 0;
-            const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
+            const link = link_rows.linkSequence(sequence) != null;
             try std.testing.expect(sgr or link);
+            const terminator: usize = if (sgr) 0 else if (sequence[sequence.len - 1] == 0x07) 1 else 2;
             const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
             if (sgr) {
                 for (body) |body_byte| try std.testing.expect(body_byte >= 0x20 and body_byte <= 0x3f);
