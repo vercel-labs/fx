@@ -1264,8 +1264,10 @@ fn askStoppedQuestionsAgain(
         if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
     } else return .none;
     // A turn cancelled before it got here asks nothing and writes nothing:
-    // its first cancel check ends it (RULES.md R2.4).
-    if (config.cancel_flag.load(.seq_cst)) return .cancelled;
+    // its first cancel check ends it (RULES.md R2.4). A resumed turn's image
+    // snapshot reads come just before it, host waits that a one-thread host
+    // does not pulse.
+    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) return .cancelled;
     const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
@@ -1405,7 +1407,16 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
 
-    for ([_]bool{ true, false }) |cancelled| {
+    // FXC-4370: a cancel only the one-thread host's pulse has read counts too.
+    const CancellingPulse = struct {
+        fn run(raw: *anyopaque) anyerror!void {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            flag.store(true, .seq_cst);
+        }
+    };
+    for ([_]enum { set, in_pulse, none }{ .set, .in_pulse, .none }) |cancel| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(cancel)});
+        const cancelled = cancel != .none;
         var sink: Sink = .{};
         defer {
             for (sink.ran.items) |name| std.testing.allocator.free(name);
@@ -1419,7 +1430,8 @@ test "a resumed turn asks its open question as the question tool itself, and a c
         deps.execute_tool_call = Sink.execute;
         deps.tool_registry = .{ .tools = &.{question_tool} };
         var fixture: support.PromptFixture = .{};
-        fixture.cancel_flag.store(cancelled, .seq_cst);
+        fixture.cancel_flag.store(cancel == .set, .seq_cst);
+        if (cancel == .in_pulse) deps.cooperative_transport_pulse = .{ .ctx = &fixture.cancel_flag, .run = CancellingPulse.run };
         var job = fixture.job();
         job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
         var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
@@ -15447,7 +15459,9 @@ fn processQueuedPromptLoop(
                         .provider_executed => unreachable,
                         .ready => {},
                     }
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    // A call before the group can end with a cancel that only
+                    // the one-thread host's pulse has read.
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15504,7 +15518,7 @@ fn processQueuedPromptLoop(
                 const executable_classification_complete = &parallel_scope.executable_classification_complete;
                 for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) continue;
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
