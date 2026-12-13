@@ -753,12 +753,11 @@ fn selectRuleUpdatesWithHome(
             debug_trace.logf("context", "rule update skipped: a folder on the path moved path={s}", .{held.path});
             continue;
         }
-        if (kind == .folder and !pathing.pathInside(input.workspace_root, held.path)) {
-            const allowed = if (input.outside_read_policy) |policy| policy.allows(policy.context, held.path) else false;
-            if (!allowed) {
-                debug_trace.logf("context", "rule update skipped: the read policy refuses path={s}", .{held.path});
-                continue;
-            }
+        const outside = kind == .folder and !pathing.pathInside(input.workspace_root, held.path);
+        const access: OutsideAccess = if (outside) outsideAccess(input.outside_read_policy, held.path) else .file;
+        if (access == .refused) {
+            debug_trace.logf("context", "rule update skipped: the read policy refuses path={s}", .{held.path});
+            continue;
         }
         const current = input.instruction_files.sourceStampChecked(arena, held.path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -767,6 +766,11 @@ fn selectRuleUpdatesWithHome(
                 continue;
             },
         };
+        // Its folder allows only the news that the file is gone.
+        if (access == .folder and current != 0) {
+            debug_trace.logf("context", "rule update skipped: the read policy refuses path={s}", .{held.path});
+            continue;
+        }
         const view: rule_updates.Held = .{ .stamp = held.stamp, .text = held.text };
         var block: std.Io.Writer.Allocating = .init(arena);
         switch (rule_updates.check(view, current)) {
@@ -837,6 +841,25 @@ fn selectRuleUpdatesWithHome(
     result.removed = try dupeOwnedStringSlice(alloc, removed.items);
     result.notices = try dupeOwnedStringSlice(alloc, scratch.notices.items);
     return result;
+}
+
+const OutsideAccess = enum {
+    /// The policy allows a read of the file.
+    file,
+    /// It refuses the file but allows its folder, as it refuses a file
+    /// that is gone: fx may say the file is gone, and nothing more.
+    folder,
+    refused,
+};
+
+/// What the outside-read policy lets fx learn about `path`. A `read_file`
+/// of a deleted file fails, so the policy refuses it; its folder then decides
+/// whether the model may hear that the file is gone.
+fn outsideAccess(read_policy: ?context_contract.InstructionReadPolicy, path: []const u8) OutsideAccess {
+    const policy = read_policy orelse return .refused;
+    if (policy.allows(policy.context, path)) return .file;
+    const folder = std.Io.Dir.path.dirname(path) orelse return .refused;
+    return if (policy.allows(policy.context, folder)) .folder else .refused;
 }
 
 /// Whether the folder holding `path` still resolves to itself, so no folder
@@ -2382,6 +2405,42 @@ test "rule updates say nothing about a refused outside folder file, even when it
     defer updates.deinit(alloc);
     try std.testing.expectEqual(@as(?[]u8, null), updates.content);
     try std.testing.expectEqual(@as(usize, 0), updates.removed.len);
+}
+
+/// A read policy like the agent's: it allows an existing path under `root`,
+/// and refuses one that is gone, as a `read_file` of it would fail.
+const ExistingUnderPolicy = struct {
+    root: []const u8,
+
+    fn allows(context: *anyopaque, path: []const u8) bool {
+        const self: *ExistingUnderPolicy = @ptrCast(@alignCast(context));
+        if (!pathing.pathInside(self.root, path)) return false;
+        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
+        return true;
+    }
+};
+
+test "rule updates say an allowed outside folder file was deleted" {
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try writeTestFile(fixture.tmp.dir, "other/AGENTS.md", "Other repository rules.");
+    const other_root = try io_mod.dirRealpathAlloc(arena_state.allocator(), fixture.tmp.dir, "other");
+    const other = try io_mod.dirRealpathAlloc(arena_state.allocator(), fixture.tmp.dir, "other/AGENTS.md");
+    const held = context_contract.HeldRule{ .path = other, .stamp = RuleUpdateFixture.stamp(other), .text = "Other repository rules." };
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), "other/AGENTS.md");
+    var policy: ExistingUnderPolicy = .{ .root = other_root };
+
+    var updates = try selectRuleUpdatesWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .held = &.{held},
+        .outside_read_policy = .{ .context = &policy, .allows = ExistingUnderPolicy.allows },
+    }, fixture.home);
+    defer updates.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, updates.content.?, rule_update_deleted_text) != null);
+    try std.testing.expectEqual(@as(usize, 1), updates.removed.len);
 }
 
 test "rule updates keep a copy whose file cannot be stamped instead of calling it deleted" {
