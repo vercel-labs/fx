@@ -17,6 +17,7 @@ import {
   startFakeGateway,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 120_000;
 const CONFIGURED_SANDBOX = process.platform === "darwin" ? "os" : "none";
@@ -175,7 +176,7 @@ describe("external file permissions", () => {
           ],
         );
         const read = parseFxJson(readResult);
-        expect(read.tool_calls).toContainEqual({ name: "read_file", status: "success" });
+        expect(withoutCallDetails(read.tool_calls)).toContainEqual({ name: "read_file", status: "success" });
         expect(read.output).toContain("FX_E2E_EXTERNAL_READ");
 
         const { gateway: classifiedGateway, result: classifiedResult } =
@@ -206,7 +207,7 @@ describe("external file permissions", () => {
         expect(trace).toContain("event=auto_review_result tool_name=write_file decision=clear");
         expect(classifiedGateway.classifierRequests).toHaveLength(1);
         const classified = parseFxJson(classifiedResult);
-        expect(classified.tool_calls).toContainEqual({ name: "write_file", status: "success" });
+        expect(withoutCallDetails(classified.tool_calls)).toContainEqual({ name: "write_file", status: "success" });
         expect(readFileSync(classifiedTarget, "utf-8")).toBe("FX_E2E_EXTERNAL_CLASSIFIED");
 
         writeFileSync(
@@ -238,7 +239,7 @@ describe("external file permissions", () => {
           ],
         );
         const allowed = parseFxJson(allowedResult);
-        expect(allowed.tool_calls).toContainEqual({ name: "write_file", status: "success" });
+        expect(withoutCallDetails(allowed.tool_calls)).toContainEqual({ name: "write_file", status: "success" });
         expect(readFileSync(allowedTarget, "utf-8")).toBe("FX_E2E_EXTERNAL_ALLOWED");
         expect(allowedGateway.classifierRequests).toHaveLength(0);
       } finally {
@@ -276,7 +277,7 @@ describe("failed edit hints", () => {
         ],
       );
       const output = parseFxJson(result);
-      expect(output.tool_calls).toContainEqual({ name: "edit_file", status: "error" });
+      expect(withoutCallDetails(output.tool_calls)).toContainEqual({ name: "edit_file", status: "error" });
       expect(readFileSync(target, "utf8")).toBe(CONTENT);
       expect(gateway.requests).toHaveLength(2);
       const prompt = JSON.parse(gateway.requests[1]!.body).prompt as Array<{ role: string }>;

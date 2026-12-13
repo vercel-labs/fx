@@ -182,6 +182,7 @@ test {
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
+    _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");
@@ -300,6 +301,7 @@ test {
     _ = @import("core/images/image_fit/rgb_image.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/images/still_image.zig");
+    _ = @import("core/images/tool_image_display.zig");
     _ = @import("core/indexer/bounded_read.zig");
     _ = @import("core/indexer/git_config.zig");
     _ = @import("core/indexer/git_index.zig");
@@ -513,6 +515,7 @@ test {
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/session/session_title_generation.zig");
     _ = @import("core/session/submission_state.zig");
+    _ = @import("core/session/turn_marks.zig");
     _ = @import("core/session/usage_menu.zig");
     _ = @import("core/session/v1_conversion.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
@@ -886,6 +889,8 @@ test {
     _ = @import("ui/shell_runtime.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("ui/terminal/cursor_probe.zig");
+    _ = @import("ui/terminal/image_protocol.zig");
+    _ = @import("ui/terminal/inline_images.zig");
     _ = @import("ui/terminal/late_answers.zig");
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");

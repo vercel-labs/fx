@@ -2619,10 +2619,14 @@ const notice_link_underline_off = "\x1b[24m";
 /// does, it leaves out a close while no link is on (FXC-3653) and an opener
 /// after the row's last cell, which would write an empty link (FXC-3845).
 /// A style reset in the link's text turns the underline off, so it comes
-/// back right after one (FXC-4036).
-fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8) !void {
+/// back right after one (FXC-4036). `underline` is whether the row has the
+/// underline on before the text, from the styles it opened again. A close
+/// that the row leaves out, since it holds no link, still ends an underline
+/// the link's text turned on, as a close it writes does (FXC-4098).
+fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, underline: bool) !void {
     if (held.* != null) try out.appendSlice(alloc, notice_link_underline);
     const cells_end = link_rows.rowCellsEnd(text);
+    var style: assistant_pacer.SgrState = .{ .underline = underline or held.* != null };
     var copied: usize = 0;
     var next: usize = 0;
     while (std.mem.findScalarPos(u8, text, next, 0x1b)) |start| {
@@ -2630,20 +2634,27 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
         if (end <= start or end > text.len) break;
         next = end;
         if (!std.mem.startsWith(u8, text[start..end], notice_osc8_prefix)) {
+            _ = trackToolStatusStyle(&style, text[start..end]);
             if (held.* != null and sgrEndsUnderline(text[start..end])) {
                 try out.appendSlice(alloc, text[copied..end]);
                 try out.appendSlice(alloc, notice_link_underline);
                 copied = end;
+                style.underline = true;
             }
             continue;
         }
         const was = held.* != null;
-        const left_out = if (link_rows.linkSequence(text[start..end])) |effect| switch (effect) {
+        const effect = link_rows.linkSequence(text[start..end]);
+        const left_out = if (effect) |link| switch (link) {
             .close => !was,
             .open => start >= cells_end,
         } else false;
         if (left_out) {
             try out.appendSlice(alloc, text[copied..start]);
+            if (effect.? == .close and style.underline) {
+                try out.appendSlice(alloc, notice_link_underline_off);
+                style.underline = false;
+            }
             copied = end;
             continue;
         }
@@ -2652,9 +2663,13 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
             try out.appendSlice(alloc, text[copied..start]);
             try out.appendSlice(alloc, notice_link_underline_off);
             try out.appendSlice(alloc, text[start..end]);
+            style.underline = false;
         } else {
             try out.appendSlice(alloc, text[copied..end]);
-            if (!was and held.* != null) try out.appendSlice(alloc, notice_link_underline);
+            if (!was and held.* != null) {
+                try out.appendSlice(alloc, notice_link_underline);
+                style.underline = true;
+            }
         }
         copied = end;
     }
@@ -2964,6 +2979,28 @@ fn followNoticeTextLink(logical: []const u8, label_end: usize, start: usize, end
     if (end > text_start) link_rows.updateLink(logical[text_start..end], active);
 }
 
+/// Tracks into `style` the styles that `text`, a notice's text, leaves open,
+/// as `trackToolStatusStyle` does, from `link`, the link open before it. A
+/// close of the open link ends the underline too, as the close's own row does
+/// (`appendNoticeText`), so an underline that the link's text turned on
+/// reaches no row after the link (FXC-4098).
+fn trackNoticeTextStyle(style: *assistant_pacer.SgrState, text: []const u8, link: ?[]const u8) void {
+    var held = link;
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
+        const end = display_width.ansiSequenceEnd(text, escape);
+        const sequence = text[escape..end];
+        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+            style.apply(sequence);
+        } else if (link_rows.linkSequence(sequence) != null) {
+            const was_open = held != null;
+            link_rows.updateLink(sequence, &held);
+            if (was_open and held == null) style.underline = false;
+        }
+        index = @max(end, escape + 1);
+    }
+}
+
 /// Whether `text` holds an SGR sequence.
 fn containsSgr(text: []const u8) bool {
     var index: usize = 0;
@@ -3030,7 +3067,7 @@ fn appendNoticeRow(
         // The text goes on in the link only when this row opened it again,
         // so a row that does not, such as a blank line or one that resets
         // and opens another link first, turns no underline on for it.
-        try appendNoticeText(out, alloc, text, &on_row);
+        try appendNoticeText(out, alloc, text, &on_row, carried.underline);
         try out.appendSlice(alloc, noticeReset(styles, styles.system_notice_text_style.len > 0 or carried.isActive() or containsSgr(text)));
     }
     followNoticeTextLink(logical, label_end, start, end, active_hyperlink);
@@ -3110,6 +3147,8 @@ pub fn renderSemanticNoticeForPresentation(
         const line = scanNoticeLine(logical.items, cursor, available, active_hyperlink != null, label_end);
         var row_styles = styles;
         if (in_detail) row_styles.system_notice_text_style = styles.dim_style;
+        // The link open at the cursor, for the styles the row carries on.
+        const link_at_cursor = active_hyperlink;
         try appendNoticeRow(
             &out,
             alloc,
@@ -3124,8 +3163,13 @@ pub fn renderSemanticNoticeForPresentation(
             &active_hyperlink,
         );
         // The label resets at its end, so only the text after it carries
-        // styles to the next row (FXC-3807).
-        if (line.next > label_end) _ = trackToolStatusStyle(&carried, logical.items[@max(cursor, label_end)..line.next]);
+        // styles to the next row (FXC-3807). It ends the links its topic
+        // opens too (FXC-3836), so the text after it starts in none.
+        if (line.next > label_end) trackNoticeTextStyle(
+            &carried,
+            logical.items[@max(cursor, label_end)..line.next],
+            if (cursor < label_end) null else link_at_cursor,
+        );
         // The spaces where the row breaks, and the openers before them,
         // which no row writes, still set the link the next row takes back.
         followNoticeTextLink(logical.items, label_end, line.end, line.next, &active_hyperlink);
@@ -5212,6 +5256,57 @@ test "a notice row that resets and opens another link underlines that link's tex
     for (notice_link_test_styles) |styles| {
         alloc.free(try expectNoticeLinksAtoF(alloc, styles, link ++ "abc\n\x1b[0m" ++ other ++ "def" ++ close));
     }
+}
+
+// From #5820's gate (FXC-4098): an underline that a link's text turned on
+// went on in the styles the rows carry, so the rows after the link's close
+// opened it again, and text in no link was underlined. The link's close ends
+// it, as the close's own row does.
+test "a notice's rows after a link's close take back no underline its text turned on" {
+    const alloc = std.testing.allocator;
+    const a = link_rows.test_link_a;
+    const b = link_rows.test_link_b;
+    const close = link_rows.link_close;
+    const texts = [_][]const u8{
+        "oo" ++ a ++ "aa\x1b[4maa" ++ close ++ " oooo oooo oooo oooo oooo",
+        a ++ "\x1b[4maaaa" ++ close ++ " oo oo oo oo oo oo oo oo oo",
+        "oo " ++ a ++ "aaaa aa\x1b[1;4maaaa aaaa" ++ close ++ " oooo oooo oooo",
+        a ++ "\x1b[4maa" ++ close ++ " oooo " ++ b ++ "bb" ++ close ++ " oooo oooo oooo",
+        // From #5865's gate: the row breaks at the space before the
+        // underline, so the next row starts with it and the link's close,
+        // which that row leaves out, as it holds no link.
+        "oo " ++ a ++ "aaaaa \x1b[4m" ++ close ++ "oooooooo",
+        // The underline on the row before, so the row of the close takes it
+        // back with the styles the text carried.
+        "oo " ++ a ++ "aaaa\x1b[4maaaa " ++ close ++ "oooooooo",
+    };
+    for (texts) |text| for (notice_link_test_styles) |styles| for ([_]u16{ 8, 10, 12, 20, 40 }) |cols| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        try link_rows.expectRowsLinkTheirOwnText(notice);
+        try link_rows.expectCellsLinkedAsTheirText(alloc, notice, cols, .{ .underlined = true, .linked_spaces = true });
+    };
+}
+
+// From #5820's gate (FXC-4098): a styled link writes the underline once for
+// each row it takes, where the row opens it, and after no style of its text.
+test "a notice link turns its underline on only where a row opens it" {
+    const alloc = std.testing.allocator;
+    const a = link_rows.test_link_a;
+    const close = link_rows.link_close;
+    const text = "oo" ++ a ++ "a\x1b[1ma\x1b[22ma\x1b[31maaaa\x1b[39maaaa aaaa\x1b[2maa" ++ close ++ " oo";
+    for (notice_link_test_styles) |styles| for ([_]u16{ 8, 12, 40 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        // Each row that holds the link's text opens the link.
+        const linked_rows = std.mem.count(u8, notice, a);
+        try std.testing.expect(linked_rows > 0);
+        try std.testing.expectEqual(linked_rows, std.mem.count(u8, notice, notice_link_underline));
+    };
 }
 
 test "a notice row of only zero-width characters inside a link opens no link" {

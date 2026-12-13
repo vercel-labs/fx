@@ -17,6 +17,7 @@ import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
 const FETCH_URL = "https://example.com/docs";
@@ -389,7 +390,7 @@ describe("web_fetch Gateway fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "web_fetch",
           status: "error",
         });
@@ -428,7 +429,7 @@ describe("web_fetch Gateway fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({ name: "web_fetch", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "web_fetch", status: "error" });
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1].body).toContain("web_fetch field");
         expect(gateway.requests[1].body).toContain("prompt");
@@ -575,7 +576,7 @@ describe("web_fetch Gateway fixture", () => {
 
         const json = parseFxJson(result);
         expect(
-          json.tool_calls.filter((call) => call.name === "web_fetch"),
+          withoutCallDetails(json.tool_calls).filter((call) => call.name === "web_fetch"),
         ).toEqual([{ name: "web_fetch", status: "error" }]);
       } finally {
         gateway.stop();

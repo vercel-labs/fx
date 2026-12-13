@@ -7145,7 +7145,7 @@ test "the parent's stop of a running turn the user typed, while another prompt w
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null);
     // The running turn is the one stopped.
     try std.testing.expect(worker.isCancelRequested());
-    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(worker.turn_marks.requested(21) and !worker.turn_marks.requested(22));
     worker.finishProcessing();
     runtime.endUserWork(child_id, work_id, .cancelled, "");
     // The report's turn is not the stopped work's.
@@ -7195,7 +7195,7 @@ test "the parent's stop of a turn the user typed on the child's screen, before t
     defer worker_runtime.freeWorkItem(alloc, taken);
     // Cancelled from its first step, and its log keeps the stop.
     try std.testing.expect(worker.isCancelRequested());
-    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(worker.turn_marks.requested(31));
     worker.finishProcessing();
     runtime.endUserWork(child_id, work_id, .cancelled, "");
 }
