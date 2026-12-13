@@ -1809,7 +1809,11 @@ fn orphanWrapAtSpace(
     // row, so the row keeps the space after it, as a row that the tab
     // starts does, though no word moves (FXC-4288).
     const keeps_space = moves_word or moved.end > moved.start or literal != .prose;
-    if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, next_word_start, cols)) return null;
+    // A wrap that keeps no space drops the tabs and marks before the word
+    // with the space (`tabAndMarkRunEnd`, as the caller's drop does), so
+    // the word starts after them and they take no column (FXC-4323).
+    const word_start = if (keeps_space) next_word_start else tabAndMarkRunEnd(text, next_word_start);
+    if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, word_start, cols)) return null;
     const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
     return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
@@ -4081,6 +4085,38 @@ test "the orphan rule reads the tabs and marks around a line's last word as the 
         const out = try wrapTranscriptAssistantTextInterruptible(alloc, text, 24, null);
         defer alloc.free(out);
         try std.testing.expectEqualStrings("  ghij  ghij\n  ghijghij      ghij", std.mem.trimEnd(u8, out, " "));
+    }
+}
+
+// From #6065's deep review (FXC-4323): when the orphan rule's wrap keeps no
+// space, it drops the tabs and marks before the last word with the space, so
+// they take no column on the new row. Its fit check still gave each tab up
+// to 8 columns, so a word that fits without them did not fit with them, the
+// rule gave up, and the plain wrap left the row's last space on it, with the
+// background or the link that the space was in.
+test "the orphan rule fits the last word without the tabs and marks that its wrap drops" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = link_rows.link_close;
+    const Case = struct { text: []const u8, cols: u16, gutter: bool, want: []const u8 };
+    for ([_]Case{
+        .{ .text = "a  \tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        .{ .text = "a  \t\u{301}cc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        .{ .text = "\x1b[41ma  \tcc\x1b[0m", .cols = 4, .gutter = true, .want = "  \x1b[41ma\x1b[0m\n  \x1b[41mcc\x1b[0m" },
+        .{ .text = link ++ "a  \t" ++ close ++ "cc", .cols = 4, .gutter = true, .want = "  " ++ link ++ "a" ++ close ++ "\n  cc" },
+        .{ .text = "aaaa bbbb  \tccc", .cols = 10, .gutter = false, .want = "aaaa bbbb\nccc" },
+        // A tab after a style or a mark among the dropped tabs goes too.
+        .{ .text = "a  \t\x1b[1m\tcc\x1b[22m", .cols = 4, .gutter = true, .want = "  a\n  \x1b[1mcc\x1b[22m" },
+        .{ .text = "a  \t\u{301}\tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = if (case.gutter)
+            try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null)
+        else
+            try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+        try expectRetentionMapFindsLetters(alloc, case.text, case.cols);
     }
 }
 
