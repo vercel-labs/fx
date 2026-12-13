@@ -379,7 +379,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             const late = composerPasteVerdict(app, capture.owner, capture.key_entries_opened);
             if (late != .lands) return dropDecodedPasteOverKeyField(app, text.len, late);
 
-            if (app.input_runtime.paste.active()) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
+            if (pasteArriving(app)) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
             openPasteCapture(app, capture);
             // A failed copy is traced once, by the reset, with every byte
             // of `text`.
@@ -412,11 +412,27 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 "decoded paste dropped owner={s} bytes={d} open_paste_owner={s} reason=paste_arriving",
                 .{ @tagName(owner), byte_count, @tagName(app.input_runtime.paste.owner) },
             );
-            try app.writeDomainNotice(.{
+            try noticePasteArriving(app);
+        }
+
+        /// Whether a bracketed paste is still arriving, its end marker
+        /// included while a continuation may follow it. Nothing else that
+        /// lands then may touch the composer or the terminal's input: a
+        /// terminal's clipboard reply, a paste event, or Ctrl+V's text is
+        /// dropped, and the person's paste keeps every byte (R3.8).
+        pub fn pasteArriving(app: *const App) bool {
+            return app.input_runtime.paste.active();
+        }
+
+        /// Says that clipboard input went nowhere because a paste was
+        /// arriving (`pasteArriving`). Each caller traces what it dropped, by
+        /// kind and size, never by content.
+        pub fn noticePasteArriving(app: *App) !void {
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = paste_arriving_notice,
-            }, true);
+            });
         }
 
         pub fn handleActivePasteByte(app: *App, byte: u8) !void {
