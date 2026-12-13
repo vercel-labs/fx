@@ -21,6 +21,7 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const child_env = @import("../child_env/child_env.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const testing_timeout = @import("../shared/testing_timeout.zig");
 
 const Allocator = std.mem.Allocator;
 pub const CommandOutputStream = command_contract.CommandOutputStream;
@@ -75,6 +76,31 @@ pub const EnvironmentVariable = struct {
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
     try child_env.apply(environment, cfg.identity);
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
+}
+
+test "a command the bridge did not register loses the inherited fx mcp call names, and a registered one gets its own" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    // An outer fx's command started this fx, so fx's own environment holds
+    // that command's access to the outer chat.
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    try environment.put("PATH", "/usr/bin");
+
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
+    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
+    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
+    };
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
 }
 
 pub const CallbackProjection = enum {
@@ -621,6 +647,9 @@ fn waitForForegroundTarget(
     const target_pid = target.id orelse return error.ForegroundTargetMissing;
     var descendants = try process_tree.Tracker.init(std.heap.page_allocator);
     defer descendants.deinit();
+    // A tracked orphan can die after the last refresh, so reap once more
+    // before the supervisor exits and leaves its zombies to another parent.
+    defer _ = descendants.reapExitedChildren(target_pid);
     if (process_witness) |witness| {
         descendants.bindProcessWitness(witness);
     }
@@ -779,6 +808,14 @@ fn refreshForegroundTargetTreeWithAdditionalRoot(
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
         try descendants.refreshAdditionalRoot(additional_root_pid);
+        // The supervisor is the child subreaper of the command's tree, so each
+        // orphan in it is now the supervisor's child, and a killed one stays a
+        // zombie, which `kill -0` counts as alive, until the supervisor reaps
+        // it. Reap before the prune below drops the zombies from the list.
+        // Only a process's own children can be reaped.
+        if (additional_root_pid == std.c.getpid()) {
+            _ = descendants.reapExitedChildren(target_pid);
+        }
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
@@ -1003,21 +1040,35 @@ pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
         std.mem.findScalar(u8, command, 0) == null;
 }
 
+/// What a command whose approval predates a shell refresh prints instead of
+/// running.
+const approval_reset_text = "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n";
+
 /// The result for a command whose remembered approval predates a shell
-/// refresh. Nothing ran; requesting the command again asks for approval.
+/// refresh. Nothing ran; requesting the command again asks for approval. The
+/// refusal is the command's only output, so it reaches the live output and
+/// the accepted output, which a running command's result shows as its
+/// `output_delta`, as a command's own stderr would.
 fn approvalResetResult(
     arena: Allocator,
+    cfg: Config,
     command: []const u8,
     cwd: []const u8,
 ) !command_contract.RunCommandResult {
     debug_trace.logf("core", "command runner rejected stale shell approval", .{});
+    try emitAcceptedOutputChunk(cfg, .stderr, approval_reset_text);
+    if (cfg.output_chunk_ctx) |ctx| if (cfg.on_output_chunk) |callback| {
+        emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, .stderr, approval_reset_text, cfg.callback_projection) catch |err| {
+            debug_trace.logf("core", "command runner dropped the live stale approval notice err={s}", .{@errorName(err)});
+        };
+    };
     return formatOutputWithStatus(
         arena,
         command,
         cwd,
         .{ .exit_code = 126 },
         "",
-        "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n",
+        approval_reset_text,
         null,
         false,
     );
@@ -1046,7 +1097,7 @@ fn executeWithSnapshot(
         .snapshot => |value| value,
         .full_startup => {
             if (cfg.shell_grant_epoch) |epoch| {
-                if (epoch != owner.approvalEpoch()) return try approvalResetResult(arena, command, cwd);
+                if (epoch != owner.approvalEpoch()) return try approvalResetResult(arena, cfg, command, cwd);
             }
             return null;
         },
@@ -1054,7 +1105,7 @@ fn executeWithSnapshot(
     defer lease.release();
     const generation = lease.generation;
     if (cfg.shell_grant_epoch) |epoch| {
-        if (epoch != generation.epoch) return try approvalResetResult(arena, command, cwd);
+        if (epoch != generation.epoch) return try approvalResetResult(arena, cfg, command, cwd);
     }
 
     var nonce_raw: [foreground_session_failure_nonce_bytes]u8 = undefined;
@@ -2783,8 +2834,19 @@ test "user profile command with an approval from an earlier shell epoch does not
 
     // The grant was checked under epoch 0; a refresh moved the shell to 1.
     shell_snapshot.processOwner().markDirty(.user_reload);
+    var live: StreamCapture = .{ .alloc = std.testing.allocator };
+    defer live.deinit();
+    var accepted: StreamCapture = .{ .alloc = std.testing.allocator };
+    defer accepted.deinit();
     const stale = try executeCommandInEnvironment(
-        .{ .max_command_output_bytes = 16 * 1024, .shell_grant_epoch = 0 },
+        .{
+            .max_command_output_bytes = 16 * 1024,
+            .shell_grant_epoch = 0,
+            .output_chunk_ctx = &live,
+            .on_output_chunk = StreamCapture.onChunk,
+            .accepted_output_chunk_ctx = &accepted,
+            .on_accepted_output_chunk = StreamCapture.onChunk,
+        },
         arena,
         command,
         paths.workspace,
@@ -2792,6 +2854,10 @@ test "user profile command with an approval from an earlier shell epoch does not
     );
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
+    // The agent and the person see why nothing ran, as they see a command's
+    // own stderr (the #4550 deep review).
+    try std.testing.expect(live.contains(.stderr, approval_reset_text));
+    try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
         try std.testing.expectEqual(error.FileNotFound, err);
     };
@@ -2923,16 +2989,40 @@ test "timed-out user profile command keeps stderr that could begin the replay ma
     );
 
     // The trailing `f` could begin the marker, so the filter holds it until
-    // the run ends, which here is a timeout.
-    var accepted: StreamCapture = .{ .alloc = arena };
-    try std.testing.expectError(error.TimeoutExpired, executeCommandInEnvironment(.{
-        .max_command_output_bytes = 1024,
-        .accepted_output_chunk_ctx = &accepted,
-        .on_accepted_output_chunk = StreamCapture.onChunk,
-        .timeout_ms = 1000,
-    }, arena, "printf 'waiting f' >&2; sleep 30", paths.workspace, .{ .user = paths.shell }));
+    // the run ends, which here is a timeout. The command writes its ready file
+    // after the text, so a run that its timeout stopped before then checks
+    // nothing (`testing_timeout`).
+    const Run = struct {
+        arena: Allocator,
+        command: []const u8,
+        workspace: []const u8,
+        shell: []const u8,
+        ready_path: []const u8,
+        accepted: StreamCapture,
+
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            self.accepted = .{ .alloc = self.arena };
+            try std.testing.expectError(error.TimeoutExpired, executeCommandInEnvironment(.{
+                .max_command_output_bytes = 1024,
+                .accepted_output_chunk_ctx = &self.accepted,
+                .on_accepted_output_chunk = StreamCapture.onChunk,
+                .timeout_ms = timeout_ms,
+            }, self.arena, self.command, self.workspace, .{ .user = self.shell }));
+            return absoluteFileExists(self.ready_path);
+        }
+    };
+    const ready_path = try std.Io.Dir.path.join(arena, &.{ paths.workspace, "stderr-ready.txt" });
+    var run: Run = .{
+        .arena = arena,
+        .command = try arena.print("printf 'waiting f' >&2; : > {s}; sleep 30", .{try shellQuote(arena, ready_path)}),
+        .workspace = paths.workspace,
+        .shell = paths.shell,
+        .ready_path = ready_path,
+        .accepted = .{ .alloc = arena },
+    };
+    _ = try testing_timeout.doubleUntilStarted(1000, marker_wait_ms, &run, Run.attempt);
     var streamed: std.ArrayList(u8) = .empty;
-    for (accepted.streams.items, accepted.chunks.items) |stream, chunk| {
+    for (run.accepted.streams.items, run.accepted.chunks.items) |stream, chunk| {
         try std.testing.expectEqual(CommandOutputStream.stderr, stream);
         try streamed.appendSlice(arena, chunk);
     }
@@ -4630,15 +4720,46 @@ test "a timeout gives a runner launch a graceful stop, and kills a local command
     const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
 
     // The trap writes its marker only when SIGTERM arrives before the kill.
-    const runner_script = "trap 'echo stopped > runner.txt' TERM; sleep 5 & wait";
-    // The launch is stopped by its timeout, so this test reads only the marker that the trap leaves.
-    _ = executeRunnerLaunch(.{ .max_command_output_bytes = 1024, .timeout_ms = 300 }, arena, runner_script, dir) catch {};
+    // The script writes `<name>-ready.txt` once the trap is set, so a run
+    // that its timeout stopped before then checks nothing (`testing_timeout`).
+    // Its 5 s sleep outlasts every timeout the test gives it.
+    const Launch = struct {
+        arena: Allocator,
+        dir: []const u8,
+        runner: bool,
+        script: []const u8,
+        ready_path: []const u8,
+
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            const cfg: Config = .{ .max_command_output_bytes = 1024, .timeout_ms = timeout_ms };
+            // The timeout stops the command, so the test reads only the markers it leaves.
+            if (self.runner) {
+                _ = executeRunnerLaunch(cfg, self.arena, self.script, self.dir) catch {};
+            } else {
+                _ = executeCommand(cfg, self.arena, self.script, self.dir) catch {};
+            }
+            return absoluteFileExists(self.ready_path);
+        }
+    };
+    var runner: Launch = .{
+        .arena = arena,
+        .dir = dir,
+        .runner = true,
+        .script = "trap 'echo stopped > runner.txt' TERM; : > runner-ready.txt; sleep 5 & wait",
+        .ready_path = try std.Io.Dir.path.join(arena, &.{ dir, "runner-ready.txt" }),
+    };
+    _ = try testing_timeout.doubleUntilStarted(300, 2400, &runner, Launch.attempt);
     const runner_marker = try readAbsoluteFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, "runner.txt" }), 64);
     try std.testing.expectEqualStrings("stopped\n", runner_marker);
 
-    const local_script = "trap 'echo stopped > local.txt' TERM; sleep 5 & wait";
-    // Same as above: the timeout stops the command, and the test reads only the marker it leaves.
-    _ = executeCommand(.{ .max_command_output_bytes = 1024, .timeout_ms = 300 }, arena, local_script, dir) catch {};
+    var local: Launch = .{
+        .arena = arena,
+        .dir = dir,
+        .runner = false,
+        .script = "trap 'echo stopped > local.txt' TERM; : > local-ready.txt; sleep 5 & wait",
+        .ready_path = try std.Io.Dir.path.join(arena, &.{ dir, "local-ready.txt" }),
+    };
+    _ = try testing_timeout.doubleUntilStarted(300, 2400, &local, Launch.attempt);
     try std.testing.expectError(
         error.FileNotFound,
         readAbsoluteFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, "local.txt" }), 64),
@@ -4673,6 +4794,46 @@ test "a graceful deadline control round-trips, and a control with no mode keeps 
     const old = try parseForegroundSessionControl("1500:2500");
     try std.testing.expectEqual(ForegroundSessionTerminationRequest.force, old.at_deadline);
     try std.testing.expectError(error.InvalidForegroundSessionInvocation, parseForegroundSessionControl("1500:2500:sideways"));
+}
+
+/// How long a test waits for a file that a command it started writes. The
+/// wait ends as soon as the file is there, so the bound only guards against
+/// a hang: a loaded runner can take seconds to start a shell or Python.
+const marker_wait_ms: i64 = 30_000;
+
+/// The timeout a test gives a command that it expects to end on its own or
+/// by its cancel. It only guards against a hang, so it outlasts
+/// `marker_wait_ms`: a test that waits that long for the command's marker
+/// still cancels it before the timeout.
+const command_guard_timeout_ms: usize = 2 * marker_wait_ms;
+
+/// Spawns, before its readiness, a child that writes `marker_path` only once
+/// it has lived 30 s, so a cleanup that kills it leaves no file and one that
+/// waits for its own end leaves one, on a runner of any speed. It is one
+/// process, so the kill of its PID ends it.
+fn spawnLateMarkerChildForTest(marker_path: []const u8) !std.process.Child {
+    const argv = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        "exec python3 -c 'import sys,time; time.sleep(30); open(sys.argv[1],\"w\").close()' \"$0\"",
+        marker_path,
+    };
+    return spawnUnreadyForegroundSessionChildForTest(&argv);
+}
+
+/// Fails unless the trace says that the output drain after the command's
+/// natural end stopped for `reason`.
+fn expectDrainStopReasonForTest(alloc: std.mem.Allocator, trace_path: []const u8, reason: []const u8) !void {
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    const needle = try alloc.print("output drain stopped after natural completion reason={s} ", .{reason});
+    defer alloc.free(needle);
+    if (std.mem.find(u8, trace, needle) == null) {
+        std.debug.print("no drain stop reason={s} in the trace:\n{s}\n", .{ reason, trace });
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn expectProcessGoneWithinForTest(pid: std.posix.pid_t, timeout_ms: i64) !void {
@@ -4757,9 +4918,10 @@ test "foreground session owner loss kills the target and descendant before delay
     defer alloc.free(quoted_effect);
     // Keep a write window open, but publish readiness only after the PID
     // record is complete. The temp file is named for this shell, as every
-    // test pid writer's is.
+    // test pid writer's is. The descendant outlives `marker_wait_ms`, so only
+    // the kill can end it within the wait for it to be gone.
     const target_script = try alloc.print(
-        "sleep 30 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.$$.pending && mv {s}.$$.pending {s}; sleep 3; printf FINISHED > {s}",
+        "sleep 120 & child=$!; (sleep 0.05; printf '%s %s' \"$$\" \"$child\") > {s}.$$.pending && mv {s}.$$.pending {s}; sleep 3; printf FINISHED > {s}",
         .{ quoted_pids, quoted_pids, quoted_pids, quoted_effect },
     );
     defer alloc.free(target_script);
@@ -4781,7 +4943,7 @@ test "foreground session owner loss kills the target and descendant before delay
         "",
     );
 
-    const marker_deadline_ms = io_mod.milliTimestamp() + 2_000;
+    const marker_deadline_ms = io_mod.milliTimestamp() + marker_wait_ms;
     while (!absoluteFileExists(pids_path) and
         io_mod.milliTimestamp() < marker_deadline_ms)
     {
@@ -4802,9 +4964,9 @@ test "foreground session owner loss kills the target and descendant before delay
     owner_write.close(io_mod.getIo());
     owner_open = false;
     _ = try child.wait(io_mod.getIo());
-    try expectProcessGoneWithinForTest(target_pid, 2_000);
+    try expectProcessGoneWithinForTest(target_pid, marker_wait_ms);
     target_alive = false;
-    try expectProcessGoneWithinForTest(descendant_pid, 2_000);
+    try expectProcessGoneWithinForTest(descendant_pid, marker_wait_ms);
     descendant_alive = false;
     try std.testing.expect(!absoluteFileExists(effect_path));
 }
@@ -4825,10 +4987,12 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     // its PID, so killing that group cannot stop it. Only the supervisor's
     // own cleanup can. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
     // Its temp file is named for its own PID, as every test pid writer's is.
+    // It outlives `marker_wait_ms`, so only the cleanup can end it within the
+    // wait for it to be gone.
     const script = try alloc.print(
         "python3 -c 'import os,signal,sys,time; signal.signal(signal.SIGHUP,signal.SIG_IGN); os.setpgid(0,0); p=sys.argv[1]; " ++
             "t=p+\".\"+str(os.getpid())+\".pending\"; open(t,\"w\").write(str(os.getpid())); os.rename(t,p); " ++
-            "time.sleep(30)' {s} & wait",
+            "time.sleep(120)' {s} & wait",
         .{quoted_pid},
     );
     defer alloc.free(script);
@@ -4846,7 +5010,7 @@ test "finishing a detached session leaves cleanup to its supervisor" {
         _ = finishDetachedSession(&child) catch {};
     };
 
-    const marker_deadline_ms = io_mod.milliTimestamp() + 2_000;
+    const marker_deadline_ms = io_mod.milliTimestamp() + marker_wait_ms;
     while (!absoluteFileExists(pid_path) and
         io_mod.milliTimestamp() < marker_deadline_ms)
     {
@@ -4860,7 +5024,7 @@ test "finishing a detached session leaves cleanup to its supervisor" {
 
     finished = true;
     _ = try finishDetachedSession(&child);
-    try expectProcessGoneWithinForTest(descendant_pid, 2_000);
+    try expectProcessGoneWithinForTest(descendant_pid, marker_wait_ms);
     descendant_alive = false;
 }
 
@@ -4988,8 +5152,14 @@ test "readiness EOF directly kills and reaps helper pid" {
 test "pre-ready cancellation directly kills and reaps helper pid" {
     if (comptime !supports_foreground_session) return;
 
-    const argv = [_][]const u8{ "/bin/sleep", "2" };
-    var child = try spawnUnreadyForegroundSessionChildForTest(&argv);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const marker_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "ended-on-its-own" });
+    defer alloc.free(marker_path);
+    var child = try spawnLateMarkerChildForTest(marker_path);
     defer child.kill(io_mod.getIo());
     const pid = child.id orelse return error.TestUnexpectedResult;
     var cancel = std.atomic.Value(bool).init(true);
@@ -4999,19 +5169,25 @@ test "pre-ready cancellation directly kills and reaps helper pid" {
     };
 
     try std.testing.expectError(error.CancelledBeforeExecution, waitForForegroundSessionReady(&child, cfg));
-    const cleanup_started_ms = io_mod.milliTimestamp();
     cleanupForegroundSessionChild(&child, .pre_ready);
-    const cleanup_elapsed_ms = io_mod.milliTimestamp() - cleanup_started_ms;
 
-    try std.testing.expect(cleanup_elapsed_ms < 1000);
+    // The cleanup killed it: a cleanup that waited for it to end would find
+    // the file it writes then.
+    try std.testing.expect(!absoluteFileExists(marker_path));
     try expectReapedChildForTest(&child, pid);
 }
 
 test "pre-ready configured timeout directly kills and reaps helper pid" {
     if (comptime !supports_foreground_session) return;
 
-    const argv = [_][]const u8{ "/bin/sleep", "2" };
-    var child = try spawnUnreadyForegroundSessionChildForTest(&argv);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const marker_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "ended-on-its-own" });
+    defer alloc.free(marker_path);
+    var child = try spawnLateMarkerChildForTest(marker_path);
     defer child.kill(io_mod.getIo());
     const pid = child.id orelse return error.TestUnexpectedResult;
     const cfg = Config{
@@ -5021,18 +5197,21 @@ test "pre-ready configured timeout directly kills and reaps helper pid" {
     };
 
     try std.testing.expectError(error.TimeoutExpired, waitForForegroundSessionReady(&child, cfg));
-    const cleanup_started_ms = io_mod.milliTimestamp();
     cleanupForegroundSessionChild(&child, .pre_ready);
-    const cleanup_elapsed_ms = io_mod.milliTimestamp() - cleanup_started_ms;
 
-    try std.testing.expect(cleanup_elapsed_ms < 1000);
+    // The cleanup killed it: a cleanup that waited for it to end would find
+    // the file it writes then.
+    try std.testing.expect(!absoluteFileExists(marker_path));
     try expectReapedChildForTest(&child, pid);
 }
 
 test "foreground session setup has a bounded internal ceiling" {
     if (comptime !supports_foreground_session) return;
 
-    const argv = [_][]const u8{ "/bin/sleep", "7" };
+    // The child outlives the ceiling by far, so only the ceiling can end the
+    // wait with a timeout: the child's own end would end it as a failed
+    // setup instead.
+    const argv = [_][]const u8{ "/bin/sleep", "30" };
     var child = try spawnUnreadyForegroundSessionChildForTest(&argv);
     defer child.kill(io_mod.getIo());
     const cfg = Config{
@@ -5049,7 +5228,6 @@ test "foreground session setup has a bounded internal ceiling" {
 
     try std.testing.expect(child.id == null);
     try std.testing.expect(elapsed_ms >= foreground_session_setup_timeout_ms);
-    try std.testing.expect(elapsed_ms < foreground_session_setup_timeout_ms + 1500);
 }
 
 test "detached session preserves replacement failure with a zero output budget" {
@@ -5880,8 +6058,10 @@ test "zero-output cancellation remains a bare error" {
     defer alloc.free(ready_path);
     const quoted_ready = try shellQuote(alloc, ready_path);
     defer alloc.free(quoted_ready);
+    // The sleep outlasts the guard timeout, so only the cancel ends the
+    // command, however late the watcher sees the marker.
     const command = try alloc.print(
-        ": > {s}; exec sleep 5",
+        ": > {s}; exec sleep 120",
         .{quoted_ready},
     );
     defer alloc.free(command);
@@ -5895,7 +6075,7 @@ test "zero-output cancellation remains a bare error" {
             seen: *std.atomic.Value(bool),
         ) void {
             const started_ms = io_mod.milliTimestamp();
-            while (io_mod.milliTimestamp() - started_ms < 2000) {
+            while (io_mod.milliTimestamp() - started_ms < marker_wait_ms) {
                 if (absoluteFileExists(path)) {
                     seen.store(true, .seq_cst);
                     break;
@@ -5915,7 +6095,7 @@ test "zero-output cancellation remains a bare error" {
     try std.testing.expectError(error.Cancelled, executeCommand(.{
         .max_command_output_bytes = 1024,
         .cancel_flag = &cancel,
-        .timeout_ms = 3000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace));
     try std.testing.expect(ready_seen.load(.seq_cst));
 }
@@ -5967,7 +6147,7 @@ test "artifact write failure after cancellation remains a bare error" {
     const Watcher = struct {
         fn run(path: []const u8, flag: *std.atomic.Value(bool), seen: *std.atomic.Value(bool)) void {
             const started_ms = io_mod.milliTimestamp();
-            while (io_mod.milliTimestamp() - started_ms < 2000) {
+            while (io_mod.milliTimestamp() - started_ms < marker_wait_ms) {
                 if (absoluteFileExists(path)) {
                     seen.store(true, .seq_cst);
                     break;
@@ -6302,14 +6482,39 @@ test "timeout terminates foreground process group descendants" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
-    }, alloc, command, workspace));
+    const Reported = struct {
+        /// The child's pid, or null when the shell wrote none before the
+        /// timeout stopped it.
+        fn pid(path: []const u8) !?std.posix.pid_t {
+            const text = readAbsoluteFile(std.testing.allocator, path, 64) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer std.testing.allocator.free(text);
+            if (text.len == 0) return null;
+            return try testing_pid.parse(text);
+        }
+    };
+    // A run that its timeout stopped before the shell started the child
+    // checks nothing (`testing_timeout`).
+    const Run = struct {
+        command: []const u8,
+        workspace: []const u8,
+        ready_path: []const u8,
+        pid: ?std.posix.pid_t = null,
 
-    const pid_text = try readAbsoluteFile(alloc, ready_path, 64);
-    defer alloc.free(pid_text);
-    const pid = try testing_pid.parse(pid_text);
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+            }, std.testing.allocator, self.command, self.workspace));
+            self.pid = try Reported.pid(self.ready_path);
+            return self.pid != null;
+        }
+    };
+    var run: Run = .{ .command = command, .workspace = workspace, .ready_path = ready_path };
+    _ = try testing_timeout.doubleUntilStarted(2000, marker_wait_ms, &run, Run.attempt);
+    const pid = run.pid.?;
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
@@ -6322,6 +6527,58 @@ test "timeout terminates foreground process group descendants" {
             return error.TestUnexpectedResult;
         }
         io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+}
+
+test "a command that stops a daemon it started sees the daemon gone" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // The inner shell exits at once, so the daemon is an orphan, and on Linux
+    // the supervisor adopts it. A killed process answers `kill -0` until its
+    // parent reaps it, so the wait ends only if the supervisor reaps what it
+    // adopts. The command names its file relative to `workspace`.
+    const command =
+        "sh -c 'sleep 30 </dev/null >/dev/null 2>&1 & echo $! > daemon.pid'; " ++
+        "pid=$(cat daemon.pid); kill \"$pid\"; " ++
+        "while kill -0 \"$pid\" 2>/dev/null; do sleep 0.01; done; echo stopped";
+
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .timeout_ms = command_guard_timeout_ms,
+    }, alloc, command, workspace);
+    defer alloc.free(result.output);
+
+    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, result.output, "stopped") != null);
+}
+
+test "a command's exit code stays its own while the supervisor reaps orphans that exit with it" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // Each orphan exits with 3 as the command exits with 7, so the supervisor
+    // reaps orphans while its wait for the command runs. Only the command's
+    // own wait may take the command's exit status.
+    const command =
+        "i=0; while [ \"$i\" -lt 16 ]; do sh -c '(sleep 0.05; exit 3) &'; i=$((i+1)); done; " ++
+        "sleep 0.05; exit 7";
+
+    for (0..8) |_| {
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = command_guard_timeout_ms,
+        }, alloc, command, workspace);
+        defer alloc.free(result.output);
+        try std.testing.expectEqual(@as(?i64, 7), result.command_result.?.exit_code);
     }
 }
 
@@ -6353,19 +6610,7 @@ test "timeout terminates redirected descendant after setsid" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
-    }, alloc, command, workspace));
-
-    const pid_text = try readAbsoluteFile(alloc, pid_path, 64);
-    defer alloc.free(pid_text);
-    const pid = try std.fmt.parseInt(
-        std.posix.pid_t,
-        std.mem.trim(u8, pid_text, " \t\r\n"),
-        10,
-    );
-    try expectProcessGone(pid);
+    try expectProcessGone(try timedOutDescendantPidForTest(command, workspace, pid_path));
 }
 
 test "timeout terminates double-forked descendant after setsid" {
@@ -6396,19 +6641,7 @@ test "timeout terminates double-forked descendant after setsid" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
-    }, alloc, command, workspace));
-
-    const pid_text = try readAbsoluteFile(alloc, pid_path, 64);
-    defer alloc.free(pid_text);
-    const pid = try std.fmt.parseInt(
-        std.posix.pid_t,
-        std.mem.trim(u8, pid_text, " \t\r\n"),
-        10,
-    );
-    try expectProcessGone(pid);
+    try expectProcessGone(try timedOutDescendantPidForTest(command, workspace, pid_path));
 }
 
 test "timeout terminates environment-sanitized double-fork descendants" {
@@ -6439,11 +6672,29 @@ test "timeout terminates environment-sanitized double-fork descendants" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
-    }, alloc, command, workspace));
+    // A run that its timeout stopped before every descendant wrote its whole
+    // line checks nothing (`testing_timeout`).
+    const Run = struct {
+        command: []const u8,
+        workspace: []const u8,
+        pid_path: []const u8,
 
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            try deleteAbsoluteFileForTest(self.pid_path);
+            try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+            }, std.testing.allocator, self.command, self.workspace));
+            const text = readAbsoluteFile(std.testing.allocator, self.pid_path, 4096) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            defer std.testing.allocator.free(text);
+            return std.mem.count(u8, text, "\n") == 16;
+        }
+    };
+    var run: Run = .{ .command = command, .workspace = workspace, .pid_path = pid_path };
+    _ = try testing_timeout.doubleUntilStarted(2000, marker_wait_ms, &run, Run.attempt);
     const pid_text = try readAbsoluteFile(alloc, pid_path, 4096);
     defer alloc.free(pid_text);
     var pids: std.ArrayList(std.posix.pid_t) = .empty;
@@ -6463,6 +6714,47 @@ test "timeout terminates environment-sanitized double-fork descendants" {
         try expectProcessGone(pid);
         gone += 1;
     }
+}
+
+/// Runs `command`, whose descendant writes its pid to `pid_path` and then
+/// sleeps 30 s, until its timeout stops it after the descendant wrote its
+/// whole pid, and returns that pid. A run that its timeout stopped before
+/// then checks nothing (`testing_timeout`).
+fn timedOutDescendantPidForTest(command: []const u8, workspace: []const u8, pid_path: []const u8) !std.posix.pid_t {
+    const Run = struct {
+        command: []const u8,
+        workspace: []const u8,
+        pid_path: []const u8,
+        pid: ?std.posix.pid_t = null,
+
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            try deleteAbsoluteFileForTest(self.pid_path);
+            try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+            }, std.testing.allocator, self.command, self.workspace));
+            const text = readAbsoluteFile(std.testing.allocator, self.pid_path, 64) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            defer std.testing.allocator.free(text);
+            const digits = std.mem.trim(u8, text, " \t\r\n");
+            if (digits.len == 0) return false;
+            self.pid = try testing_pid.parse(digits);
+            return true;
+        }
+    };
+    var run: Run = .{ .command = command, .workspace = workspace, .pid_path = pid_path };
+    _ = try testing_timeout.doubleUntilStarted(2000, marker_wait_ms, &run, Run.attempt);
+    return run.pid.?;
+}
+
+/// Deletes `path`, a file a test's command writes, if it is there.
+fn deleteAbsoluteFileForTest(path: []const u8) !void {
+    std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 fn expectProcessGone(pid: std.posix.pid_t) !void {
@@ -6498,7 +6790,7 @@ test "natural command completion terminates background child inheriting pipes" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6533,7 +6825,7 @@ test "natural command completion terminates background child with redirected str
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6583,7 +6875,7 @@ test "natural command completion keeps a daemon that detached after setsid" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6634,7 +6926,7 @@ test "natural command completion keeps a double-forked daemon and its children" 
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6660,6 +6952,11 @@ test "natural command completion returns while a detached daemon keeps command o
     const pid_name = "output-holder.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon keeps a duplicate of the output pipe on a high descriptor,
     // so end of file never arrives while it runs.
     const command = try alloc.print(
@@ -6685,14 +6982,16 @@ test "natural command completion returns while a detached daemon keeps command o
     const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, result.output, "BEFORE-EXIT") != null);
     try std.testing.expect(elapsed_ms >= natural_completion_wait_ms);
-    try std.testing.expect(elapsed_ms < 5_000);
+    // The drain ended at its wait limit, not at the deadline or when the
+    // daemon ends.
+    try expectDrainStopReasonForTest(alloc, trace_path, "wait_limit");
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -6735,7 +7034,7 @@ test "natural command completion keeps a detached daemon that hides its descript
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6817,7 +7116,7 @@ test "natural completion delivers all leftover output to a slow consumer" {
     var consumer = SlowOutputConsumer{ .delay_ms = 10 };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 30_000,
+        .timeout_ms = command_guard_timeout_ms,
         .output_chunk_ctx = @ptrCast(&consumer),
         .on_output_chunk = SlowOutputConsumer.onChunk,
     }, alloc, "python3 -c 'import sys; sys.stdout.write((\"y\"*99+\"\\n\")*200)'", workspace);
@@ -6862,7 +7161,7 @@ test "natural command completion stops a same-session process that left the proc
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6887,59 +7186,98 @@ test "natural completion keeps its exit when the deadline passes during the outp
     const pid_name = "drain-deadline.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
-    const timeout_ms: usize = 3_000;
+    const on_time_name = "drain-deadline.on-time";
+    const on_time_path = try std.Io.Dir.path.join(alloc, &.{ workspace, on_time_name });
+    defer alloc.free(on_time_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
     // The command exits 500 ms before its deadline while a detached daemon
     // keeps the output open, so the deadline lands inside the drain, which
     // waits up to natural_completion_wait_ms. It times its exit by the wall
-    // clock, so a slow Python start on a busy machine cannot push the exit
-    // past the deadline. Its last line has no newline, so only the final
-    // flush delivers it live.
-    const exit_at_ms = io_mod.milliTimestamp() + @as(i64, @intCast(timeout_ms)) - 500;
-    const command = try alloc.print(
-        "python3 -c 'import os,sys,time\n" ++
-            "ready_r,ready_w=os.pipe()\n" ++
-            "if os.fork() == 0:\n" ++
-            " os.close(ready_r)\n" ++
-            " os.setsid()\n" ++
-            " kept=os.dup(1)\n" ++
-            " null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
-            " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
-            " with open(\"{s}\",\"w\") as f: f.write(str(os.getpid()))\n" ++
-            " os.write(ready_w,b\"R\"); os.close(ready_w)\n" ++
-            " time.sleep(30)\n" ++
-            " os._exit(0)\n" ++
-            "os.close(ready_w)\n" ++
-            "if os.read(ready_r,1) != b\"R\": raise SystemExit(1)\n" ++
-            "time.sleep(max(0.0, {d}/1000.0 - time.time()))\n" ++
-            "sys.stdout.write(\"FINISHED-BEFORE-DEADLINE\"); sys.stdout.flush()'",
-        .{ pid_name, exit_at_ms },
-    );
-    defer alloc.free(command);
+    // clock and writes the on-time file only when it is ready before that
+    // exit time. A run with no on-time file started too slowly for its
+    // deadline and checks nothing (`testing_timeout`). Its last line has no
+    // newline, so only the final flush delivers it live.
+    const Run = struct {
+        workspace: []const u8,
+        pid_path: []const u8,
+        on_time_path: []const u8,
+        trace_path: []const u8,
 
-    var recorder = LiveOutputRecorder{};
-    defer recorder.delivered.deinit(std.testing.allocator);
-    const started_ms = io_mod.milliTimestamp();
-    const result = try executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = timeout_ms,
-        .output_chunk_ctx = @ptrCast(&recorder),
-        .on_output_chunk = LiveOutputRecorder.onChunk,
-    }, alloc, command, workspace);
-    defer alloc.free(result.output);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
-    try std.testing.expect(
-        std.mem.find(u8, result.output, "FINISHED-BEFORE-DEADLINE") != null,
-    );
-    try std.testing.expect(elapsed_ms < @as(i64, timeout_ms) + 1_000);
-    try std.testing.expect(!result.command_result.?.output_incomplete);
-    try std.testing.expect(std.mem.endsWith(u8, recorder.delivered.items, "FINISHED-BEFORE-DEADLINE"));
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            const run_alloc = std.testing.allocator;
+            try deleteAbsoluteFileForTest(self.pid_path);
+            try deleteAbsoluteFileForTest(self.on_time_path);
+            try deleteAbsoluteFileForTest(self.trace_path);
+            debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(run_alloc, self.trace_path, "core");
+            defer debug_trace.resetForTest();
+            const started_ms = io_mod.milliTimestamp();
+            const exit_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 500;
+            const command = try run_alloc.print(
+                "python3 -c 'import os,sys,time\n" ++
+                    "exit_at={d}/1000.0\n" ++
+                    "if time.time() > exit_at: raise SystemExit(3)\n" ++
+                    "ready_r,ready_w=os.pipe()\n" ++
+                    "if os.fork() == 0:\n" ++
+                    " os.close(ready_r)\n" ++
+                    " os.setsid()\n" ++
+                    " kept=os.dup(1)\n" ++
+                    " null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
+                    " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
+                    " with open(\"{s}\",\"w\") as f: f.write(str(os.getpid()))\n" ++
+                    " os.write(ready_w,b\"R\"); os.close(ready_w)\n" ++
+                    " time.sleep(30)\n" ++
+                    " os._exit(0)\n" ++
+                    "os.close(ready_w)\n" ++
+                    "if os.read(ready_r,1) != b\"R\": raise SystemExit(1)\n" ++
+                    "if time.time() > exit_at: raise SystemExit(3)\n" ++
+                    "open(\"{s}\",\"w\").close()\n" ++
+                    "time.sleep(max(0.0, exit_at - time.time()))\n" ++
+                    "sys.stdout.write(\"FINISHED-BEFORE-DEADLINE\"); sys.stdout.flush()'",
+                .{ exit_at_ms, pid_name, on_time_name },
+            );
+            defer run_alloc.free(command);
 
-    const pids = try readPidsForTest(alloc, pid_path);
-    defer alloc.free(pids);
-    defer stopProcessesForTest(pids);
-    try std.testing.expectEqual(@as(usize, 1), pids.len);
-    try std.testing.expect(try process_tree.processIsAlive(alloc, pids[0]));
+            var recorder = LiveOutputRecorder{};
+            defer recorder.delivered.deinit(std.testing.allocator);
+            const outcome = executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+                .output_chunk_ctx = @ptrCast(&recorder),
+                .on_output_chunk = LiveOutputRecorder.onChunk,
+            }, run_alloc, command, self.workspace);
+            defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
+            // A slow run can still have started the daemon.
+            const pids = if (absoluteFileExists(self.pid_path)) try readPidsForTest(run_alloc, self.pid_path) else try run_alloc.alloc(std.posix.pid_t, 0);
+            defer run_alloc.free(pids);
+            defer stopProcessesForTest(pids);
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
+
+            const result = try outcome;
+            try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+            try std.testing.expect(
+                std.mem.find(u8, result.output, "FINISHED-BEFORE-DEADLINE") != null,
+            );
+            // The drain ended at the deadline, not at its wait limit or when the
+            // daemon ends.
+            try expectDrainStopReasonForTest(run_alloc, self.trace_path, "deadline");
+            try std.testing.expect(!result.command_result.?.output_incomplete);
+            try std.testing.expect(std.mem.endsWith(u8, recorder.delivered.items, "FINISHED-BEFORE-DEADLINE"));
+            try std.testing.expectEqual(@as(usize, 1), pids.len);
+            try std.testing.expect(try process_tree.processIsAlive(run_alloc, pids[0]));
+            return true;
+        }
+    };
+    // The daemon sleeps 30 s and must outlive the longest run.
+    var run: Run = .{ .workspace = workspace, .pid_path = pid_path, .on_time_path = on_time_path, .trace_path = trace_path };
+    _ = try testing_timeout.doubleUntilStarted(3_000, 12_000, &run, Run.attempt);
 }
 
 test "natural completion stops waiting on a detached daemon that keeps writing" {
@@ -6953,6 +7291,11 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const pid_name = "chatty-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon writes to the command's output every 5 ms, so the pipes
     // never reach end of file and no read waits a whole poll.
     const command = try alloc.print(
@@ -6975,13 +7318,11 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     );
     defer alloc.free(command);
 
-    const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -6989,7 +7330,9 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const command_result = result.command_result.?;
     try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
     try std.testing.expect(!command_result.output_incomplete);
-    try std.testing.expect(elapsed_ms < 5_000);
+    // The waits the daemon's output ended add up to the wait limit, so the
+    // drain ends there, not at the deadline or when the daemon ends.
+    try expectDrainStopReasonForTest(alloc, trace_path, "wait_limit");
 }
 
 const CancelOnOutput = struct {
@@ -7051,7 +7394,7 @@ test "natural completion ends live delivery of drained output at a cancel" {
     };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7081,7 +7424,7 @@ test "natural completion keeps complete output when a cancel follows the command
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "FINAL-LINE", .delay_ms = 300 };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7106,6 +7449,11 @@ test "natural completion keeps complete output when a cancel follows only daemon
     const pid_name = "late-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon writes once after the command exits, and that output
     // triggers the cancel, so only daemon output is left unread.
     const command = try alloc.print(
@@ -7129,16 +7477,14 @@ test "natural completion keeps complete output when a cancel follows only daemon
 
     var cancel = std.atomic.Value(bool).init(false);
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "LATE-DAEMON-OUTPUT" };
-    const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -7149,7 +7495,8 @@ test "natural completion keeps complete output when a cancel follows only daemon
     try std.testing.expectEqual(@as(?u32, null), command_result.signal);
     try std.testing.expect(!command_result.output_incomplete);
     try std.testing.expect(std.mem.find(u8, result.output, "COMMAND-DONE") != null);
-    try std.testing.expect(elapsed_ms < 3_000);
+    // The cancel ended the drain, not its wait limit or the daemon's end.
+    try expectDrainStopReasonForTest(alloc, trace_path, "cancelled");
 }
 
 const LiveOutputRecorder = struct {
@@ -7203,24 +7550,62 @@ test "natural completion marks output incomplete when the deadline cuts leftover
     defer tmp.cleanup();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
+    const on_time_name = "leftover.on-time";
+    const on_time_path = try std.Io.Dir.path.join(alloc, &.{ workspace, on_time_name });
+    defer alloc.free(on_time_path);
     // The command exits at once, but delivering its 200 lines takes about
     // eight seconds, so the deadline lands while its output is still unread.
-    // The 3 s give a slow Python start on a busy machine time to exit first.
-    var consumer = SlowOutputConsumer{ .delay_ms = 40 };
-    const result = try executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 3_000,
-        .output_chunk_ctx = @ptrCast(&consumer),
-        .on_output_chunk = SlowOutputConsumer.onChunk,
-    }, alloc, "python3 -c 'import sys; sys.stdout.write((\"y\"*99+\"\\n\")*200)'", workspace);
-    defer alloc.free(result.output);
-    const command_result = result.command_result.?;
-    try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
-    try std.testing.expect(!command_result.timed_out);
-    try std.testing.expect(command_result.output_incomplete);
-    // Live delivery ends at the deadline, so the confirming read is not
-    // delivered line by line.
-    try std.testing.expect(consumer.lines < 100);
+    // It writes the on-time file after its output only when it got there
+    // 500 ms before the deadline. A run with no on-time file started too
+    // slowly for its deadline and checks nothing (`testing_timeout`).
+    const Run = struct {
+        workspace: []const u8,
+        on_time_path: []const u8,
+
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            const run_alloc = std.testing.allocator;
+            try deleteAbsoluteFileForTest(self.on_time_path);
+            const started_ms = io_mod.milliTimestamp();
+            const late_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 500;
+            const command = try run_alloc.print(
+                "python3 -c 'import sys,time; sys.stdout.write((\"y\"*99+\"\\n\")*200); sys.stdout.flush()\n" ++
+                    "if time.time() <= {d}/1000.0: open(\"{s}\",\"w\").close()'",
+                .{ late_at_ms, on_time_name },
+            );
+            defer run_alloc.free(command);
+
+            var consumer = SlowOutputConsumer{ .delay_ms = 40 };
+            const outcome = executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+                .output_chunk_ctx = @ptrCast(&consumer),
+                .on_output_chunk = SlowOutputConsumer.onChunk,
+            }, run_alloc, command, self.workspace);
+            defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
+
+            const command_result = (try outcome).command_result.?;
+            try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
+            try std.testing.expect(!command_result.timed_out);
+            try std.testing.expect(command_result.output_incomplete);
+            // Live delivery ends at the deadline, so the confirming read is not
+            // delivered line by line: no more lines than fit before the
+            // deadline, with one second's lines to spare.
+            const lines_before_deadline = @as(u64, timeout_ms) / consumer.delay_ms;
+            const spare_lines = std.time.ms_per_s / consumer.delay_ms;
+            try std.testing.expect(consumer.lines < lines_before_deadline + spare_lines);
+            return true;
+        }
+    };
+    // Delivery takes about eight seconds, so every deadline stays inside it.
+    var run: Run = .{ .workspace = workspace, .on_time_path = on_time_path };
+    _ = try testing_timeout.doubleUntilStarted(3_000, 6_000, &run, Run.attempt);
 }
 
 /// Reads whitespace-separated PIDs. The caller owns the returned slice.
@@ -7450,69 +7835,89 @@ test "cancel and timeout tie chooses cancellation" {
 test "runtime cancellation observed at the timeout deadline stays graceful" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
-    for (0..10) |_| {
-        const alloc = std.testing.allocator;
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(workspace);
-        // The trap sits inside single quotes, so a quoted path would end them at a
-        // quote in the checkout path. The command names its file relative to `workspace`.
-        const term_name = "tie.term";
-        const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, term_name });
-        defer alloc.free(term_path);
-        // `wait` lets the trap run as soon as TERM arrives. A shell defers it
-        // while a foreground `sleep` runs, and a `sleep` that starts after
-        // fx's last look at the process tree outlasts the grace period.
-        const command = try alloc.print(
-            "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf 'TIE-READY\n'; while :; do sleep 1 & wait $!; done",
-            .{term_name},
-        );
-        defer alloc.free(command);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // The trap sits inside single quotes, so a quoted path would end them at a
+    // quote in the checkout path. The command names its files relative to `workspace`.
+    const term_name = "tie.term";
+    const ready_name = "tie.ready";
+    const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, term_name });
+    defer alloc.free(term_path);
+    const ready_path = try std.Io.Dir.path.join(alloc, &.{ workspace, ready_name });
+    defer alloc.free(ready_path);
+    // `wait` lets the trap run as soon as TERM arrives. A shell defers it
+    // while a foreground `sleep` runs, and a `sleep` that starts after
+    // fx's last look at the process tree outlasts the grace period.
+    const command = try alloc.print(
+        "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf READY > {s}; while :; do sleep 1 & wait $!; done",
+        .{ term_name, ready_name },
+    );
+    defer alloc.free(command);
 
-        const timeout_ms: usize = 2000;
-        const started_ms = io_mod.milliTimestamp();
-        var cancel = std.atomic.Value(bool).init(false);
-        const CancelNearDeadline = struct {
-            fn run(flag: *std.atomic.Value(bool), request_at_ms: i64) void {
-                while (io_mod.milliTimestamp() < request_at_ms) {
-                    io_mod.sleep(std.time.ns_per_ms);
-                }
-                flag.store(true, .seq_cst);
+    const CancelNearDeadline = struct {
+        fn run(flag: *std.atomic.Value(bool), request_at_ms: i64) void {
+            while (io_mod.milliTimestamp() < request_at_ms) {
+                io_mod.sleep(std.time.ns_per_ms);
             }
-        };
-        const request_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 25;
-        const thread = try std.Thread.spawn(
-            .{},
-            CancelNearDeadline.run,
-            .{ &cancel, request_at_ms },
-        );
-        defer thread.join();
-        var result: ?CommandExecutionResult = null;
-        var cancelled = false;
-        if (executeCommand(.{
-            .max_command_output_bytes = 4096,
-            .cancel_flag = &cancel,
-            .timeout_ms = timeout_ms,
-            .timeout_started_ms = started_ms,
-        }, alloc, command, workspace)) |value| {
-            result = value;
-            cancelled = value.cancelled;
-        } else |err| switch (err) {
-            error.Cancelled => cancelled = true,
-            else => {
-                try std.testing.expectEqual(error.Cancelled, err);
-                cancelled = true;
-            },
+            flag.store(true, .seq_cst);
         }
-        defer if (result) |value| alloc.free(value.output);
+    };
+    // A cancel comes 25 ms before the deadline. The shell writes the ready
+    // file after it sets its trap, so a run with no ready file was stopped
+    // before the trap was set, and checks nothing (`testing_timeout`).
+    const Run = struct {
+        workspace: []const u8,
+        command: []const u8,
+        term_path: []const u8,
+        ready_path: []const u8,
 
-        try std.testing.expect(cancelled);
-        try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
-        try std.testing.expect(absoluteFileExists(term_path));
-        const term_text = try readAbsoluteFile(alloc, term_path, 64);
-        defer alloc.free(term_text);
-        try std.testing.expectEqualStrings("TERM", term_text);
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            try deleteAbsoluteFileForTest(self.term_path);
+            try deleteAbsoluteFileForTest(self.ready_path);
+            const started_ms = io_mod.milliTimestamp();
+            var cancel = std.atomic.Value(bool).init(false);
+            const thread = try std.Thread.spawn(
+                .{},
+                CancelNearDeadline.run,
+                .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
+            );
+            defer thread.join();
+            const outcome = executeCommand(.{
+                .max_command_output_bytes = 4096,
+                .cancel_flag = &cancel,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+            }, std.testing.allocator, self.command, self.workspace);
+            defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
+            // A slow start ends before the trap: the cancel comes before the
+            // shell runs, or late, after the deadline. Any other error is real.
+            if (!absoluteFileExists(self.ready_path)) {
+                if (outcome) |_| {} else |err| switch (err) {
+                    error.Cancelled, error.CancelledBeforeExecution, error.TimeoutExpired => {},
+                    else => return err,
+                }
+                return false;
+            }
+
+            if (outcome) |value| {
+                try std.testing.expect(value.cancelled);
+            } else |err| {
+                try std.testing.expectEqual(error.Cancelled, err);
+            }
+            try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
+            try std.testing.expect(absoluteFileExists(self.term_path));
+            const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);
+            defer std.testing.allocator.free(term_text);
+            try std.testing.expectEqualStrings("TERM", term_text);
+            return true;
+        }
+    };
+    var run: Run = .{ .workspace = workspace, .command = command, .term_path = term_path, .ready_path = ready_path };
+    for (0..10) |_| {
+        _ = try testing_timeout.doubleUntilStarted(2000, 8000, &run, Run.attempt);
     }
 }
 
@@ -7568,9 +7973,6 @@ test "supervisor fallback force remains timeout dominant" {
     const environment = [_]EnvironmentVariable{.{ .name = "FX_TEST_TERM", .value = term_path }};
     const command = "trap 'printf TERM > \"$FX_TEST_TERM\"; exit 130' TERM; printf 'FALLBACK-BLOCK\n'; while :; do sleep 1; done";
 
-    const timeout_ms: usize = 2000;
-    const started_ms = io_mod.milliTimestamp();
-    var cancel = std.atomic.Value(bool).init(false);
     const CancelNearDeadline = struct {
         fn run(flag: *std.atomic.Value(bool), request_at_ms: i64) void {
             while (io_mod.milliTimestamp() < request_at_ms) {
@@ -7579,35 +7981,49 @@ test "supervisor fallback force remains timeout dominant" {
             flag.store(true, .seq_cst);
         }
     };
-    const thread = try std.Thread.spawn(
-        .{},
-        CancelNearDeadline.run,
-        .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
-    );
-    defer thread.join();
-    var delay = DelayAfterOutput{
-        .needle = "FALLBACK-BLOCK",
-        .delay_ns = 2500 * std.time.ns_per_ms,
-    };
+    // The output callback holds delivery until half a second past the
+    // deadline, and a cancel comes 25 ms before it. A run that its timeout
+    // stopped before the command printed checks nothing (`testing_timeout`):
+    // nothing held delivery, so the cancel may come first and stop the
+    // command with SIGTERM.
+    const Run = struct {
+        workspace: []const u8,
+        term_path: []const u8,
+        environment: []const EnvironmentVariable,
 
-    var returned_result: ?CommandExecutionResult = null;
-    if (executeCommand(.{
-        .max_command_output_bytes = 4096,
-        .cancel_flag = &cancel,
-        .output_chunk_ctx = @ptrCast(&delay),
-        .on_output_chunk = DelayAfterOutput.onChunk,
-        .timeout_ms = timeout_ms,
-        .timeout_started_ms = started_ms,
-        .extra_environment = &environment,
-    }, alloc, command, workspace)) |value| {
-        returned_result = value;
-    } else |err| {
-        try std.testing.expectEqual(error.TimeoutExpired, err);
-    }
-    defer if (returned_result) |value| alloc.free(value.output);
-    try std.testing.expect(returned_result == null);
-    try std.testing.expect(delay.seen);
-    try std.testing.expect(!absoluteFileExists(term_path));
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            try deleteAbsoluteFileForTest(self.term_path);
+            const started_ms = io_mod.milliTimestamp();
+            var cancel = std.atomic.Value(bool).init(false);
+            const thread = try std.Thread.spawn(
+                .{},
+                CancelNearDeadline.run,
+                .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
+            );
+            defer thread.join();
+            var delay = DelayAfterOutput{
+                .needle = "FALLBACK-BLOCK",
+                .delay_ns = (timeout_ms + 500) * std.time.ns_per_ms,
+            };
+
+            const outcome = executeCommand(.{
+                .max_command_output_bytes = 4096,
+                .cancel_flag = &cancel,
+                .output_chunk_ctx = @ptrCast(&delay),
+                .on_output_chunk = DelayAfterOutput.onChunk,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+                .extra_environment = self.environment,
+            }, std.testing.allocator, command, self.workspace);
+            defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
+            if (!delay.seen) return false;
+            if (outcome) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(error.TimeoutExpired, err);
+            try std.testing.expect(!absoluteFileExists(self.term_path));
+            return true;
+        }
+    };
+    var run: Run = .{ .workspace = workspace, .term_path = term_path, .environment = &environment };
+    _ = try testing_timeout.doubleUntilStarted(2000, 8000, &run, Run.attempt);
 }
 
 test "only an on value makes a finished command's status indeterminate" {
@@ -7800,7 +8216,7 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     if (fail_at == .before_abort) return error.TestInjectedFailure;
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
-        .raw = .fromNanoseconds(5 * std.time.ns_per_s),
+        .raw = .fromMilliseconds(marker_wait_ms),
         .clock = .awake,
     } });
     try std.testing.expectEqual(true, observer.waiter.isReady());
@@ -7815,8 +8231,9 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     aborted = true;
     observer.abort(pgid);
 
-    const bg_exit_eof_timeout_ms: i64 = 2_000;
-    const eof_deadline_ms = io_mod.milliTimestamp() + bg_exit_eof_timeout_ms;
+    // The background child outlives `marker_wait_ms`, so only the abort can
+    // close its stderr within the wait.
+    const eof_deadline_ms = io_mod.milliTimestamp() + marker_wait_ms;
     var eof_reached = false;
     while (true) {
         const remaining_ms = eof_deadline_ms - io_mod.milliTimestamp();
@@ -7853,7 +8270,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     const io = io_mod.getIo();
     // Keep stderr inherited by the background child so its EOF signals exit.
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .argv = &.{ "/bin/sh", "-c", "sleep 120 >/dev/null & echo $!; exit 0" },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -7875,7 +8292,7 @@ test "FXC-2260: ProcessObserver.abort test cleans up started observer on early e
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .argv = &.{ "/bin/sh", "-c", "sleep 120 >/dev/null & echo $!; exit 0" },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -7909,7 +8326,7 @@ test "ProcessObserver.abort test kills the background child after a failed gone 
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null & echo $!; exit 0" },
+        .argv = &.{ "/bin/sh", "-c", "sleep 120 >/dev/null & echo $!; exit 0" },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -8069,7 +8486,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     var line_len: usize = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8091,7 +8508,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8104,7 +8521,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;

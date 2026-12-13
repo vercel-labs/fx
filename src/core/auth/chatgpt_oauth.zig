@@ -550,9 +550,15 @@ fn requestRefreshToken(
         .outlives_cancel = true,
     });
     defer response.deinit(alloc);
+    // A redirect's body is not the token endpoint's answer, so its
+    // `invalid_grant` must not end the saved login (RULES.md R4.8).
+    if (response.redirected()) {
+        debug_trace.logf("auth", "Codex refresh request redirected status={d}", .{response.status});
+        return error.ChatGptOAuthRequestFailed;
+    }
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Codex refresh request rejected", .{});
-        if (chatGptRefreshRequiresSignIn(response.body)) {
+        debug_trace.logf("auth", "Codex refresh request rejected status={d}", .{response.status});
+        if (response.refusedByIssuer() and chatGptRefreshRequiresSignIn(response.body)) {
             return error.CredentialRefreshRejected;
         }
         return error.ChatGptOAuthRequestFailed;
@@ -911,6 +917,41 @@ test "Codex refresh uses JSON and accepts omitted token rotation and lifetime" {
     try std.testing.expect(std.mem.find(u8, state.payload[0..state.payload_len], "\"grant_type\":\"refresh_token\"") != null);
     try std.testing.expect(response.refresh_token == null);
     try std.testing.expect(response.expires_in == null);
+}
+
+/// A token endpoint that refuses every refresh with `status` and `body`, and
+/// counts the requests it gets.
+const RefusingTokenEndpoint = struct {
+    status: u16,
+    body: []const u8,
+    requests: usize = 0,
+
+    fn provider(self: *RefusingTokenEndpoint) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RefusingTokenEndpoint = @ptrCast(@alignCast(raw.?));
+        self.requests += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+test "a Codex refresh that gets a redirect fails as a request and keeps the login, whatever its body says" {
+    // From the token endpoint itself, each body ends the saved login.
+    const bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":{\"code\":\"refresh_token_expired\"}}",
+    };
+    for (bodies) |body| {
+        for ([_]u16{ 302, 307 }) |status| {
+            var redirect: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.ChatGptOAuthRequestFailed, requestRefreshToken(std.testing.allocator, redirect.provider(), "{}"));
+            try std.testing.expectEqual(@as(usize, 1), redirect.requests);
+        }
+        var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
+        try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "{}"));
+    }
 }
 
 /// The saved login a refresh in these tests starts from, owned by the caller.

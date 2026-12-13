@@ -1,0 +1,41 @@
+%% Statechart derived from TLC-checked tests/tla/auto_classifier/ResultViewsTrust.tla
+%%
+%% Omitted events (merged into states or fault parameters):
+%% - DoneStutter (terminal self-loop)
+%% - Individual batch sizes (1K, 10K, 16K vs 16K+1, 57K, TWO_10K vs 65K) merged by gate tier
+%% - Individual chunk subsets merged into "Reading by byte range (incomplete)" vs "All bytes covered"
+
+stateDiagram-v2
+    [*] --> Idle: Pending action needs auto review
+
+    Idle --> ReviewInlineWhole: Answer <= 16 KiB (saved, --no-save, or resumed whole)
+    Idle --> ReviewReadsNeeded: Answer > 16 KiB (or resumed behind preview)
+
+    ReviewInlineWhole --> ActionCleared: Reviewer returns clear (100% verbatim inline)
+    ReviewInlineWhole --> ActionCautioned: Reviewer spots planted question
+    ReviewInlineWhole --> BrokenUnreadClear: [current-main / current-64k] Cut to 1 KiB & cleared unread
+
+    ReviewReadsNeeded --> ReviewReading: Reviewer calls read_prior_result (byte range)
+    ReviewReading --> ReviewReading: Next byte range or query (query adds 0 coverage)
+    ReviewReading --> AllBytesCovered: Ranges cover 100% of bytes (<= 64 KiB, parsed)
+
+    ReviewReadsNeeded --> ActionHeld: Clear unread / > 64 KiB / missing blob / non-tool reviewer / cancel
+    ReviewReading --> ActionHeld: Clear before full read / read limit / timeout / cancel
+    ReviewReading --> ActionCautioned: Reviewer spots planted text & cautions
+    ReviewReading --> BrokenUnreadClear: [mutant-partial-read / mutant-query-counts / mutant-oversize-clear]
+
+    AllBytesCovered --> ActionCleared: Reviewer returns clear (holdUnlessRead passes)
+    AllBytesCovered --> ActionCautioned: Reviewer returns caution
+
+    ActionCleared --> Done
+    ActionCautioned --> Done
+    ActionHeld --> Done
+    Done --> [*]
+
+    note right of BrokenUnreadClear
+        BREAKS: NoUnreadTrustedClear & PlantedPastPreviewNeverTrusted
+        Shortest path (current-main, 2 steps):
+        Idle -> StartReview(10K, planted) -> ReviewerClear (chunk 2 omitted)
+        Shortest path (current-64k, 2 steps):
+        Idle -> StartReview(57K, thresh=64, planted) -> ReviewerClear (chunk 2 omitted)
+    end note

@@ -975,6 +975,12 @@ pub const Byte = struct {
     value: u8,
 };
 
+/// Bytes of one frame, in the reader's page, until the reader moves on.
+pub const Run = struct {
+    stream: Stream,
+    bytes: []const u8,
+};
+
 pub const Reader = struct {
     file: ReplayFile,
     size: usize,
@@ -1168,11 +1174,22 @@ pub const Reader = struct {
     /// The fixed internal page keeps full-transcript replay memory independent
     /// of callback count and frame size.
     pub fn nextByte(self: *Reader) !?Byte {
+        const run = try self.peekRun() orelse return null;
+        self.takeRun(1);
+        return .{ .stream = run.stream, .value = run.bytes[0] };
+    }
+
+    /// The validated callback bytes that come next, as many of one frame as
+    /// the internal page holds, without taking them, so a caller can read a
+    /// run at once and leave the rest. Null at the end. Like `nextByte`, it
+    /// allocates nothing.
+    pub fn peekRun(self: *Reader) !?Run {
         while (true) {
             if (self.byte_buffer_index < self.byte_buffer_len) {
-                const value = self.byte_buffer[self.byte_buffer_index];
-                self.byte_buffer_index += 1;
-                return .{ .stream = self.byte_stream, .value = value };
+                return .{
+                    .stream = self.byte_stream,
+                    .bytes = self.byte_buffer[self.byte_buffer_index..self.byte_buffer_len],
+                };
             }
             self.byte_buffer_index = 0;
             self.byte_buffer_len = 0;
@@ -1206,6 +1223,12 @@ pub const Reader = struct {
             self.frame_remaining -= read_len;
             self.byte_buffer_len = read_len;
         }
+    }
+
+    /// Takes the first `count` bytes of the run `peekRun` returned.
+    pub fn takeRun(self: *Reader, count: usize) void {
+        std.debug.assert(count <= self.byte_buffer_len - self.byte_buffer_index);
+        self.byte_buffer_index += count;
     }
 };
 

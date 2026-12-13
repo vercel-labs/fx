@@ -3,7 +3,6 @@ const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const result_store = @import("../../core/session/result_store.zig");
 const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
 const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
@@ -23,7 +22,7 @@ pub fn search(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const output_cap = @min(
         ctx.max_tool_result_bytes,
-        result_store.large_result_threshold_bytes,
+        ctx.context_limits.mcp_search_result_bytes.effectiveBytes(),
     );
     const searches_skills = request.includes(.skill);
     const searches_mcp = request.includes(.mcp);

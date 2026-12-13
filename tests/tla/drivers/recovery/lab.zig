@@ -31,7 +31,13 @@ const Op = struct {
     name: []const u8 = "",
     kind: []const u8 = "",
     updates_refused: bool = false,
+    /// The failure carries the provider's own waits (`Recovery.tla` capped).
+    capped: bool = false,
 };
+
+/// The provider's waits a capped failure carries: the Google AI Ultra plan's
+/// for a 503 or 504 (`Recovery.tla` Schedule == 2).
+const lab_resend_waits_ms = [_]u32{ 2_000, 4_000 };
 
 /// Budget for budgeted hosts in the lab: one wait (<= 1 s) fits, the second
 /// failure passes it (`Recovery.tla` Budget == 2).
@@ -211,7 +217,11 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
             result.@"error" = "unknown failure kind";
             return;
         };
-        result.plan = planOut(lab.step(.{ .failed = .{ .kind = kind, .updates_refused = op.updates_refused } }));
+        result.plan = planOut(lab.step(.{ .failed = .{
+            .kind = kind,
+            .updates_refused = op.updates_refused,
+            .resend_waits_ms = if (op.capped) &lab_resend_waits_ms else null,
+        } }));
     } else if (is(op.op, "wait")) {
         result.plan = planOut(lab.wait());
     } else if (is(op.op, "poll")) {

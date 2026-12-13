@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -20,6 +21,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const session_codec = @import("../session/session_codec.zig");
+const status_note = @import("../output/status_note.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -239,6 +241,12 @@ test "instance failures read as sentences, not error names" {
     try std.testing.expect(std.mem.find(u8, failureText(error.ThreadQuotaExceeded), "Thread") == null);
 }
 
+/// Who starts an instance. The launch's own are the ones `--instances` asks
+/// for, a resumed host's group, and a `/launch` with no profile name, which
+/// starts the launch profile: a mode the launch named wins over their
+/// profile's. A `/launch <name>` starts one in that profile's own mode.
+pub const Starter = enum { startup, later_launch };
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AgentsRuntime = app_agents_runtime.Runtime(App);
@@ -250,27 +258,46 @@ pub fn Runtime(comptime App: type) type {
         /// Its worker starts now, as the first instance's does;
         /// it shows its welcome when it is first on screen. Returns it,
         /// listed last among the instances.
-        pub fn launch(app: *App, profile_name: ?[]const u8) !*ChildAgent {
-            return launchWith(app, profile_name, null);
+        pub fn launch(app: *App, profile_name: ?[]const u8, starter: Starter) !*ChildAgent {
+            return launchWith(app, profile_name, null, starter);
         }
 
         /// Launches an instance that resumes saved session `session_id`, for
         /// a resumed host's group, in `profile_name`, the profile it ran in,
         /// or the launch profile when its record names none. Its
         /// conversation is drawn into its own transcript now, in its own
-        /// screen context.
+        /// screen context. Only startup brings a group back.
         pub fn launchResumed(app: *App, session_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
-            return launchWith(app, profile_name, session_id);
+            return launchWith(app, profile_name, .{ .session_id = session_id }, .startup);
         }
+
+        /// Launches an instance that shows fork `fork_id` of session
+        /// `source_id`, in `profile_name` or the launch profile, with the
+        /// fork's notice, for a `/fork` that leaves its source's turn waiting
+        /// for a sign-in (`forkBeforeSelectedPrompt` in
+        /// `app_session_runtime.zig`).
+        /// It runs as `source` runs, as an in-place fork would: in its
+        /// permission mode and its run's choices and turn settings, never the
+        /// launch's.
+        pub fn launchFork(app: *App, source: *agents.Agent, fork_id: []const u8, source_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
+            return launchWith(app, profile_name, .{ .session_id = fork_id, .fork = .{ .source_id = source_id, .source = source } }, .startup);
+        }
+
+        /// The saved session an instance opens: one it resumes, or a fork.
+        const Opening = struct { session_id: []const u8, fork: ?Fork = null };
+
+        /// A fork of session `source_id`, which agent `source` holds.
+        const Fork = struct { source_id: []const u8, source: *agents.Agent };
 
         /// The saved session a resumed instance loads, and the instance it loads into.
-        const ResumeInContext = struct { session_id: []const u8, child: *ChildAgent };
+        const ResumeInContext = struct { opening: Opening, child: *ChildAgent };
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
-            try SessionRuntime.resumeSessionById(app, agent, resumed.session_id);
+            if (resumed.opening.fork) |fork| return SessionRuntime.resumeForkById(app, agent, resumed.opening.session_id, fork.source_id);
+            try SessionRuntime.resumeSessionById(app, agent, resumed.opening.session_id);
         }
 
-        fn launchWith(app: *App, profile_name: ?[]const u8, resume_id: ?[]const u8) !*ChildAgent {
+        fn launchWith(app: *App, profile_name: ?[]const u8, opening: ?Opening, starter: Starter) !*ChildAgent {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
@@ -297,8 +324,14 @@ pub fn Runtime(comptime App: type) type {
                 seed.provider_process_override,
             );
             try SessionRuntime.adoptLaunchChoices(app, agent, seed.launch_choices);
+            const fork_source: ?*agents.Agent = if (opening) |value| if (value.fork) |fork| fork.source else null else null;
+            if (fork_source) |source| try SessionRuntime.carryForkRunChoices(app, source, agent);
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
+            const turn_settings = if (fork_source) |source|
+                try source.worker.turnSettingsCopy(std.heap.c_allocator)
+            else
+                try seed.turn_settings.clone(std.heap.c_allocator);
+            agent.worker.adoptTurnSettings(std.heap.c_allocator, turn_settings);
             // Its screen starts in its worker's fast mode, so a change made on
             // it reaches the worker.
             child.screen.fast_mode = agent.worker.fastMode();
@@ -316,10 +349,11 @@ pub fn Runtime(comptime App: type) type {
                 const own = (if (name != null) agent.profile.profile.effort else null) orelse seed.effort;
                 agent.worker.syncQueuedPromptLaunchEffort(launch_effort, own);
             } else agent.worker.syncQueuedPromptEffort(agent.effort);
-            agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode);
-            try SessionRuntime.initializePersistence(app, agent, resume_id != null);
-            if (resume_id) |id| {
-                try AgentsRuntime.visit(app, child, ResumeInContext{ .session_id = id, .child = child }, resumeInContext);
+            agent.permission_mode = app.instanceProfileMode(agent, seed.permission_mode, starter);
+            if (fork_source) |source| app_permission_runtime.Runtime(App).carryForkMode(app, source, agent);
+            try SessionRuntime.initializePersistence(app, agent, opening != null);
+            if (opening) |value| {
+                try AgentsRuntime.visit(app, child, ResumeInContext{ .opening = value, .child = child }, resumeInContext);
                 child.view_built = true;
             } else {
                 try SessionRuntime.beginInstanceSession(app, agent);
@@ -334,13 +368,13 @@ pub fn Runtime(comptime App: type) type {
             try app_process_runtime.Runtime(App).startAgentWorkerThread(app, agent);
             // A resumed instance sends again the request its session left
             // unfinished, as `fx --resume` does for the first one.
-            if (resume_id != null) SessionRuntime.startPendingResume(app, agent);
+            if (opening != null) SessionRuntime.startPendingResume(app, agent);
             app.instances.launched += 1;
             debug_trace.eventf("host", "instance_launched", .{}, "agent={s} profile={s} instances={d} resumed={s}", .{
                 child.id,
                 name orelse "default",
                 app.instances.launched,
-                if (resume_id != null) "true" else "false",
+                if (opening == null) "false" else if (opening.?.fork != null) "fork" else "true",
             });
             return child;
         }
@@ -532,7 +566,11 @@ pub fn Runtime(comptime App: type) type {
         /// Launches another instance on the host and shows it. A failure
         /// leaves the host as it was and says why.
         pub fn launchAndShow(app: *App, profile_name: ?[]const u8) !void {
-            const child = launch(app, profile_name) catch |err| {
+            // With no name, `/launch` starts the launch's own profile, so the
+            // launch's mode wins. A name chooses that profile and its mode,
+            // even the launch profile's.
+            const starter: Starter = if (profile_name == null) .startup else .later_launch;
+            const child = launch(app, profile_name, starter) catch |err| {
                 debug_trace.logf("host", "instance launch failed profile={s} err={s}", .{ profile_name orelse "default", @errorName(err) });
                 writeFailure(app, .@"error", "Couldn't start another fx instance", profile_name, err);
                 return;
@@ -550,7 +588,7 @@ pub fn Runtime(comptime App: type) type {
                 restoreGroup(app);
             }
             while (app.instances.launched < app.instances.startup_count) {
-                _ = launch(app, null) catch |err| {
+                _ = launch(app, null, .startup) catch |err| {
                     debug_trace.logf("host", "startup instance launch failed index={d} err={s}", .{ app.instances.launched, @errorName(err) });
                     var prefix_buf: [128]u8 = undefined;
                     const prefix = std.mem.print(&prefix_buf, "Started {d} of {d} fx instances", .{
@@ -570,12 +608,11 @@ pub fn Runtime(comptime App: type) type {
         /// instance ends the host, as `/exit` does.
         pub fn closeOnScreen(app: *App) !void {
             if (app.agent_on_screen) |child| if (child.agent.role == .subagent) {
-                try app.writeDomainNotice(.{ .topic = "instances", .tone = .neutral, .body = "/close closes an fx instance. This screen is a subagent's." }, true);
+                try status_note.showOn(app, .{ .topic = "instances", .tone = .neutral, .body = "/close closes an fx instance. This screen is a subagent's." });
                 return;
             };
             if (AgentsRuntime.openInstanceCount(app) <= 1) {
-                SessionRuntime.requestResumeHandoff(agents.screenAgentOf(app));
-                app.should_exit = true;
+                AgentsRuntime.decideExit(app, agents.screenAgentOf(app));
                 return;
             }
             if (app.agent_on_screen) |child| {

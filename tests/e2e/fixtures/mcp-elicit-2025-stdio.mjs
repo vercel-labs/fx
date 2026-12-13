@@ -51,10 +51,10 @@ rl.on("line", (line) => {
     slow.unref();
     send(question("elicit-1", "First question"));
   } else if (msg.id === "elicit-1") {
-    log(`GOT_ELICIT_1_REPLY action=${msg.result?.action}`);
+    log(`GOT_ELICIT_1_REPLY action=${msg.result?.action} content=${JSON.stringify(msg.result?.content ?? null)}`);
     send(question("elicit-2", "Second question after the decline"));
   } else if (msg.id === "elicit-2") {
-    log(`GOT_ELICIT_2_REPLY action=${msg.result?.action}`);
+    log(`GOT_ELICIT_2_REPLY action=${msg.result?.action} content=${JSON.stringify(msg.result?.content ?? null)}`);
   } else if (msg.method === "notifications/cancelled") {
     log("GOT_CANCEL");
     cancelled = true;

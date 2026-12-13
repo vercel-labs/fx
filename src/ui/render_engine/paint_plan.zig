@@ -272,6 +272,13 @@ pub const FrameRepaintWindow = struct {
             removeRangeAt(&self.set, i);
         }
         _ = self.set.appendOrCollapse(merged);
+        // The ranges go down the screen: the frame paints them in this
+        // order, and callers read the first as its top row and the last as
+        // its bottom (`terminal_diff.lastRepaintRow`).
+        var at: usize = self.set.len -| 1;
+        while (at > 0 and self.set.items[at].top < self.set.items[at - 1].top) : (at -= 1) {
+            std.mem.swap(FrameInvalidationRange, &self.set.items[at], &self.set.items[at - 1]);
+        }
     }
 
     fn appendInvalidationRange(
@@ -641,6 +648,26 @@ test "active repaint window can exclude retained transcript rows" {
     try std.testing.expectEqual(@as(u16, 12), active.ranges()[1].top);
     try std.testing.expectEqual(@as(u16, 16), active.ranges()[1].bottom);
     try active.validate(plan);
+}
+
+test "repaint window ranges go down the screen when an invalidation merges into an earlier band" {
+    // The transcript band's invalidation merges into its range after the
+    // lower bands were added; the frame paints its ranges in this order, so
+    // they must go down the screen.
+    var plan = validPlan();
+    plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
+    plan.activity = .{ .transient_row = .{ .row = 10, .gap_above_rows = 1 } };
+    plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    plan.footer.top = 12;
+    plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
+    try plan.invalidation.append(.{ .reason = .external_clear, .top = 4, .bottom = 8 });
+
+    const window = FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true });
+    try std.testing.expectEqual(@as(u8, 3), window.set.len);
+    try std.testing.expectEqual(@as(u16, 4), window.ranges()[0].top);
+    try std.testing.expectEqual(@as(u16, 10), window.ranges()[1].top);
+    try std.testing.expectEqual(@as(u16, 12), window.ranges()[2].top);
+    try window.validate(plan);
 }
 
 test "active repaint window clips broad invalidation below preserved rows" {

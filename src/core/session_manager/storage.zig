@@ -75,9 +75,18 @@ const Stat = struct {
     kind: Kind,
     /// Permission bits only (`0o777` mask).
     mode: std.posix.mode_t,
-    /// Last modification, milliseconds since the epoch.
+    /// Last modification, milliseconds since the epoch, held at the ends of
+    /// `i64` (`timestampMs`).
     mtime_ms: i64,
 };
+
+/// `t` in whole milliseconds, as `std.Io.Timestamp.toMilliseconds` gives it,
+/// but held at the ends of `i64` where that would not fit: a file system can
+/// report a time whose milliseconds do not fit an `i64` (R3.1).
+fn timestampMs(t: std.Io.Timestamp) i64 {
+    const ms = @divTrunc(t.nanoseconds, std.time.ns_per_ms);
+    return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
 
 pub const Entry = struct {
     /// Borrowed; valid until the next call to `Listing.next`.
@@ -260,7 +269,7 @@ pub const Storage = struct {
                 else => .other,
             },
             .mode = st.permissions.toMode() & 0o777,
-            .mtime_ms = st.mtime.toMilliseconds(),
+            .mtime_ms = timestampMs(st.mtime),
         };
     }
 
@@ -287,6 +296,11 @@ pub const Storage = struct {
         var outcome: WriteOutcome = .complete;
         if (hooks) if (s.fault) |f| {
             try f.noteBeforeWrite(s, file);
+            if (f.roomOnFullDisk(s, file, offset, bytes.len)) |room| {
+                file.handle.writePositionalAll(s.io, bytes[0..room], offset) catch |err|
+                    return translate(err);
+                return error.NoSpace;
+            }
             const plan = f.planWrite(bytes.len);
             allowed = plan.allowed;
             outcome = plan.outcome;
@@ -324,10 +338,34 @@ pub const Storage = struct {
         if (hooks) if (s.fault) |f| try f.noteDirSync(s, dir);
     }
 
+    /// Holds the blocks of `[offset, offset + len)` for `file` and keeps its
+    /// length, so a later write there needs no new block, even on a full
+    /// disk (`tests/tla/turn_cancel/design/SPACE.md`). A reader never sees
+    /// the held blocks: they are past the length. `unsupported` where the
+    /// system or the file system has no such call (`reserve_system`), or
+    /// refuses it for any reason but space. Fails with `NoSpace` when the
+    /// disk cannot hold them.
+    pub fn reserve(s: Storage, file: File, offset: u64, len: u64) Error!Reserve {
+        try s.alive();
+        if (builtin.is_test and test_disk_full.load(.acquire)) return error.NoSpace;
+        if (hooks) if (s.fault) |f| {
+            if (f.reserve_error) |err| return err;
+            if (f.refusesReserve(s, file, offset, len)) return error.NoSpace;
+        };
+        const result = switch (comptime reserve_system) {
+            .linux => try fallocateKeepSize(file.handle.handle, offset, len),
+            .darwin => try preallocate(file.handle.handle, offset, len),
+            .none => return .unsupported,
+        };
+        if (hooks) if (s.fault) |f| if (result == .reserved) f.noteReserve(s, file, offset + len);
+        return result;
+    }
+
     /// Cuts the file to `new_length` bytes.
     pub fn setLength(s: Storage, file: File, new_length: u64) Error!void {
         try s.alive();
         try s.mutate();
+        if (hooks) if (s.fault) |f| if (f.takeSetLengthFailure()) return f.fail_error;
         file.handle.setLength(s.io, new_length) catch |err| return translate(err);
         if (hooks) if (s.fault) |f| f.noteSetLength(file, new_length);
     }
@@ -426,7 +464,7 @@ pub const Storage = struct {
                 else => .other,
             },
             .mode = st.permissions.toMode() & 0o777,
-            .mtime_ms = st.mtime.toMilliseconds(),
+            .mtime_ms = timestampMs(st.mtime),
         };
     }
 
@@ -477,6 +515,95 @@ const Listing = struct {
 };
 
 pub const WriteOutcome = enum { complete, fail, die };
+
+pub const Reserve = enum { reserved, unsupported };
+
+/// Whether APFS keeps a write into blocks that `F_PREALLOCATE` held, and its
+/// sync, when the disk is full. The one switch for the reserve on macOS:
+/// true once the tests in `tests/tla/turn_cancel/design/SPACE.md` ("What
+/// needs a Mac") pass. Until then a macOS session log keeps no reserve, and
+/// a cancel on a full disk keeps saying "Cancelling…", as before.
+const apfs_reserve_proven = false;
+
+/// How this system holds blocks past a file's end (`Storage.reserve`).
+const reserve_system: enum { linux, darwin, none } = switch (builtin.target.os.tag) {
+    .linux => .linux,
+    .macos => if (apfs_reserve_proven) .darwin else .none,
+    else => .none,
+};
+
+/// Whether `Storage.reserve` can hold blocks on this system.
+pub const reserve_supported = reserve_system != .none;
+
+/// Tests only: a full disk for tests that build the session manager without
+/// its fault hooks, such as fx's own: every reserve fails with `NoSpace`, so
+/// a log refuses each batch that needs more blocks than it holds, and the
+/// cancel mark still lands in what it holds (D117).
+pub var test_disk_full: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {};
+
+/// `fallocate` with `FALLOC_FL_KEEP_SIZE`: ext4 and XFS hold the blocks as
+/// unwritten extents and keep a pool of their own for the later write's
+/// metadata, so that write lands on a full disk.
+fn fallocateKeepSize(fd: std.posix.fd_t, offset: u64, len: u64) Error!Reserve {
+    const linux = std.os.linux;
+    const start = std.math.cast(i64, offset) orelse return error.TooBig;
+    const length = std.math.cast(i64, len) orelse return error.TooBig;
+    while (true) {
+        const rc = linux.fallocate(fd, linux.FALLOC.FL_KEEP_SIZE, start, length);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return .reserved,
+            .INTR => continue,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            else => return .unsupported,
+        }
+    }
+}
+
+/// macOS's `fstore_t` (`<sys/fcntl.h>`).
+const FStore = extern struct {
+    flags: c_uint,
+    posmode: c_int,
+    offset: i64,
+    length: i64,
+    bytesalloc: i64,
+};
+const f_allocateall: c_uint = 0x4;
+const f_peofposmode: c_int = 3;
+
+/// `F_PREALLOCATE` from the physical end of file, all or nothing. APFS
+/// refuses (EINVAL) a request that does not reach past what the file already
+/// holds, and the count it reports is not reliable, so this reads what the
+/// file holds from `st_blocks` and asks only for the rest.
+fn preallocate(fd: std.posix.fd_t, offset: u64, len: u64) Error!Reserve {
+    var st: std.c.Stat = undefined;
+    while (true) {
+        switch (std.c.errno(std.c.fstat(fd, &st))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return .unsupported,
+        }
+    }
+    const want = std.math.add(u64, offset, len) catch return error.TooBig;
+    const holds = std.math.mul(u64, std.math.cast(u64, st.blocks) orelse 0, 512) catch std.math.maxInt(u64);
+    if (holds >= want) return .reserved;
+    const size = std.math.cast(u64, st.size) orelse return .unsupported;
+    if (want <= size) return .reserved;
+    var store: FStore = .{
+        .flags = f_allocateall,
+        .posmode = f_peofposmode,
+        .offset = 0,
+        .length = std.math.cast(i64, want - size) orelse return error.TooBig,
+        .bytesalloc = 0,
+    };
+    while (true) {
+        switch (std.c.errno(std.c.fcntl(fd, std.c.F.PREALLOCATE, &store))) {
+            .SUCCESS => return .reserved,
+            .INTR => continue,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            else => return .unsupported,
+        }
+    }
+}
 
 /// A name must be one path component: the manager builds every path from
 /// validated ids and fixed names, so anything else is a programming error.
@@ -577,6 +704,100 @@ const testing_corpus = @import("testing_corpus.zig");
 
 fn testRoot(tmp: *testing.TmpDir) Dir {
     return .{ .handle = tmp.dir };
+}
+
+/// Tests only: the bytes of blocks `file` holds, from `st_blocks`.
+pub fn heldBytes(file: File) !u64 {
+    if (comptime builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(file.handle.handle, "", linux.AT.EMPTY_PATH, .{ .BLOCKS = true }, &st)) != .SUCCESS) return error.Io;
+        return st.blocks * 512;
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(file.handle.handle, &st) != 0) return error.Io;
+    return @as(u64, @intCast(st.blocks)) * 512;
+}
+
+test "a reserve holds blocks past a file's end and keeps its length, and a write into them keeps them (D117)" {
+    if (!reserve_supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const file = try s.createFile(testRoot(&tmp), "log.jsonl");
+    defer s.closeFile(file);
+    try s.writeAt(file, "line\n", 0);
+    switch (try s.reserve(file, 5, 64 * 1024)) {
+        .reserved => {},
+        // The test folder's file system holds no blocks this way.
+        .unsupported => return error.SkipZigTest,
+    }
+    try testing.expectEqual(@as(u64, 5), try s.length(file));
+    const held = try heldBytes(file);
+    try testing.expect(held >= 64 * 1024);
+    // A reader stops at the length: the held blocks read as nothing.
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqual(@as(usize, 5), try s.readAt(file, &buffer, 0));
+    // A write into the held blocks takes no new one, and a reserve of a
+    // range the file already holds asks for nothing.
+    try s.writeAt(file, "more\n", 5);
+    try testing.expectEqual(held, try heldBytes(file));
+    try testing.expectEqual(Reserve.reserved, try s.reserve(file, 10, 1024));
+    try testing.expectEqual(held, try heldBytes(file));
+}
+
+test "F_PREALLOCATE holds blocks past a file's end on macOS and keeps its length, for the switch apfs_reserve_proven (D117)" {
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const file = try s.createFile(testRoot(&tmp), "log.jsonl");
+    defer s.closeFile(file);
+    try s.writeAt(file, "line\n", 0);
+    switch (try preallocate(file.handle.handle, 5, 64 * 1024)) {
+        .reserved => {},
+        .unsupported => return error.SkipZigTest,
+    }
+    try testing.expectEqual(@as(u64, 5), try s.length(file));
+    try testing.expect(try heldBytes(file) >= 64 * 1024);
+    // A request inside what the file holds asks for nothing, where APFS
+    // would refuse it with EINVAL.
+    try testing.expectEqual(Reserve.reserved, try preallocate(file.handle.handle, 10, 1024));
+}
+
+test "a file time whose milliseconds do not fit an i64 reads as the end of i64, for a path and an open file" {
+    // tmpfs keeps any time; a disk file system clamps these, so the test needs it.
+    var shm = Io.Dir.openDirAbsolute(testing.io, "/dev/shm", .{}) catch return error.SkipZigTest;
+    defer shm.close(testing.io);
+    var random_bytes: [8]u8 = undefined;
+    testing.io.random(&random_bytes);
+    const hex = std.fmt.bytesToHex(random_bytes, .lower);
+    var name_buf: [48]u8 = undefined;
+    const name = try std.mem.print(&name_buf, "fx-storage-mtime-{s}", .{&hex});
+    shm.createDir(testing.io, name, .default_dir) catch return error.SkipZigTest;
+    // A defer cannot return the error; a folder left here holds only two empty files.
+    defer shm.deleteTree(testing.io, name) catch {};
+    const s: Storage = .{ .io = testing.io };
+    const root: Dir = .{ .handle = try shm.openDir(testing.io, name, .{}) };
+    defer s.closeDir(root);
+    const far_ns: i96 = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    const cases = [_]struct { name: []const u8, ns: i96, ms: i64 }{
+        .{ .name = "future", .ns = far_ns, .ms = std.math.maxInt(i64) },
+        .{ .name = "past", .ns = -far_ns, .ms = std.math.minInt(i64) },
+    };
+    for (cases) |case| {
+        s.closeFile(try s.createFile(root, case.name));
+        const at: Io.Timestamp = .{ .nanoseconds = case.ns };
+        try root.handle.setTimestamps(testing.io, case.name, .{ .follow_symlinks = false, .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
+        if ((try root.handle.statFile(testing.io, case.name, .{ .follow_symlinks = false })).mtime.nanoseconds != case.ns) return error.SkipZigTest;
+        try testing.expectEqual(case.ms, (try s.stat(root, case.name)).mtime_ms);
+        const file = try s.openFile(root, case.name, .read_only);
+        defer s.closeFile(file);
+        try testing.expectEqual(case.ms, (try s.statFile(file)).mtime_ms);
+    }
+    // A time that fits keeps the milliseconds `toMilliseconds` gives.
+    try testing.expectEqual(@as(i64, -1), timestampMs(.{ .nanoseconds = -1_999_999 }));
+    try testing.expectEqual(@as(i64, 1_800_000_000_000), timestampMs(.{ .nanoseconds = 1_800_000_000_000_999_999 }));
 }
 
 test "an I/O failure keeps its OS cause, and only unknown ones become Io (D29)" {

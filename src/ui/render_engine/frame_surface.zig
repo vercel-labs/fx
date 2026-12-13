@@ -7,6 +7,39 @@ const paint_plan = @import("paint_plan.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
+/// How a frame shows the cells fx owns. Rule: fx ask under `NO_COLOR` or `TERM=dumb` shows them with no style at all.
+/// `.styled` shows each cell's style; `.neutral` shows none of fx's color,
+/// emphasis or hyperlinks.
+pub const FramePresentation = enum {
+    styled,
+    neutral,
+};
+
+/// The style a frame of `presentation` shows a cell fx owns with: a neutral
+/// frame shows none of fx's color, emphasis or hyperlinks. The frame and the
+/// screen proof's expected rows both take a cell's style from here, so the
+/// proof compares the shadow with what the frame writes.
+pub fn presentedStyle(presentation: FramePresentation, style: vt_emulator.Style) vt_emulator.Style {
+    return switch (presentation) {
+        .styled => style,
+        .neutral => .{},
+    };
+}
+
+/// Writes raw transcript bytes, which reach the terminal without passing a
+/// grid (a frame's document append or replay), as a frame of `presentation`
+/// shows fx's cells: a neutral frame drops every SGR and OSC 8 sequence, so a
+/// grid fed the output holds each cell with `presentedStyle(.neutral, ...)`;
+/// a styled one drops only colors when `colors_enabled` is off. Returns how
+/// many bytes it wrote for `bytes[0..mark]` (`vt_emulator.writeRawStyles`).
+pub fn writePresented(out: *std.Io.Writer, presentation: FramePresentation, bytes: []const u8, mark: usize) !usize {
+    const styles: vt_emulator.RawStyles = switch (presentation) {
+        .neutral => .none,
+        .styled => if (vt_emulator.colors_enabled) .all else .no_colors,
+    };
+    return vt_emulator.writeRawStyles(out, styles, bytes, mark);
+}
+
 const Allocator = std.mem.Allocator;
 
 pub const FrameCell = struct {
@@ -366,7 +399,7 @@ pub const FrameSurface = struct {
     pub fn neutralizeFxOwnedPresentation(self: *FrameSurface) void {
         for (self.cells) |*cell| {
             if (cell.owner == .preserved_shell) continue;
-            cell.style = .{};
+            cell.style = presentedStyle(.neutral, cell.style);
         }
     }
 
@@ -1013,7 +1046,7 @@ test "frame surface draws a row with a link or marks past the engine's limits, u
     const flood = "e" ++ text_utils.repeat("\u{0301}", 40);
     _ = try surface.writeAnsiBandNoWrap(5, 1, link ++ "ab\x1b]8;;\x1b\\" ++ flood ++ "f", .footer, .same_owner);
     try std.testing.expectEqual(@as(u21, 'a'), surface.cellAt(5, 1).?.codepoint);
-    try std.testing.expectEqual(@as(u32, 0), surface.cellAt(5, 1).?.style.hyperlink_id);
+    try std.testing.expect(surface.cellAt(5, 1).?.style.eql(.{}));
     try std.testing.expectEqual(@as(u21, 'e'), surface.cellAt(5, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'f'), surface.cellAt(5, 4).?.codepoint);
 }
@@ -1193,4 +1226,90 @@ test "frame surface validates wide cell trailing cells" {
     try std.testing.expectEqual(@as(u8, 2), surface.cellAt(2, 1).?.width);
     try std.testing.expectEqual(@as(u8, 0), surface.cellAt(2, 2).?.width);
     try surface.validate();
+}
+
+/// Raw transcript bytes with every style a renderer writes: emphasis,
+/// indexed, 256 and truecolor, OSC 8 links closed by ST and by BEL, wide
+/// runes, a row that wraps, and sequences that are not styles.
+const presented_raw_document =
+    "\x1b[1mbold\x1b[22m \x1b[3mitalic\x1b[23m \x1b[4munder\x1b[24m\r\n" ++
+    "\x1b[2;9mdim strike\x1b[0m \x1b[7mrev\x1b[27m\r\n" ++
+    "\x1b[31mred \x1b[38;5;75mblue\x1b[39m \x1b[38;2;10;20;30;48;2;1;2;3mtrue\x1b[0m\r\n" ++
+    "\x1b[4;38;5;75m\x1b]8;;https://example.com/a\x1b\\link\x1b]8;;\x1b\\\x1b[0m and \x1b]8;id=7;https://b.example\x07bel\x1b]8;;\x07\r\n" ++
+    "\x1b[48;5;236m界界 wide\x1b[K\x1b[0m\r\n" ++
+    "\x1b[1;38;5;255mthis row is longer than the screen is wide and wraps\x1b[0m\r\n" ++
+    "\x1b[?7lplain \x1b[2Ktext\x1b[?7h";
+
+fn expectNoStyleSequence(bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+        try std.testing.expect(!std.mem.startsWith(u8, bytes[escape..], "\x1b]8;"));
+        var end = escape + 2;
+        if (escape + 1 >= bytes.len or bytes[escape + 1] != '[') continue;
+        while (end < bytes.len and (std.ascii.isDigit(bytes[end]) or bytes[end] == ';' or bytes[end] == ':')) end += 1;
+        try std.testing.expect(end >= bytes.len or bytes[end] != 'm');
+    }
+}
+
+test "a neutral frame's raw bytes give every cell the style presentedStyle gives it" {
+    const alloc = std.testing.allocator;
+    var presented: std.Io.Writer.Allocating = .init(alloc);
+    defer presented.deinit();
+    _ = try writePresented(&presented.writer, .neutral, presented_raw_document, presented_raw_document.len);
+    try expectNoStyleSequence(presented.written());
+
+    var raw = try vt_emulator.Grid.init(alloc, 20, 10);
+    defer raw.deinit();
+    try raw.feed(presented_raw_document);
+    var neutral = try vt_emulator.Grid.init(alloc, 20, 10);
+    defer neutral.deinit();
+    try neutral.feed(presented.written());
+
+    var styled_cells: usize = 0;
+    var linked_cells: usize = 0;
+    var wide_cells: usize = 0;
+    for (raw.cells, neutral.cells) |raw_cell, neutral_cell| {
+        if (!raw_cell.style.eql(.{})) styled_cells += 1;
+        if (raw_cell.style.hyperlink_id != 0) linked_cells += 1;
+        if (raw_cell.width == 2) wide_cells += 1;
+        try std.testing.expectEqual(raw_cell.codepoint, neutral_cell.codepoint);
+        try std.testing.expectEqual(raw_cell.width, neutral_cell.width);
+        try std.testing.expect(presentedStyle(.neutral, raw_cell.style).eql(neutral_cell.style));
+    }
+    // The document styles cells, links some, and has wide runes and a wrap.
+    try std.testing.expect(styled_cells > 40);
+    try std.testing.expectEqual(@as(usize, 7), linked_cells);
+    try std.testing.expectEqual(@as(usize, 2), wide_cells);
+    try std.testing.expectEqual(raw.cursor_row, neutral.cursor_row);
+    try std.testing.expectEqual(raw.cursor_col, neutral.cursor_col);
+    try std.testing.expectEqual(raw.autowrap, neutral.autowrap);
+}
+
+test "raw bytes split anywhere are presented as the whole, and split where the raw bytes split" {
+    const alloc = std.testing.allocator;
+    defer vt_emulator.colors_enabled = true;
+    for ([_]FramePresentation{ .styled, .neutral }) |presentation| for ([_]bool{ true, false }) |colors| {
+        vt_emulator.colors_enabled = colors;
+        var whole: std.Io.Writer.Allocating = .init(alloc);
+        defer whole.deinit();
+        _ = try writePresented(&whole.writer, presentation, presented_raw_document, presented_raw_document.len);
+        var previous_split: usize = 0;
+        for (0..presented_raw_document.len + 1) |mark| {
+            var split: std.Io.Writer.Allocating = .init(alloc);
+            defer split.deinit();
+            const split_at = try writePresented(&split.writer, presentation, presented_raw_document, mark);
+            // A skip cut inside a sequence still writes one whole document.
+            try std.testing.expectEqualStrings(whole.written(), split.written());
+            try std.testing.expect(split_at >= previous_split and split_at <= split.written().len);
+            previous_split = split_at;
+            // What the bytes before the split show is what the raw bytes
+            // before the split show, through the same presentation.
+            var head: std.Io.Writer.Allocating = .init(alloc);
+            defer head.deinit();
+            _ = try writePresented(&head.writer, presentation, presented_raw_document[0..mark], mark);
+            if (presentation == .neutral) try expectNoStyleSequence(split.written()[0..split_at]);
+            try std.testing.expect(std.mem.startsWith(u8, head.written(), split.written()[0..split_at]));
+        }
+        if (presentation == .styled and colors) try std.testing.expectEqualStrings(presented_raw_document, whole.written());
+    };
 }
