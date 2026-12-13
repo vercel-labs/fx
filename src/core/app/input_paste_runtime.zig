@@ -24,6 +24,7 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const LateComposerWrite = provider_picker_runtime.LateComposerWrite;
+const status_note = @import("../output/status_note.zig");
 
 pub const PasteCaptureTarget = struct {
     owner: paste_framing.Owner,
@@ -151,6 +152,9 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The notice for a paste whose owner takes no text, such as a decision
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
+/// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
+pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
+
 pub const no_text_notice = "this prompt doesn't take pasted text";
 
 /// The notices for clipboard text or an image that ends after a masked key
@@ -433,12 +437,18 @@ pub fn PasteEditRuntime(comptime App: type) type {
             );
             // The paste is kept, but input that followed its end marker in the
             // same delivery never runs: it may be clipboard content after an
-            // end marker embedded in the paste.
+            // end marker embedded in the paste. The trace says what the bytes
+            // were by kind. A terminal's report that came right after a paste
+            // is no input the person typed, so only other bytes get a status
+            // note (RULES.md R3.8).
+            var dropped_other_bytes: usize = 0;
             if (finish.dropped_suffix_bytes > 0) {
+                const shape = app.input_runtime.paste.suffixShape();
+                dropped_other_bytes = shape.other_bytes;
                 debug_trace.logf(
                     "input",
-                    "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker",
-                    .{ @tagName(owner), finish.dropped_suffix_bytes },
+                    "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker terminal_reports={d} report_bytes={d} other_bytes={d}",
+                    .{ @tagName(owner), finish.dropped_suffix_bytes, shape.reports, shape.report_bytes, shape.other_bytes },
                 );
             }
             if (finish.reply_bytes > 0) {
@@ -449,13 +459,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 );
             }
             try finishPaste(app, agent, max_input_len);
-            if (finish.dropped_suffix_bytes > 0) {
-                try app.writeDomainNotice(.{
-                    .topic = "input",
-                    .tone = .warning,
-                    .body = "Input that arrived right after the paste was ignored.",
-                }, true);
-            }
+            if (dropped_other_bytes > 0) try status_note.showOn(app, .{
+                .topic = "input",
+                .tone = .warning,
+                .body = suffix_dropped_notice,
+            });
             return true;
         }
 
@@ -464,11 +472,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn rejectUnsupportedPaste(app: *App, reason: paste_framing.ResetReason, render_reason: render_request.Reason) !void {
             app.input_runtime.paste.resetWithTrace(reason);
             app.shell.render_requests.request(render_reason);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .@"error",
                 .body = "Pasted text contains unsupported bytes and was not added to the draft.",
-            }, true);
+            });
         }
 
         /// True when every payload byte of the paste was one the owner's filter dropped.
@@ -709,11 +717,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn dropDecodedPasteOverKeyField(app: *App, byte_count: usize, late: LateComposerWrite) !void {
             debug_trace.logf("input", "decoded composer paste dropped bytes={d} reason={t}", .{ byte_count, late });
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = keyFieldPasteNotice(late),
-            }, true);
+            });
         }
 
         /// Drops a composer paste that the rule for late composer writes
@@ -725,11 +733,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = keyFieldPasteNotice(late),
-            }, true);
+            });
         }
 
         fn dropAuthPickerPaste(app: *App) !void {
@@ -738,11 +746,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = no_text_notice,
-            }, true);
+            });
         }
 
         /// Whether a menu holds the composer as its search

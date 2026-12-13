@@ -74,6 +74,9 @@ pub fn formatHttpErrorMessage(alloc: Allocator, status: std.http.Status, detail:
 pub const HttpErrorNotice = struct {
     body: []u8,
     codes: []u8,
+    /// The Token Pass cause a 403's JSON error message names, read from the
+    /// provider's reply, never from a notice's text.
+    denied: ?token_pass.DeniedCause = null,
 
     pub fn deinit(self: HttpErrorNotice, alloc: Allocator) void {
         alloc.free(self.body);
@@ -97,9 +100,11 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     const body_source = message orelse (if (error_object == null and detail.len > 0) detail else title);
     var body = try sanitizeExternalText(alloc, body_source, max_published_error_bytes);
     errdefer alloc.free(body);
+    var denied: ?token_pass.DeniedCause = null;
     if (status_code == 403) {
         if (message) |text| {
             if (token_pass.deniedCause(text)) |cause| {
+                denied = cause;
                 const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
                 alloc.free(body);
                 body = with_rows;
@@ -116,7 +121,7 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     defer alloc.free(codes_raw);
     const codes = try sanitizeExternalText(alloc, codes_raw, max_published_error_bytes);
 
-    return .{ .body = body, .codes = codes };
+    return .{ .body = body, .codes = codes, .denied = denied };
 }
 
 fn errorObjectOf(root: std.json.Value) ?std.json.ObjectMap {
@@ -826,6 +831,26 @@ test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows 
     try std.testing.expect(std.mem.find(u8, notice.body, "\n├ \x1b]8;;") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
     try std.testing.expectEqualStrings("HTTP 403 · no_providers_available", notice.codes);
+    try std.testing.expectEqual(token_pass.DeniedCause.no_active_pass, notice.denied.?);
+}
+
+test "formatHttpErrorNotice names a Token Pass cause only for a 403's JSON message" {
+    const alloc = std.testing.allocator;
+    const message =
+        \\{"error":{"message":"This model requires an active Vercel Token Pass.","type":"no_providers_available"}}
+    ;
+    for ([_]struct { status: std.http.Status, detail: []const u8 }{
+        // Another status with the same message.
+        .{ .status = .bad_request, .detail = message },
+        // Plain text that is not the provider's JSON error.
+        .{ .status = .forbidden, .detail = "This model requires an active Vercel Token Pass." },
+        // A 403 whose message names no Token Pass cause.
+        .{ .status = .forbidden, .detail = "{\"error\":{\"message\":\"Forbidden.\"}}" },
+    }) |case| {
+        const notice = try formatHttpErrorNotice(alloc, case.status, case.detail);
+        defer notice.deinit(alloc);
+        try std.testing.expectEqual(@as(?token_pass.DeniedCause, null), notice.denied);
+    }
 }
 
 test "formatHttpErrorNotice reads a message and name that only the param holds" {

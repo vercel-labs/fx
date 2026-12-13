@@ -15,6 +15,7 @@ const io_mod = @import("../shared/io.zig");
 const builtin = @import("builtin");
 const terminal_env = @import("../shared/terminal_env.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const status_note = @import("../output/status_note.zig");
 
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
@@ -31,11 +32,11 @@ pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it 
 pub const ClipboardImageResult = enum { handled, no_image };
 
 fn writeInputFullNotice(app: anytype) !void {
-    try app.writeDomainNotice(.{
+    try status_note.showOn(app, .{
         .topic = "images",
         .tone = .neutral,
         .body = "input is full; image not attached",
-    }, true);
+    });
 }
 
 /// Whether Ctrl+V asks the terminal for its image instead of reading the
@@ -89,12 +90,12 @@ pub fn Commands(comptime App: type) type {
             const trimmed = std.mem.trim(u8, rest, " \t");
             if (std.mem.eql(u8, trimmed, "clear")) {
                 app.clearPendingImages(agent);
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "cleared pending images" }, true);
+                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "cleared pending images" });
                 return;
             }
 
             if (agent.pending_images.items.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "no pending images" }, true);
+                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "no pending images" });
                 return;
             }
 
@@ -185,10 +186,10 @@ pub fn Commands(comptime App: type) type {
             };
             switch (started) {
                 .started => switch (on_no_image) {
-                    .notice => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }, true),
+                    .notice => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }),
                     .paste_text => {},
                 },
-                .busy => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }, true),
+                .busy => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }),
                 .unsupported => return .no_image,
             }
             return .handled;
@@ -208,8 +209,8 @@ pub fn Commands(comptime App: type) type {
                         .input_full => try writeInputFullNotice(app),
                     }
                 },
-                .no_image => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }, true),
-                .timed_out => try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }, true),
+                .no_image => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }),
+                .timed_out => try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }),
                 .failed => |err| try writeClipboardPasteFailure(app, err),
             }
         }
@@ -234,16 +235,16 @@ pub fn Commands(comptime App: type) type {
                 .too_large => return writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = null, .is_png = true }),
                 .malformed => .{ .topic = "images", .tone = .@"error", .body = "terminal sent an unreadable clipboard image; paste again" },
             };
-            try app.writeDomainNotice(notice, true);
+            try status_note.showOn(app, notice);
         }
 
         fn attachTerminalClipboardImage(app: *App, bytes: []const u8) !void {
             var loaded = image_attachments.clipboardImageAttachmentFromBytes(app.alloc, bytes) catch |err| return switch (err) {
-                error.UnsupportedImageType => app.writeDomainNotice(.{
+                error.UnsupportedImageType => status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
                     .body = "unsupported image type",
-                }, true),
+                }),
                 error.ImageTooLarge => writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = bytes.len, .is_png = image_attachments.isPng(bytes) }),
                 else => writeClipboardPasteFailure(app, err),
             };
@@ -258,17 +259,17 @@ pub fn Commands(comptime App: type) type {
         fn writeClipboardPasteFailure(app: *App, err: anyerror) !void {
             const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
             defer app.alloc.free(line);
-            try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
+            try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
         }
 
         fn writeImageTooLargeNotice(app: *App, image: image_attachments.TooLargeImage) !void {
             const notice = try image_attachments.tooLargeNotice(app.alloc, image);
             defer app.alloc.free(notice);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .@"error",
                 .body = notice,
-            }, true);
+            });
         }
 
         /// A clipboard read whose agent has closed: its image has nowhere to
@@ -276,11 +277,11 @@ pub fn Commands(comptime App: type) type {
         pub fn dropClipboard(app: *App, outcome: *const clipboard_read.Outcome) !void {
             debug_trace.logf("images", "event=clipboard_read_dropped reason=agent_closed outcome={s}", .{@tagName(outcome.*)});
             if (outcome.* != .image) return;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
                 .body = "clipboard image not attached: the agent that asked has closed",
-            }, true);
+            });
         }
 
         /// Inserts `image`'s placeholder at the composer's cursor and

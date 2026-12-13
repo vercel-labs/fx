@@ -342,6 +342,7 @@ test {
     _ = @import("core/input/recent_files.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
+    _ = @import("core/input/suffix_shape.zig");
     _ = @import("core/input/text_boundaries.zig");
     _ = @import("core/input/text_scalar.zig");
     _ = @import("core/input/vertical_navigation.zig");
@@ -406,6 +407,7 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
+    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
@@ -421,6 +423,7 @@ test {
     _ = @import("core/output/full_transcript_page.zig");
     _ = @import("core/output/output_contracts.zig");
     _ = @import("core/output/session_list_text.zig");
+    _ = @import("core/output/status_note.zig");
     _ = @import("core/output/transcript_presentation.zig");
     _ = @import("core/output/transcript_release.zig");
     _ = @import("core/output/turn_clock.zig");
@@ -658,6 +661,7 @@ test {
     _ = @import("core/tooling/command_output_content.zig");
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/command_result_mapping.zig");
+    _ = @import("core/tooling/control_names.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");
@@ -891,6 +895,7 @@ test {
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/image_protocol.zig");
     _ = @import("ui/terminal/inline_images.zig");
+    _ = @import("ui/terminal/late_answers.zig");
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
     _ = @import("ui/terminal/owed_replies.zig");

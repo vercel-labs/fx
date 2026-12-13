@@ -130,6 +130,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
@@ -840,6 +841,8 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The short note the footer's status line shows for a few seconds (`showStatusNote`).
+    status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
@@ -1982,6 +1985,7 @@ const App = struct {
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
+            .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3871,6 +3875,14 @@ const App = struct {
         if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
     }
 
+    /// Shows `notice` in the footer's status line for a few seconds. The transcript and the session log never hold
+    /// it: it tells of something the person just did or waits on, not of the conversation (`status_note.zig`).
+    pub fn showStatusNote(self: *App, notice: types.SemanticNotice) void {
+        self.status_note.show(notice, io_mod.milliTimestamp());
+        debug_trace.logf("ui", "status note topic={s} tone={s} body={s}", .{ notice.topic, @tagName(notice.tone), notice.body });
+        self.shell.render_requests.request(.footer);
+    }
+
     pub fn writeCommandOutputChunk(self: *App, stream: command_output_content.Stream, text: []const u8, record: bool) !void {
         try self.shell.writeCommandOutputChunk(self.alloc, &self.metrics, RenderAppRuntime.shellStyles(), stream, text, record);
     }
@@ -4073,6 +4085,8 @@ const App = struct {
             .model_call_fn = App.pacerModelCall,
             .tail_due_fn = App.pacerTailDue,
             .tail_cut_fn = App.pacerTailCut,
+            .screen_rows = self.shell.layout.rows,
+            .screen_cols = self.shell.layout.cols,
         };
     }
 
@@ -4424,6 +4438,7 @@ const App = struct {
 
         try self.collectThemeFacts();
         self.collectBracketedPasteFacts();
+        if (self.status_note.expire(io_mod.milliTimestamp())) self.shell.render_requests.request(.footer);
         if (comptime !host_target.is_wasm) try TerminalClipboardAppRuntime.collectFacts(self);
 
         if (comptime !host_target.is_wasm) {
@@ -4788,6 +4803,7 @@ const App = struct {
         if (comptime host_profile.tools) {
             try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
+            try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
     }
 
@@ -7294,6 +7310,27 @@ test "a held /exit that the theme monitor's forwarded Esc overflows traces the r
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "theme monitor forwarded input dropped bytes=2 reason=quit"));
 }
 
+test "a resize cursor report for row 55 reaches the cursor probe and types nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+
+    try probe.begin(.private, std.math.maxInt(i64));
+    for ("\x1b[?55;1R\x1b[?55;2R") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(probe.canBegin());
+
+    // With a page after the column, the report is not the probe's, and it is
+    // no key either.
+    try probe.begin(.private, std.math.maxInt(i64));
+    for ("\x1b[?55;1;1R\x1b[?55;2;1R") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
 test "active native turn cancels before resize-deferred session handoff" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -8123,6 +8160,7 @@ test {
     _ = @import("core/tooling/tool_projection.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
     _ = @import("core/tooling/tool_set.zig");
+    _ = @import("core/tooling/control_names.zig");
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
@@ -9881,8 +9919,8 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
     try waitClipboardReadDoneForTest(&app.clipboard_read);
 
-    // Its notice goes on the hidden child's transcript, which would be
-    // swapped onto the screen the handoff's rows still own.
+    // The read lands on the hidden child's draft, which would be swapped
+    // onto the screen the handoff's rows still own.
     app.shell.pending_session_scrollback_handoff = .{ .remaining_rows = 1, .total_rows = 2, .terminal_cols = 80, .terminal_rows = 24 };
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .done);
@@ -9891,7 +9929,9 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     app.shell.pending_session_scrollback_handoff = null;
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") != null);
+    // Its note shows in the status line, and no transcript holds it.
+    try std.testing.expectEqualStrings("no image found on clipboard", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, "no image found on clipboard") == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "no image found on clipboard") == null);
 }
 
@@ -9937,7 +9977,8 @@ test "closing the first instance makes its clipboard read finish without it and 
     try waitClipboardReadDoneForTest(&app.clipboard_read);
     try App.InputAppRuntime.collectClipboardImageFacts(&app);
     try std.testing.expect(app.clipboard_read.phase == .idle);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") != null);
+    try std.testing.expectEqualStrings("clipboard image not attached: the agent that asked has closed", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "clipboard image not attached: the agent that asked has closed") == null);
     try std.testing.expectEqual(@as(usize, 0), app.main_screen.draft.edit.input.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
 }
@@ -14485,7 +14526,9 @@ test "a second /trace while one runs says it is still running, and starts nothin
 
     try app.handleCommand("/trace");
 
-    try std.testing.expect(testNoticeShown(app, "/trace is still running. Wait for it to finish."));
+    // The answer shows in the status line, where "Preparing trace…" shows, and not in the transcript.
+    try std.testing.expectEqualStrings("/trace is still running. Wait for it to finish.", app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(!testNoticeShown(app, "/trace is still running. Wait for it to finish."));
     try std.testing.expect(app.trace_job.job == running);
 }
 
@@ -20360,7 +20403,8 @@ fn expectKeyFieldKeptOverClipboard(app: *App, field: OpenKeyField, notice: []con
     try sendTerminalBytes(app, "more");
     try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("sk-testmore", app.auth.api_key_input.items);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) != null);
+    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
 
     try sendTerminalBytes(app, "\x1b[27u");
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
@@ -20527,7 +20571,8 @@ test "a terminal paste event's text for the composer that lands while a brackete
 
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
-            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while the key field is open; paste again") != null);
+            try std.testing.expectEqualStrings("paste not added while the key field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while the key field is open; paste again") == null);
 
             try sendTerminalBytes(&app, tail);
             try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
@@ -20575,7 +20620,8 @@ fn expectStagedKeyFieldKeptOverClipboard(app: *App, notice: []const u8) !void {
     try sendTerminalBytes(app, "more");
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("sk-testmore", app.auth.api_key_input.items);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) != null);
+    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
 }
 
 test "a clipboard image or text that arrives while the sign-in picker's staged key field is open is dropped with a notice and leaves the draft and the key alone" {
@@ -20710,10 +20756,12 @@ test "a paste event or Ctrl+V the person makes while a turn hides the sign-in pi
                 } else {
                     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
-                    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, switch (arrival) {
+                    const notice = switch (arrival) {
                         .terminal_image => "image not attached because a key field opened during it; paste again",
                         .paste_event_text => "paste not added because a key field opened during it; paste again",
-                    }) != null);
+                    };
+                    try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+                    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
                 }
             }
         }
@@ -20768,10 +20816,12 @@ test "a clipboard image or text that arrives while a /provider key saves is drop
             try std.testing.expect(app.input_runtime.picker.key_field_open);
             try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
-            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, switch (arrival) {
+            const notice = switch (arrival) {
                 .terminal_image => "image not attached while the key field is open; paste again",
                 .paste_event_text => "paste not added while the key field is open; paste again",
-            }) != null);
+            };
+            try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
             app.auth.api_key_save.running = false;
         }
     }

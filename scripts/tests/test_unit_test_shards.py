@@ -112,6 +112,8 @@ SHARD_FILTERS = '"${filters[@]}"'
 # The unit test job. Other jobs, such as the macOS compile, write the imports
 # file too, so the checks read only this one.
 UNIT_JOB = "zig_mode"
+UNIT_TEST_STEP = "      - name: Test\n"
+LIVE_JOB = "e2e_acp_live"
 SHARD_CHECK = "python3 -m scripts.unit_test_shards check"
 
 
@@ -141,8 +143,7 @@ def without_yaml_comments(ci: str) -> str:
 
 def live_section(ci: str) -> str:
     """The e2e_acp_live job's text, with `#` comments removed, up to its first `zig build`."""
-    live = without_yaml_comments(ci)
-    live = live[live.index("\n  e2e_acp_live:\n") :]
+    live = workflow_job(without_yaml_comments(ci), LIVE_JOB)
     return live[: live.index("zig build")]
 
 
@@ -160,11 +161,9 @@ def passes_shard_filters(build: re.Match[str] | None) -> bool:
 
 def unit_test_step(ci: str) -> str:
     """The unit test job's text from its Test step to the job's end, with `#`
-    comments removed."""
-    ci = without_yaml_comments(ci)
-    start, end = workflow_job_span(ci, UNIT_JOB)
-    job = ci[start:end]
-    return job[job.index("      - name: Test\n") :]
+    comments removed; empty when the job has no Test step."""
+    job = workflow_job(without_yaml_comments(ci), UNIT_JOB)
+    return job[job.index(UNIT_TEST_STEP) :] if UNIT_TEST_STEP in job else ""
 
 
 def write_and_build_offsets(ci: str) -> tuple[int, int]:
@@ -182,7 +181,10 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
     found = []
     if not runs_module(ci, listed, "scripts.tests.test_unit_test_shards"):
         found.append("does not run scripts.tests.test_unit_test_shards")
-    if not passes_shard_filters(shard_build(unit_test_step(ci))):
+    test_step = unit_test_step(ci)
+    if not test_step:
+        found.append(f"the {UNIT_JOB} job has no Test step")
+    elif not passes_shard_filters(shard_build(test_step)):
         found.append(f"does not pass {SHARD_FILTERS} to the shard build")
     ci = without_yaml_comments(ci)
     if SHARD_CHECK not in ci:
@@ -676,6 +678,16 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertNotEqual(ci, unfiltered)
             self.assertNotEqual([], shard_run_problems(unfiltered, listed))
 
+    def test_a_unit_job_without_its_test_step_is_a_problem(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        listed = LIST.read_text(encoding="utf-8")
+        start, end = workflow_job_span(ci, UNIT_JOB)
+        renamed = ci[:start] + ci[start:end].replace(UNIT_TEST_STEP, "      - name: Unit tests\n", 1) + ci[end:]
+        for name, broken in (("commented", with_unit_job_line_commented(ci, UNIT_TEST_STEP)), ("renamed", renamed)):
+            with self.subTest(name):
+                self.assertNotEqual(ci, broken)
+                self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
+
     def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
@@ -734,12 +746,28 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_a_commented_out_live_cache_key_does_not_count(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        start = ci.index("\n  e2e_acp_live:\n")
-        commented = ci[:start] + ci[start:].replace(
+        start, end = workflow_job_span(ci, LIVE_JOB)
+        commented = ci[:start] + ci[start:end].replace(
             "          cache-key: ci-build-ReleaseSafe\n", "          # cache-key: ci-build-ReleaseSafe\n", 1
-        )
+        ) + ci[end:]
+        self.assertNotEqual(ci, commented)
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
         self.assertNotIn("cache-key: ci-build-ReleaseSafe\n", live_section(commented))
+
+    def test_the_live_section_is_read_only_from_the_live_job(self) -> None:
+        job = (
+            f"  {LIVE_JOB}:\n    steps:\n      - uses: ./.github/actions/setup-zig\n        with:\n"
+            "          cache-key: ci-build-ReleaseSafe\n      - run: zig build\n"
+        )
+        with self.subTest("a decoy under on:"):
+            workflow = f"on:\n  {LIVE_JOB}:\n    cache-key: decoy\n    zig build\njobs:\n{job}"
+            self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(workflow))
+            self.assertNotIn("decoy", live_section(workflow))
+        with self.subTest("a decoy under a later top-level key"):
+            # With the job gone, a decoy that holds the key must not stand in for it.
+            workflow = f"jobs:\n  other:\n    steps:\n      - run: zig build\nenv:\n  {LIVE_JOB}:\n    cache-key: ci-build-ReleaseSafe\n    zig build\n"
+            with self.assertRaises(AssertionError):
+                live_section(workflow)
 
     def test_valid_outside_entry_passes_build_proof(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
