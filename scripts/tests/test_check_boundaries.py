@@ -3892,9 +3892,9 @@ class PlainRulePathAllowTests(unittest.TestCase):
     # whose first item is the path, with this many items.
     fields = {
         check_boundaries.NoReach: (("folder", "place", 0), ("banned", "place", 1), ("step_banned", "place", 1)),
-        check_boundaries.FrontDoor: (("folder", "place", 0),),
+        check_boundaries.FrontDoor: (("folder", "place", 0), ("door", "file", 0)),
         check_boundaries.NameFrontDoor: (("module", "file", 0),),
-        check_boundaries.OwnImports: (("sources", "place", 0),),
+        check_boundaries.OwnImports: (("sources", "place", 0), ("paths", "file", 1)),
         check_boundaries.Scan: (("sources", "place", 0), ("allowed", "place", 1), ("allowed_in", "file", 2)),
         check_boundaries.DoorScan: (("sources", "place", 0), ("allowed", "place", 1), ("allowed_in", "file", 2), ("allowed_decls", "file", 2)),
         check_boundaries.FieldSwitchScan: (("sources", "place", 0), ("allowed", "place", 1)),
@@ -3931,7 +3931,7 @@ class PlainRulePathAllowTests(unittest.TestCase):
                     with self.subTest(f"{kind.__name__}.{field}", written=written):
                         with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written$"):
                             self.scans[kind](tree, rule)
-        self.assertEqual(5 * 20, checked)
+        self.assertEqual(5 * 22, checked)
 
     def test_a_hint_is_given_only_when_it_passes_the_rule(self) -> None:
         tree = check_boundaries.Tree(ROOT)
@@ -3949,6 +3949,35 @@ class PlainRulePathAllowTests(unittest.TestCase):
     def test_an_empty_path_fails_and_is_shown_quoted(self) -> None:
         with self.assertRaisesRegex(check_boundaries.CheckError, '^"" is named in a boundary rule but no path matches it as written$'):
             check_boundaries.Tree(ROOT).need("", folder=True)
+
+
+class RulePathAsWrittenTests(unittest.TestCase):
+    """git reads a rule path as written, a rule path that leads through a
+    link fails the check, and so does one with a NUL byte (#6216's
+    test-review: each passed before and guarded nothing, or crashed)."""
+
+    def test_a_path_with_a_nul_byte_fails_the_check(self) -> None:
+        with self.assertRaisesRegex(check_boundaries.CheckError, "is named in a boundary rule but no path matches it as written$"):
+            check_boundaries.Tree(ROOT).need("src/ui\0x", folder=True)
+
+    def test_git_lists_a_folder_named_with_a_colon_as_written(self) -> None:
+        # git reads a pathspec that starts with `:` as magic, which listed
+        # no file here.
+        repo = Repo(self)
+        repo.write({":ui/a.zig": "", "a/c.zig": ""})
+        self.assertEqual([":ui/a.zig"], check_boundaries.Tree(repo.path).sources(":ui"))
+
+    def test_a_rule_path_that_leads_through_a_link_fails_the_check(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/core/agents/a.zig": ""})
+        os.symlink("src/core/agents", repo.path / "link_agents")
+        os.symlink("src/core/agents/a.zig", repo.path / "link_a.zig")
+        tree = check_boundaries.Tree(repo.path)
+        for written, folder, real in (("link_agents", True, "src/core/agents"), ("link_a.zig", False, "src/core/agents/a.zig")):
+            with self.subTest(written=written):
+                with self.assertRaisesRegex(check_boundaries.CheckError, f"^{written} is named in a boundary rule but leads through a link, so no path matches it as written: write {re.escape(real)}$"):
+                    tree.need(written, folder=folder)
+        tree.need("src/core/agents", folder=True)
 
 
 if __name__ == "__main__":
