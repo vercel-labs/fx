@@ -2115,6 +2115,8 @@ export class TmuxSession {
     try {
       this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
     } catch {}
+    // Its launch script goes too, as kill() removes it (FXC-4446).
+    rmSync(this.launchScriptPath, { force: true });
   }
 
   /// The names of the sessions the server runs: none when the server is
@@ -2173,13 +2175,33 @@ export async function killLiveTmuxSessions(): Promise<void> {
   const failures: unknown[] = [];
   for (const session of [...liveSessions]) {
     try {
-      await session.killAtRunEnd(running);
+      await withinRunEndKillLimit(session.killAtRunEnd(running), session.name);
     } catch (error) {
       session.endAfterFailedKill();
       failures.push(error);
     }
   }
   if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
+}
+
+/// How long the end-of-run hook waits for one session's kill, which takes
+/// about a second at most, before it ends the session by name and goes on, so
+/// a kill that never returns stops no later one (FXC-4446).
+const RUN_END_KILL_LIMIT_MS = 2_000;
+
+async function withinRunEndKillLimit(kill: Promise<void>, name: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`the kill of tmux session ${name} did not end within ${RUN_END_KILL_LIMIT_MS} ms`)),
+      RUN_END_KILL_LIMIT_MS,
+    );
+  });
+  try {
+    await Promise.race([kill, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function shellQuote(value: string): string {

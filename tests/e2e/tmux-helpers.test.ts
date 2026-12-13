@@ -274,8 +274,12 @@ tmuxTest("killLiveTmuxSessions ends every session and its server when one kill t
     failing.kill = async () => {
       throw new Error("planted kill failure");
     };
+    const failingScript = failing["launchScriptPath"];
+    expect(existsSync(failingScript)).toBe(true);
     const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
     expect(failing.isAlive()).toBe(false);
+    // Its launch script goes too, as kill() removes it (FXC-4446).
+    expect(existsSync(failingScript)).toBe(false);
     expect(later.isAlive()).toBe(false);
     expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
     expect(String((stopped as AggregateError).errors)).toContain("planted kill failure");
@@ -283,6 +287,31 @@ tmuxTest("killLiveTmuxSessions ends every session and its server when one kill t
     await stopSessionsAndServer(socketName, later);
   }
 });
+
+// A kill that never returns must not stop the end-of-run hook either: past its
+// time limit the hook ends that session by name and goes on (FXC-4446).
+tmuxTest("killLiveTmuxSessions goes on past a kill that never returns", async () => {
+  const socketName = `fx-run-end-hang-${process.pid}-${Date.now().toString(36)}`;
+  let hanging: TmuxSession | undefined;
+  let later: TmuxSession | undefined;
+  try {
+    hanging = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    hanging.kill = () => new Promise<void>(() => {});
+    const stopped = await Promise.race([
+      killLiveTmuxSessions().then(() => "resolved" as const, (error: unknown) => error),
+      Bun.sleep(10_000).then(() => "still waiting" as const),
+    ]);
+    expect(stopped).toBeInstanceOf(AggregateError);
+    expect(String((stopped as AggregateError).errors)).toContain("did not end within");
+    expect(hanging.isAlive()).toBe(false);
+    expect(later.isAlive()).toBe(false);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    if (hanging) Reflect.deleteProperty(hanging, "kill");
+    await stopSessionsAndServer(socketName, hanging, later);
+  }
+}, 20_000);
 
 // A tmux error from list-sessions other than "no server" says nothing about the
 // server's sessions, so the end-of-run hook closes each one as kill() does.
