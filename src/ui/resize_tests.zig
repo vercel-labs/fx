@@ -10533,6 +10533,96 @@ test "fresh session publishes the last visible transcript rows before clearing" 
     try expectGridOccurrenceCount(&h, "agent_step_limit=0", 0);
 }
 
+/// Frames until the flow is written and no byte is owed, then the rows that
+/// scrollback and the screen hold, from the top.
+fn fillRowsOnceWritten(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt) !std.ArrayList([]u8) {
+    var frames: usize = 0;
+    while (!try fillWritten(h) or h.shell.hasOwedBytes()) : (frames += 1) {
+        if (frames >= 60) return error.TestRowsNeverWritten;
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(h, screen, input, approval);
+    }
+    try capturePhysicalFrameInto(h, screen);
+    return screen.allRows(h.alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+}
+
+test "a fresh session on a 30x5 terminal writes the rows above its first view once" {
+    // `/new` scrolls the old session's rows into scrollback, then clears the
+    // transcript, so the new flow starts with none of it on the terminal. The
+    // new session's first view starts below the welcome rows that a 1-row
+    // area cannot hold; they were counted as in scrollback and never written.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 30, 5, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(30, 5);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "old 1\nold 2\nold 3\n", true);
+    try fillFrame(&h, &screen, &input, &approval);
+    var before = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    freeFillRows(alloc, &before);
+
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
+    try capturePhysicalFrameInto(&h, &screen);
+    h.shell.clearTranscript(alloc);
+    try h.shell.writeTranscript(alloc, &h.metrics, "new 1\nnew 2\nnew 3\nnew 4\nnew 5\n", true);
+    try shell_runtime.requestRedraw(&h.shell, &h.metrics, .replay_viewport);
+    h.frame_redraw = true;
+    try fillFrame(&h, &screen, &input, &approval);
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+
+    try expectNamedRowsOnceInOrder(rows.items, &.{ "old 1", "old 2", "old 3", "new 1", "new 2", "new 3", "new 4", "new 5" });
+}
+
+test "a fresh session that a launch opens in place of a resume on a 30x5 terminal writes the rows above its first view once" {
+    // A host that cannot open the resumed session starts a fresh one at
+    // launch (`continueWithFreshJsHostSession`): the viewport just started,
+    // then the transcript is cleared, and no row of the new flow is on the
+    // terminal yet.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 30, 5, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(30, 5);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    h.shell.clearTranscript(alloc);
+    try h.shell.writeTranscript(alloc, &h.metrics, "new 1\nnew 2\nnew 3\nnew 4\nnew 5\n", true);
+    try shell_runtime.requestRedraw(&h.shell, &h.metrics, .replay_viewport);
+    h.frame_redraw = true;
+    try fillFrame(&h, &screen, &input, &approval);
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try expectNamedRowsOnceInOrder(rows.items, &.{ "new 1", "new 2", "new 3", "new 4", "new 5" });
+}
+
+/// Each of `named` is one of `rows`, once, in order.
+fn expectNamedRowsOnceInOrder(rows: []const []u8, named: []const []const u8) !void {
+    var next: usize = 0;
+    for (rows) |row| {
+        const text = std.mem.trim(u8, row, " ");
+        for (named, 0..) |name, index| {
+            if (!std.mem.eql(u8, text, name)) continue;
+            errdefer std.debug.print("row {s} shown out of order or twice\n", .{name});
+            try std.testing.expectEqual(next, index);
+            next += 1;
+        }
+    }
+    errdefer std.debug.print("rows shown {d} of {d}; scrollback and screen:\n", .{ next, named.len });
+    errdefer for (rows) |row| std.debug.print("  [{s}]\n", .{row});
+    try std.testing.expectEqual(named.len, next);
+}
+
 test "fresh session scrollback handoff releases pre-fx rows before the transcript" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
