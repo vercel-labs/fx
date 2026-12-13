@@ -612,7 +612,7 @@ test "a run's model for a provider is its settings entry, else fx's default for 
 
 /// Why a run on `provider` has no model when nothing names one, or null when
 /// fx has a model of its own for it (`model_provider.hasDefaultModel`).
-pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
+fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionError {
     if (model_provider.hasDefaultModel(provider)) return null;
     return switch (provider) {
         .codex => error.CodexModelNotSelected,
@@ -1147,7 +1147,7 @@ pub fn loadProjectMcpChoicesFromHome(
     return result;
 }
 
-pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
+fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
     return loadMergedSettingsFromPaths(alloc, paths);
@@ -1875,13 +1875,13 @@ fn diagnosticCauseForUserStoreError(err: anyerror) ConfigDiagnosticCause {
     };
 }
 
-pub fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
+fn loadStartupStatusSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !StartupStatusSettings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
     return loadStartupStatusSettingsFromPaths(alloc, paths);
 }
 
-pub fn ensureStateLayout(paths: Paths) !void {
+fn ensureStateLayout(paths: Paths) !void {
     if (paths.home_fx_dir) |dir| try ensureAbsoluteDir(dir);
     if (paths.sessions_dir) |dir| try ensureAbsoluteDir(dir);
 }
@@ -1974,7 +1974,7 @@ pub fn resolvePermissionMode(configured: ?types.PermissionMode) types.Permission
     };
 }
 
-pub fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
+fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {
     if (std.ascii.eqlIgnoreCase(raw, "allow")) return .allow;
     if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
     if (std.ascii.eqlIgnoreCase(raw, "deny")) return .deny;
@@ -2003,7 +2003,7 @@ fn ensureAbsoluteDir(path_abs: []const u8) !void {
     dir.close(zio);
 }
 
-pub fn userSettingsPath(alloc: Allocator) !?[]u8 {
+fn userSettingsPath(alloc: Allocator) !?[]u8 {
     const home = io_mod.homeDir() orelse return null;
     return try profile_paths.settingsPath(alloc, home);
 }
@@ -2121,7 +2121,7 @@ pub fn mutateWorkspaceDirectory(
     return store.applyWorkspaceDirectoryPatch(alloc, mutation);
 }
 
-pub fn mutatePermission(
+fn mutatePermission(
     alloc: Allocator,
     mutation: PermissionMutation,
 ) !CommitOutcome {
@@ -2210,7 +2210,7 @@ fn discoverPathsWithOptionalHome(alloc: Allocator, home_dir: ?[]const u8, worksp
     return paths;
 }
 
-pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
     return loadMergedSettingsFromPathsFor(alloc, paths, .resolve);
 }
 
