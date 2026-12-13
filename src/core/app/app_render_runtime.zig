@@ -1155,6 +1155,10 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
+                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                    .state = app.monitor_menu,
+                    .filter = app.input_runtime.edit_state.input.items,
+                } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
                     app.slashRegistry(),
@@ -2264,6 +2268,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
@@ -7817,7 +7823,7 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.installed_flow_unwritten);
+        try std.testing.expect(app.shell.flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
@@ -7910,7 +7916,7 @@ const ResumeGrowth = enum {
 
 /// The resumed flow's first frame committed and no history row is owed.
 fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
-    return !app.shell.installed_flow_unwritten and
+    return !app.shell.flow_unwritten and
         !app.shell.historyCatchupPending() and
         app.shell.transcriptCommitDiagnostic().state == .stable;
 }

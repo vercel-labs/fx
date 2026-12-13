@@ -1010,7 +1010,7 @@ pub const AssistantPacer = struct {
             try self.queueStep(alloc, stepThrough(step, text_start + text_end, 0), .adds_none);
         }
         for (instant_words..text_words) |_| {
-            text_end = display_width.nextWordPieceEnd(text, text_end, true);
+            text_end = display_width.nextWordPieceEndIgnoringAnsi(text, text_end);
             if (self.endsChunk(text_start + text_end)) break;
             if (groups.closes()) try self.queueStep(alloc, stepThrough(step, text_start + text_end, 0), .adds_words);
         }
@@ -1728,7 +1728,7 @@ pub const AssistantPacer = struct {
         var count: usize = 0;
         var pos: usize = 0;
         while (pos < emittable.len) {
-            pos = display_width.nextWordPieceEnd(emittable, pos, true);
+            pos = display_width.nextWordPieceEndIgnoringAnsi(emittable, pos);
             count += 1;
         }
         return count;
@@ -1738,7 +1738,7 @@ pub const AssistantPacer = struct {
         var pos: usize = 0;
         var steps: usize = 0;
         while (steps < word_count and pos < emittable.len) : (steps += 1) {
-            pos = display_width.nextWordPieceEnd(emittable, pos, true);
+            pos = display_width.nextWordPieceEndIgnoringAnsi(emittable, pos);
         }
         return pos;
     }
