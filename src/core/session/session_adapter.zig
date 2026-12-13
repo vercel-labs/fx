@@ -2760,11 +2760,13 @@ pub const Session = struct {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        // A session the full disk failed takes the open turn's cancel mark
-        // alone, into its log's reserve (D117): the compaction records, whose
-        // blob it cannot store, wait for a session that can write.
+        // The open turn's cancel mark goes alone, live session or failed, so
+        // it fits in its log's reserve on a full disk (D117,
+        // `tests/tla/turn_cancel/TurnCancel.tla` FullDiskCancelKept): the
+        // compaction records, whose blob and lines need room the disk may
+        // not have, wait for the next write.
         const lone_mark = events.len == 1 and events[0] == .turn_cancelling;
-        const due = if (lone_mark and self.handle.failedCause() != null) null else try self.host.recordsDue(a);
+        const due = if (lone_mark) null else try self.host.recordsDue(a);
         if (due) |records| write_test_controls.holdDueRecords(records.added.len);
         const with_records = if (due) |records| try std.mem.concat(a, sm.Event, &.{ try self.recordLines(a, records), events }) else events;
         const pending = try self.host.pendingCopy(a);
@@ -13431,6 +13433,43 @@ test "on a full disk, the cancel's mark goes alone into the log's reserve, and c
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expect(marks.isFinal(1));
+}
+
+test "on a disk that filled while the session was live, the cancel's first mark goes alone into the reserve, and compaction records that wait stay out of it (D117)" {
+    // #5918's deep review: the live session's mark took the records that
+    // waited, so it was no lone mark and the full disk refused it
+    // (`tests/tla/turn_cancel/TurnCancel.tla` FullDiskCancelKept,
+    // current-full-mark-takes-records).
+    if (!sm.reserve_supported) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    defer sm.testDiskFull(false);
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
+    s.turnBegins(1);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // A compaction record waits for the next write's batch.
+    try BlobHost.putRecord(s.host, "compactor/record", "{}");
+
+    // The disk fills while the session is live: no write was refused yet.
+    sm.testDiskFull(true);
+    try testing.expect(s.handle.failedCause() == null);
+
+    // The marker's first try lands the mark alone, in the reserve.
+    marks.request(1);
+    try testing.expectEqual(Session.MarkResult.written, s.markCancelled());
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(1));
+    try testing.expect(s.handle.failedCause() == null);
+    // The record still waits, for a write the disk has room for.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect(try s.host.recordsDue(arena.allocator()) != null);
 }
 
 test "a cancel that came before its turn's first write goes into that write, and the turn is final with it (D108)" {

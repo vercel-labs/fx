@@ -21,6 +21,11 @@
 // the reserve, whose mark needs a new block there, tears the mark, marks
 // the session failed (D40), and never says "Cancelled".
 //
+// A second run cancels while compaction records wait for the next write,
+// on a disk that filled while the session was live: the mark must go alone,
+// into the reserve, and not take the records along
+// (current-full-mark-takes-records, #5918's deep review).
+//
 //   bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
 //
 // Needs Java with tla2tools.jar, a built fx (FX_TLA_BIN or zig-out/bin/fx),
@@ -95,6 +100,7 @@ test("the model's full disk verdicts", async () => {
     violated: null,
   });
   expect((await run("full-today")).violated).toBe("FullDiskCancelKept");
+  expect((await run("current-full-mark-takes-records")).violated).toBe("FullDiskCancelKept");
 }, TIMEOUT * 4);
 
 const helpers = await targetHelpers();
@@ -130,7 +136,14 @@ type Launch = {
 
 // Starts the app in a mount namespace of its own, with a small tmpfs as
 // its home, and sends `prompt`. Resolves once the prompt's request waits.
-async function launch(root: string, name: string, env: Record<string, string>, prompt: string, requested: Promise<void>): Promise<Launch> {
+async function launch(
+  root: string,
+  name: string,
+  env: Record<string, string>,
+  prompt: string,
+  requested: Promise<void>,
+  moreSettings: Record<string, unknown> = {},
+): Promise<Launch> {
   const dir = join(root, name);
   const disk = join(root, "disk");
   const home = join(disk, "home");
@@ -138,7 +151,7 @@ async function launch(root: string, name: string, env: Record<string, string>, p
   const trace = join(dir, "fx-trace.log");
   mkdirSync(dir);
   mkdirSync(disk, { recursive: true });
-  const settings = JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {} });
+  const settings = JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {}, ...moreSettings });
   const as = mode!.asUser ? `${mode!.asUser} ` : "";
   const script = join(dir, "in-namespace.sh");
   writeFileSync(
@@ -302,6 +315,112 @@ test.skipIf(!ready)("the app: a cancel whose mark needs a new block after the di
       await started.app.kill();
     }
     for (const response of held) response.dispose();
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 8);
+
+// The fake model's window: an automatic compaction starts once a request
+// reaches 10% of what is left after the output's 8192 tokens, which a.txt's
+// read passes and the prompt alone does not (`tests/e2e/tui-compaction-activity.test.ts`).
+const COMPACT_AT_TOKENS = 7_800;
+const CONTEXT_WINDOW = COMPACT_AT_TOKENS * 10 + 8192;
+
+test.skipIf(!ready)("the app: a cancel while compaction records wait, on a disk that filled while the session was live, lands alone in the log's reserve, and the next launch does not continue the turn", async () => {
+  // #5918's deep review: the mark took the records that waited, so it was no
+  // lone mark, and the full disk refused it (`TurnCancel.tla`
+  // FullDiskCancelKept, current-full-mark-takes-records).
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-full-disk-records-")));
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace);
+  const letters = "a b c d e f g h i j k l m n o p q r s t";
+  writeFileSync(join(workspace, "a.txt"), `${letters}\n`.repeat(1000));
+  const prompt = "Read a.txt before the disk fills";
+  const after = "After the compaction records.";
+  // The compaction saves its records (the turn's part, the read's tool call)
+  // before it asks for the summary, and that request waits: the records wait
+  // for the next write (`src/core/compactor/summarize.zig`).
+  let summaries = 0;
+  let turnSteps = 0;
+  const waiting: Array<() => void> = [];
+  const summaryHeld = new Promise<void>((resolve) => waiting.push(resolve));
+  const hold = helpers.heldFakeGatewayFinalText();
+  const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
+    const request = JSON.parse(body);
+    const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      body.includes("Write the compaction notes") || body.includes("Your notes on the turns above left some out");
+    if (summary) {
+      summaries += 1;
+      waiting.shift()?.();
+      return summaries === 1 ? hold.response : helpers.fakeGatewayFinalText("UNEXPECTED_SECOND_SUMMARY");
+    }
+    if (body.includes(after)) return helpers.fakeGatewayFinalText("AFTER_RECORDS");
+    if (!body.includes(prompt)) return helpers.fakeGatewayFinalText("UNRELATED");
+    turnSteps += 1;
+    if (turnSteps === 1) return helpers.fakeGatewayToolCall("read_a", "read_file", { path: "a.txt", line_count: 1000 });
+    return helpers.fakeGatewayFinalText("CANCELLED_TURN_CONTINUED");
+  }, { models: [{ id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: CONTEXT_WINDOW, max_tokens: 8192 }] });
+  const env = {
+    AI_GATEWAY_API_KEY: "fake-full-disk-key",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+    NO_COLOR: "1",
+  };
+  let run: Launch | undefined;
+  try {
+    run = await launch(root, "records", env, prompt, summaryHeld, { auto_compact_percent: 10 });
+    expect({ summaries, turnSteps }).toEqual({ summaries: 1, turnSteps: 1 });
+
+    // DiskFills while the session is live: no write failed yet.
+    const disk = join(root, "disk");
+    spawnSync("dd", ["if=/dev/zero", `of=${run.inside(join(disk, "fill"))}`, `bs=${BLOCK}`], { stdio: "ignore" });
+    expect(spawnSync("dd", ["if=/dev/zero", `of=${run.inside(join(disk, "more"))}`, `bs=${BLOCK}`, "count=1"], { stdio: "ignore" }).status).not.toBe(0);
+
+    // Esc: the person cancels the turn, which stops its compaction, and the
+    // marker writes its mark.
+    await run.app.sendInterruptEscapePair();
+    const cancelled = await run.app.waitForText("Compaction cancelled", 10_000).then(() => true, () => false);
+    const log = run.log();
+    const id = run.logPath().split("/").at(-2)!;
+    const kept = join(root, "kept");
+    cpSync(run.inside(join(disk, "home", ".fx")), join(kept, ".fx"), { recursive: true });
+    writeFileSync(join(root, "log.jsonl"), log);
+    writeFileSync(join(root, "pane.txt"), await run.app.capturePane().catch(() => ""));
+    spawnSync("kill", ["-KILL", run.pid()]);
+    expect({
+      step: "MarkSync",
+      cancelled,
+      marked: kinds(log).includes("turn_cancelling"),
+      torn: kinds(log).includes("torn"),
+    }).toEqual({ step: "MarkSync", cancelled: true, marked: true, torn: false });
+
+    // The next launch, on a disk with room, does not continue the turn.
+    const resumed = Bun.spawn([binary, "ask", "--resume", id, after], {
+      cwd: workspace,
+      env: testEnvironment({ ...env, HOME: kept }),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const timer = setTimeout(() => resumed.kill(), TIMEOUT * 2);
+    const [code, stdout] = await Promise.all([resumed.exited, new Response(resumed.stdout).text()]);
+    clearTimeout(timer);
+    expect({ code, output: stdout.includes("AFTER_RECORDS") }).toEqual({ code: 0, output: true });
+    expect({ rule: "FullDiskCancelKept", turnSteps }).toEqual({ rule: "FullDiskCancelKept", turnSteps: 1 });
+  } finally {
+    const keep = join(artifacts, "turn-cancel-full-disk-records");
+    mkdirSync(keep, { recursive: true });
+    for (const file of ["log.jsonl", "pane.txt"]) {
+      if (existsSync(join(root, file))) cpSync(join(root, file), join(keep, file));
+    }
+    for (const file of ["fx-trace.log", "stderr.log"]) {
+      if (existsSync(join(root, "records", file))) cpSync(join(root, "records", file), join(keep, file));
+    }
+    await run?.app.kill();
+    hold.dispose();
     gateway.stop();
     rmSync(root, { recursive: true, force: true });
   }

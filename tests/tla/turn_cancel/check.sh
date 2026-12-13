@@ -45,6 +45,8 @@
 #   space  poison-on-refusal       a write refused before it touched the file
 #                                  still marks the session failed             FullDiskCancelKept
 #          reserve-after-write     a write lands in the reserve first         FullDiskCancelKept
+#   #5918  current-full-mark-takes-records
+#                                  a live session's mark takes due records    FullDiskCancelKept
 
 set -eu
 
@@ -81,4 +83,5 @@ TurnCancel full-today FullDiskCancelKept
 TurnCancel full-reserved -
 TurnCancel full-poison-on-refusal FullDiskCancelKept
 TurnCancel full-reserve-after-write FullDiskCancelKept
+TurnCancel current-full-mark-takes-records FullDiskCancelKept
 VERDICTS
