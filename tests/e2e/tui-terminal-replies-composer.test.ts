@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, startFakeGateway } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { withoutEscapes as visibleText } from "./fixtures/shared-helpers";
 
 // fx runs on its own pty and this test is the terminal: it answers fx's
 // queries and writes terminal replies into fx's input as a terminal does.
@@ -42,11 +43,11 @@ afterEach(async () => {
   root = null;
 });
 
-function visibleText(output: string): string {
-  return output
-    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
-}
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("visibleText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
 
 // The test's own timeout bounds every wait.
 async function waitFor(check: () => boolean, label: string): Promise<void> {

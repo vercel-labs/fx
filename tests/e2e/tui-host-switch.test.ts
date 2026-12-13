@@ -26,11 +26,12 @@ import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { startFakeHerdr } from "./fake-herdr";
 import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
-import { writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -2444,8 +2445,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(await session.paneTitle()).not.toBe("pwned");
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
-        // fx never wrote the sequences themselves to the terminal.
-        const written = (await writtenBytes(tape, TIMEOUT)).toString("latin1");
+        // fx never wrote the sequences themselves to the terminal. fx records a
+        // write after the terminal takes it, so the check waits for the task's
+        // row on the subagent's screen.
+        const written = (await writtenBytesHolding(tape, "the task's row", (bytes) => {
+          const text = bytes.toString("latin1");
+          const task = text.lastIndexOf("SWITCH_TASK");
+          return task >= 0 && text.indexOf("2J tail", task) > task;
+        }, TIMEOUT)).toString("latin1");
         expect(written).not.toContain("\u001b]2;pwned");
         expect(written).not.toContain("\u001b[31mred");
         expect(written).not.toContain("\u00c2\u009b2J");
@@ -9149,6 +9156,10 @@ describe("a subagent's wait shows in the view the person is on", () => {
           // text, so it closes nothing.
           await session.sendHexBytes(pasteHex("\x1b[200~ab\x1b[27u"));
           await session.waitForPane((pane) => pane.includes("The paste stopped before it finished"), 10_000);
+          // What the paste might still send is dropped until a second quiet
+          // stall, so the card's digit waits for that drop to end.
+          await until("the stalled paste's late drop to end", () =>
+            traceHas(switchTrace, "sign-in paste late input dropped bytes=0 reason=stalled"), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
             (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
@@ -10229,6 +10240,58 @@ describe("a subagent's wait shows in the view the person is on", () => {
         undefined,
         "--instances 2",
       );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S7b: a later instance whose own model picker is open stays idle to herdr",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let taskCalls = 0;
+      const herdr = await startFakeHerdr();
+      try {
+        await withFx(
+          async (body) => {
+            if (body.includes("WAIT_S7B_TASK")) {
+              taskCalls += 1;
+              if (taskCalls === 1) return outOfCredits();
+            }
+            return text("s7b_done", "WAIT_S7B_DONE");
+          },
+          async (session) => {
+            await session.sendKeys("C-x");
+            await session.waitForText(LIST_HINT, 10_000);
+            await session.sendKeys("Down");
+            await session.sendKeys("Enter");
+            await session.sendText("SWITCH_USER WAIT_S7B_TASK");
+            const prompt = await session.waitForPane((pane) => pane.includes("Switch to another model"), 30_000);
+            await session.sendKeys(cardDigit(prompt, "Switch to another model"));
+            await session.waitForPane((pane) => pane.includes("/model"), 15_000);
+            // fx 2's request ended at the out-of-credits wait, and its own
+            // picker is no item a view holds for it, so herdr hears that the
+            // pane is idle, not working.
+            await until(
+              "herdr to hear idle after the out-of-credits wait",
+              () => herdr.reports.includes("blocked") && herdr.reports.at(-1) === "idle",
+              10_000,
+            );
+            expect(herdr.reports.slice(herdr.reports.lastIndexOf("blocked"))).toEqual(["blocked", "idle"]);
+          },
+          undefined,
+          false,
+          herdr.env,
+          {
+            models: [
+              { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+              { id: secondModel, type: "language", tags: ["tool-use"] },
+            ],
+          },
+          "--instances 2",
+        );
+      } finally {
+        await herdr.close();
+      }
     },
     TIMEOUT,
   );

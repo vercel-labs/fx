@@ -697,7 +697,8 @@ function stdoutAfterInput(frames: TapeFrame[], inputIndex: number): string {
 /// frame runs from the first `\x1b[?2026h` to the next one, or to the end,
 /// so a later frame cannot complete a broken one, and the rest of a frame
 /// begun before the input, which holds no `\x1b[?2026h`, does not count.
-/// `firstPaintAfter` in `render-lab/joined-stdout.ts` reads one frame too.
+/// `firstPaintAfter` in `render-lab/joined-stdout.ts` also starts at the
+/// first frame after the input.
 function expectCursorShownAfterSyncEnd(payload: string): void {
   const begin = payload.indexOf("\x1b[?2026h");
   expect(begin).toBeGreaterThanOrEqual(0);

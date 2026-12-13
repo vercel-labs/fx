@@ -16,20 +16,53 @@ from scripts import pgso_size_estimate as estimator
 from scripts.pgso import linux, macos
 from scripts.pgso.model import MIB, PREFERRED_HEADROOM_MIB
 from scripts.pgso_size_estimate import EstimateError, Evidence, TARGETS_BY_NAME, estimate, parse_manifest
-from scripts.tests.workflow_text import comment_out, has_line, step_index, step_start, workflow_jobs, workflow_step
+from scripts.tests.workflow_text import comment_out, has_line, step_index, step_start, workflow_job, workflow_jobs, workflow_step
 
 ESTIMATE_STEP = "      - name: Estimate the PGSO size\n"
 
 
+def estimate_step(workflow: str) -> str:
+    """The text of the PGSO size estimate step, up to the next step, named or
+    not, or the end of its job."""
+    return workflow_step(workflow, ESTIMATE_STEP)
+
+
+def permissions_grant_actions_read(text: str, indent: str) -> bool | None:
+    """Whether the `permissions:` key at `indent` in `text` lets a job read
+    Actions artifacts, or None when `text` has no such key. The key's block
+    runs from its whole header line, which may end in a comment after
+    whitespace, to the next line with content at `indent` or less that is not
+    a comment, and must hold `actions: read` or `actions: write`, which
+    GitHub counts as read too, as a whole line two spaces deeper. A one-line
+    value grants it only as `read-all` or `write-all`, with a comment after
+    whitespace. Any other line that starts with the key, such as
+    `permissions:#note`, which YAML does not read as the key, grants
+    nothing, so the workflow's permissions do not stand in for it."""
+    header = re.search(rf"(?m)^{indent}permissions:(?:[ \t]+(.*?))?[ \t]*$\n?", text)
+    if header is None:
+        return False if re.search(rf"(?m)^{indent}permissions:", text) else None
+    value = header.group(1)
+    if value and not value.startswith("#"):
+        return re.split(r"[ \t]+#", value, maxsplit=1)[0].strip() in ("read-all", "write-all")
+    rest = text[header.end() :]
+    end = re.search(rf"(?m)^ {{0,{len(indent)}}}[^ #\n]", rest)
+    block = rest if end is None else rest[: end.start()]
+    return any(has_line(block, f"actions: {level}", f"{indent}  ") for level in ("read", "write"))
+
+
 def estimate_job_reads_actions(workflow: str) -> bool:
     """Whether the job that runs the PGSO size estimate may read Actions
-    artifacts: its own `permissions:` block holds `actions: read`, each read
-    as a whole line at its indent. A comment, or the permission of another
-    job or of the whole workflow, does not count."""
+    artifacts. As GitHub reads it, the job's own `permissions:` block, when it
+    has one, replaces the workflow's, so the workflow's block counts only for
+    a job with none. A comment, the same line under another key, or the
+    permission of another job does not count."""
     jobs = [body for body in workflow_jobs(workflow).values() if step_start(body, ESTIMATE_STEP) != -1]
     if len(jobs) != 1:
         raise AssertionError(f"expected one job with the estimate step, found {len(jobs)}")
-    return has_line(jobs[0], "permissions:", "    ") and has_line(jobs[0], "actions: read", "      ")
+    own = permissions_grant_actions_read(jobs[0], "    ")
+    if own is not None:
+        return own
+    return permissions_grant_actions_read(workflow, "") is True
 
 REPO = "vercel-labs/fx"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -349,7 +382,7 @@ class DeadlineTests(unittest.TestCase):
 
     def test_the_budget_ends_before_the_step_timeout(self) -> None:
         step = workflow_step((WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8"), "      - name: Estimate the PGSO size\n")
-        minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", step).group(1))
+        minutes = int(re.search(r"(?m)^        timeout-minutes: ([0-9]+)$", step).group(1))
         # The rest of the step (Python start, the summary) needs well under a minute.
         self.assertLessEqual(estimator.TOTAL_SECONDS, minutes * 60 - 60)
 
@@ -431,9 +464,7 @@ class CommandTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = (WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8")
-        step = re.search(r"(?ms)^      - name: Estimate the PGSO size\n(.*?)(?=^      - name: |\Z)", self.workflow)
-        self.assertIsNotNone(step)
-        self.step = step.group(1)
+        self.step = estimate_step(self.workflow)
 
     def test_the_estimate_runs_on_pull_requests_and_never_fails_the_job(self) -> None:
         self.assertTrue(has_line(self.step, "if: matrix.os == 'linux' && github.event_name == 'pull_request'"))
@@ -447,8 +478,56 @@ class WorkflowTests(unittest.TestCase):
         # The deep review of #6122: any `actions: read` before the macos job
         # counted, a comment too.
         broken = comment_out(self.workflow, "actions: read")
-        self.assertIn("actions: read", broken.split("  macos:\n")[0])
+        self.assertIn("actions: read", workflow_job(broken, "compare"))
         self.assertFalse(estimate_job_reads_actions(broken))
+
+    def test_actions_read_under_another_key_is_no_permission(self) -> None:
+        # The deep review of #6161: `actions: read` under the job's `env:`
+        # counted. A commented-out block is checked beside it.
+        job = workflow_job(self.workflow, "compare")
+        for moved in ("    env:\n      actions: read\n", "    # permissions:\n      # actions: read\n"):
+            with self.subTest(moved=moved):
+                start = self.workflow.index(job)
+                body = comment_out(job, "actions: read").replace("    steps:\n", f"{moved}    steps:\n", 1)
+                broken = self.workflow[:start] + body + self.workflow[start + len(job) :]
+                self.assertIn(moved, workflow_job(broken, "compare"))
+                self.assertFalse(estimate_job_reads_actions(broken))
+
+    def test_the_jobs_own_permissions_replace_the_workflows(self) -> None:
+        # GitHub gives a job with its own `permissions:` only those, and a job
+        # with none the workflow's.
+        step = f"    steps:\n{ESTIMATE_STEP}        run: x\n"
+        cases = {
+            "permissions:\n  actions: read\njobs:\n  compare:\n    permissions:\n      contents: read\n": False,
+            "permissions:\n  actions: read\njobs:\n  compare:\n": True,
+            "permissions:\n  contents: read\njobs:\n  compare:\n": False,
+            "permissions: # all\n  # actions: read\n  actions: read\njobs:\n  compare:\n": True,
+            "jobs:\n  compare:\n    permissions: read-all # wide\n": True,
+            # The gate of #6193: GitHub counts write as read, a tab may come
+            # before a comment, and a line YAML does not read as the job's
+            # key must not hand the job the workflow's permissions.
+            "jobs:\n  compare:\n    permissions:\n      actions: write\n": True,
+            "jobs:\n  compare:\n    permissions: read-all\t# wide\n": True,
+            "jobs:\n  compare:\n    permissions: read-all#wide\n": False,
+            "jobs:\n  compare:\n    permissions:\n      actions: write#x\n": False,
+            "permissions:\n  actions: read\njobs:\n  compare:\n    permissions:#x\n      actions: read\n": False,
+            "jobs:\n  compare:\n    permissions:\t\n      actions: read\n": True,
+            "jobs:\n  compare:\n    permissions: {}\n": False,
+            "jobs:\n  compare:\n": False,
+        }
+        for head, expected in cases.items():
+            with self.subTest(head=head):
+                self.assertEqual(expected, estimate_job_reads_actions(head + step))
+
+    def test_the_estimate_step_ends_at_the_next_step(self) -> None:
+        # The deep review of #6161: the step was read up to the next named
+        # step, so an unnamed step's key below it counted as the estimate's.
+        unnamed = "      - run: echo next\n        continue-on-error: true\n"
+        broken = comment_out(self.workflow, "continue-on-error: true").replace(
+            "\n      - name: Upload macOS binaries", f"\n{unnamed}      - name: Upload macOS binaries", 1
+        )
+        self.assertIn(unnamed, broken)
+        self.assertFalse(has_line(estimate_step(broken), "continue-on-error: true"))
 
     def test_the_estimate_comes_after_the_measurement_and_leaves_it_unchanged(self) -> None:
         self.assertLess(

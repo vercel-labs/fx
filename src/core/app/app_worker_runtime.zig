@@ -106,6 +106,7 @@ pub const WorkerEventHandlers = struct {
     hold_model_call: *const fn (*anyopaque, types.ModelCallRecord) anyerror!bool = holdNoModelCall,
     open_model_picker: *const fn (*anyopaque) anyerror!void,
     open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
+    open_provider_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -621,6 +622,7 @@ pub fn Runtime(comptime App: type) type {
                 .assistant_presentation,
                 .open_model_picker,
                 .open_google_api_key_picker,
+                .open_provider_picker,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -1857,6 +1859,15 @@ pub fn Runtime(comptime App: type) type {
                         try handlers.open_google_api_key_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
+                    .open_provider_picker => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_provider_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
                     .semantic_notice => |notice| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
@@ -1868,6 +1879,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .launch_effort_settled => |settled| applySettledLaunchEffort(app, agent, settled.*),
                     .model_call => |record| {
+                        if (comptime agents.hasAgentField(App, "routed_model")) agent.routed_model.note(record.*);
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
                                 if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
@@ -1894,6 +1906,7 @@ pub fn Runtime(comptime App: type) type {
                         // its own. The status line returns to normal activity.
                         const was_waiting_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
                         const was_waiting = app.shell.worker_status_state().waitsForUser();
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         if (status.kind == .recovered or status.kind == .failed) {
                             _ = app.shell.worker_status_state().clear_route_recovery();
                         } else {
@@ -1924,6 +1937,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                     },
                     .clear_route_recovery_status => {
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         if (app.shell.worker_status_state().clear_route_recovery()) {
                             app.shell.render_requests.request(.footer);
                         }
@@ -7308,6 +7322,14 @@ const TranscriptNoticeApp = struct {
         defer source.deinit(self.alloc);
         return source.finality.mutation_pin_start != null;
     }
+
+    /// The line `entry_id`, or null when it is gone.
+    fn entryLine(self: *TranscriptNoticeApp, entry_id: u32) ?@FieldType(transcript_runtime.TranscriptEntry, "raw_bytes") {
+        for (self.shell.notebook.entries.items) |entry| {
+            if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return entry.raw_bytes;
+        }
+        return null;
+    }
 };
 
 test "an earlier cancel whose mark never syncs releases its line's pin once the later turn ends, so that turn's lines reach scrollback (D108)" {
@@ -7344,6 +7366,46 @@ test "an earlier cancel whose mark never syncs releases its line's pin once the 
     try std.testing.expectEqual(@as(usize, 1), app.count("Cancelled"));
     const output_at = std.mem.find(u8, app.shell.notebook.transcript.items, "LATER_OUTPUT").?;
     try std.testing.expect(output_at < std.mem.find(u8, app.shell.notebook.transcript.items, "Cancelled").?);
+}
+
+test "a cancel notice that no slot keeps releases its line's pin and keeps saying Cancelling, on a new cancel and on a later turn's begin (D108)" {
+    // #6146's gate: a pinned line holds the lines after it out of scrollback,
+    // and a notice that the full list of earlier notices refuses never
+    // settles, so its pin must be released, whether a new cancel or a later
+    // turn's begin finds the list full (`takeCancelNoticeOnScreen`,
+    // `finishCancelNotice`).
+    const alloc = std.testing.allocator;
+    var app: TranscriptNoticeApp = .{ .alloc = alloc };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const slots = agent.closing_cancel_notices.items.len;
+    const lines = try alloc.alloc(u32, slots + 2);
+    defer alloc.free(lines);
+    // Each cancel moves the one before it below its turn. None is final.
+    for (lines, 1..) |*line_id, turn| {
+        try app.cancelRunningTurn(turn);
+        line_id.* = agent.cancel_notice.?.line;
+        try app.endTurn(turn);
+    }
+    try std.testing.expectEqual(slots, agent.closing_cancel_notices.len);
+    // The last cancel found the list full: the notice before it is kept
+    // nowhere, so its line keeps saying "Cancelling…" with no pin.
+    const refused = app.entryLine(lines[slots]).?;
+    try std.testing.expect(!refused.lifecycle_pinned);
+    try std.testing.expect(std.mem.find(u8, refused.bytes, transcript_runtime.TranscriptRuntime.cancelling_label) != null);
+    try std.testing.expect(app.entryLine(lines[0]).?.lifecycle_pinned);
+    try std.testing.expect(app.entryLine(lines[slots + 1]).?.lifecycle_pinned);
+
+    // A later turn begins with the list still full: the notice in the slot
+    // is kept nowhere either, and its pin is released.
+    try std.testing.expect(agent.worker.beginDirectProcessing(slots + 3));
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    const begun_over = app.entryLine(lines[slots + 1]).?;
+    try std.testing.expect(!begun_over.lifecycle_pinned);
+    try std.testing.expect(std.mem.find(u8, begun_over.bytes, transcript_runtime.TranscriptRuntime.cancelling_label) != null);
+    agent.worker.finishProcessing();
 }
 
 test "a cancel whose turn is final a tick after an earlier waiting turn's says Cancelled on its own line, which the earlier one's line no longer follows (D108)" {

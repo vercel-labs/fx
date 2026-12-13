@@ -26,7 +26,8 @@
 # driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
-# tests/e2e/mcp-rules-paths.ts, and tests/e2e/conditional-guidance-oracle.ts.
+# tests/e2e/mcp-rules-paths.ts and the tests/e2e/fx-spawn.ts it imports, and
+# tests/e2e/conditional-guidance-oracle.ts.
 #
 # The MCP jobs also run for three files outside those folders: two that the
 # host models check and the host drivers run, src/core/app/app_mcp_runtime.zig
@@ -299,7 +300,7 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shared model-check code changed"
       require_acp "$path: shared TLC script changed"
       require_login_per_team "$path: shared TLC script changed" ;;
-    tests/e2e/mcp-rules-paths.ts | tests/e2e/conditional-guidance-oracle.ts)
+    tests/e2e/mcp-rules-paths.ts | tests/e2e/fx-spawn.ts | tests/e2e/conditional-guidance-oracle.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
     # Before the mcp-* arm below, which would match this file and stop there.
     tests/e2e/fixtures/mcp-modern-http.ts)

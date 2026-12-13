@@ -30,6 +30,7 @@ const ComposerMenu = composer_menu.ComposerMenu;
 const copy_targets = @import("copy_targets.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -156,6 +157,15 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
+        /// The provider picker takes keys with no turn active, or while the
+        /// turn's request waits for the person's answer, when a switch ends
+        /// that wait (`app_auth_runtime.zig` requestWaitsForAnswer).
+        fn providerPickerTakesKeys(app: *App, agent: *AppAgent) bool {
+            if (!agent.stream.active) return true;
+            if (comptime !@hasField(App, "auth")) return false;
+            return app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
+        }
+
         fn visibleInlinePickerKind(app: *App, agent: *AppAgent) ?picker_state.InlinePickerKind {
             if (comptime agents.hasAgentField(App, "question_prompt")) {
                 if (agent.question_prompt.isActive()) return null;
@@ -167,6 +177,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 if (agent.stream.active) {
                     if (hasCopyQuery(app)) return .copy;
                     if (hasModelQuery(app)) return .model;
+                    if (providerPickerTakesKeys(app, agent) and provider_picker_runtime.Runtime(App).hasQuery(app)) return .provider;
                     if (hasFileQuery(app)) return .file;
                     if (visibleInlineSlashCompletion(app, agent) != null) return .slash;
                     if (visibleSlashCompletionCount(app, agent) > 0) return .slash;
@@ -433,7 +444,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return true;
             }
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) {
-                if (!agent.stream.active) provider_picker_runtime.Runtime(App).navigate(app, delta, try listPickerVisibleRows(app, agent));
+                if (providerPickerTakesKeys(app, agent)) provider_picker_runtime.Runtime(App).navigate(app, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
@@ -1617,11 +1628,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             return column.rows[column.index];
         }
 
-        /// Opens the model picker for `agent`: the choice changes that
-        /// agent's model, not the one on screen (`app.model_choice_target`).
-        /// Null picks the model of the agent on screen, for main's worker.
-        /// `reason` names the opener in the traces of what it closes.
-        pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
+        /// Opens the model picker for `agent`, the subagent or instance whose
+        /// worker or card asked for it: the choice changes that agent's
+        /// model, even when another agent is on screen
+        /// (`app.model_choice_target`). `reason` names the opener in the
+        /// traces of what it closes.
+        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
             // A model picker already open gives its draft back as the menus
             // close, so the draft the picker sets aside is the person's and
             // not a picker's query.

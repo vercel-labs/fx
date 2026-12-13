@@ -1062,7 +1062,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn reject_provider_picker_if_busy(app: *App, agent: *AppAgent) !bool {
             // A request waiting for the sign-in fx opened has nothing in
             // flight; it reads the new credential when it continues.
-            const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
+            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
             if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
             try status_note.showOn(app, .{
                 .topic = "provider",
@@ -2104,7 +2104,7 @@ pub fn Runtime(comptime App: type) type {
                 .target = target,
                 .target_credential_ready = model_provider.authorizesCredential(target, app.auth.credentialSource()),
                 .intent = intent,
-                .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
+                .stream_active = turnBlocksProviderSwitch(app, agent) or pendingPromptBlocksPreparation(app, agent),
                 .queued_prompts = agent.worker.queuedPromptCount(),
             })) {
                 .prepare => {},
@@ -2472,7 +2472,9 @@ pub fn Runtime(comptime App: type) type {
                 .target = provider,
                 .target_credential_ready = false,
                 .intent = .post_oauth,
-                .stream_active = agent.stream.active,
+                // A request that waits for the person's answer sends nothing
+                // until they answer, and the switch ends that wait.
+                .stream_active = turnBlocksProviderSwitch(app, agent),
                 .queued_prompts = agent.worker.queuedPromptCount(),
             }) == .busy;
         }
@@ -2588,6 +2590,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
                 if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) {
+                if (requestWaitsForAnswer(app, agent)) {
+                    debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
+                    agent.worker.requestRecoveryEnd();
+                }
+            }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
         }
@@ -2673,7 +2681,7 @@ pub fn Runtime(comptime App: type) type {
             const owned_model = try app.alloc.dupe(u8, selected_model);
             defer app.alloc.free(owned_model);
 
-            const turn_busy = agent.stream.active and !requestWaitsForSignIn(app, agent);
+            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
             if (auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
@@ -3677,6 +3685,44 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Whether `agent`'s turn keeps its provider from changing: a request
+        /// on the wire, or one that can send again on its own. A request that
+        /// waits for the person's answer sends again only when they answer,
+        /// so a switch is safe; it ends that wait (`adoptProviderSwitch`).
+        fn turnBlocksProviderSwitch(app: *App, agent: *AppAgent) bool {
+            return agent.stream.active and !requestWaitsForAnswer(app, agent);
+        }
+
+        /// Whether the main conversation's request waits for the person's
+        /// answer after a failure other than an expired sign-in, such as a
+        /// refusal or running out of credits, with no answer given yet. A
+        /// subagent's wait continues on its own pick instead
+        /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
+        /// picker shows and takes keys during the turn only then.
+        pub fn requestWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
+            if (comptime agents.hasAgentField(App, "role")) {
+                if (agent.role == .subagent) return false;
+            }
+            // The status row may still show a wait the person answered.
+            if (agent.worker.recoveryAnswerUnread()) return false;
+            if (comptime @hasDecl(App, "agentWaitsForAnswer")) return app.agentWaitsForAnswer(agent);
+            if (comptime !@hasField(App, "shell")) return false;
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            const Returned = @TypeOf(app.shell.worker_status_state());
+            const State = switch (@typeInfo(Returned)) {
+                .pointer => |pointer| pointer.child,
+                else => Returned,
+            };
+            // Test apps whose status row keeps no state have no wait to read.
+            const has_state = switch (@typeInfo(State)) {
+                .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(State, "waitsForAnswer"),
+                else => false,
+            };
+            if (comptime !has_state) return false;
+            return app.shell.worker_status_state().waitsForAnswer();
+        }
+
         /// The sign-in is the profile's, so every request that waits for it
         /// continues with it: `agent`'s, and each other agent's on the same
         /// provider, such as the turn a `/fork` left waiting in its own
@@ -4207,6 +4253,8 @@ const ProviderSwitchFakeApp = struct {
     child_agent: agents.Agent = .{},
     screen_owner: ?*agents.Agent = null,
     provider_selection: provider_runtime.Runtime,
+    /// Whether every agent's status row waits for the person's answer.
+    waits_for_answer: bool = false,
 
     fn init(alloc: std.mem.Allocator) ProviderSwitchFakeApp {
         return .{ .alloc = alloc, .provider_selection = provider_runtime.Runtime.init(alloc) };
@@ -4220,7 +4268,77 @@ const ProviderSwitchFakeApp = struct {
     pub fn agent(self: *ProviderSwitchFakeApp) *agents.Agent {
         return &self.main_agent;
     }
+
+    pub fn agentWaitsForAnswer(self: *ProviderSwitchFakeApp, _: *agents.Agent) bool {
+        return self.waits_for_answer;
+    }
 };
+
+test "a provider switch ends the main conversation's wait for an answer, and no other" {
+    const alloc = std.testing.allocator;
+    const Case = struct { waits: bool, continue_given: bool, subagent: bool, ends: bool };
+    const cases = [_]Case{
+        .{ .waits = true, .continue_given = false, .subagent = false, .ends = true },
+        // Nothing waits, or Enter already sent it again, before the status
+        // row shows it: no wait to end.
+        .{ .waits = false, .continue_given = false, .subagent = false, .ends = false },
+        .{ .waits = true, .continue_given = true, .subagent = false, .ends = false },
+        // A subagent's wait continues on its own pick (`ViewWaits.tla` ModelChosen).
+        .{ .waits = true, .continue_given = false, .subagent = true, .ends = false },
+    };
+    for (cases) |case| {
+        var app = ProviderSwitchFakeApp.init(alloc);
+        defer app.deinit();
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        app.waits_for_answer = case.waits;
+        const target = if (case.subagent) &app.child_agent else &app.main_agent;
+        if (case.subagent) {
+            target.role = .subagent;
+            target.session_persistence.session_preferences = .{
+                .provider = .gateway,
+                .model = try alloc.dupe(u8, "openai/gpt-5"),
+                .effort = .auto,
+                .fast_mode = false,
+            };
+        }
+        if (case.continue_given) {
+            target.worker.requestRecoveryContinue();
+            // The worker took the answer and its resend is on the wire, but
+            // the status row has not shown the resend yet.
+            _ = target.worker.recovery_continue_requested.swap(false, .seq_cst);
+        }
+
+        try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini");
+
+        try std.testing.expectEqual(case.ends, target.worker.recovery_end_requested.load(.seq_cst));
+    }
+}
+
+test "the provider switch gate lets a wait for the person's answer through, and not a request on the wire" {
+    const Case = struct { status: ?types.RouteRecoveryStatus, continue_given: bool, blocked: bool };
+    const cases = [_]Case{
+        // Generating, or resending on its own after a failure.
+        .{ .status = null, .continue_given = false, .blocked = true },
+        .{ .status = .{ .kind = .retrying, .attempt = 2 }, .continue_given = false, .blocked = true },
+        // Waiting for the person: a refusal or no credits.
+        .{ .status = .{ .kind = .need_user, .need = .rejected }, .continue_given = false, .blocked = false },
+        .{ .status = .{ .kind = .need_user, .need = .quota }, .continue_given = false, .blocked = false },
+        // Enter already answered it, so it is about to send again.
+        .{ .status = .{ .kind = .need_user, .need = .quota }, .continue_given = true, .blocked = true },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.agent().stream.active = true;
+        if (case.status) |status| app.shell.worker_status.set_route_recovery(status);
+        app.agent().worker.continue_requested = case.continue_given;
+
+        try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+
+        try std.testing.expectEqual(@as(usize, if (case.blocked) 0 else 1), app.auth.source_inventory_refresh_count);
+        try std.testing.expectEqual(case.blocked, std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+    }
+}
 
 test "wait card: a provider switch for a subagent leaves the agent on screen's provider and model" {
     const alloc = std.testing.allocator;
@@ -5714,9 +5832,19 @@ const TestApp = struct {
         stream: struct { active: bool = false } = .{},
         worker: struct {
             queued_prompts: usize = 0,
+            continue_requested: bool = false,
+            end_requested: bool = false,
 
             fn queuedPromptCount(self: @This()) usize {
                 return self.queued_prompts;
+            }
+
+            pub fn recoveryAnswerUnread(self: @This()) bool {
+                return self.continue_requested;
+            }
+
+            pub fn requestRecoveryEnd(self: *@This()) void {
+                self.end_requested = true;
             }
 
             fn tryHoldTurnStart(_: @This()) bool {
@@ -5745,6 +5873,11 @@ const TestApp = struct {
     prompt_resumes: usize = 0,
     shell: struct {
         render_requests: TestRenderRequests = .{},
+        worker_status: @import("../output/worker_status.zig").State = .none,
+
+        pub fn worker_status_state(self: *@This()) *@import("../output/worker_status.zig").State {
+            return &self.worker_status;
+        }
     } = .{},
 
     fn deinit(self: *TestApp) void {

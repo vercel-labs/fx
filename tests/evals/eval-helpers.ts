@@ -112,6 +112,8 @@ export interface EvalOptions {
   cwd?: string;
   model?: string;
   setup?: (dir: string) => Promise<void>;
+  /** Runs on the eval's fx home before fx starts, such as to write its MCP servers. */
+  homeSetup?: (home: string) => Promise<void>;
 }
 
 const PREFIX = "fx-eval-";
@@ -249,7 +251,7 @@ export async function runEval(
   prompt: string,
   opts: EvalOptions = {},
 ): Promise<EvalResult> {
-  const { timeoutSec = 300, model = EVAL_MODEL, setup } = opts;
+  const { timeoutSec = 300, model = EVAL_MODEL, setup, homeSetup } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
   let home: string | undefined;
@@ -257,6 +259,9 @@ export async function runEval(
 
   try {
     home = createEvalHome();
+    if (homeSetup) {
+      await homeSetup(home);
+    }
     if (setup) {
       await setup(workDir);
     }

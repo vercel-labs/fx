@@ -1478,6 +1478,27 @@ pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]cons
     return prefix;
 }
 
+/// What Enter sends for `text` while the `/` menu shows completions: the
+/// `selected_index`th completion, or `text` itself when none matches. Words
+/// after a command that `text` names exactly are that command's own, so a
+/// completion that names a command alone never replaces them: `/rename
+/// name` stays a title even though every word of it matches `/rename`.
+/// Borrows `text` or the registry.
+pub fn resolveSlashSubmission(registry: SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
+    const count = slashCompletionCount(registry, text);
+    if (count == 0) return text;
+    const completion = nthSlashCompletion(registry, text, selected_index % count) orelse return text;
+    if (namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null) return text;
+    return completion;
+}
+
+fn namesCommandWithArguments(registry: SlashRegistry, text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    const command_end = std.mem.findAny(u8, trimmed, " \t\r\n") orelse return false;
+    if (registry.lookup(trimmed[0..command_end]) == null) return false;
+    return std.mem.trim(u8, trimmed[command_end..], " \t\r\n").len > 0;
+}
+
 pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
     if (runtimeArgQuery(registry, prefix)) |query| {
         return runtimeArgFilter(query).count();
@@ -2773,6 +2794,24 @@ test "slash completion ranks exact prefix and substring command matches" {
 
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/missing"));
     try std.testing.expect(nthSlashCompletion(registry, "/missing", 0) == null);
+}
+
+test "Enter keeps the words typed after a command a completion would drop" {
+    const specs = [_]SlashSpec{
+        .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = "rename session", .presentation_category = .session, .has_args = true, .accepts_payload = true },
+        .{ .kind = .model, .command = "/model", .help_entry = "/model <id>", .completion_description = "choose model", .presentation_category = .model },
+    };
+    const registry = SlashRegistry.fromSpecs(&specs);
+
+    // Every word of `name` matches `/rename`, so the menu still offers it.
+    try std.testing.expect(slashCompletionCount(registry, "/rename name") > 0);
+    for ([_][]const u8{ "/rename name", "/rename \"\"", "/rename re a e", "  /rename me" }) |typed| {
+        try std.testing.expectEqualStrings(typed, resolveSlashSubmission(registry, typed, 0));
+    }
+    // A prefix still becomes the command it completes, and so do spaces alone.
+    try std.testing.expectEqualStrings("/rename", resolveSlashSubmission(registry, "/ren", 0));
+    try std.testing.expectEqualStrings("/rename", resolveSlashSubmission(registry, "/rename ", 0));
+    try std.testing.expectEqualStrings("/missing title", resolveSlashSubmission(registry, "/missing title", 0));
 }
 
 test "slash completion exposes interactive resume" {

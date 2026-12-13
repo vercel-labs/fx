@@ -29,6 +29,7 @@ import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from
 import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
@@ -2558,6 +2559,94 @@ for (const scenario of [
     }
   }, TIMEOUT * 2);
 }
+
+const GATEWAY_NO_CREDIT_BODY = JSON.stringify({
+  error: {
+    message: "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.",
+    type: "insufficient_funds",
+  },
+});
+
+/// Starts fx on the Gateway with a saved Codex login, whose requests the
+/// Gateway answers with `failures`, one each.
+async function startWaitingForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
+  home = mkdtempSync(join(tmpdir(), prefix));
+  stderrPath = join(home, "stderr.log");
+  gateway = startFakeGateway(failures);
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededChatGptLogin(home);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+    provider: "gateway",
+    models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+  }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+  await session.waitForComposer(TIMEOUT);
+}
+
+/// Picks Codex in the open provider picker, then checks that the waiting
+/// request ended with `prompt` back in the composer, and that Enter sends it
+/// to Codex alone, after the `gatewayRequests` the wait came from.
+async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): Promise<void> {
+  await session!.waitForPane(
+    (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+    TIMEOUT,
+  );
+  await session!.sendLiteral("codex");
+  await session!.waitForText("/provider codex", TIMEOUT);
+  await session!.sendKeys("Enter");
+  await session!.waitForText("Switched to Codex subscription", TIMEOUT);
+  await session!.waitForPane((pane) => composerContains(pane, prompt), TIMEOUT);
+  await session!.sendKeys("Enter");
+  await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
+  const scrollback = await session!.captureFullScrollback();
+  expect(scrollback).not.toContain("Provider switching is unavailable");
+  expect(gateway!.requests).toHaveLength(gatewayRequests);
+  const codexRequests = chatgptOauth!.requests.filter((request) => request.path === "/chatgpt/responses");
+  expect(codexRequests).toHaveLength(1);
+  expect(JSON.stringify(codexRequests[0]!.body)).toContain(prompt);
+  expect(JSON.parse(readFileSync(join(home!, ".fx", "settings.json"), "utf8")).provider).toBe("codex");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}
+
+tmuxTest("an AI Gateway 402 out of credits offers a provider switch that sends the prompt again on the new provider", async () => {
+  await startWaitingForProviderSwitch("fx-provider-no-credit-", [() => new Response(GATEWAY_NO_CREDIT_BODY, {
+    status: 402,
+    headers: { "content-type": "application/json" },
+  })]);
+  const prompt = "Answer on whichever provider has credit.";
+  await session!.sendText(prompt);
+  const pane = await session!.waitForText("Out of credits. What should fx do?", TIMEOUT);
+  expect(pane).toContain("Switch provider");
+  expect(await session!.captureFullScrollback()).toContain("AI Gateway requires a positive credit balance");
+  // The third choice: retry, another model, another provider, cancel.
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Enter");
+  await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("/provider switches while a refused request waits, without Esc, and the prompt comes back", async () => {
+  await startWaitingForProviderSwitch("fx-provider-refused-wait-", [() => new Response(
+    JSON.stringify({ error: { message: "unsupported parameter", type: "invalid_request_error" } }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  )]);
+  const prompt = "Answer after the provider changes.";
+  await session!.sendText(prompt);
+  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.sendText("/provider");
+  await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("/provider during a content-filter wait puts the prompt back and sends it on the new provider", async () => {
+  // The first block and its three resends, then the wait for the person.
+  const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+  await startWaitingForProviderSwitch("fx-provider-filter-wait-", Array.from({ length: 4 }, () => blocked));
+  const prompt = "Answer after the filter blocks it.";
+  await session!.sendText(prompt);
+  await session!.waitForText("rephrase", TIMEOUT);
+  await session!.sendText("/provider");
+  await switchToCodexAndSendAgain(prompt, 4);
+}, TIMEOUT * 2);
 
 tmuxTest(
   "unavailable configured credentials remain recoverable in TUI ask and ACP",
@@ -6357,10 +6446,14 @@ tmuxTest(
 // its own Codex login, not the fork's, so the turn sends the new token in its
 // own session whether the fork's switch to Codex fails on a model list that
 // answers 503 or applies after a delayed answer, and nothing needs the person
-// again.
-for (const mode of ["503", "200-delayed"] as const) {
+// again. The same holds when the fork runs on an fx login with no Gateway key
+// and signs out of it before the Codex sign-in, which leaves no selected
+// credential at all.
+for (const fork of ["gateway-key", "fx-login-signed-out"] as const) for (const mode of ["503", "200-delayed"] as const) {
   tmuxTest(
-    `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`,
+    fork === "gateway-key"
+      ? `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`
+      : `a Codex sign-in after the Gateway fork signed out of its fx login sends the hidden Codex turn again with the new token (models ${mode})`,
     async () => {
       home = mkdtempSync(join(tmpdir(), "fx-tui-fork-gateway-turn-codex-sign-in-"));
       stderrPath = join(home, "stderr.log");
@@ -6437,13 +6530,23 @@ for (const mode of ["503", "200-delayed"] as const) {
         },
       });
       writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+      const fxLogin = fork === "fx-login-signed-out";
+      if (fxLogin) {
+        oauth = startFakeOAuth("unused-token");
+        writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
+      }
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ provider: "gateway", models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }) + "\n",
+        JSON.stringify({
+          provider: "gateway",
+          ...(fxLogin ? { credential_source: "fx_login" } : {}),
+          models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+        }) + "\n",
         { mode: 0o600 },
       );
-      session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      session = await startFx(home, stderrPath, gateway, fxLogin ? oauth!.issuerUrl : undefined, tracePath, {
         ...chatgptOauth.env,
+        ...(fxLogin ? { AI_GATEWAY_API_KEY: undefined } : {}),
         FX_MODEL: undefined,
         FX_TRACE_SCOPES: "input,auth,host,recovery,provider,gateway",
       });
@@ -6479,6 +6582,13 @@ for (const mode of ["503", "200-delayed"] as const) {
       await session.sendText("ROTATED_FORK_TURN");
       await session.waitForText("ROTATED_FORK_TURN_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      if (fxLogin) {
+        // No Gateway key stands behind the fx login, so the sign-out leaves
+        // no selected credential.
+        await session.sendText("/logout vercel");
+        await session.waitForText("Signed out of fx.", TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+      }
 
       signedIn = true;
       await session.sendText("/login");

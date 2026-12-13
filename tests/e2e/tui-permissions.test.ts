@@ -35,6 +35,7 @@ import { stopBusyReader } from "./busy-terminal";
 import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
+import { writtenBytesHolding } from "./tape-writes";
 
 const TIMEOUT = 30_000;
 const MAXIMUM_WRITE_TIMEOUT = 120_000;
@@ -719,9 +720,12 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       });
       expect(normalizeVolatileStatusRows(await session.capturePaneGrid())).toEqual(initialReview);
 
-      const stdoutBeforeDecision = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the review the screen shows.
+      const stdoutBeforeDecision = (await writtenBytesHolding(tapePath, "the review on the alternate screen", (bytes) => {
+        const enter = bytes.indexOf("\x1b[?1049h");
+        return enter >= 0 && bytes.indexOf("must not be written", enter) > enter;
+      }, TIMEOUT)).toString();
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
