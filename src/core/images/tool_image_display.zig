@@ -112,11 +112,32 @@ pub const Store = struct {
         self.names_len = 0;
         const dir = self.dir orelse return;
         self.dir = null;
-        // With the lock still held, so no sweep takes the folder meanwhile.
-        std.Io.Dir.cwd().deleteTree(io, self.dir_path) catch |err| {
+        // First out of its name, under the store's lock: a turn that makes
+        // its file from here on finds no folder, so the removal is one pass
+        // that no file joins. The new name is a store's, and the folder's
+        // own lock stays held until it is gone, so a sweep takes it only
+        // once this fx is dead (`sweepLeftFolders`).
+        var gone_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const removed = self.moveAway(io, &gone_buf);
+        std.Io.Dir.cwd().deleteTree(io, removed) catch |err| {
             debug_trace.logf("images", "display folder not removed err={t}", .{err});
         };
         dir.close(io);
+    }
+
+    /// Moves the folder to a new store name beside it and returns the
+    /// folder's path now, its own path when the move fails.
+    fn moveAway(self: *Store, io: std.Io, buf: []u8) []const u8 {
+        const base = std.Io.Dir.path.dirname(self.dir_path) orelse return self.dir_path;
+        var suffix: [folder_suffix_bytes]u8 = undefined;
+        io.random(&suffix);
+        const hex = std.fmt.bytesToHex(suffix, .lower);
+        const gone = std.mem.print(buf, "{s}/" ++ folder_prefix ++ "{s}", .{ base, &hex }) catch return self.dir_path;
+        std.Io.Dir.renameAbsolute(self.dir_path, gone, io) catch |err| {
+            debug_trace.logf("images", "display folder not moved before its removal err={t}", .{err});
+            return self.dir_path;
+        };
+        return gone;
     }
 
     /// One view for each PNG among `images`, in order, in `arena`. An image
@@ -402,6 +423,35 @@ fn wholePng(bytes: []const u8) bool {
         at += 12 + len;
     }
     return false;
+}
+
+test "a PNG check reads fuzzed bytes and calls whole only a PNG that starts with IHDR and has an IDAT and an IEND" {
+    try std.testing.fuzz({}, fuzzWholePng, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x89PNG\r\n\x1a\n",
+            "\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82",
+            "\x89PNG\r\n\x1a\n\xff\xff\xff\xffIHDR",
+            "\x89PNG\r\n\x1a\n\x00\x00\x00\x00IEND\xaeB`\x82",
+        }) ++ @import("fuzz_corpus").whole_png.*),
+    });
+}
+
+test "every saved input of the whole_png fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").whole_png, whole_png_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzWholePng` reads.
+const whole_png_buffer_bytes = 4096;
+
+fn fuzzWholePng(_: void, smith: *std.testing.Smith) !void {
+    var input: [whole_png_buffer_bytes]u8 = undefined;
+    const bytes = input[0..smith.slice(&input)];
+    if (!wholePng(bytes)) return;
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n"));
+    try std.testing.expectEqualStrings("IHDR", bytes[12..16]);
+    try std.testing.expect(std.mem.find(u8, bytes, "IDAT") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "IEND") != null);
 }
 
 fn testImage(alloc: Allocator, bytes: []const u8, mime_type: []const u8) !types.ToolImage {
@@ -715,4 +765,51 @@ test "showing an image keeps only its path in the turn's arena" {
     const got = try store.views(arena, &.{image});
     try std.testing.expectEqual(@as(usize, 1), got.len);
     try std.testing.expect(arena_state.queryCapacity() - before < 16 * 1024);
+}
+
+test "a close removes the folder in one pass while a turn still makes files in it" {
+    const alloc = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const Maker = struct {
+        dir_path: []const u8,
+        made: std.atomic.Value(usize) = .init(0),
+        /// The maker stopped at its limit, not because the folder was gone.
+        hit_limit: bool = false,
+        const limit = 100_000;
+        /// Makes files in the folder as `Store.write` makes its file, with
+        /// no lock held, until it cannot, or up to `limit` files.
+        fn run(self: *@This()) void {
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            for (0..limit) |index| {
+                const path = std.mem.print(&buf, "{s}/{d}.png.tmp", .{ self.dir_path, index }) catch return;
+                const file = std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .permissions = private_file }) catch return;
+                file.close(io_mod.getIo());
+                _ = self.made.fetchAdd(1, .release);
+            }
+            self.hit_limit = true;
+        }
+    };
+    var round: usize = 0;
+    while (round < 20) : (round += 1) {
+        var store: Store = .{ .alloc = alloc, .dir_path = try alloc.print("{s}/" ++ folder_prefix ++ "{x:0>16}", .{ root, round }), .terminal_draws = .init(true) };
+        defer store.deinit();
+        _ = try store.views(arena, &.{try testImage(arena, try testPng(arena, 8, 8, 16), "image/png")});
+        var maker: Maker = .{ .dir_path = store.dir_path };
+        const thread = try std.Thread.spawn(.{}, Maker.run, .{&maker});
+        while (maker.made.load(.acquire) < 3) std.Thread.yield() catch {};
+        store.removeFolder();
+        thread.join();
+        // The removal ended the files, not the other way round, and
+        // nothing of the folder is left under any name.
+        try std.testing.expect(!maker.hit_limit);
+        var entries = tmp.dir.iterate();
+        while (try entries.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, folder_prefix));
+    }
 }
