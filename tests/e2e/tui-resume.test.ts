@@ -1451,6 +1451,36 @@ test("the normal viewport check after the alternate screen reads markers that tw
   }
 });
 
+// FXC-4134: both live callers check the tape while fx still runs, and fx
+// writes a frame's header and its payload in two writes
+// (`src/core/workspace/record_tape.zig`), so the check can find the last
+// frame cut short. It waits until the frame is whole, and then still sees a
+// first normal frame that clears row 1.
+test("the normal viewport check waits for a running fx's half-written last frame", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-half-written-"));
+  try {
+    const viewer = { kind: 1, payload: "\x1b[?1049h\x1b[?2026hviewer\x1b[?2026l" };
+    const exit = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l" };
+    const clearsFirstRow = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" };
+    for (const [last, clears] of [[exit, false], [clearsFirstRow, true]] as const) {
+      const whole = tapeBytes([viewer, last]);
+      // Each cut leaves the last frame's header or its payload short.
+      for (let cut = tapeBytes([viewer]).length + 1; cut < whole.length; cut += 1) {
+        const tapePath = join(dir, `cut-${cut}.fxtape`);
+        writeFileSync(tapePath, whole.subarray(0, cut));
+        // An async check reads the tape once before its first wait, so this
+        // read finds the frame cut; the timer then writes the rest, as fx does.
+        const check = expectAltExitToPreserveNormalViewport(tapePath);
+        setTimeout(() => writeFileSync(tapePath, whole), 1);
+        if (clears) await expect(check).rejects.toThrow("expect(received).toBe(expected)");
+        else await check;
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(!tmuxAvailable())(
   "approved-shell command output normalizes controls in Ctrl-O and resume views",
   async () => {
