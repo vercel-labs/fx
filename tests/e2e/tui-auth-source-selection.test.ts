@@ -14625,6 +14625,53 @@ tmuxTest("a provider switch names a target catalog fx could not connect to", asy
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 
+tmuxTest("a provider switch while the model list loads ends the load without waiting for it", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-provider-switch-held-catalog-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  // AI Gateway's model list answers only once the test releases it, as a
+  // stalled endpoint does.
+  let releaseCatalog!: () => void;
+  const catalogReleased = new Promise<void>((resolve) => (releaseCatalog = resolve));
+  let noteCatalogAsked!: () => void;
+  const catalogAsked = new Promise<void>((resolve) => (noteCatalogAsked = resolve));
+  gateway = startFakeGateway([], {
+    models: () => {
+      noteCatalogAsked();
+      return catalogReleased.then(() => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }]);
+    },
+  });
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  try {
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      ...chatgptOauth.env,
+      FX_MODEL: undefined,
+      FX_SOUND: "0",
+      FX_TRACE_SCOPES: "auth,catalog",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await waitForTrace(tracePath, "model catalog load begin");
+    await catalogAsked;
+
+    // The switch cancels the running load on the input loop
+    // (`resetForProviderChange`); the strict input loop guard ends fx on a
+    // wait there.
+    await openProviderPicker(session);
+    await session.sendLiteral("codex");
+    await session.sendKeys("Enter");
+    await session.waitForText("Switched to Codex subscription", 15_000);
+
+    // The old load ends once its reply comes, and nothing it read lands.
+    releaseCatalog();
+    await waitForTrace(tracePath, "model catalog dropped late fetch");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    releaseCatalog();
+  }
+}, TIMEOUT);
+
 tmuxTest("provider preparation completes existing-key recovery for a held prompt", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-preparation-key-recovery-"));
   stderrPath = join(home, "stderr.log");

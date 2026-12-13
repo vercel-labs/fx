@@ -21116,7 +21116,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try std.testing.expect(persistence.fork_menu.active());
     try sendTerminalBytes(&app, "\r");
     try std.testing.expect(!app.model_cache.fetch_in_flight);
-    try std.testing.expect(app.model_cache.thread == null);
+    try std.testing.expect(app.model_cache.fetch == null);
 
     errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
     try std.testing.expect(!persistence.fork_menu.active());

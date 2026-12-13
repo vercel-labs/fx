@@ -80,8 +80,6 @@ pub const KnownWait = enum {
     command_threads_stop,
     /// N908: a cancelled sign-in joins its poll thread.
     sign_in_cancel_join,
-    /// N908: a provider switch joins the cancelled catalog fetch.
-    catalog_fetch_cancel_join,
     /// N908: closing an agent awaits its Ctrl+O archive read that still runs
     /// (`Persistence.deinit`), because the read reads through the agent's
     /// store, which the close frees next. N1058 moves it off the loop.
