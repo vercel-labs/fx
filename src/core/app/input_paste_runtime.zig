@@ -115,6 +115,7 @@ pub const no_text_notice = "this prompt doesn't take pasted text";
 /// field opened: it is dropped, never held, so it can neither mix with the
 /// key nor land in the draft after it, and the person pastes again.
 pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
+pub const key_field_typing_notice = "typing not added while the key field is open";
 pub const key_field_image_notice = "image not attached while the key field is open; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
@@ -622,19 +623,19 @@ pub fn PasteEditRuntime(comptime App: type) type {
             debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
             paste.beginHandling();
             paste.finishSecretHandled();
-            try noticeKeyFieldHoldsComposer(app);
+            try noticeKeyFieldHoldsComposer(app, key_field_paste_notice);
         }
 
-        /// Says that input bound for the composer went nowhere, because a
-        /// key field takes keys and its line holds the composer
+        /// Says with `body` that input bound for the composer went nowhere,
+        /// because a key field takes keys and its line holds the composer
         /// (`provider_picker_runtime.keyFieldTakesKeys`): a paste that ends
-        /// then, or a key typed while the full transcript hides the field.
-        pub fn noticeKeyFieldHoldsComposer(app: *App) !void {
+        /// then, or keys typed while the full transcript hides the field.
+        pub fn noticeKeyFieldHoldsComposer(app: *App, body: []const u8) !void {
             app.shell.render_requests.request(.footer);
             try app.writeDomainNotice(.{
                 .topic = "input",
                 .tone = .neutral,
-                .body = key_field_paste_notice,
+                .body = body,
             }, true);
         }
 

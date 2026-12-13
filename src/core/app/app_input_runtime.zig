@@ -899,6 +899,8 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !?u8 {
             if (!ingress.has_routing_work()) return null;
+            endHiddenKeyFieldStretch(app);
+            defer endHiddenKeyFieldStretch(app);
             if (ingress.event) |event| {
                 const user_key = switch (event) {
                     .paste_byte, .raw => true,
@@ -2924,13 +2926,29 @@ pub fn Runtime(comptime App: type) type {
         /// here only while something hides the field, such as the full
         /// transcript. The key goes nowhere, as a paste does then
         /// (`input_paste_runtime.finishPaste`), and the field keeps what it
-        /// holds for when it shows again. The trace names the kind of key,
-        /// never the key, which may be part of the secret (R4.8).
+        /// holds for when it shows again. One notice covers the stretch the
+        /// field stays hidden (`endHiddenKeyFieldStretch`), not each key.
+        /// The trace names the kind of key, never the key, which may be part
+        /// of the secret (R4.8).
         fn dropKeyOverKeyField(app: *App, kind: []const u8) !bool {
             if (!provider_picker_rt.keyFieldTakesKeys(app)) return false;
             debug_trace.logf("input", "composer key dropped kind={s} reason=key_field_takes_keys", .{kind});
-            try paste_rt.noticeKeyFieldHoldsComposer(app);
+            if (!app.input_runtime.picker.hidden_key_field_noticed) {
+                app.input_runtime.picker.hidden_key_field_noticed = true;
+                try paste_rt.noticeKeyFieldHoldsComposer(app, input_paste_runtime.key_field_typing_notice);
+            }
             return true;
+        }
+
+        /// Ends the stretch that one notice of `dropKeyOverKeyField` covers
+        /// once the key field shows again or takes no more keys, so the
+        /// next stretch says so again. Runs as each key arrives and after
+        /// it, so a key that closed the transcript ends the stretch.
+        fn endHiddenKeyFieldStretch(app: *App) void {
+            const picker = &app.input_runtime.picker;
+            if (!picker.hidden_key_field_noticed) return;
+            if (provider_picker_rt.keyFieldTakesKeys(app) and !authPickerShows(app, agents.screenAgentOf(app))) return;
+            picker.hidden_key_field_noticed = false;
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
@@ -15952,15 +15970,18 @@ fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
     try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 }
 
+/// The notice for keys that a hidden key field drops, once for each
+/// stretch the field stays hidden.
+const hidden_key_field_typing_notice = "typing not added while the key field is open";
+
 /// What a key or a paste that the full transcript keeps from `entry` does
 /// to the composer, which held `line`: it adds `text`, unless the entry's
 /// own line holds the composer. Then the composer keeps the line, and fx
-/// says why the input went nowhere, as for a paste
-/// (`input_paste_runtime.finishPaste`).
-fn expectComposerPastHiddenEntry(app: *const RoutingFakeApp, entry: HiddenPickerEntry, line: []const u8, text: []const u8) !void {
+/// says why the input went nowhere with `notice`.
+fn expectComposerPastHiddenEntry(app: *const RoutingFakeApp, entry: HiddenPickerEntry, line: []const u8, text: []const u8, notice: []const u8) !void {
     if (entry.holdsComposer()) {
         try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+        try std.testing.expectEqualStrings(notice, app.notice_body.items);
     } else {
         try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
     }
@@ -15985,7 +16006,7 @@ test "app_input_runtime a typed key or Ctrl+C under the full transcript never re
 
         try std.testing.expectEqualStrings("", entry.field(&app));
         try std.testing.expect(entry.stillOpen(&app));
-        try expectComposerPastHiddenEntry(&app, entry, line, "z");
+        try expectComposerPastHiddenEntry(&app, entry, line, "z", hidden_key_field_typing_notice);
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 
         // Ctrl+C closes the transcript and leaves the entry open.
@@ -16000,7 +16021,7 @@ test "app_input_runtime a typed key or Ctrl+C under the full transcript never re
         try feedRoutingBytes(&app, "b");
         settleKeyColumnForTest(&app);
         try std.testing.expectEqualStrings("b", entry.field(&app));
-        try expectComposerPastHiddenEntry(&app, entry, line, "z");
+        try expectComposerPastHiddenEntry(&app, entry, line, "z", hidden_key_field_typing_notice);
     }
 }
 
@@ -16031,7 +16052,7 @@ test "app_input_runtime Ctrl+O and the scroll keys reach the full transcript ove
         settleKeyColumnForTest(&app);
 
         try std.testing.expect(entry.stillOpen(&app));
-        try expectComposerPastHiddenEntry(&app, entry, line, "");
+        try expectComposerPastHiddenEntry(&app, entry, line, "", hidden_key_field_typing_notice);
 
         try feedRoutingBytes(&app, &.{ctrl_o_byte});
         settleKeyColumnForTest(&app);
@@ -16061,7 +16082,7 @@ test "app_input_runtime a paste under the full transcript never reaches the sign
 
         try std.testing.expectEqualStrings("", entry.field(&app));
         try std.testing.expect(entry.stillOpen(&app));
-        try expectComposerPastHiddenEntry(&app, entry, line, "xyz");
+        try expectComposerPastHiddenEntry(&app, entry, line, "xyz", input_paste_runtime.key_field_paste_notice);
     }
     // A sign-in that takes a code opens no code entry for a paste under the
     // transcript.
@@ -16101,12 +16122,77 @@ test "app_input_runtime a key typed under the full transcript over a key field r
 
     try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
     try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, app.notice_body.items);
     debug_trace.shutdown();
     const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "SECRET") == null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") != null);
+}
+
+test "app_input_runtime keys typed under the full transcript over a key field give one notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-one-notice.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+    defer alloc.free(line);
+    const notices_before = app.notice_write_count;
+
+    // Typed text and a composer shortcut (Alt+Backspace).
+    try feedRoutingBytes(&app, "abc\x1b\x7f");
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, app.notice_body.items);
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+}
+
+test "app_input_runtime a key field hidden again gives one new notice for its next typed keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-new-stretch.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const notices_before = app.notice_write_count;
+
+    try feedRoutingBytes(&app, "a");
+    settleKeyColumnForTest(&app);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+
+    // Ctrl+O closes the transcript, so the field shows. A field that shows
+    // takes Ctrl+O itself, so the transcript opens over it again by another
+    // way, as it can while a prompt covers the field.
+    try feedRoutingBytes(&app, &.{ctrl_o_byte});
+    settleKeyColumnForTest(&app);
+    try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+    activateFullTranscriptForRoutingTest(&app);
+
+    try feedRoutingBytes(&app, "bc");
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expectEqual(notices_before + 2, app.notice_write_count);
+    try std.testing.expectEqualStrings(hidden_key_field_typing_notice, app.notice_body.items);
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+
+    // A field that closes ends its stretch too: the next one says so again.
+    _ = provider_picker_runtime.Runtime(RoutingFakeApp).closeKeyColumn(&app);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    try feedRoutingBytes(&app, "d");
+    settleKeyColumnForTest(&app);
+    try std.testing.expectEqual(notices_before + 3, app.notice_write_count);
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {

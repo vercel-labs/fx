@@ -650,6 +650,7 @@ pub fn Runtime(comptime App: type) type {
             if (was_open) {
                 app.auth.cancelInlineApiKeyEntry(app.alloc);
                 picker.key_field_open = false;
+                picker.hidden_key_field_noticed = false;
                 app.shell.render_requests.request(.footer);
             }
             if (app.input_runtime.modelPickerHoldingDraft() == .google_api_key) {
