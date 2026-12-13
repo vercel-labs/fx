@@ -235,6 +235,10 @@ pub fn build(b: *std.Build) void {
     test_fx_step.dependOn(&watcher_check.step);
 
     const test_step = b.step("test", "Run tests");
+    // Deferred, so it runs at the end of build(), after the last build joins
+    // `test`, wherever that is.
+    const test_other_step = b.step("test-other", "Run the test builds that `test` runs besides fx's own unit tests");
+    defer addTestOtherStep(test_step, test_fx_step, test_other_step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&watcher_check.step);
     test_step.dependOn(&run_session_manager_tests.step);
@@ -508,20 +512,25 @@ pub fn build(b: *std.Build) void {
     }
 
     addTestCompileStep(b, exe, test_step);
-    addTestOtherStep(b, test_step, test_fx_step);
     refuseTestRunsWithTmux(b);
 }
 
 /// `test-other` runs every build that `test` runs and `test-fx` does not: the
-/// session manager's, fuzz seed's, lab's, and benchmark tests. So `test` is
-/// `test-fx` and `test-other` together, and a build added to `test` later
-/// lands in `test-other` with no edit here. Linux CI runs it in its own unit
-/// job, beside the shards that each run `test-fx` with their filters
+/// session manager's, fuzz seed's, lab's, and benchmark tests. build() defers
+/// this call, so a build added to `test` anywhere in it lands in `test-other`
+/// with no edit here. Then `test` is exactly `test-fx` and `test-other`
+/// together, unless `test-fx` runs a build that `test` does not, which fails
+/// the build here. Linux CI runs `test-other` in its own unit job, beside the
+/// shards that each run `test-fx` with their filters
 /// (.github/workflows/ci.yml, scripts/unit_test_shards.py).
-fn addTestOtherStep(b: *std.Build, test_step: *std.Build.Step, test_fx_step: *std.Build.Step) void {
-    const step = b.step("test-other", "Run the test builds that `test` runs besides fx's own unit tests");
+fn addTestOtherStep(test_step: *std.Build.Step, test_fx_step: *std.Build.Step, test_other_step: *std.Build.Step) void {
     for (test_step.dependencies.items) |dependency| {
-        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) step.dependOn(dependency);
+        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) test_other_step.dependOn(dependency);
+    }
+    for (test_fx_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_step.dependencies.items, dependency) == null) {
+            std.debug.panic("test-fx runs '{s}', which test does not run, so test is not test-fx and test-other together", .{dependency.name});
+        }
     }
 }
 

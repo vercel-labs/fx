@@ -112,12 +112,15 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 # How build.zig makes `test-other`: every dependency of `test` that `test-fx`
-# does not have.
+# does not have, in a call that build() defers so that it runs after the last
+# build joins `test`, and that fails when `test-fx` runs a build `test` lacks.
 TEST_OTHER_SNIPPETS = (
-    "addTestOtherStep(b, test_step, test_fx_step);",
-    'const step = b.step("test-other",',
+    'const test_other_step = b.step("test-other",',
+    "defer addTestOtherStep(test_step, test_fx_step, test_other_step);",
     "for (test_step.dependencies.items) |dependency| {",
-    "if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) step.dependOn(dependency);",
+    "if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) test_other_step.dependOn(dependency);",
+    "for (test_fx_step.dependencies.items) |dependency| {",
+    "if (std.mem.findScalar(*std.Build.Step, test_step.dependencies.items, dependency) == null) {",
 )
 
 # Files with named tests that fx's own test binary does not build, each with
@@ -559,6 +562,14 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
     return reachable
 
 
+# The unit job's branch for the other builds, up to its `fi`.
+_OTHER_BRANCH = re.compile(r'(?<![A-Za-z0-9_])if \[ "\$UNIT_SHARD" = other \]; then\n(?P<body>.*?)\n[ \t]*fi(?![A-Za-z0-9_])', re.S)
+# ci.yml's unit job, up to the next job, and its matrix entry for the other
+# builds, so removing the entry, which drops their builds from CI, fails.
+_UNIT_JOB = re.compile(r"^  zig_mode:\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
+_OTHER_ENTRY = re.compile(r'^[ \t]*- shard: other[ \t]*\n[ \t]+label: "other builds"[ \t]*$', re.M)
+
+
 def outside_problems(
     outside: dict[str, str] = OUTSIDE_FX_TESTS,
     *,
@@ -568,16 +579,22 @@ def outside_problems(
 ) -> list[str]:
     """Proves every OUTSIDE_FX_TESTS entry names a real build that `zig build
     test` runs and that reaches that file, and that CI runs those builds:
-    ci.yml runs `zig build test-other` on its own unit job entry, and build.zig
-    makes that step from every build of `test` that `test-fx` lacks."""
+    ci.yml's unit job has its `other` matrix entry, whose branch runs `zig build
+    test-other`, and build.zig makes that step from every build of `test` that
+    `test-fx` lacks."""
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
     found: list[str] = []
 
-    if not _has_snippet(ci_text, 'if [ "$UNIT_SHARD" = other ]; then') or not _has_snippet(ci_text, "zig build test-other"):
+    branch = _OTHER_BRANCH.search(ci_text)
+    if branch is None or not any(step == "test-other" for step, _ in unit_test_commands(branch.group("body"))):
         found.append(".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds")
+        return found
+    job = _UNIT_JOB.search(ci_text)
+    if job is None or _OTHER_ENTRY.search(job.group("body")) is None:
+        found.append('.github/workflows/ci.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix')
         return found
     if not all(_has_snippet(normalized_build, snippet) for snippet in TEST_OTHER_SNIPPETS):
         found.append("build.zig does not make `test-other` from every build of `test` that `test-fx` lacks")
@@ -615,11 +632,24 @@ def outside_problems(
     return found
 
 
-# A command that runs unit tests in a workflow: a shard's `zig build "$step"`
-# or the other builds' `zig build test-other`, at the start of a line or after
-# `timeout <limit>`, so a message that names one, such as a `printf`, is none.
-_UNIT_TEST_COMMAND = re.compile(r'^[ \t]*(?:timeout \S+ )?zig build (?:test-other|"\$step")(?![A-Za-z0-9_-])[^\n]*', re.M)
+# A `zig build` command at the start of a line or after `timeout <limit>`, so
+# a message that names one, such as a `printf`, is none.
+_ZIG_BUILD_COMMAND = re.compile(r"^[ \t]*(?:timeout \S+ )?zig build (?P<args>[^\n]*)", re.M)
+# The steps that run unit tests: a shard's `"$step"` and the other builds'.
+UNIT_TEST_STEPS = ('"$step"', "test-other")
 _TEST_TIMEOUT = re.compile(r"--test-timeout[ =](\S+)")
+
+
+def unit_test_commands(text: str) -> list[tuple[str, str]]:
+    """The step and the whole command of each `zig build` command in `text`
+    that runs a unit test step, wherever the step sits among its arguments,
+    as in `zig build -Doptimize=ReleaseSafe test-other`."""
+    found: list[tuple[str, str]] = []
+    for match in _ZIG_BUILD_COMMAND.finditer(text):
+        steps = [arg for arg in match.group("args").split() if arg in UNIT_TEST_STEPS]
+        if steps:
+            found.append((steps[0], match.group(0).strip()))
+    return found
 
 
 def timeout_problems(workflows: dict[str, str] | None = None) -> list[str]:
@@ -630,7 +660,7 @@ def timeout_problems(workflows: dict[str, str] | None = None) -> list[str]:
         workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (CI_YML, MACOS_YML)}
     found: list[str] = []
     for name, text in workflows.items():
-        commands = [command.strip() for command in _UNIT_TEST_COMMAND.findall(_without_comments(text, _YAML_COMMENT))]
+        commands = [command for _, command in unit_test_commands(_without_comments(text, _YAML_COMMENT))]
         if not commands:
             found.append(f'{name} runs no unit test command (`zig build "$step"` or `zig build test-other`)')
             continue

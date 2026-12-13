@@ -66,7 +66,10 @@ NON_HOOK_BUILD = "zig build test-session-manager"
 HOOK_BUILD = "zig build test-session-manager (hooks)"
 CI_MESSAGE = ".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds"
 BUILD_MESSAGE = "build.zig does not make `test-other` from every build of `test` that `test-fx` lacks"
-CI_TEST_OTHER = 'if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other -Doptimize=ReleaseSafe\nfi\n'
+# The unit job's matrix entry for the other builds, which every fixture
+# ci.yml that should pass holds.
+CI_UNIT_MATRIX = '  zig_mode:\n    strategy:\n      matrix:\n        include:\n          - shard: other\n            label: "other builds"\n'
+CI_TEST_OTHER = CI_UNIT_MATRIX + 'if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other -Doptimize=ReleaseSafe\nfi\n'
 # How build.zig makes `test-other`, which every fixture build.zig holds.
 TEST_OTHER_BUILD_ZIG = "\n".join(shards.TEST_OTHER_SNIPPETS)
 SESSION_BUILD_LINES = (
@@ -1115,12 +1118,12 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual([CI_MESSAGE], found)
 
     def test_a_hash_inside_a_quoted_string_does_not_hide_the_check(self) -> None:
-        ci_yml = 'echo "# not a comment"; if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other\nfi\n'
+        ci_yml = CI_UNIT_MATRIX + 'echo "# not a comment"; if [ "$UNIT_SHARD" = other ]; then\n  zig build test-other\nfi\n'
         found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
 
     def test_a_hash_inside_a_single_quoted_string_does_not_hide_the_check(self) -> None:
-        ci_yml = 'if [ "$UNIT_SHARD" = other ]; then\n  echo \'a # b\'; zig build test-other\nfi\n'
+        ci_yml = CI_UNIT_MATRIX + 'if [ "$UNIT_SHARD" = other ]; then\n  echo \'a # b\'\n  zig build test-other\nfi\n'
         found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
 
@@ -1437,7 +1440,7 @@ class UnitTestTimeoutTests(unittest.TestCase):
     def test_the_workflows_pass_one_timeout_to_every_unit_test_command(self) -> None:
         self.assertEqual([], shards.timeout_problems())
         ci = shards._without_comments(shards.CI_YML.read_text(encoding="utf-8"), shards._YAML_COMMENT)
-        self.assertEqual(2, len(shards._UNIT_TEST_COMMAND.findall(ci)))
+        self.assertEqual(['"$step"', "test-other"], sorted(step for step, _ in shards.unit_test_commands(ci)))
 
     def test_the_other_builds_without_a_timeout_fail(self) -> None:
         other = self.OTHER.replace(" --test-timeout 300s", "")
@@ -1479,6 +1482,68 @@ class UnitTestTimeoutTests(unittest.TestCase):
     def test_a_workflow_with_no_unit_test_command_fails(self) -> None:
         found = shards.timeout_problems({"ci.yml": "jobs: {}\n"})
         self.assertEqual(['ci.yml runs no unit test command (`zig build "$step"` or `zig build test-other`)'], found)
+
+
+
+class OtherBuildsCiTests(unittest.TestCase):
+    """ci.yml must run `zig build test-other` itself, in the `other` branch of
+    the unit job, whose matrix keeps the `other` entry."""
+
+    CI = shards.CI_YML.read_text(encoding="utf-8")
+    OTHER_LINE = next(line for line in CI.splitlines() if "zig build test-other " in line and "timeout" in line)
+    MATRIX_MESSAGE = '.github/workflows/ci.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix'
+
+    def outside(self, ci_yml: str) -> list[str]:
+        return shards.outside_problems({}, ci_yml_text=ci_yml)
+
+    def test_the_real_ci_yml_passes(self) -> None:
+        self.assertEqual([], self.outside(self.CI))
+
+    def test_another_step_in_the_other_branch_fails_though_its_message_names_test_other(self) -> None:
+        for step in ("test-fx", "test-session-manager"):
+            with self.subTest(step=step):
+                ci_yml = self.CI.replace(self.OTHER_LINE, self.OTHER_LINE.replace("zig build test-other", f"zig build {step}"))
+                self.assertIn("zig build test-other", ci_yml)
+                self.assertEqual([CI_MESSAGE], self.outside(ci_yml))
+
+    def test_a_branch_where_only_a_message_names_test_other_fails(self) -> None:
+        ci_yml = CI_UNIT_MATRIX + 'if [ "$UNIT_SHARD" = other ]; then\n  printf \'zig build test-other\\n\'\n  zig build test-fx\nfi\n'
+        self.assertEqual([CI_MESSAGE], self.outside(ci_yml))
+
+    def test_test_other_outside_the_branch_fails(self) -> None:
+        ci_yml = CI_UNIT_MATRIX + 'if [ "$UNIT_SHARD" = other ]; then\n  exit 0\nfi\nzig build test-other\n'
+        self.assertEqual([CI_MESSAGE], self.outside(ci_yml))
+
+    def test_the_step_may_come_after_options(self) -> None:
+        ci_yml = CI_UNIT_MATRIX + 'if [ "$UNIT_SHARD" = other ]; then\n  timeout "${T}s" zig build -Doptimize=ReleaseSafe test-other\nfi\n'
+        self.assertEqual([], self.outside(ci_yml))
+
+    def test_removing_the_other_matrix_entry_fails(self) -> None:
+        entry = '          - shard: other\n            label: "other builds"\n'
+        self.assertIn(entry, self.CI)
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI.replace(entry, "")))
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI.replace(entry, entry.replace("other builds", "other"))))
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI.replace(entry, "          # - shard: other\n          #   label: \"other builds\"\n")))
+
+    def test_the_other_entry_must_be_in_the_unit_job(self) -> None:
+        entry = '          - shard: other\n            label: "other builds"\n'
+        moved = self.CI.replace(entry, "") + "  elsewhere:\n    strategy:\n      matrix:\n        include:\n" + entry
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(moved))
+
+    def test_the_timeout_guard_reads_the_step_after_options(self) -> None:
+        line = '          timeout "${T}s" zig build -Doptimize=ReleaseSafe test-other --summary all\n'
+        shard = '          timeout "${T}s" zig build "$step" -Doptimize=ReleaseSafe --test-timeout 300s\n'
+        found = shards.timeout_problems({"ci.yml": line + shard})
+        self.assertEqual(1, len(found), found)
+        self.assertIn("zig build -Doptimize=ReleaseSafe test-other", found[0])
+        self.assertEqual([], shards.timeout_problems({"ci.yml": line.replace(" --summary all", " --test-timeout 300s") + shard}))
+
+    def test_build_zig_must_defer_test_other(self) -> None:
+        build_zig = shards.BUILD_ZIG.read_text(encoding="utf-8")
+        call = "defer addTestOtherStep(test_step, test_fx_step, test_other_step);"
+        self.assertIn(call, build_zig)
+        found = shards.outside_problems({}, build_zig_text=build_zig.replace(call, call.removeprefix("defer ")), ci_yml_text=self.CI)
+        self.assertEqual([BUILD_MESSAGE], found)
 
 
 if __name__ == "__main__":
