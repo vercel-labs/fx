@@ -264,6 +264,10 @@ const CommittedTranscriptAnchor = struct {
     retention_identity: source_preparation.RetentionIdentity = .{},
     cursor_row: u16,
     cursor_col: u16,
+    /// The cursor stands at the end of the last row's text and that row's
+    /// line end, which the flow holds, is still owed
+    /// (`ViewportCursorResult.line_end_owed`).
+    cursor_line_end_owed: bool = false,
     occupied_last_row: u16,
     occupied_last_row_blank: bool,
     layout_id: u64,
@@ -1115,6 +1119,7 @@ pub const TranscriptTransition = struct {
     materialized_without_append: MaterializedEndpoint,
     cursor_row: u16,
     cursor_col: u16,
+    cursor_line_end_owed: bool = false,
     replaceable_last_line: bool,
     replaceable_start: usize,
     replaceable_row: u16,
@@ -11890,6 +11895,7 @@ pub const TranscriptRuntime = struct {
         total_visual_rows: u32,
         cursor_row: u16,
         cursor_col: u16,
+        cursor_line_end_owed: bool = false,
         measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin,
         // The debt flags have no default, as on the transition it becomes.
         normal_buffer_recovery_pending: bool,
@@ -11913,6 +11919,7 @@ pub const TranscriptRuntime = struct {
                 .total_visual_rows = prepared.sourceTotalVisualRows(),
                 .cursor_row = prepared.cursor.cursor_row,
                 .cursor_col = prepared.cursor.cursor_col,
+                .cursor_line_end_owed = prepared.cursor.line_end_owed,
                 .measured_history_origin = prepared.measured_history_origin,
                 // A new target owes nothing until the resolver finds a debt.
                 .normal_buffer_recovery_pending = false,
@@ -11933,6 +11940,7 @@ pub const TranscriptRuntime = struct {
             self.total_visual_rows = anchor.total_visual_rows;
             self.cursor_row = anchor.cursor_row;
             self.cursor_col = anchor.cursor_col;
+            self.cursor_line_end_owed = anchor.cursor_line_end_owed;
         }
 
         fn usePreparedProjection(
@@ -11942,6 +11950,7 @@ pub const TranscriptRuntime = struct {
             self.selection = prepared.selection;
             self.cursor_row = prepared.cursor.cursor_row;
             self.cursor_col = prepared.cursor.cursor_col;
+            self.cursor_line_end_owed = prepared.cursor.line_end_owed;
         }
 
         fn stagePreparedProjection(
@@ -13084,6 +13093,16 @@ pub const TranscriptRuntime = struct {
         return try screen_proof.expectedGrid(alloc, self.layout.cols, proof_wire.expected(self.frame_presentation));
     }
 
+    /// Where in its flow the stable anchor's cursor stands: the flow's end,
+    /// or the line feed before it when the cursor still owes that line end
+    /// (`cursor_line_end_owed`). Null when an owed line end has no line feed
+    /// in the flow to start before, such as a folded last row.
+    fn anchorCursorFlowOffset(anchor: CommittedTranscriptAnchor) ?usize {
+        if (!anchor.cursor_line_end_owed) return anchor.flow.len;
+        if (anchor.flow.len == 0 or anchor.flow[anchor.flow.len - 1] != '\n') return null;
+        return anchor.flow.len - 1;
+    }
+
     fn resolveTransitionAppendBase(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -13140,8 +13159,11 @@ pub const TranscriptRuntime = struct {
                         target_flow.len >= anchor.flow.len and
                         std.mem.startsWith(u8, target_flow, anchor.flow))
                     {
+                        // The append starts where the cursor stands in the
+                        // flow: before a line end the cursor still owes.
+                        const flow_len = anchorCursorFlowOffset(anchor) orelse return null;
                         return .{
-                            .flow_len = anchor.flow.len,
+                            .flow_len = flow_len,
                             .visual_offset = committedProjectionVisualOffset(anchor),
                             .visual_rows = projectionVisualRowsInArea(
                                 anchor.total_visual_rows,
@@ -13744,7 +13766,7 @@ pub const TranscriptRuntime = struct {
                 target_flow,
                 prepared.sourceVisibleLines(),
                 prepared.sourceVisualRows(),
-                prepared.transcript_ends_with_newline,
+                prepared.cursor.last_row_ended,
                 target_layout.terminal_rows -| target.selection.last_visible_row,
                 target_layout.terminal_rows,
             );
@@ -13973,6 +13995,7 @@ pub const TranscriptRuntime = struct {
             ),
             .cursor_row = target.cursor_row,
             .cursor_col = target.cursor_col,
+            .cursor_line_end_owed = target.cursor_line_end_owed,
             .replaceable_last_line = transition_replaceable_last_line,
             .replaceable_start = transition_replaceable_start,
             .replaceable_row = prepared.cursor.replaceable_row,
@@ -14134,6 +14157,7 @@ pub const TranscriptRuntime = struct {
                 .retention_identity = transition.retention_identity,
                 .cursor_row = transition.cursor_row,
                 .cursor_col = transition.cursor_col,
+                .cursor_line_end_owed = transition.cursor_line_end_owed,
                 .occupied_last_row = transition.selection.last_visible_row,
                 .occupied_last_row_blank = transition.selection.last_visible_row_blank,
                 .layout_id = transition.target_layout.layout_id,
@@ -18648,6 +18672,19 @@ fn expectResetGetsNoAppendBase(runtime: *TranscriptRuntime, alloc: Allocator) !v
             try std.testing.expect(replay.history_replay != null);
         }
     }
+}
+
+test "an append from a stable anchor starts where its cursor stands in the flow" {
+    var anchor: CommittedTranscriptAnchor = undefined;
+    anchor.flow = @constCast("row 5\n\nrow 6\n");
+    anchor.cursor_line_end_owed = false;
+    try std.testing.expectEqual(@as(?usize, anchor.flow.len), TranscriptRuntime.anchorCursorFlowOffset(anchor));
+    // The cursor stays at the end of `row 6`: the line feed after it is owed.
+    anchor.cursor_line_end_owed = true;
+    try std.testing.expectEqual(@as(?usize, anchor.flow.len - 1), TranscriptRuntime.anchorCursorFlowOffset(anchor));
+    // A folded last row with no line feed in the flow has none to start before.
+    anchor.flow = @constCast("row 5\n\nfolded");
+    try std.testing.expectEqual(@as(?usize, null), TranscriptRuntime.anchorCursorFlowOffset(anchor));
 }
 
 test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
