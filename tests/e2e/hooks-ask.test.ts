@@ -18,6 +18,7 @@ import {
   type FakeGatewayResponse,
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -369,7 +370,7 @@ describe("fx ask with hooks", () => {
       },
     ]);
     expect(out.output).toContain("the shell call was refused");
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
   });
 
   test("fx's file tools refuse the hooks trust file in full access, and the file stays as it was", async () => {
@@ -390,7 +391,7 @@ describe("fx ask with hooks", () => {
     expect(readFileSync(trustFile, "utf8")).toBe(before);
     expect(bodies[1]).toContain("the hooks trust file changes only through fx hook trust");
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
   }, TIMEOUT);
 
   test("fx's own agent's shell call to fx hook trust is refused, and the folder stays untrusted", async () => {
@@ -443,7 +444,7 @@ describe("fx ask with hooks", () => {
     expect(bodies[2]).toContain(CHANGED_REASON);
     const out = askJson(result.stdout);
     expect(out.tool_calls.filter((call) => call.name === "shell" && call.status === "success")).toHaveLength(1);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
     expect(out.notices).toContainEqual(CHANGED_HOOK_NOTICE);
     expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
   }, TIMEOUT);
@@ -475,7 +476,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(join(root.workspace, "two-ran"))).toBe(false);
     expect(second.bodies[1]).toContain(CHANGED_REASON);
     const secondOut = askJson(second.result.stdout);
-    expect(secondOut.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(secondOut.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
     expect(secondOut.notices).toContainEqual({ topic: "hooks", tone: "warning", text: changedNotice(root) });
     expect(secondOut.notices).toContainEqual(CHANGED_CALL_NOTICE);
 
@@ -520,7 +521,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(root.hookRan)).toBe(false);
     expect(existsSync(root.marker)).toBe(false);
     expect(bodies[1]).toContain("hook guard2 changed since you trusted this folder. Run /trust or fx hook trust to review it.");
-    expect(askJson(result.stdout).tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(askJson(result.stdout).tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
   }, TIMEOUT);
 
   test("the person's own guard file edited after its approval denies the next shell call, and the edit does not run", async () => {
@@ -554,7 +555,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(join(root.workspace, "call-ran"))).toBe(false);
     expect(bodies[1]).toContain(CHANGED_REASON);
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
     expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
   }, TIMEOUT);
 
@@ -736,7 +737,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(root.marker)).toBe(true);
     expect(waiting.bodies).toHaveLength(2);
     expect(waiting.bodies[1]).not.toContain(DENY_REASON);
-    expect(askJson(waiting.result.stdout).tool_calls).toContainEqual(
+    expect(withoutCallDetails(askJson(waiting.result.stdout).tool_calls)).toContainEqual(
       expect.objectContaining({ name: "shell", status: "success" }),
     );
 
@@ -868,7 +869,7 @@ describe("fx ask with hooks", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[1]).not.toContain(DENY_REASON);
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
   });
 
   test("a Stop hook makes the turn go on once", async () => {
@@ -930,7 +931,7 @@ describe("fx ask with hooks", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[1]).toContain(POST_CONTEXT_MARK);
     const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    expect(withoutCallDetails(out.tool_calls)).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
   });
 
   test("a SessionStart hook adds context once", async () => {
@@ -1069,7 +1070,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(allowed.marker)).toBe(true);
     expect(allowedRun.bodies).toHaveLength(2);
     expect(allowedRun.classifierRequests).toBe(0);
-    expect(askJson(allowedRun.result.stdout).tool_calls).toContainEqual(
+    expect(withoutCallDetails(askJson(allowedRun.result.stdout).tool_calls)).toContainEqual(
       expect.objectContaining({ name: "shell", status: "success" }),
     );
   });

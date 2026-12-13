@@ -2958,7 +2958,7 @@ pub const Runtime = struct {
     }
 
     /// Tests only: waits until every store cleanup this runtime started has ended.
-    pub fn awaitCleanupsForTest(self: *Runtime) void {
+    fn awaitCleanupsForTest(self: *Runtime) void {
         comptime std.debug.assert(@import("builtin").is_test);
         const io = io_mod.getIo();
         self.cleanups.await(io) catch |err| switch (err) {
