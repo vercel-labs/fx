@@ -7253,9 +7253,9 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // The footer keeps the hidden subagents' count beside the update notice when
-// both fit, drops the count first when the row is short, and shows it again
-// when the row grows (`src/ui/footer/input_presentation.zig`, "compose hint
-// row keeps the subagent count beside the update notice when it fits").
+// both fit, drops its verb and then the count first when the row is short, and
+// shows it again when the row grows (`src/ui/footer/input_presentation.zig`,
+// "compose hint row keeps the subagent count beside the update notice when it fits").
 test.skipIf(!tmuxAvailable())(
   "update notice keeps the working subagent count beside it on a wide footer",
   async () => {
@@ -7293,6 +7293,7 @@ test.skipIf(!tmuxAvailable())(
     const release = startUpgradeServer(root, argvLogPath);
     const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("update ready: ctrl+g to reload")) ?? "";
     const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const shortCount = "update ready: ctrl+g to reload · 1 subagent · main ↓";
     const noticeOnly = "update ready: ctrl+g to reload · main ↓";
 
     try {
@@ -7316,8 +7317,14 @@ test.skipIf(!tmuxAvailable())(
       expect(footerRow(wide)).toContain("gpt-5");
 
       // Sixty-five columns cannot hold both beside the model name, so the
-      // count gives way and the notice stays.
+      // count drops its verb.
       await active.resizeWindow(65, 32);
+      const verbless = await active.waitForPane((pane) => footerRow(pane).endsWith(shortCount), TIMEOUT);
+      expect(footerRow(verbless)).toContain("gpt-5");
+
+      // Fifty-seven cannot hold the short count either, so it gives way and
+      // the notice stays.
+      await active.resizeWindow(57, 32);
       const short = await active.waitForPane((pane) => footerRow(pane).endsWith(noticeOnly), TIMEOUT);
       expect(footerRow(short)).not.toContain("subagent working");
       expect(footerRow(short)).toContain("gpt-5");
