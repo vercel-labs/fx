@@ -5478,8 +5478,10 @@ const PagedLiteralCommandRecord = struct {
     /// tab breaks no word, so the spaces are no break, and the held rows go
     /// through the shared renderer with the tabs in their place (FXC-4266).
     /// A reflow draws them again from their new column, as the shared wrap
-    /// does (FXC-4143). A run at the row's last column draws no space and
-    /// keeps at most `tabRunLimit` tabs, which take any column to the last.
+    /// does (FXC-4143). A tab at the row's last column draws no space, so it
+    /// has no entry: it stays in the row's bytes as the text had it
+    /// (`keepTabRun`), and a row's entries are at most its tabs that draw
+    /// spaces, each at least one column.
     const TabSpaces = struct { start: usize, len: usize, count: usize };
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
@@ -5540,7 +5542,7 @@ const PagedLiteralCommandRecord = struct {
                     // at once. Its bytes still count as work (R2.1).
                     const run_end = std.mem.findNonePos(u8, text, offset, "\t") orelse text.len;
                     try build_checkpoint.consume(self.walker.build_checkpoint, run_end - offset);
-                    try self.keepTabRun(alloc, run_end - offset);
+                    try self.keepTabRun(alloc, &self.row, run_end - offset);
                     offset = run_end;
                     continue;
                 }
@@ -5696,21 +5698,20 @@ const PagedLiteralCommandRecord = struct {
         return @as(usize, self.walker.cols) / 8 + 2;
     }
 
-    /// Keeps `count` tabs at the row's last column, which draw no space. The
-    /// command decoder hands the text on one codepoint at a time, so a run
-    /// comes one tab at a time: each piece joins the run that ends where it
-    /// starts, and the run keeps at most `tabRunLimit` tabs in all, so a long
-    /// run holds one entry, not one for each tab.
-    fn keepTabRun(self: *PagedLiteralCommandRecord, alloc: Allocator, count: usize) !void {
+    /// Keeps `count` tabs at the row's last column, which draw no space, at
+    /// the end of `bytes`, the row's bytes, as the text has them, among the
+    /// zero-width bytes around them, so the held rows go back to the shared
+    /// renderer with each in its place, and they take one byte each, not an
+    /// entry. A run keeps at most `tabRunLimit` tabs, which take any column
+    /// to the last. The command decoder hands the text on one codepoint at a
+    /// time, so a run comes one tab at a time: each piece joins the tabs that
+    /// `bytes` ends with.
+    fn keepTabRun(self: *const PagedLiteralCommandRecord, alloc: Allocator, bytes: *std.ArrayList(u8), count: usize) !void {
         const limit = self.tabRunLimit();
-        if (self.row_tabs.items.len > 0) {
-            const last = &self.row_tabs.items[self.row_tabs.items.len - 1];
-            if (last.len == 0 and last.start == self.row.items.len) {
-                last.count = @min(last.count +| count, limit);
-                return;
-            }
-        }
-        try self.row_tabs.append(alloc, .{ .start = self.row.items.len, .len = 0, .count = @min(count, limit) });
+        var kept: usize = 0;
+        while (kept < limit and kept < bytes.items.len and bytes.items[bytes.items.len - 1 - kept] == '\t') kept += 1;
+        if (kept >= limit) return;
+        try bytes.appendNTimes(alloc, '\t', @min(count, limit - kept));
     }
 
     fn appendVisibleUnit(
@@ -5763,33 +5764,33 @@ const PagedLiteralCommandRecord = struct {
         self.row_width += 1;
     }
 
-    /// Whether the byte before `index` is a space of the text's own, not
-    /// one of a tab's.
+    /// Whether the byte before `index`, past any tabs at the row's last
+    /// column, which draw nothing, is a space of the text's own, not one of
+    /// a tab's.
     fn followsSpace(self: *const PagedLiteralCommandRecord, index: usize) bool {
-        if (index == 0 or self.row.items[index - 1] != ' ') return false;
-        // The last run of tabs that drew a space. A run at the row's last
-        // column, which drew none, can come after it.
-        var at = self.row_tabs.items.len;
-        while (at > 0) {
-            at -= 1;
-            const tab = self.row_tabs.items[at];
-            if (tab.len == 0) continue;
-            return tab.start + tab.len != index;
-        }
-        return true;
+        var before = index;
+        while (before > 0 and self.row.items[before - 1] == '\t') before -= 1;
+        if (before == 0 or self.row.items[before - 1] != ' ') return false;
+        const last = self.row_tabs.last() orelse return true;
+        return last.start + last.len != before;
     }
 
-    /// The first byte after the run of spaces that the row's last break
+    /// The byte after the last space of the run that the row's last break
     /// drops. A tab's spaces end the run: they move with the rest of the
-    /// row, as the shared wrap moves them.
+    /// row, as the shared wrap moves them. Tabs at the row's last column
+    /// within the run go with it, and the ones after its last space move.
     fn breakRestStart(self: *const PagedLiteralCommandRecord) usize {
         const break_index = self.last_space_byte.?;
         var rest_start = break_index;
         var next_tab = firstTabFrom(self.row_tabs.items, break_index);
-        while (rest_start < self.row.items.len and self.row.items[rest_start] == ' ') : (rest_start += 1) {
-            while (next_tab < self.row_tabs.items.len and
-                (self.row_tabs.items[next_tab].start < rest_start or self.row_tabs.items[next_tab].len == 0)) next_tab += 1;
-            if (next_tab < self.row_tabs.items.len and self.row_tabs.items[next_tab].start == rest_start) break;
+        var at = break_index;
+        while (at < self.row.items.len) : (at += 1) {
+            const byte = self.row.items[at];
+            if (byte == '\t') continue;
+            if (byte != ' ') break;
+            while (next_tab < self.row_tabs.items.len and self.row_tabs.items[next_tab].start < at) next_tab += 1;
+            if (next_tab < self.row_tabs.items.len and self.row_tabs.items[next_tab].start == at) break;
+            rest_start = at + 1;
         }
         return rest_start;
     }
@@ -5828,33 +5829,28 @@ const PagedLiteralCommandRecord = struct {
         rest_start: usize,
         moved: ?*std.ArrayList(u8),
     ) !u16 {
-        const cols = self.walker.cols;
         const start_col: u16 = self.gutterWidth() + 1;
         var col = start_col;
         var index = rest_start;
-        const first_tab = firstTabFrom(self.row_tabs.items, rest_start);
-        const tab_count = self.row_tabs.items.len - first_tab;
-        for (0..tab_count) |at| {
-            const tab = self.row_tabs.items[first_tab + at];
-            col = try self.drawUnits(alloc, index, tab.start, col, moved);
-            const tab_col = col;
-            // Past the row's last column the rest of the run draws nothing.
-            var steps: usize = 0;
-            while (steps < tab.count and col < cols) : (steps += 1) col = display_width.nextTabStopColumn(col, cols);
-            if (moved) |bytes| {
-                self.row_tabs.items[at] = .{ .start = bytes.items.len, .len = col - tab_col, .count = tab.count };
-                try bytes.appendNTimes(alloc, ' ', col - tab_col);
-            }
+        var moved_tabs: std.ArrayList(TabSpaces) = .empty;
+        defer moved_tabs.deinit(alloc);
+        for (self.row_tabs.items[firstTabFrom(self.row_tabs.items, rest_start)..]) |tab| {
+            col = try self.drawUnits(alloc, index, tab.start, col, moved, &moved_tabs);
+            col = try self.drawTabRun(alloc, col, tab.count, moved, &moved_tabs);
             index = tab.start + tab.len;
         }
-        col = try self.drawUnits(alloc, index, self.row.items.len, col, moved);
-        if (moved != null) self.row_tabs.items.len = tab_count;
+        col = try self.drawUnits(alloc, index, self.row.items.len, col, moved, &moved_tabs);
+        if (moved != null) {
+            self.row_tabs.clearRetainingCapacity();
+            try self.row_tabs.appendSlice(alloc, moved_tabs.items);
+        }
         return col - start_col;
     }
 
     /// Draws `row[from..to]`, which holds no tab's spaces, from column
     /// `col`, appends it to `moved` when given, and returns the column after
-    /// it.
+    /// it. A run of tabs that drew nothing at the row's last column draws
+    /// again from its new column.
     fn drawUnits(
         self: *const PagedLiteralCommandRecord,
         alloc: Allocator,
@@ -5862,15 +5858,53 @@ const PagedLiteralCommandRecord = struct {
         to: usize,
         col: u16,
         moved: ?*std.ArrayList(u8),
+        moved_tabs: *std.ArrayList(TabSpaces),
     ) !u16 {
         var at = col;
         var index = from;
+        var copied = from;
         while (index < to) {
+            if (self.row.items[index] == '\t') {
+                const run_end = std.mem.findNonePos(u8, self.row.items[0..to], index, "\t") orelse to;
+                if (moved) |bytes| try bytes.appendSlice(alloc, self.row.items[copied..index]);
+                at = try self.drawTabRun(alloc, at, run_end - index, moved, moved_tabs);
+                index = run_end;
+                copied = run_end;
+                continue;
+            }
             const unit = display_width.displayUnitAt(self.row.items[0..to], index);
             at +|= @intCast(unit.cell_width);
             index += @max(unit.byte_len, 1);
         }
-        if (moved) |bytes| try bytes.appendSlice(alloc, self.row.items[from..to]);
+        if (moved) |bytes| try bytes.appendSlice(alloc, self.row.items[copied..to]);
+        return at;
+    }
+
+    /// Draws a run of `count` tabs from column `col`: each moves to the next
+    /// stop, and past the row's last column the rest draw nothing. With
+    /// `moved`, a run that draws spaces gets an entry and its spaces, and one
+    /// that draws none stays tabs, which join the tabs before them
+    /// (`keepTabRun`). Returns the column after the run.
+    fn drawTabRun(
+        self: *const PagedLiteralCommandRecord,
+        alloc: Allocator,
+        col: u16,
+        count: usize,
+        moved: ?*std.ArrayList(u8),
+        moved_tabs: *std.ArrayList(TabSpaces),
+    ) !u16 {
+        const cols = self.walker.cols;
+        var at = col;
+        var steps: usize = 0;
+        while (steps < count and at < cols) : (steps += 1) at = display_width.nextTabStopColumn(at, cols);
+        if (moved) |bytes| {
+            if (at > col) {
+                try moved_tabs.append(alloc, .{ .start = bytes.items.len, .len = at - col, .count = count });
+                try bytes.appendNTimes(alloc, ' ', at - col);
+            } else {
+                try self.keepTabRun(alloc, bytes, count);
+            }
+        }
         return at;
     }
 
@@ -5919,7 +5953,13 @@ const PagedLiteralCommandRecord = struct {
     fn emitPendingRow(self: *PagedLiteralCommandRecord) !void {
         if (!try self.walker.append(self.styles.dim_style)) return error.WindowFilled;
         if (!try self.walker.append(detail_indent[0..self.gutterWidth()])) return error.WindowFilled;
-        if (!try self.walker.append(self.pending_row.items)) return error.WindowFilled;
+        // The tabs at the row's last column draw nothing, as in the shared
+        // wrap, so the row goes on without them.
+        self.walker.beginText();
+        var pieces = std.mem.splitScalar(u8, self.pending_row.items, '\t');
+        while (pieces.next()) |piece| {
+            if (!try self.walker.appendTextPiece(piece, "")) return error.WindowFilled;
+        }
         if (!try self.walker.append(self.styles.reset_style)) return error.WindowFilled;
         if (!try self.walker.append("\n")) return error.WindowFilled;
         self.pending_row.clearRetainingCapacity();
@@ -6097,24 +6137,69 @@ test "a paged command record wraps tabs as the shared wrap does" {
 
 test "a paged command record draws what the shared wrap draws for random lines of words, spaces, and tabs" {
     // A seeded mix of words, runs of spaces, and runs of tabs, each at every
-    // width from 1 to 24 columns. The shared wrap's orphan rule counts a tab
-    // in a line's last word as no column (FXC-4272), so it can move a word
-    // down that then does not fit, and the line's last rows are more than
-    // the two the record holds back. The cases where it does are left out,
-    // by their seed index and width.
+    // width from 1 to 24 columns.
     const alloc = std.testing.allocator;
     const pieces = [_][]const u8{ "a", "b", "cd", " ", "  ", "\t", "\t\t", "\n", "efghijklm", "x" };
-    const known = [_]struct { index: usize, cols: u16 }{
-        .{ .index = 17, .cols = 14 },
-        .{ .index = 70, .cols = 18 },
-        .{ .index = 94, .cols = 13 },
-        .{ .index = 102, .cols = 12 },
-        .{ .index = 102, .cols = 20 },
-        .{ .index = 171, .cols = 16 },
+    // The record holds back a line's last two rows, but at the end of a line
+    // that ends with blanks, the shared wrap's orphan rule can move a word
+    // down more than two rows back (FXC-4310). These cases still differ, and
+    // `OrphanRule.actsBeforeHeldRows` checks that each differs only so. When
+    // a case draws what the shared wrap draws, the test fails: take it out.
+    const orphan_rule_cases = [_]struct { index: usize, cols: u16 }{
+        .{ .index = 199, .cols = 3 },
+        .{ .index = 199, .cols = 7 },
+    };
+    const OrphanRule = struct {
+        /// Whether the record's `actual` rows of `text` differ from the
+        /// shared wrap's `expected` rows only where the orphan rule acts
+        /// before the rows the record holds: the text ends with blanks,
+        /// without them both draw the same rows, the shared wrap draws the
+        /// same words on the same rows with them, and the first row that
+        /// differs comes before the record's last two.
+        fn actsBeforeHeldRows(a: Allocator, text: []const u8, cols: u16, expected: []const u8, actual: []const u8) !bool {
+            const trimmed = std.mem.trimEnd(u8, text, " \t");
+            if (trimmed.len == text.len) return false;
+            const trimmed_expected = try command_output_runtime.renderFullDetailCommandOutputRecord(a, test_plain_styles, trimmed, cols);
+            defer a.free(trimmed_expected);
+            const trimmed_actual = try pagedRecordRowsForTest(a, trimmed, cols);
+            defer a.free(trimmed_actual);
+            if (!std.mem.eql(u8, trimmed_expected, trimmed_actual)) return false;
+            if (!sameTextRows(expected, trimmed_expected)) return false;
+            var expected_rows = std.mem.splitScalar(u8, expected, '\n');
+            var actual_rows = std.mem.splitScalar(u8, actual, '\n');
+            var first_difference: usize = 0;
+            while (expected_rows.next()) |want| : (first_difference += 1) {
+                const got = actual_rows.next() orelse break;
+                if (!std.mem.eql(u8, want, got)) break;
+            }
+            return first_difference + 2 < std.mem.count(u8, actual, "\n");
+        }
+
+        /// Whether `a` and `b` hold the same rows, each without its last
+        /// spaces, with blank rows left out.
+        fn sameTextRows(a: []const u8, b: []const u8) bool {
+            var a_rows = std.mem.splitScalar(u8, a, '\n');
+            var b_rows = std.mem.splitScalar(u8, b, '\n');
+            while (true) {
+                const a_row = nextTextRow(&a_rows);
+                const b_row = nextTextRow(&b_rows);
+                if (a_row == null or b_row == null) return a_row == null and b_row == null;
+                if (!std.mem.eql(u8, a_row.?, b_row.?)) return false;
+            }
+        }
+
+        fn nextTextRow(rows: *std.mem.SplitIterator(u8, .scalar)) ?[]const u8 {
+            while (rows.next()) |row| {
+                const text = std.mem.trimEnd(u8, row, " ");
+                if (text.len > 0) return text;
+            }
+            return null;
+        }
     };
     var prng = std.Random.DefaultPrng.init(0x4266);
     const random = prng.random();
     var differences: usize = 0;
+    var orphan_rule_differences: usize = 0;
     for (0..200) |index| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(alloc);
@@ -6123,21 +6208,26 @@ test "a paged command record draws what the shared wrap draws for random lines o
         for (0..count) |_| try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
         for (1..25) |cols_usize| {
             const cols: u16 = @intCast(cols_usize);
-            const left_out = for (known) |case| {
-                if (case.index == index and case.cols == cols) break true;
-            } else false;
-            if (left_out) continue;
             const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
             defer alloc.free(expected);
             const actual = try pagedRecordRowsForTest(alloc, text.items, cols);
             defer alloc.free(actual);
-            if (!std.mem.eql(u8, expected, actual)) {
+            const orphan_rule_case = for (orphan_rule_cases) |case| {
+                if (case.index == index and case.cols == cols) break true;
+            } else false;
+            if (orphan_rule_case) {
+                errdefer std.debug.print("orphan rule case index {d} cols {d} text {any}\n", .{ index, cols, text.items });
+                try std.testing.expect(!std.mem.eql(u8, expected, actual));
+                try std.testing.expect(try OrphanRule.actsBeforeHeldRows(alloc, text.items, cols, expected, actual));
+                orphan_rule_differences += 1;
+            } else if (!std.mem.eql(u8, expected, actual)) {
                 differences += 1;
                 std.debug.print("DIFF index {d} cols {d} text {any}\n", .{ index, cols, text.items });
             }
         }
     }
     try std.testing.expectEqual(@as(usize, 0), differences);
+    try std.testing.expectEqual(orphan_rule_cases.len, orphan_rule_differences);
 }
 
 test "a paged command record draws tabs among escapes as the shared wrap draws the decoded line" {
@@ -6197,13 +6287,29 @@ test "a paged command record draws tabs among escapes as the shared wrap draws t
 // The command decoder hands a record its text one codepoint at a time, so
 // past the exact limit a run of tabs at the row's last column came one tab
 // at a time, and the row kept an entry for each tab: a long line of tabs
-// held memory in proportion to its length, though it draws one row.
-test "a paged command record keeps one entry for a long run of tabs past the row's end that comes one tab at a time" {
+// held memory in proportion to its length, though it draws one row. With a
+// zero-width character between each two tabs, each tab kept an entry of its
+// own, 24 bytes for a tab byte.
+test "a paged command record keeps no entry for the tabs past a row's end, alone or among zero-width characters" {
     const alloc = std.testing.allocator;
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    try text.appendSlice(alloc, "abc");
-    try text.appendNTimes(alloc, '\t', 1024 * 1024);
+    const shapes = [_]struct { unit: []const u8, count: usize }{
+        .{ .unit = "\t", .count = 1024 * 1024 },
+        .{ .unit = "\t\u{200b}", .count = 16 * 1024 },
+        .{ .unit = "\t\u{301}", .count = 16 * 1024 },
+        .{ .unit = "\t\t\t\u{fe0f}", .count = 16 * 1024 },
+        .{ .unit = "\t\u{200d}\t", .count = 16 * 1024 },
+    };
+    for (shapes) |shape| {
+        errdefer std.debug.print("shape {any}\n", .{shape.unit});
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try text.appendSlice(alloc, "abc");
+        for (0..shape.count) |_| try text.appendSlice(alloc, shape.unit);
+        try expectPagedRecordTabsBounded(alloc, text.items);
+    }
+}
+
+fn expectPagedRecordTabsBounded(alloc: Allocator, text: []const u8) !void {
     const Forward = struct {
         alloc: Allocator,
         projector: *PagedLiteralCommandRecord,
@@ -6226,16 +6332,24 @@ test "a paged command record keeps one entry for a long run of tabs past the row
         var sink = Forward{ .alloc = alloc, .projector = &projector };
         // One byte at a time, as `StreamProjectionReader.projectNext` reads it.
         var decoder: command_output_content.Decoder = .{};
-        for (text.items) |byte| try decoder.append(&.{byte}, &sink);
-        // The tabs that draw spaces to the row's last column, and one run there.
+        for (text) |byte| try decoder.append(&.{byte}, &sink);
+        // Only the tabs that draw spaces have entries, at most one for each
+        // tab stop of a row.
         try std.testing.expect(projector.row_tabs.items.len <= projector.tabRunLimit());
-        for (projector.row_tabs.items) |tab| try std.testing.expect(tab.count <= projector.tabRunLimit());
+        try std.testing.expect(projector.pending_tabs.items.len <= projector.tabRunLimit());
+        // The tabs that draw nothing stay in the row's bytes, at most
+        // `tabRunLimit` in a run.
+        var tab_run: usize = 0;
+        for (projector.row.items) |byte| {
+            tab_run = if (byte == '\t') tab_run + 1 else 0;
+            try std.testing.expect(tab_run <= projector.tabRunLimit());
+        }
         try decoder.finish(&sink);
         try projector.finish(alloc);
         // It draws what the shared wrap draws.
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
-        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text, cols);
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, actual);
     }
