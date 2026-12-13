@@ -1791,8 +1791,15 @@ pub const TranscriptArchiveRead = struct {
         generation: u64,
     };
 
+    /// Once the read runs, its thread owns `turns`, `damaged`, `failure`,
+    /// and `read_ns` until `done`: the input loop reads them only after the
+    /// task's await (`completed`, `reapRetired`, `deinit`). The loop owns the
+    /// rest, and `request` never changes after `start`; `done` and
+    /// `cancel_requested` are the two sides' sync points. A cancel that
+    /// retires a running read touches only what the loop owns.
     pub const Task = struct {
-        /// The read's `std.Io` task, which `completed` and `cancel` await.
+        /// The read's `std.Io` task, which `completed`, `reapRetired`, and
+        /// `deinit` await.
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
@@ -1832,6 +1839,7 @@ pub const TranscriptArchiveRead = struct {
                     if (visitor.task.cancel_requested.load(.acquire)) return error.TranscriptArchiveReadCancelled;
                     try visitor.task.turns.ensureUnusedCapacity(alloc, 1);
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
+                    if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                 }
             };
             var visitor = Visitor{ .task = self };
@@ -1926,8 +1934,14 @@ pub const TranscriptArchiveRead = struct {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
-        debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
-        if (task.future == null) return task.deinit();
+        if (comptime builtin.is_test) ArchiveReadHold.noteCancelled();
+        if (task.future == null) {
+            // It ran here, or `completed` awaited it: its turns are this thread's.
+            debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
+            return task.deinit();
+        }
+        // It may still run, so its turns are its own until it ended: `reapRetired` counts them then.
+        debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled", .{task.request.back});
         task.next = self.retired_head;
         self.retired_head = task;
     }
@@ -1945,6 +1959,7 @@ pub const TranscriptArchiveRead = struct {
                     future.await(io_mod.getIo());
                     finished_wait.end();
                 }
+                debug_trace.logf("full_transcript_cache", "archive_read_retired_ended back={d} turns={d}", .{ task.request.back, task.turns.items.len });
                 task.deinit();
             } else {
                 prev = task;
@@ -2140,7 +2155,11 @@ pub const PendingInputRestore = struct {
             const next = task.next;
             if (task.done.load(.acquire)) {
                 if (prev) |p| p.next = next else self.retired_head = next;
-                if (task.future) |*future| future.await(io_mod.getIo());
+                if (task.future) |*future| {
+                    const finished_wait = input_loop_guard.beginFinishedWait(true);
+                    future.await(io_mod.getIo());
+                    finished_wait.end();
+                }
                 task.deinit();
             } else {
                 prev = task;
@@ -2738,6 +2757,9 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
 /// the test lets it go or `hold_ms` passed, as a read that waits on the disk.
 const ArchiveReadHold = struct {
     var armed: std.atomic.Value(bool) = .init(false);
+    /// Holds the read after the turn it appends next, as `armed` holds it
+    /// before it reads.
+    var armed_in_append: std.atomic.Value(bool) = .init(false);
     /// 1 while a held read is inside.
     var inside: std.atomic.Value(u32) = .init(0);
     /// 1 once the test let it go.
@@ -2750,8 +2772,23 @@ const ArchiveReadHold = struct {
         armed.store(true, .seq_cst);
     }
 
+    fn armInAppend() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed_in_append.store(true, .seq_cst);
+    }
+
+    fn pauseInAppend() void {
+        if (!armed_in_append.swap(false, .seq_cst)) return;
+        hold();
+    }
+
     fn pause() void {
         if (!armed.swap(false, .seq_cst)) return;
+        hold();
+    }
+
+    fn hold() void {
         const io = io_mod.getIo();
         inside.store(1, .seq_cst);
         io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
@@ -2780,6 +2817,31 @@ const ArchiveReadHold = struct {
     fn letGo() void {
         gate.store(1, .seq_cst);
         io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+
+    /// The cancels of a read, raised by `TranscriptArchiveRead.cancel`.
+    var cancels: std.atomic.Value(u32) = .init(0);
+
+    fn noteCancelled() void {
+        _ = cancels.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &cancels.raw, std.math.maxInt(u32));
+    }
+
+    /// Lets the held read go once a cancel came after `seen`, and returns
+    /// true; after 5 s with none, lets it go anyway and returns false.
+    fn letGoOnceCancelled(seen: u32) bool {
+        defer letGo();
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (cancels.load(.seq_cst) == seen) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            io.futexWaitTimeout(u32, &cancels.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+        return true;
     }
 
     /// The reads that ended, held or not.
@@ -2865,15 +2927,152 @@ test "closing an agent while its Ctrl+O archive read runs waits only at the list
     try home.start(&read, 1);
     ArchiveReadHold.waitInside();
 
-    // As `Persistence.deinit` does when an agent closes: the read sees the
-    // cancel once the hold ends, and the close waits for it.
+    // As `Persistence.deinit` does when an agent closes: the close cancels
+    // the read and waits for it, and the read goes on once the cancel came.
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(ArchiveReadHold.letGoOnceCancelled, .{ArchiveReadHold.cancels.load(.seq_cst)});
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.deinit();
+    input_loop_guard.leave();
+    try std.testing.expect(letter.await(io));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.retired_head == null);
+}
+
+test "cancelling a Ctrl+O archive read while it appends turns reads none of them, with tracing on" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(200);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "full_transcript_cache");
+    defer debug_trace.resetForTest();
+
+    // Held right after its first turn, then let go: the read appends the
+    // rest while the input loop cancels it.
+    ArchiveReadHold.armInAppend();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    ArchiveReadHold.letGo();
+    input_loop_guard.enter();
+    read.cancel();
+    input_loop_guard.leave();
+
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    read.reapRetired();
+    try std.testing.expect(read.retired_head == null);
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_dropped back=1 reason=cancelled\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_retired_ended back=1 turns=") != null);
+}
+
+test "several retired Ctrl+O archive reads that ended are freed in one pass, with no wait the guard counts" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    // The first read is held, so the start of the second leaves it retired.
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    try home.start(&read, 2);
+    read.cancel();
+    try std.testing.expect(read.retired_head != null);
+    try std.testing.expect(read.retired_head.?.next != null);
+
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 2);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "closing an agent whose retired Ctrl+O archive read already ended makes no listed wait" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    try std.testing.expect(read.retired_head != null);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input_loop");
+    defer debug_trace.resetForTest();
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
     read.deinit();
     input_loop_guard.leave();
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
-    try std.testing.expect(!read.busy());
     try std.testing.expect(read.retired_head == null);
+    debug_trace.shutdown();
+    const trace = tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer alloc.free(trace);
+    // The read had ended: its await is a finished wait, not the listed one.
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_agent_close") == null);
+}
+
+test "a pending-input restore that a session change retired is freed on the input loop once it ended, with no wait the guard counts" {
+    if (comptime builtin.single_threaded or host_target.is_wasm or !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    try restore.queue(home.session.id(), home.session.pendingInputsReader());
+    try restore.startQueued();
+    restore.abandonActive("session_changed");
+    const task = restore.retired_head orelse return error.TestRestoreNotRetired;
+    // A failed yield only looks again sooner.
+    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(restore.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 test "a cancelled Ctrl+O archive read with no newer read is never handed over once it ends" {

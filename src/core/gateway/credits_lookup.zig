@@ -381,6 +381,77 @@ test "credits lookup at exit is cancelled and left running instead of waited for
     result.deinit();
 }
 
+test "credits lookup frees several retired lookups that ended in one pass, with no wait the guard counts" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var first: HeldCredits = .{ .ignores_cancel = true };
+    var second: HeldCredits = .{ .ignores_cancel = true };
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+
+    try std.testing.expectEqual(Start.started, try lookup.start(first.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    while (first.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    const first_task = lookup.task.?;
+    lookup.cancel();
+    try std.testing.expectEqual(Start.started, try lookup.start(second.provider(), .{ .credential = null, .tenant = null }, null, 1));
+    while (second.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    const second_task = lookup.task.?;
+    lookup.cancel();
+    try std.testing.expect(lookup.retired == second_task);
+    try std.testing.expect(second_task.next == first_task);
+
+    first.release();
+    second.release();
+    first_task.done.waitUncancelable(io_mod.getIo());
+    second_task.done.waitUncancelable(io_mod.getIo());
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    lookup.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(lookup.retired == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "credits lookup at exit frees a retired lookup that ended and leaves the ones still running" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var ended: HeldCredits = .{ .ignores_cancel = true };
+    var running: HeldCredits = .{ .ignores_cancel = true };
+    var current: HeldCredits = .{ .ignores_cancel = true };
+    var lookup: Lookup = .{};
+
+    try std.testing.expectEqual(Start.started, try lookup.start(ended.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    while (ended.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    const ended_task = lookup.task.?;
+    lookup.cancel();
+    try std.testing.expectEqual(Start.started, try lookup.start(running.provider(), .{ .credential = null, .tenant = null }, null, 1));
+    while (running.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    const running_task = lookup.task.?;
+    lookup.cancel();
+    try std.testing.expectEqual(Start.started, try lookup.start(current.provider(), .{ .credential = null, .tenant = null }, null, 2));
+    while (current.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    const current_task = lookup.task.?;
+    ended.release();
+    ended_task.done.waitUncancelable(io_mod.getIo());
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    lookup.leaveForExit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(lookup.task == null);
+    try std.testing.expect(lookup.retired == null);
+    try std.testing.expect(current_task.cancel.load(.seq_cst));
+    try std.testing.expect(!running_task.done.isSet());
+    try std.testing.expect(!current_task.done.isSet());
+
+    // The process would end here; the test lets the two left finish and frees them.
+    running.release();
+    current.release();
+    var running_result = running_task.finish();
+    running_result.deinit();
+    var current_result = current_task.finish();
+    current_result.deinit();
+}
+
 test "credits lookup shutdown cancels a stalled fetch and waits for it" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var fake: HeldCredits = .{};
