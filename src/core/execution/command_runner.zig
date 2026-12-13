@@ -6486,7 +6486,7 @@ test "a command that stops a daemon it started sees the daemon gone" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
 
@@ -6512,7 +6512,7 @@ test "a command's exit code stays its own while the supervisor reaps orphans tha
     for (0..8) |_| {
         const result = try executeCommand(.{
             .max_command_output_bytes = 1024,
-            .timeout_ms = 10_000,
+            .timeout_ms = command_guard_timeout_ms,
         }, alloc, command, workspace);
         defer alloc.free(result.output);
         try std.testing.expectEqual(@as(?i64, 7), result.command_result.?.exit_code);
@@ -6777,7 +6777,7 @@ test "natural command completion keeps a daemon that detached after setsid" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6828,7 +6828,7 @@ test "natural command completion keeps a double-forked daemon and its children" 
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6884,7 +6884,7 @@ test "natural command completion returns while a detached daemon keeps command o
     const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
@@ -6936,7 +6936,7 @@ test "natural command completion keeps a detached daemon that hides its descript
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7063,7 +7063,7 @@ test "natural command completion stops a same-session process that left the proc
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7188,7 +7188,7 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
 
@@ -7262,7 +7262,7 @@ test "natural completion ends live delivery of drained output at a cancel" {
     };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7292,7 +7292,7 @@ test "natural completion keeps complete output when a cancel follows the command
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "FINAL-LINE", .delay_ms = 300 };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7347,7 +7347,7 @@ test "natural completion keeps complete output when a cancel follows only daemon
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "LATE-DAEMON-OUTPUT" };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -8015,7 +8015,7 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     if (fail_at == .before_abort) return error.TestInjectedFailure;
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
-        .raw = .fromNanoseconds(5 * std.time.ns_per_s),
+        .raw = .fromMilliseconds(marker_wait_ms),
         .clock = .awake,
     } });
     try std.testing.expectEqual(true, observer.waiter.isReady());
@@ -8284,7 +8284,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     var line_len: usize = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8306,7 +8306,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8319,7 +8319,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;

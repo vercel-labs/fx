@@ -20,7 +20,9 @@ async function plantedRun(name: string, body: string, bounds: { timeoutMs?: numb
   const folder = mkdtempSync(join(tmpdir(), "fx-pty-hangup-test-"));
   folders.push(folder);
   const program = join(folder, name);
-  writeFileSync(program, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  // macOS's /bin/sh, bash 3.2, takes the terminal as its controlling terminal, so the hang-up would end it
+  // with SIGHUP before it does what each test checks. It ignores SIGHUP, so only the closed terminal ends its read.
+  writeFileSync(program, `#!/bin/sh\ntrap '' HUP\n${body}\n`, { mode: 0o700 });
   const log = spyOn(console, "log");
   try {
     const run = await runUntilTerminalHangsUp({

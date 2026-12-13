@@ -87,20 +87,18 @@ function declaredName(start: RegExpMatchArray, line: string): string {
   return line.slice(quote + 1, quotedTextEnd(line, quote) - 1);
 }
 
-// A test block: `test {`, `test "name" {` or `test name {`, whose name in
-// quotes is spaces in a line's code. `test` is a keyword, so it starts one
-// wherever it is on a line.
-const testStarts = /\btest\b\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*)?\{/g;
+// A test block: `test {`, `test "name" {`, `test @"name" {` or `test name {`,
+// whose name in quotes is spaces in a line's code. `test` is a keyword, so it
+// starts one wherever it is on a line.
+const testStarts = /\btest\b\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*|@)\s*)?\{/g;
 
 const typeKeywordAtEnd = /\b(?:error|struct|union|enum|opaque)$/;
 
 /**
- * Whether `before`, the code before a brace, makes it a brace that opens a
- * type, such as `error{`, `struct {`, `union(enum) {` or
- * `packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {`: a type's
- * keyword, then its parentheses at any depth.
+ * Whether `before`, the code before a brace, ends with a keyword that
+ * `keywordAtEnd` matches, then its parentheses at any depth.
  */
-function opensType(before: string): boolean {
+function endsWithKeyword(before: string, keywordAtEnd: RegExp): boolean {
   let end = before.trimEnd().length;
   if (before[end - 1] === ")") {
     let depth = 0;
@@ -112,12 +110,24 @@ function opensType(before: string): boolean {
     if (index < 0) return false;
     end = before.slice(0, index).trimEnd().length;
   }
-  return typeKeywordAtEnd.test(before.slice(0, end));
+  return keywordAtEnd.test(before.slice(0, end));
 }
 
-// A labeled block, such as `blk: { break :blk u8; }`, or a comptime block is
-// an expression, so in a return type its brace is not the body's.
-const blockExpressionAtEnd = /(?:\b[A-Za-z_][A-Za-z0-9_]*\s*:|\bcomptime)\s*$/;
+/**
+ * Whether `before`, the code before a brace, makes it a brace that opens a
+ * type, such as `error{`, `struct {`, `union(enum) {` or
+ * `packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {`.
+ */
+function opensType(before: string): boolean {
+  return endsWithKeyword(before, typeKeywordAtEnd);
+}
+
+// A labeled block, such as `blk: { break :blk u8; }` or `@"blk": {`, whose
+// name in quotes is spaces in a line's code, a comptime block, and a switch,
+// such as `switch (T) {`, are expressions, so in a return type a brace of
+// theirs is not the body's.
+const blockExpressionAtEnd = /(?:(?:\b[A-Za-z_][A-Za-z0-9_]*|@)\s*:|\bcomptime)\s*$/;
+const switchAtEnd = /\bswitch$/;
 
 /** The part of a function signature read so far, from its name on. */
 type Signature = {
@@ -147,7 +157,10 @@ function readSignatureCharacter(signature: Signature, character: string): "body"
     return null;
   } else if (character === "{") {
     const before = signature.afterParams.slice(0, -1);
-    if (signature.typeBraces === 0 && !opensType(before) && !blockExpressionAtEnd.test(before)) return "body";
+    if (
+      signature.typeBraces === 0 && !opensType(before) && !blockExpressionAtEnd.test(before) &&
+      !endsWithKeyword(before, switchAtEnd)
+    ) return "body";
     signature.typeBraces += 1;
   } else if (character === "}") {
     signature.typeBraces = Math.max(0, signature.typeBraces - 1);
@@ -210,8 +223,6 @@ function hasNames(provenance: StdioProvenance): boolean {
   return provenance.acquirers.size > 0 || provenance.handles.size > 0;
 }
 
-const typeKeyword = /\b(?:error|struct|union|enum|opaque)\b/;
-
 /**
  * Walks the lines of a file column by column, and hands each part of each
  * line's code (`codes`, by `codeText`) to `visit` with what is open over it.
@@ -220,7 +231,8 @@ const typeKeyword = /\b(?:error|struct|union|enum|opaque)\b/;
  * parentheses and braces of a method in its types. The words of `pub fn name`
  * change no signature, so a new one reads them too. A body ends at the brace
  * that closes it, and a prototype at its `;`. A container opens at a type's
- * brace.
+ * brace, whose header can span lines, and a test block in a signature's type
+ * is skipped too.
  *
  * A part ends where the innermost function changes, where a container whose
  * names it can see opens or closes, and, in a walk that `collect`s names,
@@ -266,13 +278,31 @@ function walkLines(
     parts.push(current);
   };
   const whole: Part = { from: 0, stack: frames, containers, declaresIn: null };
+  // When `tracking`: the code since the last brace or `;` outside parentheses,
+  // so a type's header can span lines, such as `packed struct(`, `u32` and
+  // `) {`, and how deep its parentheses are.
+  let header = "";
+  let headerParens = 0;
+  const readHeader = (code: string, from: number, to: number): void => {
+    let start = from;
+    for (let at = from; at < to; at += 1) {
+      if (code[at] === "(") headerParens += 1;
+      else if (code[at] === ")") headerParens = Math.max(0, headerParens - 1);
+      else if (code[at] === ";" && headerParens === 0) start = at + 1;
+    }
+    header = start === from ? header + code.slice(from, to) : code.slice(start, to);
+  };
+  const braceInHeader = (brace: string): void => {
+    header = headerParens === 0 ? "" : header + brace;
+  };
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
     const code = codes[index]!;
     // Test code is not visited, and only a closing brace can end a test
     // block, so a line in one with no closing brace only counts its braces.
-    if (frames.at(-1)?.test === true && !code.includes("}")) {
+    // A signature still open reads every brace of a test in its types.
+    if (!reading && frames.at(-1)?.test === true && !code.includes("}")) {
       for (let column = code.indexOf("{"); column >= 0; column = code.indexOf("{", column + 1)) {
         depth += 1;
         if (tracking) braces.push(null);
@@ -284,6 +314,7 @@ function walkLines(
     const starts = code.includes("fn") ? [...code.matchAll(functionStarts)] : [];
     if (!reading && starts.length === 0 && !code.includes("{") && !code.includes("}")) {
       if (!/\S/.test(code)) continue;
+      if (tracking) readHeader(`${code} `, 0, code.length + 1);
       whole.stack = frames;
       whole.containers = containers;
       whole.declaresIn = declaresIn();
@@ -293,11 +324,11 @@ function walkLines(
     const testBraces = code.includes("test")
       ? [...code.matchAll(testStarts)].map((match) => (match.index ?? 0) + match[0].length - 1)
       : [];
-    const mayOpenType = tracking && typeKeyword.test(code);
     parts = null;
     current = { from: 0, stack: frames, containers, declaresIn: declaresIn() };
     let nextStart = 0;
     let nextTest = 0;
+    let headerFrom = 0;
     for (let column = 0; column < code.length; column += 1) {
       if (nextStart < starts.length && column === starts[nextStart]!.index) {
         const start = starts[nextStart]!;
@@ -320,7 +351,7 @@ function walkLines(
       }
       if (nextTest < testBraces.length && column === testBraces[nextTest]) {
         nextTest += 1;
-        if (!reading && frames.at(-1)?.test !== true) {
+        if (frames.at(-1)?.test !== true) {
           frames = [...frames, { name: "<test>", signature: null, depth, provenance: emptyProvenance(), test: true }];
           mark(column);
         }
@@ -347,7 +378,10 @@ function walkLines(
       if (character === openBrace) {
         depth += 1;
         if (tracking) {
-          const opened = !opensBody && mayOpenType && opensType(code.slice(0, column)) ? container(`${index}:${column}`) : null;
+          readHeader(code, headerFrom, column);
+          const opened = !opensBody && opensType(header) ? container(`${index}:${column}`) : null;
+          braceInHeader("{");
+          headerFrom = column + 1;
           braces.push(opened);
           // A container with no names changes nothing that a part can see.
           if (opened && (collect || hasNames(opened.provenance))) containers = [...containers, opened];
@@ -356,6 +390,9 @@ function walkLines(
       } else if (character === closeBrace) {
         depth -= 1;
         if (tracking) {
+          readHeader(code, headerFrom, column);
+          braceInHeader("}");
+          headerFrom = column + 1;
           const closed = braces.pop();
           if (closed && containers.at(-1) === closed) containers = containers.slice(0, -1);
         }
@@ -365,6 +402,7 @@ function walkLines(
         mark(column + 1);
       }
     }
+    if (tracking) readHeader(`${code} `, headerFrom, code.length + 1);
     if (reading) {
       for (let at = 0; at < frames.length; at += 1) {
         const signature = frames[at]!.signature;
@@ -491,6 +529,7 @@ for (const [name, pattern] of Object.entries(primitiveText)) {
 
 const anyPrimitiveText = new RegExp(Object.values(primitiveText).map((pattern) => pattern.source).join("|"));
 const streamingWrites = new RegExp(String.raw`([A-Za-z_][A-Za-z0-9_.?]*)${primitiveText.streamingWrite.source}`, "g");
+const bufferedAcquisitions = new RegExp(primitiveText.bufferedAcquisition.source, "g");
 
 /**
  * The direct-write primitives in `code`, a part of a line: each kind once,
@@ -527,8 +566,9 @@ function detectPrimitives(
   if (!fixedDescriptor && fdWrite) primitives.push("delegated_fd_write");
   if (primitiveText.bufferedWrite.test(code)) primitives.push("buffered_stdio_write");
 
-  const buffered = primitiveText.bufferedAcquisition.exec(code)?.[1];
-  if (buffered && visible.isHandle(buffered)) primitives.push("buffered_stdio_acquisition");
+  // An ordinary file's buffered writer can come first on the line.
+  const buffered = [...code.matchAll(bufferedAcquisitions)];
+  if (buffered.some((call) => visible.isHandle(call[1]!))) primitives.push("buffered_stdio_acquisition");
   if (primitiveText.writerDelegation.test(code)) primitives.push("writer_delegation");
   return primitives;
 }
@@ -559,44 +599,50 @@ function classify(path: string, functionName: string, primitive: string): Pick<S
 /** A part's function, and the stdio names it can see once it recorded its own. */
 type PartScope = { functionName: string; visible: VisibleStdio; aliasedAcquisition: boolean };
 
-function readPart(code: string, part: Part, topLevel: StdioProvenance): PartScope {
+function readPart(code: string, part: Part): PartScope {
   const frame = part.stack.at(-1);
   // A part of a signature belongs to its function, never to the top level.
   // A local struct's method can use a comptime name of any function around it.
-  const scopes = [topLevel];
+  // A name declared outside a function is its container's, which
+  // `containerStdio` keeps for that container alone.
+  const scopes: StdioProvenance[] = [];
   for (const container of part.containers) if (hasNames(container.provenance)) scopes.push(container.provenance);
   for (const open of part.stack) scopes.push(open.provenance);
   const visible = visibleStdio(scopes);
-  const aliasedAcquisition = recordStdioProvenance(code, frame?.provenance ?? topLevel, visible);
+  const aliasedAcquisition = recordStdioProvenance(code, frame?.provenance ?? emptyProvenance(), visible);
   return { functionName: frame?.name ?? "<top-level>", visible, aliasedAcquisition };
 }
 
-function nameCount(names: Map<string, StdioProvenance>): number {
-  let count = 0;
-  for (const scope of names.values()) count += scope.acquirers.size + scope.handles.size;
-  return count;
+/** Whether two walks found the same stdio names, of each kind, in each container. */
+function sameNames(found: Map<string, StdioProvenance>, seeds: Map<string, StdioProvenance>): boolean {
+  const named = [...found].filter(([, names]) => hasNames(names));
+  if (named.length !== [...seeds.values()].filter(hasNames).length) return false;
+  const same = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((name) => b.has(name));
+  return named.every(([key, names]) => {
+    const seeded = seeds.get(key);
+    return seeded !== undefined && same(names.acquirers, seeded.acquirers) && same(names.handles, seeded.handles);
+  });
 }
 
 /**
  * The stdio names each container of a file declares, by its key. Each walk
  * sees the names the walk before it found, so a declaration that names one
- * below it is found in the next walk; the walks stop when one finds no new
- * name.
+ * below it is found in the next walk; the walks stop when one finds the same
+ * names as the walk before it.
  */
 function containerStdio(lines: string[], codes: string[]): Map<string, StdioProvenance> {
   let seeds = new Map<string, StdioProvenance>();
   for (;;) {
     const found = new Map<string, StdioProvenance>();
-    const topLevel = emptyProvenance();
     walkLines(lines, codes, seeds, true, (_index, code, part) => {
-      const scope = readPart(code, part, topLevel);
+      const scope = readPart(code, part);
       if (part.declaresIn === null) return;
       const key = part.declaresIn.key;
       const names = found.get(key) ?? emptyProvenance();
       found.set(key, names);
       recordStdioProvenance(code, names, scope.visible);
     });
-    if (nameCount(found) === nameCount(seeds)) return found;
+    if (sameNames(found, seeds)) return found;
     seeds = found;
   }
 }
@@ -611,11 +657,10 @@ function scanFile(root: string, path: string): Site[] {
   const named = codes.some((code) => primitiveText.stdioAcquisition.test(code));
   const seeds = named ? containerStdio(lines, codes) : new Map();
   const sites: Site[] = [];
-  const topLevel = emptyProvenance();
   walkLines(lines, codes, seeds, false, (index, code, part) => {
     // With no stdio name in the file, only a primitive's text makes a site.
     if (!named && !anyPrimitiveText.test(code)) return;
-    const scope = readPart(code, part, topLevel);
+    const scope = readPart(code, part);
     for (const primitive of detectPrimitives(code, scope.functionName, scope.visible, scope.aliasedAcquisition)) {
       sites.push({
         path,
