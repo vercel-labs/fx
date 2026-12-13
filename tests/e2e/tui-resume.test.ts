@@ -1482,18 +1482,69 @@ test("the normal viewport check waits for a running fx's half-written last frame
     const exit = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l" };
     const clearsFirstRow = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" };
     for (const [last, clears] of [[exit, false], [clearsFirstRow, true]] as const) {
-      const whole = tapeBytes([viewer, last]);
       // Each cut leaves the last frame's header or its payload short.
-      for (let cut = tapeBytes([viewer]).length + 1; cut < whole.length; cut += 1) {
-        const tapePath = join(dir, `cut-${cut}.fxtape`);
-        writeFileSync(tapePath, whole.subarray(0, cut));
-        // An async check reads the tape once before its first wait, so this
-        // read finds the frame cut; the timer then writes the rest, as fx does.
+      await checkEachCutBeforeTheRestArrives(dir, tapeBytes([viewer, last]), tapeBytes([viewer]).length + 1, async (tapePath) => {
         const check = expectAltExitToPreserveNormalViewport(tapePath);
-        setTimeout(() => writeFileSync(tapePath, whole), 1);
         if (clears) await expect(check).rejects.toThrow("expect(received).toBe(expected)");
         else await check;
-      }
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Writes each cut of `whole` from `from` on, then runs `check` on it while a
+// 1 ms timer writes the rest, as a running fx does. An async check reads the
+// tape once before its first wait, so that read finds the frame cut. The
+// timer is set before the check starts, since Bun's `expect(...).rejects`
+// waits for its promise in place. Each timer is cleared once its check
+// settles, so a check that settles early leaves no write behind for the
+// caller to find after it removes the dir.
+async function checkEachCutBeforeTheRestArrives(
+  dir: string,
+  whole: Buffer,
+  from: number,
+  check: (tapePath: string) => Promise<void>,
+): Promise<void> {
+  let late: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (let cut = from; cut < whole.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, whole.subarray(0, cut));
+      late = setTimeout(() => writeFileSync(tapePath, whole), 1);
+      await check(tapePath);
+      clearTimeout(late);
+    }
+  } finally {
+    clearTimeout(late);
+  }
+}
+
+// FXC-4225: a check that settled before its 1 ms timer fired left the timer
+// to write into a dir that the test had already removed, and the ENOENT
+// failed whichever test ran next.
+test("the half-written frame check leaves no late write once a check settles early", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-settled-early-"));
+  try {
+    const whole = tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026hrows\x1b[?2026l" }]);
+    const from = whole.length - 3;
+    const gaveUp = join(dir, "gave-up");
+    const passed = join(dir, "passed");
+    mkdirSync(gaveUp);
+    mkdirSync(passed);
+    const giveUp = async () => {
+      throw new Error("gave up early");
+    };
+    await expect(checkEachCutBeforeTheRestArrives(gaveUp, whole, from, giveUp)).rejects.toThrow("gave up early");
+    await checkEachCutBeforeTheRestArrives(passed, whole, from, async () => {});
+    // Timers fire in the order they are due, so this one fires after every
+    // 1 ms timer that the helper set and left.
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    // No rest arrived after its check settled, so each cut is still short.
+    expect(readdirSync(gaveUp).map((name) => [name, readFileSync(join(gaveUp, name)).length])).toEqual([[`cut-${from}.fxtape`, from]]);
+    for (let cut = from; cut < whole.length; cut += 1) {
+      expect(readFileSync(join(passed, `cut-${cut}.fxtape`)).length).toBe(cut);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

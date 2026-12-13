@@ -15608,7 +15608,7 @@ fn processQueuedPromptLoop(
                         if (hook_retry) try runtime_tool_batch.appendToolNotice(
                             arena,
                             &step_batch,
-                            try runtime_user_hooks.deniedRetryNote(arena, parallel_call.name),
+                            try runtime_user_hooks.deniedRetryNote(arena, parallel_call),
                         );
                         continue;
                     }
@@ -16952,7 +16952,7 @@ fn processQueuedPromptLoop(
                 if (hook_retry) try runtime_tool_batch.appendToolNotice(
                     arena,
                     &step_batch,
-                    try runtime_user_hooks.deniedRetryNote(arena, tool_call.name),
+                    try runtime_user_hooks.deniedRetryNote(arena, tool_call),
                 );
                 try runtime_tool_admission.recordRejectedToolCall(
                     deps,
