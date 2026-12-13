@@ -1156,8 +1156,10 @@ fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
     // takes a binary's static TLS from the stack of every thread it starts,
     // so 1.7 MiB of it left no room for a thread with a small stack, such as
     // the 1 MiB one of command_policy.zig's deep-nest test, in any test
-    // binary that holds this test. The page allocator maps them, and writes
-    // nothing on free.
+    // binary that holds this test. Only the pointer is thread-local: each
+    // thread that fuzzes maps its block once and reuses it for every input,
+    // as fast as the arrays were. The block is never freed: this is test
+    // code, and it holds one block for each thread that runs this target.
     const Scratch = struct {
         input_buf: [fuzz_input_max]u8,
         compact_buf: [fuzz_win + 3 * block_size_max]u8,
@@ -1165,8 +1167,14 @@ fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
         out_c_buf: [512 * 1024]u8,
         out_s_buf: [512 * 1024]u8,
     };
-    const scratch = try std.heap.page_allocator.create(Scratch);
-    defer std.heap.page_allocator.destroy(scratch);
+    const Held = struct {
+        threadlocal var block: ?*Scratch = null;
+    };
+    const scratch = Held.block orelse blk: {
+        const fresh = try std.heap.page_allocator.create(Scratch);
+        Held.block = fresh;
+        break :blk fresh;
+    };
 
     const input = scratch.input_buf[0..@intCast(smith.slice(&scratch.input_buf))];
 

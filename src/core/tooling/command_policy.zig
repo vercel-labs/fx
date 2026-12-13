@@ -2354,11 +2354,14 @@ fn staticTlsBytes() usize {
     return 0;
 }
 
-/// The most static TLS that the 1 MiB thread below may lose to: the 256 KiB
-/// signal stack that Zig gives each thread (`std.options.signal_stack_size`),
-/// and 64 KiB for fx's own small `threadlocal` flags and counters. The
-/// parser keeps at least 704 KiB, over three times its own buffers.
-const max_static_tls_bytes = 320 * 1024;
+/// The stack of fx-core.wasm (`build.zig`), which the thread below gets.
+const small_stack_bytes = 1024 * 1024;
+
+/// The least stack that the thread below must keep after the static TLS:
+/// twice what the notes of these commands take. On Linux x86_64, lowering
+/// the thread's stack until they failed showed that they take 270,304 bytes
+/// beyond the static TLS in ReleaseSafe, and 212,936 in Debug.
+const min_stack_left_bytes = 528 * 1024;
 
 /// The notes of each command, read on a thread with the 1 MiB stack of
 /// fx-core.wasm (`build.zig`).
@@ -2399,12 +2402,13 @@ test "command notes read a deep nest of su -c, sudo, and doas on a 1 MiB stack" 
     // A large `threadlocal` of any test in this binary, such as a fuzz
     // test's scratch buffers, would leave this thread less stack, or none.
     const tls_bytes = staticTlsBytes();
-    if (tls_bytes > max_static_tls_bytes) {
-        std.debug.print("static TLS of {d} bytes leaves the 1 MiB thread too little stack; keep large buffers out of `threadlocal`\n", .{tls_bytes});
+    const stack_left = small_stack_bytes -| tls_bytes;
+    if (stack_left < min_stack_left_bytes) {
+        std.debug.print("the 1 MiB thread keeps {d} bytes of stack after {d} bytes of static TLS, under the {d} it needs; keep large buffers out of `threadlocal`\n", .{ stack_left, tls_bytes, min_stack_left_bytes });
         return error.StaticTlsTooLarge;
     }
     var notes: SmallStackNotes = .{ .commands = commands.items };
-    const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, SmallStackNotes.run, .{&notes});
+    const thread = try std.Thread.spawn(.{ .stack_size = small_stack_bytes }, SmallStackNotes.run, .{&notes});
     thread.join();
     for (commands.items, 0..) |command, i| {
         errdefer std.debug.print("command {d}, {d} bytes\n", .{ i, command.len });
