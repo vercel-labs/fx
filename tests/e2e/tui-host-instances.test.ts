@@ -1335,8 +1335,9 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.sendText("LAUNCH_SUB_FROM_2");
         await session.waitForReplyAndTurnEnd("PARENT_2_DONE", 30_000);
-        // fx 2's turn can end before the helper sends its turn's request; its
-        // report's own turn shows that the helper's turn ran.
+        // fx 2's reply waits for the helper's request, but the helper's answer
+        // still waits for that turn's save; its report's own turn shows that
+        // the answer went out.
         await session.waitForReplyAndTurnEnd("PARENT_2_REPORTED", 30_000);
       }).finally(() => hold?.checkWait());
       hold!.check(1);
@@ -3674,6 +3675,10 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // Main's reply waits for the builder's request, so the builder has
         // asked once it shows.
         await session.waitForReplyAndTurnEnd("TREE_BUILDER_FINAL", 45_000);
+        // The builder's answer still waits for that turn's save. Its report
+        // starts fx 2's next turn, so once that turn is saved the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await waitForRootTurnCommitted(home, savedBeforePlain + 3, 15_000);
       }).finally(() => hold?.checkWait());
       hold!.check(2);
       const holding = (marker: string) => bodies.filter((body) => userTexts(body).join("\n").includes(marker));
