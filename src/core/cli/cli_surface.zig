@@ -4294,7 +4294,9 @@ fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, de
     // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
     // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
     var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
-        try writeStderrLine(alloc, deps, "fx hook: could not read settings: {s}\n", @errorName(err));
+        const line = try alloc.print("fx hook: could not read settings: {f}\n", .{error_words.of(err)});
+        defer alloc.free(line);
+        try writeStderr(deps, line);
         return .handled_failure;
     };
     defer detailed.deinit(alloc);
@@ -4853,6 +4855,30 @@ test "a deps writer still writes its stream when the stream it is quiet after fa
     try err.emit(message);
     try std.testing.expectEqual(message.len, recorder.bytes);
     try std.testing.expect(err.failure == null);
+}
+
+/// Keeps every byte written to it.
+const StderrCapture = struct {
+    out: std.Io.Writer.Allocating,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *StderrCapture = @ptrCast(@alignCast(ctx.?));
+        try self.out.writer.writeAll(bytes);
+    }
+};
+
+fn loadHookSettingsDenied(_: Allocator, _: []const u8) anyerror!config_runtime.DetailedSettings {
+    return error.AccessDenied;
+}
+
+test "fx hook says in words why it could not read the settings" {
+    var capture: StderrCapture = .{ .out = .init(std.testing.allocator) };
+    defer capture.out.deinit();
+    const deps: RunDeps = .{ .stderr_ctx = &capture, .write_stderr = StderrCapture.write, .load_hook_settings = loadHookSettingsDenied };
+    const rest = [_][:0]const u8{"list"};
+    const result = try runTopLevelHook(std.testing.allocator, &rest, undefined, deps);
+    try std.testing.expect(result == .handled_failure);
+    try std.testing.expectEqualStrings("fx hook: could not read settings: access was denied\n", capture.out.written());
 }
 
 test "a deps writer whose terminal hung up keeps the hang-up for its caller" {
@@ -6530,7 +6556,7 @@ fn resolvedConfigEntries(
     state.model_source = detailed.model_source orelse .compiled_default;
     try startup_state.resolveSettings(alloc, &state, &detailed);
     const selection = try config_runtime.selectProviderModel(cfg.default_model, &detailed.settings, null, config_runtime.modelEnvOverride());
-    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set);
+    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set, .of(&detailed));
     // Values borrow from `state`, which is freed on return.
     for (entries) |*entry| entry.value = try dupeJsonValue(arena, entry.value);
     return entries;
@@ -10469,7 +10495,7 @@ test "runIfRequested local json success appends exactly one newline" {
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("status"), @constCast("--json") }, testConfig(), deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
+        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
         capture.stdout.written(),
     );
     try std.testing.expect(!std.mem.endsWith(u8, capture.stdout.written(), "\n\n"));

@@ -29,8 +29,17 @@
 (*     before the head, a lone ESC that may be the Escape key, or less     *)
 (*     than `ESC ] 55` with no request open, are outside the model too:    *)
 (*     the theme monitor types them after its short timeout, as it does    *)
-(*     for every terminal reply. The mode report's head is handled like a  *)
-(*     packet's in the code and is not split here.                         *)
+(*     for every terminal reply. The mode report is not split here: the    *)
+(*     code holds its head like a packet's, and when the head stops        *)
+(*     matching before its `$` it is another reply.                        *)
+(*   - Such a reply is a cursor position report on a row that starts with  *)
+(*     55, which the terminal sends when fx asks where the cursor is, as   *)
+(*     on a resize. It is two tokens: the head the monitor holds (`ESC [ ? *)
+(*     55`), and the rest up to its final byte, which reads as a terminal  *)
+(*     reply. Its rest comes before any later key, so when its head stalls *)
+(*     fx drops the rest by the control sequence's grammar and keeps the   *)
+(*     keys. A key is lost only once the terminal stopped in the middle of *)
+(*     a reply. The mode report's rest is dropped by the same rule.        *)
 (*                                                                         *)
 (* `Mutation` enables one deliberately broken rule:                        *)
 (*   "no_resync"           a timed-out packet gives input back at once, so *)
@@ -49,21 +58,26 @@
 (*                         be a key.                                       *)
 (*   "no_start_resync"     the theme monitor drops a stalled head but the  *)
 (*                         reader does not drop the rest of its packet.    *)
+(*   "report_packet_resync" a stalled report head opens the packet's       *)
+(*                         resync, which drops the report's rest and then  *)
+(*                         the next letter typed, as fx did before.        *)
 (*                                                                         *)
 (* Ctrl+V is a key like any other: fx starts a request when it reads the   *)
 (* key with no reply owning input and no request pending.                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS MaxRequests, MaxKeys, MaxChunks, MaxImage, Mutation
+CONSTANTS MaxRequests, MaxKeys, MaxChunks, MaxImage, MaxReports, Mutation
 
 ASSUME MaxRequests \in Nat \ {0}
 ASSUME MaxKeys \in Nat
 ASSUME MaxChunks \in Nat
 ASSUME MaxImage \in Nat \ {0}
+ASSUME MaxReports \in Nat
 ASSUME Mutation \in {"none", "no_resync", "accept_idle_packets",
                      "no_mode_deadline", "no_size_check", "ask_while_pending",
-                     "resync_timeout", "type_stalled_start", "no_start_resync"}
+                     "resync_timeout", "type_stalled_start", "no_start_resync",
+                     "report_packet_resync"}
 
 Kinds == {"OK", "DATA", "DONE", "EPERM", "ENOSYS", "BAD"}
 Outcomes == {"image", "no_image", "unsupported", "denied", "timed_out",
@@ -84,12 +98,15 @@ Tokens ==
     {<<"key", c>> : c \in {"letter", "other", "ctrl_v"}}
     \cup {<<"mode", m>> : m \in {"yes", "no"}}
     \cup {<<"head">>, <<"start">>, <<"end">>}
+    \cup {<<"report_head">>, <<"report_rest">>}
     \cup {<<"body", k>> : k \in Kinds}
 
 VARIABLES
     phase,      \* the reader's request phase
-    own,        \* who takes input first: "none", "packet", or "resync"
-    held,       \* the theme monitor holds a packet's head: "none" or "head"
+    own,        \* who takes input first: "none", "packet", "resync", or
+                \* "sequence", the resync of a control sequence
+    held,       \* the head the theme monitor holds: "none", "head" (a
+                \* packet's), or "report_head"
     body,       \* the body kind of the packet being read, or "none"
     image,      \* DATA packets of the open transfer
     presses,    \* Ctrl+V presses so far
@@ -99,15 +116,21 @@ VARIABLES
     term,       \* replies the terminal has still to send, oldest first
     sending,    \* the rest of the packet the terminal is writing
     wire,       \* tokens on their way to fx
-    keys        \* keys typed so far
+    keys,       \* keys typed so far
+    reports,    \* cursor position reports the terminal started
+    lost,       \* fx dropped a typed key
+    stopped     \* the terminal stopped in the middle of a reply
 
 vars == <<phase, own, held, body, image, presses, requests, outcomes, leaked,
-          term, sending, wire, keys>>
+          term, sending, wire, keys, reports, lost, stopped>>
+
+\* The variables only the report, KeysKept, and StopMidPacket change.
+reportVars == <<reports, lost, stopped>>
 
 TypeOK ==
     /\ phase \in Phases
-    /\ own \in {"none", "packet", "resync"}
-    /\ held \in {"none", "head"}
+    /\ own \in {"none", "packet", "resync", "sequence"}
+    /\ held \in {"none", "head", "report_head"}
     /\ body \in Kinds \cup {"none"}
     /\ image \in Nat
     /\ presses \in 0..MaxRequests
@@ -118,6 +141,9 @@ TypeOK ==
     /\ sending \in Seq(Tokens)
     /\ wire \in Seq(Tokens)
     /\ keys \in 0..MaxKeys
+    /\ reports \in 0..MaxReports
+    /\ lost \in BOOLEAN
+    /\ stopped \in BOOLEAN
 
 Init ==
     /\ phase = "idle"
@@ -133,6 +159,9 @@ Init ==
     /\ sending = <<>>
     /\ wire = <<>>
     /\ keys = 0
+    /\ reports = 0
+    /\ lost = FALSE
+    /\ stopped = FALSE
 
 -----------------------------------------------------------------------------
 (* The reader's request rules, as functions of the phase.                  *)
@@ -192,6 +221,7 @@ PressCtrlV ==
     /\ wire' = Append(wire, <<"key", "ctrl_v">>)
     /\ presses' = presses + 1
     /\ UNCHANGED <<phase, own, held, body, image, requests, outcomes, leaked, term, sending, keys>>
+    /\ UNCHANGED reportVars
 
 TypeKey ==
     /\ keys < MaxKeys
@@ -199,6 +229,7 @@ TypeKey ==
     /\ \E c \in {"letter", "other"} : wire' = Append(wire, <<"key", c>>)
     /\ keys' = keys + 1
     /\ UNCHANGED <<phase, own, held, body, image, presses, requests, outcomes, leaked, term, sending>>
+    /\ UNCHANGED reportVars
 
 -----------------------------------------------------------------------------
 (* The terminal.                                                           *)
@@ -210,6 +241,7 @@ SendMode ==
     /\ wire' = Append(wire, <<"mode", IF Head(term) = "mode_yes" THEN "yes" ELSE "no">>)
     /\ term' = Tail(term)
     /\ UNCHANGED <<phase, own, held, body, image, presses, requests, outcomes, leaked, sending, keys>>
+    /\ UNCHANGED reportVars
 
 StartPacket ==
     /\ sending = <<>>
@@ -218,21 +250,35 @@ StartPacket ==
     /\ sending' = <<<<"head">>, <<"start">>, <<"body", Head(term)>>, <<"end">>>>
     /\ term' = Tail(term)
     /\ UNCHANGED <<phase, own, held, body, image, presses, requests, outcomes, leaked, wire, keys>>
+    /\ UNCHANGED reportVars
 
 SendToken ==
     /\ sending # <<>>
     /\ wire' = Append(wire, Head(sending))
     /\ sending' = Tail(sending)
     /\ UNCHANGED <<phase, own, held, body, image, presses, requests, outcomes, leaked, term, keys>>
+    /\ UNCHANGED reportVars
 
-\* The terminal stops for good in the middle of a packet, as when it or the
+\* The terminal answers fx's cursor query, as on a resize, with the cursor on
+\* a row that starts with 55. It writes the report in one piece.
+SendReport ==
+    /\ sending = <<>>
+    /\ reports < MaxReports
+    /\ sending' = <<<<"report_head">>, <<"report_rest">>>>
+    /\ reports' = reports + 1
+    /\ UNCHANGED <<phase, own, held, body, image, presses, requests, outcomes, leaked, term, wire, keys>>
+    /\ UNCHANGED <<lost, stopped>>
+
+\* The terminal stops for good in the middle of a reply, as when it or the
 \* SSH connection dies; nothing it still owed is sent.
 StopMidPacket ==
     /\ sending # <<>>
     /\ Len(sending) < 4
     /\ sending' = <<>>
     /\ term' = <<>>
+    /\ stopped' = TRUE
     /\ UNCHANGED <<phase, own, held, body, image, presses, requests, outcomes, leaked, wire, keys>>
+    /\ UNCHANGED <<reports, lost>>
 
 -----------------------------------------------------------------------------
 (* fx reads one token.                                                     *)
@@ -264,11 +310,11 @@ ReadUnowned(tok) ==
             /\ held' = "none"
             /\ ApplyMode(tok[2])
             /\ UNCHANGED <<body, requests, leaked, term>>
-      [] tok[1] = "head" ->
+      [] tok[1] \in {"head", "report_head"} ->
             /\ own' = "none"
-            /\ held' = "head"
+            /\ held' = tok[1]
             /\ UNCHANGED <<phase, body, image, requests, outcomes, leaked, term>>
-      [] tok[1] \in {"start", "body"} ->
+      [] tok[1] \in {"start", "body", "report_rest"} ->
             /\ own' = "none"
             /\ held' = "none"
             /\ leaked' = TRUE
@@ -278,16 +324,20 @@ ReadUnowned(tok) ==
             /\ held' = "none"
             /\ UNCHANGED <<phase, body, image, requests, outcomes, leaked, term>>
 
-\* The theme monitor holds a packet's head. The rest of the prefix starts the
-\* packet; anything else means the head was a broken reply, so the monitor
-\* drops it and reads the token on its own.
+\* The theme monitor holds a head. The rest of a packet's prefix starts the
+\* packet, and a report's rest makes the whole report, which fx reads as a
+\* terminal reply; anything else means the head was a broken reply, so the
+\* monitor drops it and reads the token on its own.
 ReadHeld(tok) ==
-    IF tok[1] = "start"
-    THEN /\ own' = "packet"
-         /\ held' = "none"
-         /\ body' = "none"
-         /\ UNCHANGED <<phase, image, requests, outcomes, leaked, term>>
-    ELSE ReadUnowned(tok)
+    CASE held = "head" /\ tok[1] = "start" ->
+            /\ own' = "packet"
+            /\ held' = "none"
+            /\ body' = "none"
+            /\ UNCHANGED <<phase, image, requests, outcomes, leaked, term>>
+      [] held = "report_head" /\ tok[1] = "report_rest" ->
+            /\ held' = "none"
+            /\ UNCHANGED <<phase, own, body, image, requests, outcomes, leaked, term>>
+      [] OTHER -> ReadUnowned(tok)
 
 \* Inside a packet every token is the packet's.
 ReadInPacket(tok) ==
@@ -310,22 +360,40 @@ ReadInPacket(tok) ==
 \* key that cannot be packet text, such as Enter or Ctrl+V, always gets
 \* through.
 ReadInResync(tok) ==
-    CASE tok[1] \in {"start", "body"} \/ tok = <<"key", "letter">> ->
+    CASE tok[1] \in {"start", "body", "report_rest"} \/ tok = <<"key", "letter">> ->
             UNCHANGED <<phase, own, held, body, image, requests, outcomes, leaked, term>>
       [] tok[1] = "end" ->
             /\ own' = "none"
             /\ UNCHANGED <<phase, held, body, image, requests, outcomes, leaked, term>>
       [] OTHER -> ReadUnowned(tok)
 
+\* After a report's head timed out: its rest ends the resync and is dropped.
+\* So is a letter, which a broken control sequence takes as its final byte.
+\* Anything else ends it and is read as unowned input.
+ReadInSequence(tok) ==
+    IF tok[1] = "report_rest" \/ tok = <<"key", "letter">>
+    THEN /\ own' = "none"
+         /\ UNCHANGED <<phase, held, body, image, requests, outcomes, leaked, term>>
+    ELSE ReadUnowned(tok)
+
+\* The resyncs drop a letter, and so does a held report head, which a letter
+\* ends as a broken control sequence's final byte.
+DropsKey(tok) ==
+    /\ tok = <<"key", "letter">>
+    /\ \/ own \in {"resync", "sequence"}
+       \/ own = "none" /\ held = "report_head"
+
 Read ==
     /\ wire # <<>>
     /\ LET tok == Head(wire) IN
-        CASE own = "packet" -> ReadInPacket(tok)
-          [] own = "resync" -> ReadInResync(tok)
-          [] held = "head" -> ReadHeld(tok)
-          [] OTHER -> ReadUnowned(tok)
+        /\ CASE own = "packet" -> ReadInPacket(tok)
+             [] own = "resync" -> ReadInResync(tok)
+             [] own = "sequence" -> ReadInSequence(tok)
+             [] held # "none" -> ReadHeld(tok)
+             [] OTHER -> ReadUnowned(tok)
+        /\ lost' = (lost \/ DropsKey(tok))
     /\ wire' = Tail(wire)
-    /\ UNCHANGED <<presses, sending, keys>>
+    /\ UNCHANGED <<presses, sending, keys, reports, stopped>>
 
 -----------------------------------------------------------------------------
 (* fx's deadlines. Each may fire whenever its timer could be running.      *)
@@ -336,6 +404,7 @@ ModeTimeout ==
     /\ phase = "await_mode"
     /\ Finish
     /\ UNCHANGED <<own, held, body, presses, requests, leaked, term, sending, wire, keys>>
+    /\ UNCHANGED reportVars
 
 \* No status packet at all ends the request; a transfer that stops between
 \* packets fails, so its late packets are consumed.
@@ -344,12 +413,14 @@ ReplyTimeout ==
     /\ phase \in {"await_reply", "receiving"}
     /\ IF phase = "await_reply" THEN Finish ELSE Fail
     /\ UNCHANGED <<own, held, body, presses, requests, leaked, term, sending, wire, keys>>
+    /\ UNCHANGED reportVars
 
 DiscardTimeout ==
     /\ own # "packet"
     /\ phase = "discarding"
     /\ phase' = "idle"
     /\ UNCHANGED <<own, held, body, image, presses, requests, outcomes, leaked, term, sending, wire, keys>>
+    /\ UNCHANGED reportVars
 
 PacketTimeout ==
     /\ own = "packet"
@@ -357,12 +428,13 @@ PacketTimeout ==
     /\ body' = "none"
     /\ Fail
     /\ UNCHANGED <<held, presses, requests, leaked, term, sending, wire, keys>>
+    /\ UNCHANGED reportVars
 
 \* The head stalled for the packet timeout. The monitor drops it, and the
-\* reader drops the rest of its packet and ends the request
-\* (`Reader.dropReplyStart`).
+\* reader drops the rest of its reply, by the grammar the head starts, and
+\* ends the request (`Reader.dropReplyStart`).
 StartTimeout ==
-    /\ held = "head"
+    /\ held # "none"
     /\ held' = "none"
     /\ CASE Mutation = "type_stalled_start" ->
             /\ leaked' = TRUE
@@ -371,16 +443,20 @@ StartTimeout ==
             /\ Fail
             /\ UNCHANGED <<own, body, leaked>>
          [] OTHER ->
-            /\ own' = "resync"
+            /\ own' = IF held = "report_head" /\ Mutation # "report_packet_resync"
+                      THEN "sequence"
+                      ELSE "resync"
             /\ Fail
             /\ UNCHANGED <<body, leaked>>
     /\ UNCHANGED <<presses, requests, term, sending, wire, keys>>
+    /\ UNCHANGED reportVars
 
 ResyncTimeout ==
     /\ Mutation = "resync_timeout"
     /\ own = "resync"
     /\ own' = "none"
     /\ UNCHANGED <<phase, held, body, image, presses, requests, outcomes, leaked, term, sending, wire, keys>>
+    /\ UNCHANGED reportVars
 
 -----------------------------------------------------------------------------
 
@@ -391,7 +467,7 @@ FxNext ==
 
 Next ==
     \/ PressCtrlV \/ TypeKey
-    \/ SendMode \/ StartPacket \/ SendToken \/ StopMidPacket
+    \/ SendMode \/ StartPacket \/ SendToken \/ SendReport \/ StopMidPacket
     \/ FxNext
 
 \* fx keeps reading and its timers keep running. The terminal and the
@@ -414,6 +490,10 @@ SafetySpec == Init /\ [][Next]_vars
 \* No token of a reply is typed into the composer.
 NoReplyInComposer == ~leaked
 
+\* fx drops a typed key only once the terminal stopped in the middle of a
+\* reply: the rest of a reply comes before any key typed after it.
+KeysKept == lost => stopped
+
 \* Each request ends with exactly one outcome, and at most one is open.
 OneOutcomePerRequest ==
     /\ outcomes <= requests
@@ -431,6 +511,6 @@ EveryRequestEnds == (requests > outcomes) ~> (requests = outcomes)
 PacketEnds == (own = "packet") ~> (own # "packet")
 
 \* The theme monitor never holds a head for good.
-HeadEnds == (held = "head") ~> (held = "none")
+HeadEnds == (held # "none") ~> (held = "none")
 
 =============================================================================

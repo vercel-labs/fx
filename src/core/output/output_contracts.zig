@@ -3000,6 +3000,7 @@ pub const StatusSnapshot = struct {
 
     pub const native_acp_commands = [_]SessionCommand{
         .{ .name = "compact", .description = capitalized(command_specs.compact_description) },
+        .{ .name = "rename", .description = capitalized(command_specs.rename_description) },
     };
 
     fn capitalized(comptime text: []const u8) []const u8 {
@@ -5774,18 +5775,18 @@ test "status JSON lists ACP slash commands when present and omits them when empt
     try std.testing.expect(std.mem.find(
         u8,
         json,
-        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
+        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":",
     ) != null);
 
     try std.testing.expectEqualStrings(
-        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"},{"name":"rename","description":"Rename the session, or name it again from recent messages"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
     , json);
 
     snapshot.commands = &.{};
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
-    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],", plain);
+    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],", plain);
 }
 
 test "config entries from the environment name their variable" {

@@ -13,6 +13,8 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
+const monitor_mod = @import("../monitor/monitor.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
@@ -96,6 +98,7 @@ const input_full_transcript_runtime = @import("input_full_transcript_runtime.zig
 const input_selection_runtime = @import("input_selection_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 test {
     _ = file_picker_path;
@@ -390,18 +393,18 @@ pub fn Runtime(comptime App: type) type {
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
             const maybe_text = readClipboardText(app) catch |err| {
                 debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
                     .body = clipboardReadFailureBody(err),
-                }, true);
+                });
                 return false;
             };
             defer if (maybe_text) |owned| app.alloc.free(owned);
             const text: []const u8 = maybe_text orelse "";
             if (text.len == 0) {
                 debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
-                try app.writeDomainNotice(miss.notice(), true);
+                try status_note.showOn(app, miss.notice());
                 return false;
             }
             debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
@@ -770,6 +773,13 @@ pub fn Runtime(comptime App: type) type {
                 .skill_tokens = app.input_runtime.entities.skill_tokens.items,
             }, position.row_index, position.content_column) orelse return false;
 
+            // The footer keeps the composer rows of the last frame it drew,
+            // so a press on them while a screen or a compact menu covers the
+            // composer is not on the composer, and changes nothing under it.
+            if (composerCover(app)) |cover| {
+                debug_trace.logf("input", "composer press ignored reason={t}", .{cover});
+                return false;
+            }
             // A prompt takes no press, so the press closes no sign-in picker
             // or `/fork` list under it and moves no cursor behind it, as a
             // key the prompt drops does.
@@ -783,6 +793,19 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
             }
             return true;
+        }
+
+        const ComposerCover = enum { alternate_screen, compact_menu };
+
+        /// What hides the composer, if anything: a screen that owns the
+        /// terminal, such as the full transcript, or a compact command menu,
+        /// which draws in the composer's place.
+        fn composerCover(app: *App) ?ComposerCover {
+            if (comptime @hasField(App, "terminal")) {
+                if (app.terminal.alternate_screen_owner != .none) return .alternate_screen;
+            }
+            if (activeCompactCommandMenu(app) != null) return .compact_menu;
+            return null;
         }
 
         pub fn expireTerminalInputGestures(app: *App, agent: *AppAgent, now: i64) !void {
@@ -821,11 +844,11 @@ pub fn Runtime(comptime App: type) type {
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
                 .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
-            }, true);
+            });
         }
 
         fn terminalInputWaiting(app: *App) bool {
@@ -1211,11 +1234,11 @@ pub fn Runtime(comptime App: type) type {
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             debug_trace.logf("images", "event=clipboard_read_dropped reason=key_field_takes_keys outcome={s}", .{@tagName(finished.outcome)});
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
                 .body = if (finished.outcome == .image) input_paste_runtime.key_field_image_notice else input_paste_runtime.key_field_paste_notice,
-            }, true);
+            });
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
@@ -1693,6 +1716,7 @@ pub fn Runtime(comptime App: type) type {
                             .help => "help",
                             .usage => "usage",
                             .mcp => "mcp",
+                            .monitors => "monitors",
                             .skills => "skills",
                             .effort, .sessions => null,
                         } else if (skillsMenuActive(app)) "skills" else null;
@@ -1954,6 +1978,10 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
                 .mcp => return if (delta < 0) try backMcpHostMenuScreen(app) else try enterMcpHostMenuItem(app),
+                .monitors => return if (delta < 0)
+                    app_monitor_runtime.Runtime(App).backMenu(app)
+                else
+                    try app_monitor_runtime.Runtime(App).enterMenuItem(app),
                 .agents, .model, .help, .effort, .skills, .sessions => return false,
             }
         }
@@ -1969,6 +1997,7 @@ pub fn Runtime(comptime App: type) type {
                 .effort => try submitEffortMenuSelection(app, agent),
                 .usage => submitUsageMenuSelection(app),
                 .mcp => try submitMcpHostMenu(app),
+                .monitors => try app_monitor_runtime.Runtime(App).submitMenu(app),
                 .skills => try submitSkillsMenuSelection(app, max_input_len),
                 .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
                     try submitSessionPickerSelection(app, agent)
@@ -2293,7 +2322,7 @@ pub fn Runtime(comptime App: type) type {
                 .agents => return .passed,
                 .usage => return if (exitUsageMenuIfActive(app)) .used else .passed,
                 .sessions => if (sessionPickerOpening(agent)) return .passed,
-                .settings, .model, .help, .effort, .mcp, .skills => {},
+                .settings, .model, .help, .effort, .mcp, .monitors, .skills => {},
             }
             if (!app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_c")) return .passed;
             app.shell.render_requests.request(.footer);
@@ -2312,7 +2341,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => empty_search and cancelUsageMenu(app, "ctrl_d"),
                 .sessions => empty_search and !sessionPickerOpening(agent) and
                     app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_d"),
-                .settings, .model, .help, .mcp, .skills => empty_search and
+                .settings, .model, .help, .mcp, .monitors, .skills => empty_search and
                     app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_d"),
             };
             if (took) app.shell.render_requests.request(.footer);
@@ -2483,7 +2512,7 @@ pub fn Runtime(comptime App: type) type {
         /// last in `composer_menu.Surface`, and `top` does not list it.
         fn activeCatalogMenuOwnsByte(app: *App, agent: *AppAgent, byte: u8) bool {
             if (composer_menus.keyMenu(app, agent)) |menu| return switch (menu) {
-                .settings, .model, .help, .usage, .mcp, .skills, .sessions => true,
+                .settings, .model, .help, .usage, .mcp, .monitors, .skills, .sessions => true,
                 .agents, .effort => false,
             };
             if (comptime !@hasField(App, "skills")) return false;
@@ -2994,6 +3023,7 @@ pub fn Runtime(comptime App: type) type {
                 .effort => "effort",
                 .usage => "usage",
                 .mcp => "mcp",
+                .monitors => "monitors",
                 .skills => "skills",
                 .sessions => "session",
             };
@@ -3295,6 +3325,7 @@ pub fn Runtime(comptime App: type) type {
                 .help => return "help_menu_active",
                 .usage => return "usage_menu_active",
                 .mcp => return "mcp_menu_active",
+                .monitors => return "monitors_menu_active",
                 .skills => return "skills_menu_active",
                 .sessions => return "session_menu_active",
                 .model, .effort => {},
@@ -3675,11 +3706,11 @@ pub fn Runtime(comptime App: type) type {
             // gives the draft back.
             if (app.input_runtime.help_menu_draft != null) {
                 _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft");
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "help",
                     .tone = .warning,
                     .body = "nothing ran: help keeps your draft; run a command from help with an empty composer",
-                }, true);
+                });
                 app.shell.render_requests.request(.footer);
                 return true;
             }
@@ -3939,6 +3970,7 @@ pub fn Runtime(comptime App: type) type {
                 .effort => syncEffortMenu(app),
                 .usage => syncUsageMenu(app),
                 .mcp => syncMcpHostMenu(app, agent),
+                .monitors => app_monitor_runtime.Runtime(App).syncMenuFilter(app),
                 .skills => syncSkillsMenu(app),
                 .sessions => syncSessionMenu(app, agent),
             }
@@ -4187,7 +4219,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => try cycleUsageMenuPeriod(app, delta),
                 .skills => cycleSkillsMenuSource(app, delta),
                 .sessions => try toggleSessionPickerScopeIfActive(app, agent),
-                .effort, .mcp => return .ignored,
+                .effort, .mcp, .monitors => return .ignored,
             };
             return if (changed) .changed else .passed;
         }
@@ -4592,6 +4624,7 @@ pub fn Runtime(comptime App: type) type {
                         return true;
                     }
                 },
+                .monitors => if (app_monitor_runtime.Runtime(App).backMenu(app)) return true,
                 .sessions => if (comptime agents.hasAgentField(App, "session_persistence")) {
                     if (sessionPickerOpening(agent) and app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
                 },
@@ -5204,6 +5237,7 @@ const RoutingFakeApp = struct {
     terminal: shell_runtime.TerminalState = .{},
     subagents: RoutingSubagents = .{},
     permission_engine: permissions.PermissionEngine = .{},
+    monitor_menu: monitor_mod.menu.State = .{},
     capability_reads: usize = 0,
     upgrader: RoutingUpgradeStatus = .{},
     instances: struct {
@@ -6005,6 +6039,7 @@ fn openRoutingComposerMenu(app: *RoutingFakeApp, menu: ComposerMenu) !void {
         .effort => try app.input_runtime.effort_menu.open(app.alloc, "openai/gpt-5", .{}, .auto),
         .usage => app.input_runtime.usage_menu.active = true,
         .mcp => app.mcp.host_menu_active = true,
+        .monitors => app.monitor_menu.active = true,
         .skills => app.skills.openMenu(app.input_runtime.edit_state.input.items),
         .sessions => app.agent().session_persistence.session_picker.active = true,
     }
@@ -6050,6 +6085,7 @@ const routing_menu_answers = std.enums.EnumArray(ComposerMenu, RoutingMenuAnswer
     .effort = .{ .typed_byte_is_search = false, .newline_refused_for = "effort", .ctrl_p_blocked_by = null, .tab = .ignored, .shift_tab = .ignored, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .usage = .{ .typed_byte_is_search = true, .newline_refused_for = "usage", .ctrl_p_blocked_by = "usage_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = true, .enter_taken = true, .escape_closes = true, .ctrl_c = .used, .ctrl_d_closes = true },
     .mcp = .{ .typed_byte_is_search = true, .newline_refused_for = "mcp", .ctrl_p_blocked_by = "mcp_menu_active", .tab = .ignored, .shift_tab = .ignored, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
+    .monitors = .{ .typed_byte_is_search = true, .newline_refused_for = "monitors", .ctrl_p_blocked_by = "monitors_menu_active", .tab = .ignored, .shift_tab = .ignored, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .skills = .{ .typed_byte_is_search = true, .newline_refused_for = "skills", .ctrl_p_blocked_by = "skills_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = false, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .sessions = .{ .typed_byte_is_search = true, .newline_refused_for = "session", .ctrl_p_blocked_by = "session_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
 });
@@ -14840,7 +14876,7 @@ test "app_input_runtime ctrl+v with a clipboard image attaches it and reads no c
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
-    try std.testing.expectEqualStrings("see [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("see [Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -16551,13 +16587,14 @@ test "app_input_runtime keeps a paste but not a same-epoch enter after it" {
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
 }
 
-test "app_input_runtime a cursor answer that waited behind a paste which filled the launch hold follows it with no notice" {
+test "app_input_runtime a cursor answer that waits behind a paste follows it with no notice, owed or not" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |owed| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         // The launch cursor wait stopped because a paste filled its hold, so the terminal's answer came right after the
-        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer.
+        // paste's end, in the same delivery. A wait that stopped at its deadline owes no answer, so fx drops the
+        // answers, but they are terminal reports, not input the person typed, so no note says input was ignored.
         const launch = &app.terminal_input_runtime.terminal_launch_cursor;
         launch.noteAsked(0);
         launch.giveUp(if (owed) .hold_full else .no_answer);
@@ -16566,7 +16603,7 @@ test "app_input_runtime a cursor answer that waited behind a paste which filled 
 
         try std.testing.expectEqualStrings("pasted", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-        try std.testing.expectEqual(@as(usize, if (owed) 0 else 1), app.notice_write_count);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
         try std.testing.expect(!launch.owed.any());
     }
 }
@@ -19351,6 +19388,96 @@ test "the sign-in picker alone takes a press on the composer row, and stays" {
     }
 }
 
+/// Opens the full-transcript screen with Ctrl+O, writing its bytes to `sink`.
+fn openRoutingFullTranscript(app: *RoutingFakeApp, sink: std.Io.File) !void {
+    app.shell.stdout_file = sink;
+    try Runtime(RoutingFakeApp).handleByte(app, ctrl_o_byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+}
+
+test "a press on the old composer row behind the full-transcript screen closes no /fork list and moves no caret" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+    const cursor = app.input_runtime.edit_state.cursor;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    app.agent().session_persistence.fork_menu = .{ .points = points };
+    setRoutingComposerRow(&app);
+    // The next frame closes the screen over `/fork` (`footerMenuTakesFrame`),
+    // so the press comes in the same read as Ctrl+O.
+    try openRoutingFullTranscript(&app, sink);
+
+    try clickRoutingComposerRow(&app, 4);
+
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+    try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+}
+
+test "a press on the old composer row behind the full-transcript screen closes no team search and ends no prompt that waits for it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openRoutingSignInStage(&app, .team_search);
+    try app.input_runtime.textReplacementState().replace(alloc, "draft words");
+    const cursor = app.input_runtime.edit_state.cursor;
+    app.prompt_retry_after_auth = true;
+    setRoutingComposerRow(&app);
+    try openRoutingFullTranscript(&app, sink);
+
+    try clickRoutingComposerRow(&app, 3);
+
+    try std.testing.expect(app.terminal.fullTranscriptScreenActive());
+    try expectRoutingSignInStageKept(&app, .team_search);
+    try std.testing.expect(app.prompt_retry_after_auth);
+    try std.testing.expectEqualStrings("draft words", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+}
+
+test "a press on the old composer row before a compact command menu draws closes no /fork list and moves no caret" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { statusline, info_panel, workspace };
+    for (std.enums.values(Menu)) |menu| {
+        errdefer std.log.err("menu={t}", .{menu});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+        const cursor = app.input_runtime.edit_state.cursor;
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points };
+        // The composer's frame is the last one committed: the menu has not drawn yet.
+        setRoutingComposerRow(&app);
+        switch (menu) {
+            .statusline => app.input_runtime.statusline_menu.open(),
+            .info_panel => app.input_runtime.info_panel.active = true,
+            .workspace => app.input_runtime.workspace_menu.open(),
+        }
+
+        try clickRoutingComposerRow(&app, 4);
+
+        try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+        switch (menu) {
+            .statusline => try std.testing.expect(app.input_runtime.statusline_menu.active),
+            .info_panel => try std.testing.expect(app.input_runtime.info_panel.active),
+            .workspace => try std.testing.expect(app.input_runtime.workspace_menu.active),
+        }
+    }
+}
+
 test "file approval enter waits for the matching committed modal frame" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -21489,7 +21616,7 @@ test "app_input_runtime keeps a repeated image command local while an image is p
         try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
         try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items[1].id);
         try std.testing.expectEqualStrings(second_path, app.agent().pending_images.items[1].path);
-        try std.testing.expectEqualStrings("[Image #1][Image #2]", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("[Image #1][Image #2] ", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
         try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.composer_history.count());
@@ -21526,7 +21653,7 @@ test "app_input_runtime attaches three sequential image commands in appearance o
         try std.testing.expectEqual(expected_id, app.agent().pending_images.items[expected_id - 1].id);
     }
 
-    try std.testing.expectEqualStrings("[Image #1][Image #2][Image #3]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] [Image #2] [Image #3] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 3), app.command_count);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
@@ -21652,7 +21779,7 @@ test "app_input_runtime rejected second image keeps the first pending image and 
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
     try std.testing.expectEqualStrings(first_snapshot, app.agent().pending_images.items[0].snapshot_path.?);
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
     try std.testing.expect(app.last_prompt == null);
@@ -23629,7 +23756,7 @@ test "app_input_runtime image path paste resolves paths from the workspace" {
         FakeSubmitApp.input_byte_limit,
     );
 
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqualStrings(expected_path, app.agent().pending_images.items[0].path);
 }
@@ -23714,7 +23841,7 @@ fn checkImagePathPasteAllocationFailureIsAtomic(
         return err;
     };
 
-    try std.testing.expectEqualStrings("[Image #7]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #7] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 7), app.agent().pending_images.items[0].id);
     try std.testing.expectEqual(@as(usize, 8), app.next_image_id_counter);

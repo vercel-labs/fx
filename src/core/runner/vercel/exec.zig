@@ -13,6 +13,7 @@ const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const stream = @import("stream.zig");
 const test_server = @import("test_server.zig");
 const transport = @import("transport.zig");
@@ -340,7 +341,11 @@ fn extendOnWatch(shared: *Shared) void {
     defer arena.deinit();
     var never = std.atomic.Value(bool).init(false);
     const status = sandbox.extendTime(arena.allocator(), &never, shared.base, shared.token, shared.trace, shared.team_id, shared.session_id) catch |err| {
-        noteExtendFailure(shared, @errorName(err));
+        var words_buffer: [max_extend_detail_bytes]u8 = undefined;
+        var words = std.Io.Writer.fixed(&words_buffer);
+        // Words longer than the note's room are cut, as any detail is.
+        error_words.write(&words, @errorName(err)) catch {};
+        noteExtendFailure(shared, words.buffered());
         return;
     };
     // The run thread is blocked in the stream, so it does not touch the record while this writes it (V3).
@@ -395,7 +400,7 @@ pub fn runRecovering(ctx: *sandbox.Context, session: *sandbox.Session, request: 
 
 fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
     if (err == error.Refused) return .{ .sandbox_refused = ctx.failure };
-    return .{ .not_sent = @errorName(err) };
+    return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
 }
 
 /// Runs the exec once (V6). `ctx.cancel` is the stop flag (V10). A failed start is an unknown start,
@@ -468,7 +473,7 @@ fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared
         .sent = &shared.sent,
         .send_gate = &shared.send_gate,
     }) catch |err| {
-        if (!shared.sent.load(.acquire)) return .{ .not_sent = @errorName(err) };
+        if (!shared.sent.load(.acquire)) return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
         return .{ .unknown = idText(ctx.alloc, shared) };
     };
     defer line_stream.close();
@@ -1120,6 +1125,8 @@ test "a request that is not sent in full did not run: not_sent, never a second r
 
     const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
     try testing.expect(std.meta.activeTag(outcome) == .not_sent);
+    // Its detail, which the run's note and the model read, is in words.
+    try error_words.expectNoErrorName(outcome.not_sent);
 }
 
 test "a stop before the request is sent exits 143 and sends nothing (V10)" {

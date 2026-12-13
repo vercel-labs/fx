@@ -43,6 +43,7 @@ import {
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  killLiveTmuxSessions,
   lastComposerLine,
   localCreditsEnv,
   MIRRORED_ENV_KEYS,
@@ -147,6 +148,131 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     try {
       tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
+  }
+});
+
+// The preload's end-of-run hook kills a session that still runs, and only
+// forgets one that ended by itself, as a session a test quits does.
+tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the launch scripts of both", async () => {
+  const socketName = `fx-run-end-${process.pid}-${Date.now().toString(36)}`;
+  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
+  try {
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    expect(running.isAlive()).toBe(true);
+    expect(launchScripts.every((path) => existsSync(path))).toBe(true);
+
+    // The ended session runs no tmux command of its own: `running`, created
+    // first, lists the server once for both.
+    const calls: string[] = [];
+    const run = ended["run"].bind(ended);
+    ended["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return run(args, options);
+    }) as typeof run;
+    await killLiveTmuxSessions();
+    expect(calls).toEqual([]);
+    expect(running.isAlive()).toBe(false);
+    expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    await running.kill();
+    await ended.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A tmux error from list-sessions other than "no server" says nothing about the
+// server's sessions, so the end-of-run hook closes each one as kill() does.
+// Bun's execFileSync keeps the PATH it started with, so the fake tmux is the
+// session's own call: it fails list-sessions as execFileSync does and runs
+// every other command for real.
+tmuxTest("killLiveTmuxSessions still kills a running session when only list-sessions fails", async () => {
+  const socketName = `fx-run-end-list-${process.pid}-${Date.now().toString(36)}`;
+  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const calls: string[] = [];
+  const run = running["run"].bind(running);
+  running["run"] = ((args: string[], options: object) => {
+    calls.push(args[0]);
+    if (args[0] === "list-sessions") {
+      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: "protocol version mismatch\n" });
+    }
+    return run(args, options);
+  }) as typeof run;
+  try {
+    expect(running.isAlive()).toBe(true);
+    calls.length = 0;
+    await killLiveTmuxSessions();
+    expect(calls[0]).toBe("list-sessions");
+    expect(calls).toContain("kill-session");
+    expect(running.isAlive()).toBe(false);
+  } finally {
+    running["run"] = run;
+    await running.kill();
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A server that is gone runs none of its sessions, so the end-of-run hook makes
+// no kill-session call for them and only removes their files.
+tmuxTest("killLiveTmuxSessions only removes the files of sessions whose server is gone", async () => {
+  const socketName = `fx-run-end-gone-${process.pid}-${Date.now().toString(36)}`;
+  const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const files = [session["launchScriptPath"], session["exitStatusPath"]];
+  const gone = `no server running on /tmp/tmux-1000/${socketName}\n`;
+  expect(tmuxReportsServerGone(gone)).toBe(true);
+  const calls: string[] = [];
+  const run = session["run"].bind(session);
+  session["run"] = ((args: string[], options: object) => {
+    calls.push(args[0]);
+    if (args[0] === "list-sessions") {
+      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: gone });
+    }
+    return run(args, options);
+  }) as typeof run;
+  try {
+    expect(existsSync(files[0])).toBe(true);
+    await killLiveTmuxSessions();
+    expect(calls).toEqual(["list-sessions"]);
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    session["run"] = run;
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+});
+
+// A server that answers list-sessions with nothing, though it runs, says
+// nothing about its sessions either, so each one is closed as kill() does.
+tmuxTest("killLiveTmuxSessions still kills a running session when list-sessions lists nothing", async () => {
+  for (const answer of ["", " \n\t\n"]) {
+    const socketName = `fx-run-end-empty-${process.pid}-${Date.now().toString(36)}`;
+    const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const calls: string[] = [];
+    const run = running["run"].bind(running);
+    running["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return args[0] === "list-sessions" ? answer : run(args, options);
+    }) as typeof run;
+    try {
+      expect(running.isAlive()).toBe(true);
+      calls.length = 0;
+      await killLiveTmuxSessions();
+      expect(calls[0]).toBe("list-sessions");
+      expect(calls).toContain("kill-session");
+      expect(running.isAlive()).toBe(false);
+    } finally {
+      running["run"] = run;
+      await running.kill();
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      } catch {}
+    }
   }
 });
 
@@ -751,13 +877,76 @@ test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, 
   expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
 });
 
+/// The names fx reads that the harness passes from this process on purpose,
+/// each with its reason. Every other FX_ name fx reads is on
+/// `DEFAULT_UNSET_ENV_KEYS`, so a developer's shell cannot change a test.
+const PASSED_FX_ENV_KEYS = new Map<string, string>([
+  ["FX_SOUND", "fxChildEnv and TmuxSession set it to 0 themselves"],
+  ["FX_DISABLE_KEYCHAIN", "TmuxSession sets it to 1 itself, and mcp-auth.test.ts sets it for every fx it starts"],
+  ...MIRRORED_ENV_KEYS.map((key) => [key, "a pane takes it from this process (MIRRORED_ENV_KEYS)"] as const),
+]);
+
+/// FX_ names that only fx's unit tests read, from an environment each test
+/// builds itself.
+const UNIT_ONLY_FX_ENV_KEYS = new Set<string>([
+  "FX_IO_LIVE_ENV_0",
+  "FX_IO_LIVE_ENV_199",
+  "FX_IO_LIVE_ENV_MISSING",
+  "FX_IO_TEST",
+  "FX_SECRET_SCAN_KEYCHAIN_BYTES",
+  "FX_SECRET_SCAN_KEYCHAIN_FIRST",
+  "FX_SECRET_SCAN_KEYCHAIN_SECOND",
+]);
+
+// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
+// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
+// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
+// would fail every test that expects an empty stderr.
+test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
+  const src = join(REPO_ROOT, "src");
+  const reads = new Set<string>();
+  // A read names its variable in a call to a function such as `getenv`,
+  // `getenvAbsolutePath`, `envOverrideText`, or `rawEnvValue`, or in a
+  // constant such as `strict_env` that such a call takes.
+  const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
+  const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".zig")) continue;
+    const text = readFileSync(join(src, file), "utf8");
+    if (!text.includes('"FX_')) continue;
+    // Each read is on one line, so only the lines that name an FX_ variable
+    // are matched, which keeps the scan fast on a loaded runner.
+    for (const line of text.split("\n")) {
+      if (!line.includes('"FX_')) continue;
+      for (const match of line.matchAll(call)) reads.add(match[1]!);
+      for (const match of line.matchAll(constant)) reads.add(match[1]!);
+    }
+  }
+  // A read by `getenv`, by another reader with the name after its first
+  // argument, and through a constant.
+  expect(reads).toContain("FX_SYNC_UPDATES");
+  expect(reads).toContain("FX_TRACE_SCOPES");
+  expect(reads).toContain("FX_GATEWAY_BASE_URL");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  const passed = (name: string) => PASSED_FX_ENV_KEYS.has(name) || UNIT_ONLY_FX_ENV_KEYS.has(name);
+  // The FX_TEST_ switches have their own test below.
+  expect([...reads].filter((name) => !name.startsWith("FX_TEST_") && !unset.has(name) && !passed(name)).sort()).toEqual([]);
+  // A name passed on purpose is not also unset, and each is one fx reads.
+  expect([...PASSED_FX_ENV_KEYS.keys(), ...UNIT_ONLY_FX_ENV_KEYS].filter((name) => unset.has(name) || !reads.has(name)).sort()).toEqual([]);
+  // It reads every file under src/, which on a loaded runner can pass Bun's
+  // 5 s default.
+}, 30_000);
+
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
   const switches = new Set<string>();
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".zig")) continue;
-    const text = readFileSync(join(src, file), "utf8");
-    for (const match of text.matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
+    const bytes = readFileSync(join(src, file));
+    // Most files name no switch: a search of the raw bytes skips them before
+    // any decoding, which is most of the scan's time.
+    if (bytes.indexOf("FX_TEST_") < 0) continue;
+    for (const match of bytes.toString("utf8").matchAll(/\b(FX_TEST_[A-Z0-9_]+)\b/g)) {
       if (!UNIT_ONLY_TEST_ENV_KEYS.has(match[1]!)) switches.add(match[1]!);
     }
   }
@@ -767,7 +956,9 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
-});
+  // It reads every file under src/, which once passed Bun's 5 s default on a
+  // loaded runner (FXC-4097).
+}, 30_000);
 
 /// The phases of the `workspace_capture` items that the profile's sessions
 /// saved, from whole log lines only, so it can read a log fx still writes.

@@ -36,6 +36,7 @@ const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const session_persistence = @import("session_persistence.zig");
 const info_panel = @import("../input/info_panel.zig");
+const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
 const containsIgnoreCase = text_utils.containsIgnoreCase;
@@ -904,11 +905,11 @@ pub fn Commands(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showNamedOn(app, .{
                 .topic = "ultrafast",
                 .tone = .neutral,
                 .body = if (agent.worker.ultrafastMode()) "requested: on" else "requested: off",
-            }, true);
+            });
         }
 
         /// Says why `/ultrafast on` left Ultrafast off, from the availability the refusal was decided on. Only a
@@ -973,7 +974,7 @@ pub fn Commands(comptime App: type) type {
                 .loading => "Fast mode availability for this model is still loading; try /fast again in a moment.",
                 .unconfirmed => "fx cannot confirm that this model has a fast mode, so fast mode stays off.",
             };
-            try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = body }, true);
+            try status_note.showNamedOn(app, .{ .topic = "fast", .tone = .neutral, .body = body });
             app.shell.render_requests.request(.footer);
             return false;
         }
@@ -1062,7 +1063,7 @@ pub fn Commands(comptime App: type) type {
 
             if (announce) {
                 const label = if (fastModeOf(app, agent)) "on" else "off";
-                try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = label }, true);
+                try status_note.showNamedOn(app, .{ .topic = "fast", .tone = .neutral, .body = label });
                 const model = provider_runtime.modelOf(app, agent);
                 if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and availability == .available) {
                     try warnTokenPassFast(app);
@@ -1090,7 +1091,7 @@ pub fn Commands(comptime App: type) type {
                 // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
                     if (agent.worker.ultrafastMode()) {
-                        try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
+                        try status_note.showNamedOn(app, .{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" });
                     } else {
                         try writeUltrafastOnRefused(app, refused.?);
                     }
@@ -1137,11 +1138,11 @@ pub fn Commands(comptime App: type) type {
             }
 
             if (announce) {
-                try app.writeDomainNotice(.{
+                try status_note.showNamedOn(app, .{
                     .topic = "ultrafast",
                     .tone = .neutral,
                     .body = if (enabled) "requested on" else "requested off",
-                }, true);
+                });
                 if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
             }
             app.shell.render_requests.request(.footer);
@@ -1269,7 +1270,7 @@ pub fn Commands(comptime App: type) type {
             else
                 try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
         }
 
         /// What `/effort` asks of the shell once its arguments are handled.
@@ -1312,7 +1313,7 @@ pub fn Commands(comptime App: type) type {
             else
                 try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
             return .done;
         }
 
@@ -2497,7 +2498,7 @@ const FakeHistoryCommandApp = struct {
         self.* = undefined;
     }
 
-    fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
         self.last_tone = notice.tone;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');

@@ -950,7 +950,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           const record = join(home, ".fx", "monitors", `${closedId}.json`);
           expect(existsSync(record)).toBe(true);
           const savedRecord = JSON.parse(readFileSync(record, "utf8"));
-          expect(savedRecord.monitors[0].id).toBe("mon-1");
+          expect(savedRecord.monitors[0].id).toBe("sleeper");
           expect(savedRecord.monitors[0].label).toBe("sleeper");
           const stopDeadline = Date.now() + 15_000;
           while (true) {
@@ -977,7 +977,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         });
         const noteReq = resumeBodies.find((body) => body.includes("were running in this session before it closed"));
         expect(noteReq).toBeDefined();
-        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain(String.raw`\"id\":\"sleeper\"`.replace(/\\/g, "\\\\\\"));
         expect(noteReq).toContain("sleeper");
         expect(noteReq).toContain("sleep 600");
       } finally {
@@ -1061,9 +1061,9 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
 
       const inst1Reqs = bodies.filter((b) => b.includes("START_INST_1"));
       const inst2Reqs = bodies.filter((b) => b.includes("START_INST_2"));
-      expect(inst1Reqs.some((b) => b.includes("mon-1") && b.includes("INST1_FIRED_NOW"))).toBe(true);
+      expect(inst1Reqs.some((b) => b.includes("inst1-job") && b.includes("INST1_FIRED_NOW"))).toBe(true);
       expect(inst1Reqs.some((b) => b.includes("INST2_FIRED_NOW"))).toBe(false);
-      expect(inst2Reqs.some((b) => b.includes("mon-1") && b.includes("INST2_FIRED_NOW"))).toBe(true);
+      expect(inst2Reqs.some((b) => b.includes("inst2-job") && b.includes("INST2_FIRED_NOW"))).toBe(true);
       expect(inst2Reqs.some((b) => b.includes("INST1_FIRED_NOW"))).toBe(false);
     },
     120_000,
@@ -1138,7 +1138,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           const record2 = join(home, ".fx", "monitors", `${secondId}.json`);
           expect(existsSync(record2)).toBe(true);
           const saved2 = JSON.parse(readFileSync(record2, "utf8"));
-          expect(saved2.monitors[0].id).toBe("mon-1");
+          expect(saved2.monitors[0].id).toBe("second-job");
           expect(saved2.monitors[0].label).toBe("second-job");
         });
 
@@ -1157,7 +1157,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         );
         const noteReq = resumeBodies.find((b) => b.includes("were running in this session before it closed"));
         expect(noteReq).toBeDefined();
-        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain(String.raw`\"id\":\"second-job\"`.replace(/\\/g, "\\\\\\"));
         expect(noteReq).toContain("second-job");
       } finally {
         cleanupIsolatedTestHome(reuse.home);
@@ -1194,7 +1194,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         writeFileSync(join(workspace, "go-after"), "1");
         await session.waitForText("SECOND_GOT_AFTER_CLOSE", 30_000);
       });
-      expect(bodies.some((b) => b.includes("mon-1") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
+      expect(bodies.some((b) => b.includes("survivor") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
     },
     120_000,
   );
@@ -1601,6 +1601,61 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     },
     TIMEOUT,
   );
+
+  for (const [timing, name] of [
+    ["burst", "a second /close right after the first ends fx and still shows the first close's notice, once"],
+    ["shown", "a second /close after the first close's notice shows ends fx without showing that notice again"],
+    ["switched", "/close then /launch in one burst leaves the first close's notice owed, and /quit shows it once"],
+  ] as const) {
+    test(
+      name,
+      async () => {
+        // The first /close closes the launched instance and owes the notice for its queued prompt. The second closes
+        // the last instance and ends fx. Right after the first, fx ends before a frame paints that notice, so the
+        // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
+        const respond = (body: string) => {
+          const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+          if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+          return answerByLetter(body);
+        };
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session }) => {
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C behind the turn");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          session.sendLiteralImmediate("/close");
+          session.sendKeysImmediate(["Enter"]);
+          if (timing === "shown") {
+            await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+          }
+          if (timing === "switched") {
+            // A new instance takes the screen before a frame paints main's transcript, which holds the notice.
+            session.sendLiteralImmediate("/launch");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+            await session.waitForComposer(15_000);
+            await session.sendText("/quit");
+          } else {
+            session.sendLiteralImmediate("/close");
+            session.sendKeysImmediate(["Enter"]);
+          }
+          expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(0);
+          const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(printed.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        });
+      },
+      TIMEOUT,
+    );
+  }
 
   for (const command of ["/close", "/new"] as const) {
     test(

@@ -158,9 +158,14 @@ pub const TurnHooks = struct {
 
     /// The event hooks match for `name` and `match_value`, with no fields
     /// yet. For an MCP tool, `mcp` holds its names: a matcher on its
-    /// permission name fires too, and so does a list of names that spells a
-    /// name an older fx cut short or numbered, to deny or ask. An allow from
-    /// a hook stands only as `permissions.mcpAllowStands` says. The scope
+    /// permission name fires too, and so does one that spells whole a name an
+    /// older fx cut short or numbered (`mcp_tool_names.olderFxAliasOf`). A
+    /// hook matched only by an older name runs every action but an allow: it
+    /// can deny or ask, change the input or the output, add context, or stop
+    /// the turn, and its allow counts as no decision. It runs whatever tools
+    /// the MCP servers list now, so a server that lists a tool with that name
+    /// never stops a hook the person trusted from running for this tool. Any
+    /// other allow stands only as `permissions.mcpAllowStands` says. The scope
     /// holds the turn's captured mode; a dispatch puts in the live one, which
     /// no matcher reads.
     fn matchingEvent(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8, mcp: ?types.McpPermission) hooks_engine.Event {
