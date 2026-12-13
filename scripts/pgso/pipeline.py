@@ -71,6 +71,7 @@ def check_profile_use_stderr(stderr: str) -> None:
     for line in stderr.splitlines():
         if line.strip():
             emit_progress(f"profile use: {line.strip()}")
+from scripts import zig_verbose
 from scripts.pgso.toolchain import DEFAULT_TARGET, IR_MERGE_SIMILAR_SCRIPT, Toolchain
 from scripts.zig_imports import display
 
@@ -506,8 +507,9 @@ def zig_build_argv(
 
 
 def zig_build_env(paths: PipelinePaths) -> dict[str, str]:
+    # The commands that `emit_bitcode` reads come without color.
+    environment = zig_verbose.without_color(os.environ)
     # `zig build` takes its global cache only from the environment.
-    environment = os.environ.copy()
     environment["ZIG_GLOBAL_CACHE_DIR"] = str(paths.global_cache)
     return environment
 
@@ -689,17 +691,10 @@ def build_control(
 # `zig build` can't pass it to one step, so `pgso-ir` runs with `--verbose` and
 # the compile it printed runs again with the flag. With no binary to emit, that
 # compile stops before LLVM's passes.
-_VERBOSE_COMMAND = "info(verbose): "
-
-
 def unoptimized_bitcode_argv(build_output: str, bitcode: pathlib.Path) -> tuple[str, ...]:
     """The compile `zig build pgso-ir --verbose` printed, changed to write the
     module Zig generated to `bitcode` and nothing else."""
-    compiles = [
-        line.split(_VERBOSE_COMMAND, 1)[1]
-        for line in build_output.splitlines()
-        if _VERBOSE_COMMAND in line and " -femit-llvm-bc" in line
-    ]
+    compiles = [command for command in zig_verbose.commands(build_output) if " -femit-llvm-bc" in command]
     if len(compiles) != 1:
         raise PgsoError(f"pgso-ir must print one compile that emits LLVM bitcode, found {len(compiles)}")
     argv = shlex.split(compiles[0])
