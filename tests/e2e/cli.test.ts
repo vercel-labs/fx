@@ -588,12 +588,15 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(r.code).toBe(0);
         expect(r.stderr).toBe("");
         expect(r.stdout).toContain(
-          "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]",
+          "Usage:\n  fx acp [login] [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]",
         );
         expect(r.stdout).toContain("--model <id>");
         expect(r.stdout).toContain("--ultrafast");
         expect(r.stdout).toContain("--no-ultrafast");
         expect(r.stdout).toContain("--log-file <path>");
+        expect(r.stdout).toContain(
+          "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.",
+        );
       }
     },
     TIMEOUT,
@@ -632,9 +635,36 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(result.stdout).toBe("");
         expect(result.stderr).toBe(
           problem +
-            "usage: fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
+            "usage: fx acp [login] [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
         );
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp runs the login a client appends to the flags its editor starts fx acp with",
+    async () => {
+      // A host-managed profile answers the login at once, with no terminal.
+      const env = { FX_AUTH_MODE: "host-managed" };
+      const login = await runFx(["login"], { env });
+      expect(login.code).toBe(0);
+      expect(login.stdout).toContain("Authentication is managed by the host.");
+      const configured: string[][] = [
+        [],
+        ["--full-access"],
+        ["--model", "openai/gpt-5", "--effort", "high"],
+        ["--log-file", join(tmpdir(), "fx-acp-login-unused.log")],
+      ];
+      for (const flags of configured) {
+        const r = await runFx(["acp", ...flags, "login"], { env });
+        expect([flags, r.code, r.stdout, r.stderr]).toEqual([flags, 0, login.stdout, login.stderr]);
+      }
+      // A flag the server would refuse is still a usage error.
+      const refused = await runFx(["acp", "--bogus", "login"], { env });
+      expect(refused.code).toBe(2);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toContain("fx acp: unknown flag --bogus\n");
     },
     TIMEOUT,
   );
@@ -17336,9 +17366,19 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const MCP_QUESTION = "Choose a number or enter a value";
   const COPY_QUESTION = "Copy this repository";
 
+  // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
+  // so no byte of one is left as text (FXC-4133).
   function plainText(text: string): string {
-    return text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\r/g, "");
+    return text
+      .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
+      .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+      .replace(/\x1b[ -\/]*[0-~]/g, "")
+      .replace(/\r/g, "");
   }
+
+  test("plainText leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(plainText("pa01\x1b7pa02\x1b(Bpa03\r\n")).toBe("pa01pa02pa03\n");
+  });
 
   function countOf(text: string, needle: string): number {
     return text.split(needle).length - 1;

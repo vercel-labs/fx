@@ -418,24 +418,56 @@ test "markdown document rows each close the styles and links they open" {
     try std.testing.expect(try expectRowsFit(rows, 24) > 2);
 
     var lines = std.mem.splitScalar(u8, rows, '\n');
+    var links: usize = 0;
     while (lines.next()) |line| {
-        var bold = false;
-        var link = false;
-        var index: usize = 0;
-        while (index < line.len) {
-            if (line[index] != 0x1b) {
-                index += 1;
-                continue;
-            }
-            const end = display_width.ansiSequenceEnd(line, index);
-            const sequence = line[index..end];
-            if (std.mem.eql(u8, sequence, "\x1b[1m")) bold = true;
-            if (std.mem.eql(u8, sequence, "\x1b[22m") or std.mem.eql(u8, sequence, "\x1b[0m")) bold = false;
-            if (std.mem.startsWith(u8, sequence, "\x1b]8;")) link = !std.mem.startsWith(u8, sequence, "\x1b]8;;");
-            index = end;
+        const left = rowLeavesOpen(line);
+        try std.testing.expect(!left.bold);
+        try std.testing.expect(!left.link);
+        links += std.mem.count(u8, line, "https://example.com/a");
+    }
+    // The label wraps, so more than one row opens the link and closes it.
+    try std.testing.expect(links > 1);
+}
+
+/// Whether the row `line` leaves bold or a link open at its end. Links are
+/// read by the one OSC 8 parser (R1.8): this read an opener with empty
+/// parameters as a close, a close with parameters as an opener, and an OSC 8
+/// with no second `;`, which is no link, as an opener (FXC-4214).
+fn rowLeavesOpen(line: []const u8) struct { bold: bool, link: bool } {
+    const link_rows = @import("../../core/shared/link_rows.zig");
+    var bold = false;
+    var link: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < line.len) {
+        if (line[index] != 0x1b) {
+            index += 1;
+            continue;
         }
-        try std.testing.expect(!bold);
-        try std.testing.expect(!link);
+        const end = display_width.ansiSequenceEnd(line, index);
+        const sequence = line[index..end];
+        if (std.mem.eql(u8, sequence, "\x1b[1m")) bold = true;
+        if (std.mem.eql(u8, sequence, "\x1b[22m") or std.mem.eql(u8, sequence, "\x1b[0m")) bold = false;
+        link_rows.updateLink(sequence, &link);
+        index = @max(end, index + 1);
+    }
+    return .{ .bold = bold, .link = link != null };
+}
+
+test "rowLeavesOpen reads OSC 8 as the terminal does" {
+    const Case = struct { line: []const u8, link: bool };
+    for ([_]Case{
+        // An opener with empty parameters, ended by ESC \ or by BEL.
+        .{ .line = "\x1b]8;;https://example.com\x1b\\a", .link = true },
+        .{ .line = "\x1b]8;;https://example.com\x07a", .link = true },
+        // A close with parameters, after an opener with them.
+        .{ .line = "\x1b]8;id=1;https://example.com\x1b\\a\x1b]8;id=1;\x1b\\", .link = false },
+        // A close ended by BEL.
+        .{ .line = "\x1b]8;;https://example.com\x07a\x1b]8;;\x07", .link = false },
+        // An OSC 8 with no second `;` is no link.
+        .{ .line = "\x1b]8;https://example.com\x1b\\a", .link = false },
+    }) |case| {
+        errdefer std.debug.print("line {f}\n", .{std.zig.fmtString(case.line)});
+        try std.testing.expectEqual(case.link, rowLeavesOpen(case.line).link);
     }
 }
 

@@ -89,6 +89,7 @@ const libfx_provider_tool_registry = tool_dispatch.Registry{ .tools = &libfx_pro
 const AcpMethod = enum {
     request_cancel,
     initialize,
+    authenticate,
     session_cancel,
     session_new,
     session_load,
@@ -117,6 +118,7 @@ const AcpMethod = enum {
     fn parse(method: []const u8) AcpMethod {
         if (std.mem.eql(u8, method, "$/cancel_request")) return .request_cancel;
         if (std.mem.eql(u8, method, "initialize")) return .initialize;
+        if (std.mem.eql(u8, method, "authenticate")) return .authenticate;
         if (std.mem.eql(u8, method, "session/cancel")) return .session_cancel;
         if (std.mem.eql(u8, method, "session/new")) return .session_new;
         if (std.mem.eql(u8, method, "session/load")) return .session_load;
@@ -164,6 +166,9 @@ const AcpMethod = enum {
             => false,
             .session_list,
             .session_remove,
+            // A turn borrows the credential it started with, so a sign-in
+            // that replaces it waits for the turn to end.
+            .authenticate,
             .session_prompt,
             .session_set_config_option,
             .libfx_checkpoint,
@@ -494,6 +499,11 @@ pub const ServerState = struct {
     /// A launch credential read that another credential replaced
     /// (`supersedeStartupCredential`), until it ends.
     abandoned_startup_read: ?*startup_credential_read.Read = null,
+    /// Set when `initialize` found no sign-in: the model source the Token
+    /// Pass check takes once the first one arrives (`adoptFirstSignIn`).
+    /// Null once that sign-in started the checks, or when `initialize` found
+    /// a sign-in or left one to its launch read.
+    awaiting_first_sign_in: ?config_runtime.ModelSource = null,
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     worker: worker_runtime.WorkerRuntime = .{},
     /// What each report queued in `worker` answers, oldest first, so the
@@ -588,6 +598,10 @@ pub const ServerState = struct {
                 .{@errorName(err)},
             );
         };
+        // The commands' ends and the session's end above can end the
+        // `fx mcp call` bridge's last command, whose own task then stops it:
+        // the server's end collects that task, and the socket goes with it.
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
@@ -1588,11 +1602,8 @@ fn serve(
 
 /// The error reply to a request whose handler failed with `err`.
 fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, err: anyerror) !void {
-    // The words `initialize` answered with when it found no credential.
-    if (err == error.StartupCredentialMissing) return state.writer.writeError(alloc, id, .{
-        .code = ErrorCode.invalid_request,
-        .message = missingCredentialMessage(state.provider),
-    });
+    // A launch read that found no sign-in, as when there was none.
+    if (err == error.StartupCredentialMissing) return state.writer.writeError(alloc, id, missingSignInError(state.provider));
     const auth_notice = auth_runtime.preparationFailureNotice(err);
     try state.writer.writeError(alloc, id, if (err == error.Cancelled) .{
         .code = ErrorCode.request_cancelled,
@@ -2194,6 +2205,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
 
     if (comptime host_target.is_wasm) {
         return switch (method) {
+            .authenticate => handleAuthenticate(state, alloc, msg),
             .session_new => sessions.handleNewWasmSession(state, alloc, msg),
             .session_load => sessions.handleLoadWasmSession(state, alloc, msg),
             .session_list => sessions.handleListWasmSessions(state, alloc, msg),
@@ -2220,6 +2232,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
     }
 
     return switch (method) {
+        .authenticate => handleAuthenticate(state, alloc, msg),
         .session_new => sessions.handleNewSession(state, alloc, msg),
         .session_load => sessions.handleLoadSession(state, alloc, msg),
         .session_resume => sessions.handleResumeSession(state, alloc, msg),
@@ -3630,6 +3643,9 @@ const InitializeRequest = struct {
     client_fs_read: bool = false,
     client_fs_write: bool = false,
     client_terminal: bool = false,
+    /// The client runs terminal auth methods (`clientCapabilities.auth.terminal`,
+    /// or `_meta.terminal-auth` in clients that predate that field).
+    client_terminal_auth: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
     client_config_option_updates: bool = false,
@@ -3688,6 +3704,17 @@ fn parseInitializeRequest(
     }
     if (capabilities.object.get("terminal")) |value| {
         request.client_terminal = value == .bool and value.bool;
+    }
+    if (capabilities.object.get("auth")) |auth| {
+        if (auth == .object) if (auth.object.get("terminal")) |value| {
+            request.client_terminal_auth = value == .bool and value.bool;
+        };
+    }
+    // Clients that predate `auth.terminal` mark the same support here.
+    if (capabilities.object.get("_meta")) |meta| {
+        if (meta == .object) if (meta.object.get("terminal-auth")) |value| {
+            if (value == .bool and value.bool) request.client_terminal_auth = true;
+        };
     }
     request.client_config_option_updates = acp_types.fxMetaBool(capabilities.object, "configOptionUpdates") orelse false;
     request.client_elicitation = elicitation.parseAcpCapabilities(capabilities);
@@ -4541,10 +4568,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     // there, which asks nothing of the person; the Keychain
                     // read runs beside the request loop.
                     if (!credentials.savedCredentialMayExist(state.cfg.secret_store, state.provider, preferred)) {
-                        return state.writer.writeError(alloc, msg.id, .{
-                            .code = ErrorCode.invalid_request,
-                            .message = missingCredentialMessage(state.provider),
-                        });
+                        break :routed null;
                     }
                     state.startup_credential = .{
                         .read = try startup_credential_read.Read.start(state.alloc, state.cfg.gateway_provider.oauth_transport, state.cfg.secret_store, deferred, catalog_update.startupReadEndedFd(state)),
@@ -4567,35 +4591,29 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     state.provider,
                     preferred,
                 );
+            // No usable sign-in yet: the reply offers the login, and the
+            // first request that needs one names it (`signInRequiredError`).
             routed_credential = prepared catch |err| switch (err) {
-                error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = credentials.google_sign_in_required_message,
-                }),
-                error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = credentials.google_session_damaged_message,
-                }),
+                error.GoogleSignInRequired, error.GoogleSessionDamaged => break :routed null,
                 else => return err,
             };
-            if (routed_credential == null) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = missingCredentialMessage(state.provider),
-                });
-            }
+            if (routed_credential == null) break :routed null;
             break :routed &routed_credential.?;
         };
         if (found) |credential| {
-            if (credential.token.len == 0 and credential.source != .configured) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = missingCredentialMessage(state.provider),
-                });
+            if (credential.token.len != 0 or credential.source == .configured) {
+                adoptServerCredential(state, credential);
             }
-            adoptServerCredential(state, credential);
         }
     }
+    // Whether a sign-in is in hand, so the catalog and Token Pass starts
+    // below can use it. A launch read still running leaves this false until
+    // it ends (`adoptStartupCredential` starts them).
+    const credential_ready = state.credential_source != null;
+    // With no sign-in and no launch read, the first sign-in starts them
+    // (`adoptFirstSignIn`).
+    const signed_out = !credential_ready and state.startup_credential == null;
+    state.awaiting_first_sign_in = if (signed_out and !state.cfg.minimalKernel()) startup.model_source else null;
 
     state.permission_mode = startup.permission_mode;
     state.permission_rules.deinit(state.alloc);
@@ -4622,7 +4640,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
     if (comptime !host_target.is_wasm) {
         // Else the check starts once the read ends (`adoptStartupCredential`).
-        if (!state.cfg.minimalKernel() and state.startup_credential == null) startTokenPassCheck(state, alloc, startup.model_source);
+        if (!state.cfg.minimalKernel() and state.startup_credential == null and credential_ready) startTokenPassCheck(state, alloc, startup.model_source);
     }
     state.context_enabled = startup.context_enabled;
     state.session_titles = startup.session_title_generation;
@@ -4646,7 +4664,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // while the client goes on (`awaitFirstCatalogLoad`). The load needs
         // the credential: while the read runs, it starts once the read ends
         // (`adoptStartupCredential`).
-        if (state.startup_credential == null) {
+        if (state.startup_credential == null and credential_ready) {
             startFirstCatalogLoad(state, startup_catalog, request.client_config_option_updates);
             // The checks below read the start model, which the catalog's Token
             // Pass marks can change, so a check that reads the catalog takes its
@@ -4670,7 +4688,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.cfg.fast_override) |fast| {
         if (!try applyFastOverride(state, alloc, msg, fast)) return;
     }
-    if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode)) return;
+    // Only the person's own catalog can verify ultrafast, so a signed-out
+    // reply keeps the setting and offers the login; the prompt checks it
+    // once a sign-in exists (`ultrafastPromptAllowed`).
+    if (!signed_out) {
+        if (!try applyUltrafastOverride(state, alloc, msg, state.turn_settings.ultrafast_mode)) return;
+    }
 
     state.terminal_ui = request.terminal_ui;
     state.client_fs_read = request.client_fs_read;
@@ -4703,8 +4726,82 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_over_acp = false,
         .mcp_sse = false,
         .history_pages = session_sink.hostReadsHistoryPages(),
+        // A host that manages auth supplies the credential itself, so the
+        // login fx runs in a terminal would change nothing for it.
+        .terminal_auth = request.client_terminal_auth and state.cfg.auth_mode != .host_managed,
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+}
+
+/// ACP's `auth_required` error for a route with no sign-in, with the text
+/// that names the login to run. Every request that needs a sign-in answers
+/// a missing one with it, so the client can offer the login there.
+pub fn missingSignInError(provider: model_provider.ProviderId) jsonrpc.RpcError {
+    return .{ .code = ErrorCode.authentication_required, .message = missingCredentialMessage(provider) };
+}
+
+/// `missingSignInError`, or a Google sign-in that must be made again, when
+/// `err` says the route has no usable sign-in; null for any other error.
+pub fn signInRequiredError(err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
+    const message = switch (err) {
+        error.ProviderCredentialUnavailable, error.StartupCredentialMissing => return missingSignInError(provider),
+        error.GoogleSignInRequired => credentials.google_sign_in_required_message,
+        error.GoogleSessionDamaged => credentials.google_session_damaged_message,
+        else => return null,
+    };
+    return .{ .code = ErrorCode.authentication_required, .message = message };
+}
+
+pub fn writeAuthenticationRequired(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, provider: model_provider.ProviderId) !void {
+    return state.writer.writeError(alloc, id, missingSignInError(provider));
+}
+
+/// `authenticate` for the terminal method fx advertises. ACP v1 clients run
+/// the method's args in a terminal and reconnect instead of calling this, so
+/// the answer takes a sign-in saved since `initialize`, for a client that
+/// sends the request anyway.
+fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const method_id = parseAuthenticateMethodId(alloc, msg.params_raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "Invalid authenticate params",
+        }),
+    };
+    defer alloc.free(method_id);
+    if (!std.mem.eql(u8, method_id, acp_types.terminal_auth_method_id)) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "Unknown authentication method",
+        });
+    }
+    // The sign-in runs in another process, so the launch's read is stale.
+    supersedeStartupCredential(state);
+    const prepared = prepareCredentialForProvider(state, state.provider) catch |err|
+        return state.writer.writeError(alloc, msg.id, signInRequiredError(err, state.provider) orelse return err);
+    // A live credential already fits the route; nothing else to take.
+    if (prepared == null) return state.writer.writeResponse(alloc, msg.id, "{}");
+    var credential = prepared.?;
+    defer credential.deinit(alloc);
+    if (!adoptFirstSignIn(state, state.provider, &credential)) {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(state, &credential);
+    }
+    return state.writer.writeResponse(alloc, msg.id, "{}");
+}
+
+fn parseAuthenticateMethodId(alloc: Allocator, params: ?[]const u8) error{ InvalidAuthenticateParams, OutOfMemory }![]u8 {
+    const raw = params orelse return error.InvalidAuthenticateParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAuthenticateParams,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidAuthenticateParams;
+    const id = parsed.value.object.get("methodId") orelse return error.InvalidAuthenticateParams;
+    if (id != .string) return error.InvalidAuthenticateParams;
+    return alloc.dupe(u8, id.string);
 }
 
 /// Loads wake the reader only for a client that applies `config_option_update`.
@@ -4838,6 +4935,30 @@ fn adoptStartupCredential(state: *ServerState, credential: *credentials.Credenti
         adoptServerCredential(state, credential);
     }
     if (state.cfg.minimalKernel() or !state.initialized) return;
+    startSignInChecks(state, model_source);
+}
+
+/// Makes `credential` the server's when it is the first sign-in for the
+/// server's provider since an `initialize` that found none, then starts the
+/// checks that `initialize` left for it, as `adoptStartupCredential` does for
+/// the launch read. Returns false, and takes nothing, otherwise. Call it with
+/// no prompt running, since the active session takes the credential too.
+pub fn adoptFirstSignIn(state: *ServerState, provider: model_provider.ProviderId, credential: *credentials.Credential) bool {
+    const model_source = state.awaiting_first_sign_in orelse return false;
+    if (!provider.same_authority(state.provider)) return false;
+    state.awaiting_first_sign_in = null;
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(state, credential);
+    }
+    startSignInChecks(state, model_source);
+    return true;
+}
+
+/// What a sign-in opens: the team's Token Pass check and the catalog's first
+/// load, which a client that applies `config_option_update` hears about.
+fn startSignInChecks(state: *ServerState, model_source: config_runtime.ModelSource) void {
     startTokenPassCheck(state, state.alloc, model_source);
     const provider = catalogProviderFor(state, state.provider) orelse return;
     startFirstCatalogLoad(state, provider, state.client_config_option_updates);
@@ -5688,23 +5809,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                         });
                     }
                 }
-                const selected = selectCredentialForProvider(state, session.provider) catch |err| switch (err) {
-                    error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_sign_in_required_message,
-                    }),
-                    error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_session_damaged_message,
-                    }),
-                    else => return err,
-                };
-                if (!selected) {
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(session.provider),
-                    });
-                }
+                const selected = selectCredentialForProvider(state, session.provider) catch |err|
+                    return state.writer.writeError(alloc, msg.id, signInRequiredError(err, session.provider) orelse return err);
+                if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(session.provider));
             }
         }
         // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
@@ -5779,22 +5886,10 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     state.cfg.secret_store,
                     target,
                     if (target == .gateway) state.gateway_source_preference else null,
-                ) catch |err| switch (err) {
-                    error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_sign_in_required_message,
-                    }),
-                    error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_session_damaged_message,
-                    }),
-                    else => return err,
-                };
+                ) catch |err|
+                    return state.writer.writeError(alloc, msg.id, signInRequiredError(err, target) orelse return err);
                 break :credential prepared orelse
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(target),
-                    });
+                    return state.writer.writeError(alloc, msg.id, missingSignInError(target));
             };
             defer if (staged_credential) |*credential| credential.deinit(alloc);
             if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
@@ -6834,10 +6929,24 @@ test "ACP prompt gate policy keeps lifecycle interruption responsive" {
     try std.testing.expect(!AcpMethod.session_close.waitsForActivePrompt());
     try std.testing.expect(AcpMethod.session_list.waitsForActivePrompt());
     try std.testing.expect(AcpMethod.session_prompt.waitsForActivePrompt());
+    try std.testing.expect(!AcpMethod.initialize.waitsForActivePrompt());
+    try std.testing.expect(AcpMethod.authenticate.waitsForActivePrompt());
     try std.testing.expect(AcpMethod.session_set_config_option.waitsForActivePrompt());
     try std.testing.expect(!AcpMethod.session_set_mode.waitsForActivePrompt());
     try std.testing.expect(!AcpMethod.libfx_steer.waitsForActivePrompt());
     try std.testing.expect(AcpMethod.unknown.waitsForActivePrompt());
+}
+
+test "ACP initialize request reads the client's terminal auth support" {
+    const alloc = std.testing.allocator;
+    const modern = try parseInitializeRequest(alloc, "{\"protocolVersion\":1,\"clientCapabilities\":{\"auth\":{\"terminal\":true}}}", false);
+    try std.testing.expect(modern.client_terminal_auth);
+    const legacy = try parseInitializeRequest(alloc, "{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"terminal-auth\":true}}}", false);
+    try std.testing.expect(legacy.client_terminal_auth);
+    // `terminal` alone says the client hosts terminal/* methods, not that it
+    // runs a terminal sign-in.
+    const terminal_only = try parseInitializeRequest(alloc, "{\"protocolVersion\":1,\"clientCapabilities\":{\"terminal\":true}}", false);
+    try std.testing.expect(!terminal_only.client_terminal_auth);
 }
 
 test "ACP initialize request validation requires a uint16 protocol version" {
@@ -7283,11 +7392,14 @@ const HeldKeychainFixture = struct {
     }
 };
 
+const terminal_auth_initialize_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"terminal\":true,\"_meta\":{\"terminal-auth\":true}}}}";
 const initialize_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}";
 /// The app's `initialize`: it applies `config_option_update`, so setup
 /// replies answer before the catalog and its options follow.
 const app_initialize_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"_meta\":{\"fx\":{\"configOptionUpdates\":true}}}}}";
 const new_session_line_2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}";
+const authenticate_line_3 = std.fmt.comptimePrint("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{{\"methodId\":\"{s}\"}}}}", .{acp_types.terminal_auth_method_id});
+const unknown_authenticate_line_4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":\"elsewhere\"}}";
 const new_session_line_3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}";
 
 test "ACP initialize answers before a slow Keychain read of the fx login ends, and session/new waits for it and gets that login" {
@@ -7564,18 +7676,93 @@ test "an fx login the Keychain holds but does not hand over fails the first prom
     try std.testing.expectEqual(@as(usize, 3), fixture.keychain.load_calls);
 }
 
-test "ACP initialize with no saved credential answers that it is missing without a Keychain read" {
+test "ACP initialize with no saved credential offers the terminal login, and a session asks for it" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     if (fixture.keychain.value) |value| secret.zeroAndFree(std.testing.allocator, value);
     fixture.keychain.value = null;
+    fixture.state.cfg.model_override = "test-model";
+
+    // The registry's auth check marks terminal auth in `_meta`, as clients
+    // that predate `auth.terminal` do.
+    try fixture.request(terminal_auth_initialize_line);
+    try fixture.expectResultReply(1);
+    try std.testing.expect(fixture.state.initialized);
+    try std.testing.expectEqual(@as(usize, 0), fixture.keychain.load_calls);
+    {
+        const parsed = try fixture.reply(1);
+        defer parsed.deinit();
+        const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), methods.len);
+        try std.testing.expectEqualStrings(acp_types.terminal_auth_method_id, methods[0].object.get("id").?.string);
+        try std.testing.expectEqualStrings("terminal", methods[0].object.get("type").?.string);
+    }
+
+    // A session needs the sign-in its first prompt would send.
+    try fixture.request(new_session_line_2);
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+
+    // So does `authenticate` for the method, until a sign-in exists; a method
+    // fx never advertised is a bad request.
+    try fixture.request(authenticate_line_3);
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.request(unknown_authenticate_line_4);
+    try fixture.expectErrorReply(4, ErrorCode.invalid_params, "Unknown authentication method");
+}
+
+test "ACP initialize withholds the terminal login from a host that manages auth" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.auth_mode = .host_managed;
+
+    try fixture.request(terminal_auth_initialize_line);
+    try fixture.expectResultReply(1);
+    const parsed = try fixture.reply(1);
+    defer parsed.deinit();
+    const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
+    try std.testing.expectEqual(@as(usize, 0), methods.len);
+}
+
+test "ACP authenticate takes the sign-in saved since initialize" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.keychain.hold_loads = false;
 
     try fixture.request(initialize_line);
-    try fixture.expectErrorReply(1, ErrorCode.invalid_request, missingCredentialMessage(.gateway));
-    try std.testing.expect(!fixture.state.initialized);
-    try std.testing.expectEqual(@as(usize, 0), fixture.keychain.load_calls);
+    try fixture.expectResultReply(1);
+    try fixture.request(authenticate_line_3);
+    try fixture.expectResultReply(3);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+}
+
+test "a launch Keychain read that finds no fx login answers the prompt with auth_required and the login hint" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.model_override = "test-model";
+
+    try fixture.request(app_initialize_line);
+    try fixture.expectResultReply(1);
+    try fixture.keychain.awaitLoadStarted();
+    // The read is the session's sign-in, so the session opens before it ends.
+    try fixture.request(new_session_line_2);
+    try fixture.expectResultReply(2);
+    const session_id = try fixture.sessionIdOf(2);
+    defer alloc.free(session_id);
+    // The login is gone by the time the Keychain answers, as after `fx logout`.
+    if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
+    fixture.keychain.value = null;
+    fixture.keychain.release();
+    try fixture.sessionRequest(3, "session/prompt", session_id, prompt_params);
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
 }
 
 test "EOF while a request waits for the Keychain read ends the request, and shutdown waits for the read" {
@@ -9325,4 +9512,20 @@ test "ACP missingCredentialMessage returns provider-specific guidance for every 
     try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
     try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
     try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+}
+
+test "ACP answers every missing or expired sign-in with auth_required, and no other error" {
+    const cases = [_]struct { err: anyerror, message: []const u8 }{
+        .{ .err = error.ProviderCredentialUnavailable, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.StartupCredentialMissing, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.GoogleSignInRequired, .message = credentials.google_sign_in_required_message },
+        .{ .err = error.GoogleSessionDamaged, .message = credentials.google_session_damaged_message },
+    };
+    for (cases) |case| {
+        const answer = signInRequiredError(case.err, .codex).?;
+        try std.testing.expectEqual(ErrorCode.authentication_required, answer.code);
+        try std.testing.expectEqualStrings(case.message, answer.message);
+    }
+    try std.testing.expect(signInRequiredError(error.CredentialStorageUnavailable, .gateway) == null);
+    try std.testing.expect(signInRequiredError(error.OutOfMemory, .gateway) == null);
 }

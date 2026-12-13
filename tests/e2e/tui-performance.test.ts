@@ -134,7 +134,9 @@ function summary(values: readonly number[]) {
 }
 
 function stripTerminalEscapes(text: string): string {
-  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  // CSI and OSC first, then every other ECMA-35 escape, such as ESC 7 or
+  // ESC ( B, so no byte of one is left as text (FXC-4133).
+  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g, "");
 }
 
 function frameLatency(
@@ -1170,6 +1172,10 @@ describe("tape helpers", () => {
     expect(stripTerminalEscapes("\x1b[38:2::255:0:0m[All]")).toBe("[All]");
     expect(stripTerminalEscapes("\x1b[>4;2m[All]")).toBe("[All]");
     expect(stripTerminalEscapes("\x1b[0 q[All]")).toBe("[All]");
+  });
+
+  test("stripTerminalEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(stripTerminalEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b$(Bpa04")).toBe("pa01pa02pa03pa04");
   });
 
   test("stripTerminalEscapes removes OSC sequences ended by BEL or by ST", () => {

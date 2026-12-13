@@ -75,7 +75,6 @@ test {
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
-    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/monitor/schedule.zig");
     _ = @import("core/output/diff.zig");

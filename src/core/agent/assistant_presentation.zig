@@ -544,15 +544,20 @@ pub const MarkdownProcessor = struct {
             // or the shorter decided part could still fit under the pipe
             // buffer cap and join them.
             if (preview.in_pipe_block and !table_row) try preview.finalizePipeBlock(alloc, &out, completions.table);
+            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             // The open line shows only what later bytes cannot change, so no
             // shown word changes its style or kind (FXC-2779). Table rows keep
             // their own preview.
             if (!table_row) {
+                // The cut reads the line as it shows. A control byte in the
+                // raw line can turn a link off that its escaped form turns on.
+                try preview.makeOpenLineTerminalSafe(alloc);
+                const shown_bytes = preview.line_buf.items.len;
                 preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
+                if (preview.line_buf.items.len != shown_bytes) result.open_end_applied = true;
                 // What is left is decided, so it renders as committed text does.
                 preview.open_line_mode = .committed;
             }
-            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             hideBlockMarkersOnlyLine(&preview, &result);
             // Only a line that can be a table header gets the guessed
             // delimiter row. A cut line is prose, though its decided part
@@ -696,6 +701,15 @@ pub const MarkdownProcessor = struct {
         self.safe_line.clearRetainingCapacity();
         try text_utils.appendTerminalSafeText(alloc, &self.safe_line, line);
         try self.handleLine(alloc, self.safe_line.items, line_has_lf, out, completions);
+    }
+
+    /// Replaces the open line with the copy that `handleModelLine` renders.
+    /// The copy holds no control byte and no invalid UTF-8, so the copy that
+    /// `handleModelLine` makes of it later is the same bytes.
+    fn makeOpenLineTerminalSafe(self: *MarkdownProcessor, alloc: Allocator) !void {
+        self.safe_line.clearRetainingCapacity();
+        try text_utils.appendTerminalSafeText(alloc, &self.safe_line, self.line_buf.items);
+        std.mem.swap(std.ArrayList(u8), &self.line_buf, &self.safe_line);
     }
 
     fn handleLine(
@@ -5325,11 +5339,16 @@ fn expectNoRawMarks(plain: []const u8) !void {
 /// rule 4 hides, such as "1.", holds a digit but shows nothing.
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
-    // Only the decided words of the open line show; the rest waits for later bytes.
+    // Only the decided words of the open line show; the rest waits for later
+    // bytes. The preview cuts the line as it shows, its terminal-safe copy.
+    var safe_open: std.ArrayList(u8) = .empty;
+    defer safe_open.deinit(alloc);
     const decided = if (p.in_code_block or try opensTableRowSafe(alloc, p))
         p.line_buf.items
-    else
-        p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
+    else blk: {
+        try text_utils.appendTerminalSafeText(alloc, &safe_open, withoutIncompleteUtf8(p.line_buf.items));
+        break :blk safe_open.items[0..try inline_render.decidedOpenLength(alloc, safe_open.items)];
+    };
     const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
     const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
     for (parts) |held| {
@@ -5698,6 +5717,13 @@ test "a pipe line that its escaped bytes push past the cap shows only its decide
     const whole = try std.mem.concat(alloc, u8, &.{ table.items, "| \x1b\x1b\x1b **bo and no close\n" });
     defer alloc.free(whole);
     try expectShownBeforeFinal(alloc, pushed, whole);
+}
+
+test "an open line with a control byte is cut where its shown words are decided" {
+    const alloc = std.testing.allocator;
+    // Raw, the control byte makes the address no link, so the cut may fall
+    // inside the brackets. Escaped, as the line shows, the address is a link.
+    try expectShownBeforeFinal(alloc, "[a b](https://x\x01y)", "[a b](https://x\x01y) end");
 }
 
 test "a header row that leaves no room for a delimiter row never previews as a table" {

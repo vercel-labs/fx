@@ -61,6 +61,8 @@ const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
 const crash_panic = @import("core/app/crash_panic.zig");
 const acp_runner = @import("core/cli/acp_runner.zig");
 const closer = @import("core/agent/runtime/closer.zig");
+const mcp_call_bridge = @import("core/tool_bridge/tool_bridge.zig").bridge;
+const cache_warmer = @import("core/agent/runtime/cache_warmer.zig");
 const acp_server = @import("acp/server.zig");
 const app_input_runtime = @import("core/app/app_input_runtime.zig");
 const input_full_transcript_runtime = @import("core/app/input_full_transcript_runtime.zig");
@@ -1601,6 +1603,13 @@ const App = struct {
         // is left (`closer.stopEveryChild`).
         shutdown_trace.begin("mcp_servers_signal");
         self.mcp.deinitForProcessExit();
+        // The tasks agents' closes left end here, by the handover: the agents'
+        // ends above can end the `fx mcp call` bridge's last command, whose
+        // own task stops it and removes the socket, and a closed agent's
+        // cache warmer task ends once its cancelled ping returns.
+        shutdown_trace.begin("left_tasks_end");
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(handover_ms);
+        cache_warmer.finishLeftForExit(handover_ms);
         // The `/mods` jobs' commands and every other child stop here by how
         // each stops (`process_group.stopEvery`), and the tool images the
         // terminal drew go (`closer.setRemoveFiles`).
@@ -1660,7 +1669,8 @@ const App = struct {
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
-        // agent's session closed its own warmer with it.
+        // agent's close left its own warmer's task, which `left_tasks_end`
+        // awaits below.
         main_agent.session.closeCacheWarmer();
         shutdown_trace.begin("finished_prompts_settle");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
@@ -1685,6 +1695,13 @@ const App = struct {
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
+        // The agents' closes left tasks that this teardown, which the
+        // process outlives, awaits: the `fx mcp call` bridge's stop, whose
+        // socket goes with it, and each closed agent's cache warmer, whose
+        // ping must end before the providers go below.
+        shutdown_trace.begin("left_tasks_end");
+        if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
+        cache_warmer.awaitLeft();
         shutdown_trace.begin("session_close");
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
@@ -1709,6 +1726,7 @@ const App = struct {
         main_agent.session_title.deinit(self.alloc);
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistence(self, main_agent);
+        SessionAppRuntime.finishCaptureMaintenance(self, main_agent);
         self.provider_selection.deinit();
         if (self.requested_resume) |*target| {
             target.deinit(self.alloc);
@@ -6814,6 +6832,11 @@ test "session reset traces and clears active paste state" {
 
 /// The `shutdown` trace that `run` writes for an app with no terminal and no session. Caller owns the text.
 fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
+    return shutdownTraceWithScopes(alloc, "shutdown", run);
+}
+
+/// `shutdownTraceOf` with the trace scopes `scopes` names.
+fn shutdownTraceWithScopes(alloc: Allocator, scopes: []const u8, comptime run: fn (*App) void) ![]const u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -6822,7 +6845,7 @@ fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, scopes);
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -6872,10 +6895,44 @@ test "app teardown names each step that can wait when it starts" {
     try expectStageBeginsInOrder(alloc, trace, &.{
         "stream_stop",        "background_stops",        "children_stop",           "worker_join",
         "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
-        "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
-        "trace_job_join",     "folder_trust_stop",       "mcp_children_terminate",  "mods_stop",
-        "file_index_join",    "hook_runtimes_stop",      "credentials_save",        "workspace_stop",
+        "left_tasks_end",     "session_close",           "transcript_loads_stop",   "persistence_finalize",
+        "hook_job_join",      "trace_job_join",          "folder_trust_stop",       "mcp_children_terminate",
+        "mods_stop",          "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
+}
+
+test "app teardown waits for a closed agent's warmer whose ping is on the wire before it frees the providers" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // An agent's close left its warmer while its ping is on the wire.
+    var held: cache_warmer.LeftHeldPingForTest = .{};
+    try held.start();
+    const Releaser = struct {
+        /// Lets the ping return once the teardown waits for it, or once the
+        /// teardown returned without waiting.
+        fn run(ping: *cache_warmer.LeftHeldPingForTest, awaits: u32, teardown_returned: *std.atomic.Value(bool)) void {
+            while (cache_warmer.leftAwaitsForTest() == awaits and !teardown_returned.load(.acquire)) std.atomic.spinLoopHint();
+            ping.release();
+        }
+    };
+    var teardown_returned: std.atomic.Value(bool) = .init(false);
+    var releaser = try io.concurrent(Releaser.run, .{ &held, cache_warmer.leftAwaitsForTest(), &teardown_returned });
+    const traced = shutdownTraceWithScopes(alloc, "shutdown,cache_warming", App.deinit);
+    teardown_returned.store(true, .release);
+    releaser.await(io);
+    // A teardown that did not wait left the warmer; collected here, so the
+    // next test starts with nothing of this one.
+    cache_warmer.awaitLeft();
+    const trace = try traced;
+    defer alloc.free(trace);
+    // The ping returned inside the step that ends what the agents' closes
+    // left, which comes before the providers go (`persistence_finalize`).
+    const returned_at = std.mem.find(u8, trace, "event=held_ping_returned") orelse return error.TestExpectedPingReturned;
+    const step_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=left_tasks_end ") orelse return error.TestExpectedStageBegin;
+    const next_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=session_close ") orelse return error.TestExpectedStageBegin;
+    try std.testing.expect(step_at < returned_at and returned_at < next_at);
 }
 
 /// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
@@ -21116,7 +21173,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try std.testing.expect(persistence.fork_menu.active());
     try sendTerminalBytes(&app, "\r");
     try std.testing.expect(!app.model_cache.fetch_in_flight);
-    try std.testing.expect(app.model_cache.thread == null);
+    try std.testing.expect(app.model_cache.fetch == null);
 
     errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
     try std.testing.expect(!persistence.fork_menu.active());

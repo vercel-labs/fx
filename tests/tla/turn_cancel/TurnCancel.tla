@@ -27,6 +27,12 @@
 (*                                                                         *)
 (* Each Bug value is one old behavior, from the review that found it. A    *)
 (* config with that value must break the rule named for it in check.sh.   *)
+(*                                                                         *)
+(* #5620's deep review found three places where fx did not do what this    *)
+(* model assumed, so the model now has them: the screen's notice writes   *)
+(* "Cancelled" on rows (Settle, ext.on), a turn's reopening write is two  *)
+(* steps with a cancel between them (RewriteBegin, RewriteLand), and side *)
+(* writers put items into the open log turn (SideWrite).                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -57,7 +63,11 @@ Bugs == {"none",
   "mark_before_own_write",   \* the marker marks the open log turn for a turn that has not written yet
   "adopt_before_write",      \* the open log turn takes the later turn's name before its write landed
   \* found while building design a
-  "final_kept_at_reopen"}    \* a turn whose log turn a late commit closed stays final as it opens a new one
+  "final_kept_at_reopen",    \* a turn whose log turn a late commit closed stays final as it opens a new one
+  \* #5620's deep review
+  "notice_final_first",      \* the notice asks "final?" before "a later turn began?", and writes on its rows
+  "clear_final_after_write", \* a reopened turn stops being final only once its opening write landed
+  "side_write_any_owner"}    \* a side writer puts its turn's item into another turn's open log turn
 
 ASSUME Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
 
@@ -84,13 +94,18 @@ VARIABLES
   ended, saved,                 \* the turns that ended, and those whose end was reported saved
   owed,                         \* design a: ended turns whose end the loop saves later
   notice, shownOn, scr,         \* the screen's notices, where each showed "Cancelled", the session on screen
-  crashed, resumed
+  crashed, resumed,
+  ext     \* lastBegun: the turn that began last; on: where each "Cancelled" was
+          \* written; opening, openingMark: a reopening write in flight, and
+          \* whether it carries its turn's mark
 
-vars == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+core == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
           running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
           sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
           logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
           saved, notice, shownOn, scr, crashed, resumed, owed>>
+
+vars == <<core, ext>>
 
 TypeOK ==
   /\ next \in 1..(MaxTurns + 1)
@@ -99,6 +114,8 @@ TypeOK ==
   /\ logOwner \in 0..MaxTurns
   /\ logHolds \subseteq Ids
   /\ notice \in [Ids -> {"none", "cancelling", "cancelled"}]
+  /\ ext \in [lastBegun : 0..MaxTurns, on : [Ids -> {"none", "own", "below", "later"}],
+             opening : 0..MaxTurns, openingMark : BOOLEAN]
 
 Init ==
   /\ next = 1 /\ owner = [t \in Ids |-> None] /\ sessOf = [t \in Ids |-> 0]
@@ -115,6 +132,7 @@ Init ==
   /\ ended = {} /\ saved = {}
   /\ notice = [t \in Ids |-> "none"] /\ shownOn = [t \in Ids |-> 0] /\ scr = 0
   /\ crashed = FALSE /\ resumed = {} /\ owed = {}
+  /\ ext = [lastBegun |-> 0, on |-> [t \in Ids |-> "none"], opening |-> 0, openingMark |-> FALSE]
 
 Fresh == next <= MaxTurns
 
@@ -336,11 +354,30 @@ Save(t, ok) ==
 \* Design a: the running turn writes again after another turn's write closed
 \* its log turn, and opens a new one, with its mark when one was asked for.
 \* Unmarked, a launch can resume it again, so it is not final any more,
-\* unless final_kept_at_reopen.
-Rewrite(ok) ==
-  /\ Design = "a" /\ running /= 0 /\ wrote /\ ~logOpen
-  /\ LET t == running
-         m == t \in markReq
+\* unless final_kept_at_reopen. The write is two steps, as in the code: the
+\* opening batch reads whether the mark was asked for, then lands, and a
+\* cancel can come between them. So the turn stops being final in the first
+\* step, before the batch is written, unless clear_final_after_write; a
+\* batch that carries the mark keeps it final, since neither its landing nor
+\* its loss lets a launch resume the turn. The code clears the flag, then
+\* reads the mark, then sets the flag again for a marked batch: a cancel in
+\* between finds the turn not final, or its mark in the batch.
+RewriteBegin ==
+  /\ Design = "a" /\ running /= 0 /\ wrote /\ ~logOpen /\ ext.opening = 0
+  /\ LET m == running \in markReq IN
+     /\ ext' = [ext EXCEPT !.opening = running, !.openingMark = m]
+     /\ final' = IF Bug \in {"clear_final_after_write", "final_kept_at_reopen"} \/ m THEN final
+                 ELSE final \ {running}
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
+                 sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
+                 logOwner, logHolds, logMarked, marked, ack, flagAck, ended, saved,
+                 notice, shownOn, scr, crashed, resumed, owed>>
+
+RewriteLand(ok) ==
+  /\ ext.opening /= 0 /\ running = ext.opening
+  /\ LET t == ext.opening
+         m == ext.openingMark
      IN IF ~ok
         THEN UNCHANGED <<logOpen, logOwner, logHolds, logMarked, final, marked, ack>>
         ELSE /\ logOpen' = TRUE
@@ -352,10 +389,26 @@ Rewrite(ok) ==
              /\ final' = IF m THEN final \cup {t}
                           ELSE IF Bug = "final_kept_at_reopen" THEN final
                           ELSE final \ {t}
+  /\ ext' = [ext EXCEPT !.opening = 0, !.openingMark = FALSE]
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, ended,
                  saved, flagAck, notice, shownOn, scr, crashed, resumed, owed>>
+
+\* A side writer of the running turn, such as its request's recovery record,
+\* a bridge call, the yield marker, or a model recovery status, writes an item
+\* into the open log turn. The owner gate lets it in only when the running
+\* turn owns that log turn, where its content already is; side_write_any_owner
+\* lets it into another turn's.
+SideWrite ==
+  /\ running /= 0 /\ logOpen /\ ext.opening = 0
+  /\ logOwner = running \/ Bug = "side_write_any_owner"
+  /\ logHolds' = logHolds \cup {running}
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
+                 sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
+                 logOwner, logMarked, final, marked, ack, flagAck, ended, saved,
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 (***************************************************************************)
 (* Cancels                                                                 *)
@@ -513,18 +566,38 @@ Crash ==
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
                  saved, notice, shownOn, scr, owed>>
 
+\* Where the screen writes "Cancelled" for turn t: on t's own rows while t is
+\* the turn that began last, and below a later turn's lines once one began.
+\* notice_final_first: a turn final at the notice's tick gets its rows
+\* rewritten, which are the later turn's when one began.
+NoticeRows(t) ==
+  IF ext.lastBegun \in {0, t} THEN "own"
+  ELSE IF Bug = "notice_final_first" THEN "later"
+  ELSE "below"
+
+\* Steps of the session's writers and of the turn that writes: none runs while
+\* the running turn's reopening write is in flight, which holds the session.
+SessionStep ==
+  \/ Take /\ ext' = [ext EXCEPT !.lastBegun = running']
+  \/ Send /\ UNCHANGED ext
+  \/ \E ok \in Outcomes, continues \in BOOLEAN : FirstWrite(ok, continues) /\ UNCHANGED ext
+  \/ \E ok \in Outcomes : (Finish(ok) \/ MarkSync(ok)) /\ UNCHANGED ext
+  \/ End /\ UNCHANGED ext
+  \/ \E t \in Ids, ok \in Outcomes : Save(t, ok) /\ UNCHANGED ext
+  \/ RewriteBegin
+  \/ SideWrite /\ UNCHANGED ext
+
 Next ==
   /\ ~crashed
-  /\ \/ Crash
+  /\ \/ Crash /\ UNCHANGED ext
      \/ /\ UNCHANGED crashed
-        /\ \/ \E w \in Works : Begin(w) \/ Name(w) \/ Enqueue(w) \/ Fail(w)
-                               \/ Stop(w) \/ StopAct(w) \/ Poll(w)
-           \/ Other \/ Take \/ Reapply \/ Send \/ Close \/ Esc \/ Switch
-           \/ \E ok \in Outcomes, continues \in BOOLEAN : FirstWrite(ok, continues)
-           \/ \E ok \in Outcomes : Finish(ok) \/ MarkSync(ok) \/ Rewrite(ok)
-           \/ End
-           \/ \E t \in Ids, ok \in Outcomes : Save(t, ok)
-           \/ \E t \in Ids : Settle(t)
+        /\ \/ /\ UNCHANGED ext
+              /\ \/ \E w \in Works : Begin(w) \/ Name(w) \/ Enqueue(w) \/ Fail(w)
+                                     \/ Stop(w) \/ StopAct(w) \/ Poll(w)
+                 \/ Other \/ Reapply \/ Close \/ Esc \/ Switch
+           \/ ext.opening = 0 /\ SessionStep
+           \/ \E ok \in Outcomes : RewriteLand(ok)
+           \/ \E t \in Ids : Settle(t) /\ ext' = [ext EXCEPT !.on[t] = NoticeRows(t)]
 
 Spec == Init /\ [][Next]_vars
 
@@ -560,5 +633,8 @@ UncancelledResumes ==
 
 \* F5: a turn the screen said "Cancelled" for never resumes.
 CancelledNeverResumes == \A t \in resumed : notice[t] /= "cancelled"
+
+\* F7: "Cancelled" never lands on a later turn's rows or lines.
+NoticeOffLaterRows == \A t \in Ids : ext.on[t] /= "later"
 
 =============================================================================
