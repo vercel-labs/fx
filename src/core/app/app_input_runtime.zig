@@ -23580,6 +23580,29 @@ test "app_input_runtime after an undone paste that started with a space, a typed
     try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
 }
 
+test "app_input_runtime a bracketed paste that starts with a space after an image fits at the exact limit, and one byte past it does not" {
+    const alloc = std.testing.allocator;
+    const limit = "[Image #1] hello".len;
+    for ([_]struct { paste: []const u8, after: []const u8 }{
+        .{ .paste = " hello", .after = "[Image #1] hello" },
+        .{ .paste = " hello!", .after = "[Image #1] " },
+    }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try stageRoutingImageDraft(&app, "[Image #1] ");
+        app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator = true;
+        _ = app.input_runtime.edit_state.setCursor("[Image #1] ".len);
+        const bracketed = try std.mem.concat(alloc, u8, &.{ "\x1b[200~", case.paste, "\x1b[201~" });
+        defer alloc.free(bracketed);
+
+        try feedRoutingBytesWithLimit(&app, bracketed, limit);
+
+        try std.testing.expectEqualStrings(case.after, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    }
+}
+
 test "app_input_runtime bracketed composer paste normalizes CRLF once" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

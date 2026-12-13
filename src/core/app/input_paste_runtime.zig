@@ -230,7 +230,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             max_input_len: usize,
         ) PasteCaptureTarget {
             const buffer_limit = switch (owner) {
-                .composer => app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len),
+                .composer => composerPasteRoom(app, agent, max_input_len),
                 .auth_code => login_flow.max_manual_code_bytes,
                 .auth_picker => apiKeyRoom(app),
                 .none, .decision_prompt, .question_freeform, .approval_amendment => max_input_len,
@@ -239,6 +239,19 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .owner = owner,
                 .buffer_limit = buffer_limit,
             };
+        }
+
+        /// The bytes a composer paste may hold: the draft's room, and one
+        /// more right after an image's own separator, which takes the
+        /// paste's first space (`pastedTextAtCursor`). The insert checks the
+        /// limit again on the text that lands, so a paste without that space
+        /// cannot pass the limit by this byte.
+        fn composerPasteRoom(app: *App, agent: *AppAgent, max_input_len: usize) usize {
+            const room = app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len);
+            if (app.input_runtime.edit_state.selectionRange() != null) return room;
+            const input = app.input_runtime.edit_state.input.items;
+            if (app.input_runtime.entities.imageWithSeparatorEndingAt(input, app.input_runtime.edit_state.cursor) == null) return room;
+            return room +| 1;
         }
 
         fn composerTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
