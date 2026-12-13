@@ -2408,6 +2408,56 @@ test "a full transcript page prepared while the transcript is closed needs no fr
     try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
 }
 
+// FXC-4420: a resize while Ctrl+O waited for its page kept the open on the
+// old width. A page of that width is not the screen's, so it was dropped and
+// built again at the same width, and Ctrl+O never opened.
+test "a Ctrl+O open that waits for its page follows a resize and opens at the new width" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+    try std.testing.expect(!runtime.requestFullTranscriptOpen());
+    const old_width = runtime.desiredFullTranscriptPageRequest();
+
+    // The page for the old width finishes after the resize.
+    const task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    task.* = .{
+        .source = .{
+            .request = old_width,
+            .range = full_transcript_page.sourceRange(old_width, runtime.notebook.entries.items.len),
+            .styles = .{},
+        },
+        .projection = .{ .styles = .{}, .measured_total_rows = 3 },
+        .prepared_window = .{
+            .source = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(
+                std.heap.c_allocator,
+                try std.heap.c_allocator.dupe(u8, "row\nrow\nrow\n"),
+                old_width.cols,
+                null,
+            ),
+            .start_row = 0,
+        },
+    };
+    task.done.store(true, .release);
+    runtime.full_transcript_page_load.task = task;
+    runtime.layout.cols = 6;
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(!runtime.takeReadyFullTranscriptOpen());
+
+    // The next page is the screen's at its new width, and it opens Ctrl+O.
+    try runtime.prewarmFullTranscriptPage(null, null);
+    const next = runtime.full_transcript_page_load.task orelse return error.TestExpectedPageBuild;
+    try std.testing.expectEqual(@as(u16, 6), next.source.request.cols);
+    if (next.future) |*future| {
+        future.await(io_mod.getIo());
+        next.future = null;
+    }
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+}
+
 test "opening the full transcript leaves compact command projection unchanged" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{
@@ -15585,6 +15635,14 @@ pub const TranscriptRuntime = struct {
                 return;
             }
             self.discardInstalledFullTranscriptPage();
+        }
+        // A pending open waits for the page of the screen it will show. A
+        // resize or a new anchor meanwhile changes that screen, and a page of
+        // the old one never installs (`pollFullTranscriptPageLoad`), so the
+        // open asks for the new one, as a Ctrl+O pressed now would (FXC-4420).
+        if (self.full_transcript_open_request) |pending| {
+            const desired = self.desiredFullTranscriptPageRequest();
+            if (!full_transcript_page.sameSurface(pending, desired)) self.full_transcript_open_request = desired;
         }
         const request = self.full_transcript_open_request orelse
             self.desiredFullTranscriptPageRequest();
