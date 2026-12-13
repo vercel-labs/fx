@@ -3542,6 +3542,55 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
     }
 }
 
+// From #6135's ship gate (FXC-4358): deep enough in quote rails, the SGRs
+// of a line pass the restore log's limit, and the log collapses to the
+// state it leaves, so the wrap cannot read its restore exactly. A tick
+// between two SGRs of the bullet's close then left the rest of the close
+// after an unread restore, which the wrap did not look past, and the
+// item's rows lost their indent.
+test "a paced quoted list keeps its markers wherever a tick ends once its restore log passed its limit" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const opens = [_][]const u8{
+        "\x1b[1;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50;48;2;10;20;30m",
+    };
+    for (opens) |open| for (4..9) |depth| {
+        var theme = shared_theme.fx_dark;
+        theme.quote_open = open;
+        theme.list_marker_open = open;
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        const close = shared_theme.closingFor(open);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..2) |line| {
+            if (line > 0) try text.append(alloc, '\n');
+            for (0..depth) |_| {
+                try text.appendSlice(alloc, open);
+                try text.appendSlice(alloc, "\xe2\x94\x82 ");
+                try text.appendSlice(alloc, close);
+            }
+            try text.appendSlice(alloc, open);
+            try text.appendSlice(alloc, "\xe2\x80\xa2 ");
+            try text.appendSlice(alloc, close);
+            try text.appendSlice(alloc, "item alpha beta gamma delta epsilon");
+        }
+        const cols: u16 = @intCast(2 * depth + 16);
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        errdefer std.debug.print("theme marker open {f} at depth {d}\n", .{ std.zig.fmtString(open), depth });
+        for (1..text.items.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text.items[0..split]) != split) continue;
+            errdefer std.debug.print("tick ends after {f}\n", .{std.zig.fmtString(text.items[0..split])});
+            try expectPacedCells(alloc, text.items, &.{ split, text.items.len - split }, cols, want_cells);
+        }
+    };
+}
+
 /// Checks that `text`, shown by ticks of `lens` bytes, draws `want_cells`
 /// at `cols` columns. Test helper.
 fn expectPacedCells(alloc: Allocator, text: []const u8, lens: []const usize, cols: u16, want_cells: []const u8) !void {

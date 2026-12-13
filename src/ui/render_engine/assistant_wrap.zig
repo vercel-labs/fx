@@ -2258,25 +2258,27 @@ fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?MarkerOpen
 
 /// The end of `close`, the close of a marker's open (`markerOpenEnd`), at
 /// `start`. The pacer's restores can come before it and, since a theme's
-/// close can be several SGRs, between them (FXC-4335). An unread restore
-/// runs on into the close (`MarkerRestores.skip`), which is then the run's
-/// last close (`pacerMarkerCloseStart`).
+/// close can be several SGRs, between them (FXC-4335). An unread restore,
+/// as after a log that passed its limit, runs on into the rest of the
+/// close (`MarkerRestores.skip`), which is then the run's last match
+/// (`pacerMarkerCloseStart`), also between two SGRs of the close
+/// (FXC-4358).
 fn markerCloseEnd(restores: *MarkerRestores, start: usize, close: []const u8) ?usize {
     const text = restores.text;
-    var i = restores.skipExact(start);
-    if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
-        i = pacerMarkerCloseStart(text, i, close);
-        return if (std.mem.startsWith(u8, text[i..], close)) i + close.len else null;
-    }
+    var i = start;
     var rest = close;
-    while (sgrEnd(rest, 0)) |escape_len| {
+    while (true) {
+        i = restores.skipExact(i);
+        if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
+            i = pacerMarkerCloseStart(text, i, rest);
+            return if (std.mem.startsWith(u8, text[i..], rest)) i + rest.len else null;
+        }
+        const escape_len = sgrEnd(rest, 0) orelse return null;
         if (!std.mem.startsWith(u8, text[i..], rest[0..escape_len])) return null;
         i += escape_len;
         rest = rest[escape_len..];
         if (rest.len == 0) return i;
-        i = restores.skipExact(i);
     }
-    return null;
 }
 
 /// Reads the pacer's restores in the markers at a line's start. A tick
