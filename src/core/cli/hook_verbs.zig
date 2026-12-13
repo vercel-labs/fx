@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const error_words = @import("../shared/error_words.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
@@ -540,15 +541,16 @@ fn parseHookLimit(text: ?[]const u8) error{InvalidHookLimit}!usize {
 /// The largest run-log file `fx hook log` reads. The log keeps each file near 1 MiB, so this leaves room.
 const hook_log_max_bytes: usize = 16 * 1024 * 1024;
 
-/// Appends the lines of one run-log file, in order. A missing file adds none; empty lines are skipped.
-fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]const u8)) !void {
+/// Appends the lines of one run-log file, in order. A missing file adds none; empty lines are skipped. A failed
+/// read returns `ReadFailed` and keeps the file's own error, such as `IsDir`, in `cause`.
+fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]const u8), cause: *?anyerror) !void {
     const io = io_mod.getIo();
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer file.close(io);
-    const text = try io_mod.readFileToEnd(arena, &file, hook_log_max_bytes);
+    const text = try io_mod.readFileToEndWithReaderErr(arena, &file, hook_log_max_bytes, cause);
     var rows = std.mem.splitScalar(u8, text, '\n');
     while (rows.next()) |row| {
         if (row.len == 0) continue;
@@ -556,9 +558,10 @@ fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]c
     }
 }
 
-/// Writes the failure for a run log that exists but cannot be read.
-fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror) !u8 {
-    const message = try concatText(arena, &.{ "could not read the run log: ", @errorName(err) });
+/// Writes the failure for a run log that exists but cannot be read. The words say the file's own error, `cause`,
+/// when the read kept one; the JSON code stays the read's error.
+fn runLogReadFailure(alloc: Allocator, ctx: Context, json: bool, arena: Allocator, err: anyerror, cause: ?anyerror) !u8 {
+    const message = try concatText(arena, &.{ "could not read the run log: ", try arena.print("{f}", .{error_words.of(cause orelse err)}) });
     return writeHookFailure(alloc, ctx, json, "hook_log", @errorName(err), message);
 }
 
@@ -575,13 +578,14 @@ fn runHookLog(
     const current_path = try hooks_host.logPath(arena, home);
     const older_path = try hooks_host.oldLogPath(arena, home);
     var lines: std.ArrayList([]const u8) = .empty;
-    readRunLogLines(arena, older_path, &lines) catch |err| {
+    var cause: ?anyerror = null;
+    readRunLogLines(arena, older_path, &lines, &cause) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return runLogReadFailure(alloc, ctx, json, arena, err);
+        return runLogReadFailure(alloc, ctx, json, arena, err, cause);
     };
-    readRunLogLines(arena, current_path, &lines) catch |err| {
+    readRunLogLines(arena, current_path, &lines, &cause) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return runLogReadFailure(alloc, ctx, json, arena, err);
+        return runLogReadFailure(alloc, ctx, json, arena, err, cause);
     };
     // The older file's lines come first, so the last `limit` lines are the newest.
     const start = if (lines.items.len > limit) lines.items.len - limit else 0;
@@ -734,7 +738,9 @@ fn lockTrustFile(
         if (err == error.TrustFileBusy) {
             return .{ .failed = try writeHookFailure(alloc, ctx, json, command, "TrustFileBusy", "the trust file is busy; try again") };
         }
-        const message = try concatText(arena, &.{ "could not lock the trust file: ", @errorName(err) });
+        // The lock is its own file beside the trust file, which may not exist yet, so the words name the lock.
+        const lock_path = try encodeSafe(arena, try hooks_host.trust.lockPath(arena, trust_file));
+        const message = try concatText(arena, &.{ "could not lock the trust file with ", lock_path, ": ", try arena.print("{f}", .{error_words.of(err)}) });
         return .{ .failed = try writeHookFailure(alloc, ctx, json, command, @errorName(err), message) };
     };
     return .{ .locked = lock };
@@ -774,7 +780,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
-                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", @errorName(failure.err) });
+                const message = try concatText(arena, &.{ "trusted the hooks, but could not trust the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure) });
                 return writeHookFailure(alloc, ctx, json, "hook_trust", "McpTrustNotSaved", message);
             },
             .outcome => {},
@@ -790,6 +796,18 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         .mcp = has_mcp,
     };
     return writeRendered(alloc, ctx, snapshot, format);
+}
+
+/// Why the trust of the servers in `.mcp.json` was not saved. fx keeps that trust in the profile's settings, not in
+/// `.mcp.json`, so the words name the path of the settings save that failed: fx's folder, the save's lock, or the
+/// settings file. Allocated with `arena`.
+fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, failure: config_runtime.CommitFailure) ![]const u8 {
+    const words = try arena.print("{f}", .{error_words.of(failure.err)});
+    return switch (failure.path orelse .folder) {
+        .folder => concatText(arena, &.{ "could not save the settings in ", try encodeSafe(arena, try profile_paths.rootDir(arena, home)), ": ", words }),
+        .lock => concatText(arena, &.{ "could not lock ", try encodeSafe(arena, try profile_paths.settingsLockPath(arena, home)), " to save the settings: ", words }),
+        .file => concatText(arena, &.{ "could not save ", try encodeSafe(arena, try profile_paths.settingsPath(arena, home)), ": ", words }),
+    };
 }
 
 /// Whether the folder has a project MCP file. A file fx cannot stat counts as none: the MCP step then has nothing to do.
@@ -808,7 +826,7 @@ fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, 
     defer attempt.deinit(arena);
     const mcp = switch (attempt) {
         .failure => |failure| {
-            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", @errorName(failure.err) });
+            const message = try concatText(arena, &.{ "took back the hooks' trust, but could not take back the servers in ", project_mcp_file, ": ", try mcpTrustSaveFailure(arena, home, failure) });
             return writeHookFailure(alloc, ctx, json, "hook_untrust", "McpTrustNotSaved", message);
         },
         .outcome => |outcome| outcome != .unchanged,
@@ -1037,7 +1055,7 @@ pub fn needsSettings(args: []const [:0]const u8, agent_is_fx: bool) bool {
 pub fn run(ctx: Context, args: []const [:0]const u8) u8 {
     return runChecked(ctx, args) catch |err| {
         // The exit code below still says the command failed, so a message that cannot be written is dropped.
-        ctx.err.print("fx hook: {s}\n", .{@errorName(err)}) catch {};
+        ctx.err.print("fx hook: {f}\n", .{error_words.of(err)}) catch {};
         return exit_failure;
     };
 }
@@ -1281,4 +1299,38 @@ test "golden byte-exact hook_verbs usage and error formatting" {
     };
     try std.testing.expectEqual(exit_failure, try writeUnknownHook(alloc, ctx, false, "hook_show", "bad\x1bid"));
     try std.testing.expectEqualStrings("No hook with id \"bad\\x1bid\" for this workspace.\n", err_out.written());
+}
+
+test "a failure fx hook can't recover from says what happened in words, not by its error's name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var closed: [0]u8 = undefined;
+    var out = std.Io.Writer.fixed(&closed);
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+    const ctx: Context = .{
+        .gpa = alloc,
+        .out = &out,
+        .err = &err.writer,
+        .home = home,
+        .workspace_root = workspace,
+        .hooks_enabled = false,
+        .agent_is_fx = false,
+    };
+    // Output that can't be written, as to a closed pipe.
+    try std.testing.expectEqual(exit_failure, run(ctx, &.{"list"}));
+    try std.testing.expectEqualStrings("fx hook: write failed\n", err.written());
 }

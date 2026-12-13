@@ -2,7 +2,7 @@
 // that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -372,6 +372,19 @@ describe("fx doctor areas", () => {
     expect(s.requests()).toBe(asked);
   }, TIMEOUT);
 
+  test("the git check's gh gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const r = makeRoot();
+    gitRepo(r);
+    const seenPath = join(r.root, "gh-seen.txt");
+    writeScript(join(r.bin, "gh"), `printf 'socket=%s token=%s prompt=%s' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GH_PROMPT_DISABLED" > '${seenPath}'\nexit 0`);
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const result = await doctor(r, env(r, outer), ["git", "--json"]);
+    expect(JSON.parse(result.stdout).areas).toEqual(["git"]);
+    // gh still gets the rest of what doctor gives it, such as its prompts turned off.
+    expect(readFileSync(seenPath, "utf8")).toBe("socket= token= prompt=1");
+  }, TIMEOUT);
+
   test("a gateway and an MCP server that never answer cost nothing to a run that names neither", async () => {
     const s = markedSetup(() => new Promise<Response>(() => {}));
     const local = ["install", "config", "sessions", "git", "skills", "themes"];
@@ -554,6 +567,71 @@ describe("fx doctor exit code and output", () => {
     } finally {
       await session.kill();
     }
+  }, TIMEOUT);
+
+  // From #5639's deep review (FXC-4027): a mark that the wrap left alone in a
+  // header value drew a line of only its indent.
+  test.skipIf(!tmuxAvailable())("a header value draws no line for a mark that the wrap leaves alone", async () => {
+    const r = makeRoot();
+    // The folder's name puts a mark between two spaces right where the
+    // Workspace value wraps: the value's column starts at 15, and the pane is
+    // as wide as the path up to the mark.
+    const before = join(r.workspace, "a");
+    const after = "b".repeat(before.length);
+    const folder = `${before} \u0301 ${after}`;
+    mkdirSync(folder);
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor config; echo DOCTOR-ENDED`)}`;
+    const session = await TmuxSession.create({ cmd, cwd: folder, env: env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), remainOnExit: true, width: 15 + before.length });
+    try {
+      await session.waitForText("DOCTOR-ENDED", 15_000);
+      const screen = await session.captureFullScrollback();
+      const lines = screen.split("\n").map((line) => line.trimEnd());
+      const workspace = lines.findIndex((line) => line.startsWith("  Workspace    "));
+      expect(lines[workspace], screen).toBe(`  Workspace    ${before}`);
+      expect(lines[workspace + 1], screen).toBe(`${" ".repeat(15)}${after}`);
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+
+  // Needs Linux's procfs, where the kernel names a running binary whose file an update replaced.
+  test.skipIf(!existsSync("/proc/self/exe"))("an fx that an update replaced on disk is named where it is installed, not as another fx on PATH", () => {
+    const r = makeRoot();
+    const installed = join(r.bin, "fx");
+    copyFileSync(FX_BIN, installed);
+    chmodSync(installed, 0o755);
+    const staged = join(r.bin, "fx.new");
+    copyFileSync(FX_BIN, staged);
+    chmodSync(staged, 0o755);
+    // The shell holds the installed fx open, renames the new fx over it as an
+    // update does (`upgrade_helpers.replaceBinary`), and runs the old one
+    // through the open file, which the kernel then names "<path> (deleted)":
+    // as when a long fx session runs its own `$FX_BIN doctor` after an update.
+    // PATH holds only the test's bin folder, so mv is named in full.
+    const run = spawnSync("/bin/sh", ["-c", 'exec 3< "$1"; /bin/mv "$2" "$1"; exec /proc/self/fd/3 doctor install --json', "sh", installed, staged], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 30_000,
+    });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const json = JSON.parse(run.stdout.toString());
+    const install = json.checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${installed} (`);
+    expect(run.stdout.toString()).not.toContain("(deleted)");
+  }, TIMEOUT);
+
+  test.skipIf(!existsSync("/proc/self/exe"))("an fx whose own file name ends in \" (deleted)\" is named by that whole name", () => {
+    const r = makeRoot();
+    // No update replaced this one: the name is the file's own.
+    const binary = join(r.bin, "fx (deleted)");
+    copyFileSync(FX_BIN, binary);
+    chmodSync(binary, 0o755);
+    const run = spawnSync("/bin/sh", ["-c", 'exec "$1" doctor install --json', "sh", binary], { cwd: r.workspace, env: env(r), timeout: 30_000 });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${binary} (`);
   }, TIMEOUT);
 
   test("--help names every area, --all, --fix, and --deep, and a bad flag still exits 2, named as the flag that is wrong", async () => {

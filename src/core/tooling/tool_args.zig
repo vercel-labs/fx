@@ -104,6 +104,17 @@ pub fn nullablePlaceholderStringArg(args: std.json.ObjectMap, key: []const u8) ?
     return text;
 }
 
+/// The shell command a monitor start runs, or null when it starts a reminder:
+/// no command, a null placeholder such as "null" or " NULL ", or only spaces.
+/// The monitor tool runs by this reading, and admission, presentation, and
+/// preparation read a start the same way, so none of them can take a reminder
+/// for a command (`vercel-labs/fx/116`). Borrows from `args`.
+pub fn monitorStartCommand(args: std.json.ObjectMap) ?[]const u8 {
+    const command = nullablePlaceholderStringArg(args, "command") orelse return null;
+    if (std.mem.trim(u8, command, " \t\r\n").len == 0) return null;
+    return command;
+}
+
 pub fn optionalBoolArg(args: std.json.ObjectMap, key: []const u8) ?bool {
     const value = args.get(key) orelse return null;
     if (value != .bool) return null;

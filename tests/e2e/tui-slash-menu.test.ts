@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -350,7 +352,8 @@ function sandboxSetupPrompt(options: {
 }
 
 // Starts fx in a fresh profile whose settings set experimental.sandbox_execution
-// to `sandboxExecution`, and points it at the module's `gateway`.
+// to `sandboxExecution`, and points it at the module's `gateway`. `command`
+// starts another fx than the built one.
 async function launchSandboxSession(
   sandboxExecution: boolean,
   extras: {
@@ -358,6 +361,7 @@ async function launchSandboxSession(
     sandboxProject?: string;
     lastDestination?: { teamSlug: string; projectName: string };
     workspaceFxJson?: string;
+    command?: string;
   } = {},
 ): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
@@ -396,6 +400,7 @@ async function launchSandboxSession(
     );
   }
   session = await TmuxSession.create({
+    cmd: extras.command,
     cwd: workspace,
     env: {
       HOME: home,
@@ -928,34 +933,14 @@ async function clearRenameComposer(current: TmuxSession): Promise<void> {
 
 describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
-    "a command that needs an argument waits for it when chosen from the slash menu",
+    "a command that needs an argument waits for it when chosen from the slash menu, and /rename runs without one",
     async () => {
       const { stderrPath } = await startRenameMenuSession();
       const s = session!;
 
-      // A prefix, then the menu's own "enter use".
-      await s.sendLiteralText("/ren");
-      await s.waitForText("rename the current session", 5_000);
-      await s.sendKeys("Enter");
-      await s.sendLiteralText("picked from menu");
-      let pane = await s.waitForPane((current) => composerContains(current, "picked from menu"), 5_000);
-      expect(pane).not.toContain("usage: /rename <title>");
-      expect(composerContains(pane, "/rename picked from menu")).toBe(true);
-      await s.sendKeys("Enter");
-      await s.waitForText('renamed to "picked from menu"', 5_000);
-
-      // The whole command name, then Enter.
-      await s.sendLiteralText("/rename");
-      await s.waitForText("rename the current session", 5_000);
-      await s.sendKeys("Enter");
-      await s.sendLiteralText("typed in full");
-      pane = await s.waitForPane((current) => composerContains(current, "typed in full"), 5_000);
-      expect(pane).not.toContain("usage: /rename <title>");
-      expect(composerContains(pane, "/rename typed in full")).toBe(true);
-      await s.sendKeys("Enter");
-      await s.waitForText('renamed to "typed in full"', 5_000);
-
-      // Other commands whose argument is required.
+      let pane = "";
+      // Commands whose argument is required, picked by a prefix and the
+      // menu's own "enter use".
       for (const [typed, command, description, usage] of [
         ["/ima", "/image", "attach an image by path", "usage: /image <path>"],
         ["/she", "/shell", "reload shell startup files", "usage: /shell reload"],
@@ -978,13 +963,22 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.sendKeys("Escape");
       await s.waitForPane((current) => hasEmptyComposer(current) && !current.includes("Configured rules"), 5_000);
 
-      // An empty title sent on purpose still says how to use the command.
-      await s.sendLiteralText("/rename ");
-      await s.waitForText("rename the current session", 5_000);
-      await s.sendKeys("Enter");
-      await s.waitForText("usage: /rename <title>", 5_000);
+      // /rename's title is optional: picked from the menu, typed in full, or
+      // sent with a space after it, it runs at once and asks the title model
+      // to name the chat, which has nothing to name yet.
+      for (const [typed, notices] of [["/ren", 1], ["/rename", 2], ["/rename ", 3]] as const) {
+        await s.sendLiteralText(typed);
+        await s.waitForText("name it again from recent messages", 5_000);
+        await s.sendKeys("Enter");
+        pane = await s.waitForPane(
+          (current) => current.split("nothing to name yet: send a message first").length - 1 === notices && hasEmptyComposer(current),
+          5_000,
+        );
+        expect(pane).not.toContain("usage: /rename");
+      }
 
       expect(gateway!.requests).toHaveLength(0);
+      expect(gateway!.titleRequests).toHaveLength(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
@@ -1288,8 +1282,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.waitForText("theme: geist", 5_000);
       expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;255;0;255m");
       rmSync(join(themesDir, "geist.json"));
+      // The status line says one change at a time: the first note goes before the second change says the same.
+      await s.waitForPane((pane) => !flat(pane).includes("theme: geist"), 10_000);
       await s.sendText("/theme geist");
-      await s.waitForPane((pane) => flat(pane).split("theme: geist").length - 1 >= 2, 5_000);
+      await s.waitForText("theme: geist", 5_000);
       expect(flat(await s.capturePane())).not.toContain("not a dark theme");
       expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
 
@@ -1631,9 +1627,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await s.captureFullScrollback()).not.toContain('""quoted');
       expect(await s.paneTitle()).toBe("quoted title");
 
-      // Quotes with nothing inside are an empty title, not text to replace.
+      // Quotes with nothing inside are no title: Enter uses the /rename the
+      // open menu shows, which finds no message to name, and the title stays.
       await s.sendText('/rename ""');
-      await s.waitForText("usage: /rename <title>", 5_000);
+      await s.waitForText("nothing to name yet: send a message first", 5_000);
       expect(await s.paneTitle()).toBe("quoted title");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
@@ -1821,6 +1818,40 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    async () => {
+      const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
+      workDirs.push(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true, { command: shellQuote(installedFx) });
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      const setup = prompt.slice(prompt.indexOf("Help me choose where fx runs remote shell commands"));
+      expect(setup).not.toContain("(deleted)");
+      expect(setup).toContain(sandboxSetupPrompt({ fxBin: installedFx }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
     },
     TEST_TIMEOUT,
@@ -3398,7 +3429,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(session.isAlive()).toBe(true);
 
       await session.sendText("/statusline workspace");
-      await session.waitForText("* statusline: workspace: off", 5_000);
+      await session.waitForText("statusline: workspace: off", 5_000);
       await waitForStatuslineValue(settingsPath, "workspace", false);
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("compact-statusline-workspace"),
@@ -4732,7 +4763,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("Keep this model turn active.");
-        await session.waitForText("Thinking", 10_000);
+        await session.waitForText("Working", 10_000);
 
         await session.sendLiteralText("/model");
         await session.sendKeys("Tab");
@@ -5002,8 +5033,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         if (fastMode) {
           // Token Pass pays only for standard speed, so the first instance turns Fast mode off.
           await session.sendText("/fast");
-          const toggled = await session.waitForPane((pane) => /\* fast: (on|off)/.test(pane), 10_000);
-          expect(toggled.match(/\* fast: (on|off)/)?.[1]).toBe("on");
+          const toggled = await session.waitForPane((pane) => /fast: (on|off)/.test(pane), 10_000);
+          expect(toggled.match(/fast: (on|off)/)?.[1]).toBe("on");
         }
         expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       },
@@ -5118,6 +5149,152 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  // The Token Pass start model takes its speeds from the rule fx ask and
+  // fx acp use (`token_pass.runSpeeds`): the settings', then the launch's
+  // speed flags, and Token Pass turns off only the speeds no flag set.
+  test(
+    "the Token Pass start model keeps the launch's speed flags and turns off only the speeds no flag set",
+    async () => {
+      const builtinDefault = "google/gemini-4-neon";
+      const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+      // Every model takes fast mode, so only the start model's rule decides it.
+      const models = [...tokenPassPickerModels, { id: builtinDefault, type: "language", released: 50, tags: ["tool-use"], context_window: 128_000 }]
+        .map((model) => ({ ...model, fast_options: [{ type: "toggle" }] }));
+      const speedOf = (request: { body: string }) => {
+        const options = JSON.parse(request.body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const cases = [
+        // `fx --fast` on a team with Token Pass: the flag stays on.
+        { name: "--fast, Token Pass", args: "--fast", settings: {}, saved: "has_pass", hasPass: true, sent: `${tokenPassDefault} fast` },
+        // `fx --no-fast` with fast mode in the settings, a saved Token Pass
+        // answer that the check ends: the built-in default stays at standard.
+        { name: "--no-fast, has_pass to no_pass", args: "--no-fast", settings: { fast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} standard` },
+        // Ultrafast mode in the settings on a team with Token Pass: no flag set
+        // it, so the Token Pass start model turns it off.
+        { name: "ultrafast_mode setting, Token Pass", args: "", settings: { ultrafast_mode: true }, saved: null, hasPass: true, sent: `${tokenPassDefault} standard` },
+        // FX_ULTRAFAST counts as a setting, not a flag.
+        { name: "FX_ULTRAFAST=1, Token Pass", args: "", env: { FX_ULTRAFAST: "1" }, settings: {}, saved: null, hasPass: true, sent: `${tokenPassDefault} standard` },
+        // `--no-ultrafast` holds on the built-in default too.
+        { name: "--no-ultrafast, ultrafast_mode setting, has_pass to no_pass", args: "--no-ultrafast", settings: { ultrafast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} standard` },
+        // With no flag, the built-in default goes back to the settings' speed.
+        { name: "fast_mode setting, has_pass to no_pass", args: "", settings: { fast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} fast` },
+      ] as const;
+      const results: Record<string, string> = {};
+      const expected: Record<string, string> = {};
+      for (const testCase of cases) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-start-speed-key-${cases.indexOf(testCase)}`;
+        const tracePath = join(fixture.home, "trace.log");
+        writeFileSync(fixture.settingsPath, JSON.stringify(testCase.settings));
+        const settingsBefore = readFileSync(fixture.settingsPath, "utf8");
+        if (testCase.saved) {
+          writeFileSync(join(fixture.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: testCase.saved } }));
+        }
+        gateway = startFakeGateway([fakeGatewayFinalText("START_SPEED_REPLY")], {
+          models,
+          usage: tokenPassCredits(() => testCase.hasPass),
+          titleResponses: [fakeGatewayFinalText("Start speed title")],
+        });
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)}${testCase.args ? ` ${testCase.args}` : ""}`,
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), ...("env" in testCase ? testCase.env : {}) },
+          width: 160,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+        // The check answers before the first prompt, so the start model
+        // follows its answer, not only the saved one.
+        await waitForTokenPassAnswer(tracePath, testCase.hasPass ? "has_pass" : "no_pass");
+        await session.sendText("Which speed?");
+        // A speed the model cannot take fails the request, so either shows.
+        const pane = await session.waitForPane((text) => text.includes("START_SPEED_REPLY") || text.includes("Request failed"), 10_000);
+        const failed = pane.split("\n").find((line) => line.includes("Request failed"));
+        if (!failed) await session.waitForReplyAndTurnEnd("START_SPEED_REPLY", 10_000);
+        // The start model's speeds show no notice and save nothing.
+        const quiet = !(await session.capturePane()).includes("ltrafast") && readFileSync(fixture.settingsPath, "utf8") === settingsBefore;
+        results[testCase.name] = `${failed?.trim() ?? gateway.requests.map((request) => `${chatModelOf(request)} ${speedOf(request)}`).join(",")}${quiet ? "" : " (notice or save)"}`;
+        expected[testCase.name] = testCase.sent;
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+        gateway.stop();
+        gateway = null;
+      }
+      expect(results).toEqual(expected);
+    },
+    TEST_TIMEOUT * 3,
+  );
+
+  // Fast and ultrafast exclude each other, and ultrafast wins, as a fresh
+  // launch has it (`StartupState.applyLaunchTurnOverrides`). A start model
+  // that moves back to the built-in default must not turn both on, so
+  // `/ultrafast off` then lands on standard speed, not fast.
+  test(
+    "a start model that moves back to the built-in default keeps fast mode off under ultrafast mode, as a fresh launch does",
+    async () => {
+      const builtinDefault = "google/gemini-4-neon";
+      const models = [...tokenPassPickerModels, { id: builtinDefault, type: "language", released: 50, tags: ["tool-use"], context_window: 128_000 }]
+        .map((model) => ({ ...model, fast_options: [{ type: "toggle" }] }));
+      const speedOf = (request: { body: string }) => {
+        const options = JSON.parse(request.body).providerOptions;
+        return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+      };
+      const cases = [
+        { name: "fast_mode with FX_ULTRAFAST=1, has_pass to no_pass", settings: { fast_mode: true }, env: { FX_ULTRAFAST: "1" }, saved: "has_pass" },
+        { name: "fast_mode with ultrafast_mode, has_pass to no_pass", settings: { fast_mode: true, ultrafast_mode: true }, env: {}, saved: "has_pass" },
+        // A fresh launch on the same settings, with no saved answer.
+        { name: "fast_mode with FX_ULTRAFAST=1, fresh launch", settings: { fast_mode: true }, env: { FX_ULTRAFAST: "1" }, saved: null },
+      ] as const;
+      const results: Record<string, string> = {};
+      const expected: Record<string, string> = {};
+      for (const testCase of cases) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-exclusive-speed-key-${cases.indexOf(testCase)}`;
+        const tracePath = join(fixture.home, "trace.log");
+        writeFileSync(fixture.settingsPath, JSON.stringify(testCase.settings));
+        if (testCase.saved) {
+          writeFileSync(join(fixture.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: testCase.saved } }));
+        }
+        gateway = startFakeGateway([fakeGatewayFinalText("EXCLUSIVE_SPEED_REPLY")], {
+          models,
+          usage: tokenPassCredits(() => false),
+          titleResponses: [fakeGatewayFinalText("Exclusive speed title")],
+        });
+        session = await TmuxSession.create({
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), ...testCase.env },
+          width: 160,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+        await waitForTokenPassAnswer(tracePath, "no_pass");
+        await session.sendText("/ultrafast off");
+        await session.waitForText("requested off", 10_000);
+        await session.sendText("Which speed?");
+        const pane = await session.waitForPane((text) => text.includes("EXCLUSIVE_SPEED_REPLY") || text.includes("Request failed"), 10_000);
+        const failed = pane.split("\n").find((line) => line.includes("Request failed"));
+        if (!failed) await session.waitForReplyAndTurnEnd("EXCLUSIVE_SPEED_REPLY", 10_000);
+        results[testCase.name] = failed?.trim() ?? gateway.requests.map((request) => `${chatModelOf(request)} ${speedOf(request)}`).join(",");
+        expected[testCase.name] = `${builtinDefault} standard`;
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+        gateway.stop();
+        gateway = null;
+      }
+      expect(results).toEqual(expected);
+    },
+    TEST_TIMEOUT * 3,
+  );
+
   test(
     "a saved Token Pass answer the check says has ended moves the session back without saying Token Pass is active",
     async () => {
@@ -5196,6 +5373,63 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  // The check picks the start model on its own, which is no choice of the
+  // person's, so a key save that lands after it still makes the key active.
+  test(
+    "a key save that lands after the Token Pass check picked the start model still makes the key active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-start-model-token-pass-key";
+      const savedKey = "fake-saved-during-check-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const creditsHeld = creditsGate();
+      const saveCheckHeld = creditsGate();
+      let saveCheckStarted = false;
+      // With a credits URL set, the saved key's own check goes there too, so
+      // each key's request waits for its own gate.
+      gateway = startFakeGateway([fakeGatewayFinalText("SAVED_KEY_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url, request) => {
+          const saved = request.headers.get("authorization") === `Bearer ${savedKey}`;
+          if (saved && url.pathname === "/coding-agent/v1/credits") saveCheckStarted = true;
+          return tokenPassCredits(() => true, saved ? saveCheckHeld.wait : creditsHeld.wait)(url);
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_DISABLE_KEYCHAIN: "1" },
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/provider vercel api-key new");
+      await session.waitForText("Paste or type a key", 10_000);
+      await session.sendLiteralText(savedKey);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => saveCheckStarted, 10_000);
+
+      // The Token Pass check answers while the key's own check waits.
+      creditsHeld.open();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText("Token Pass is active, so fx uses deepseek/deepseek-v4.1-flash. Change it with /model.", 10_000);
+      saveCheckHeld.open();
+      await session.waitForText("Saved the API key to profile file", 10_000);
+      await session.sendText("Use the saved key.");
+      await session.waitForReplyAndTurnEnd("SAVED_KEY_REPLY", 10_000);
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${savedKey}`);
+      const output = await session.captureFullScrollback();
+      expect(output).toContain("Saved the API key to profile file and made it active.");
+      expect(output).not.toContain(savedKey);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -6067,7 +6301,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("Request the catalog approval fixture.");
-      await session.waitForText("Thinking", 10_000);
+      await session.waitForText("Working", 10_000);
       await session.sendLiteralText("$");
       await waitForSkillsMenu(session, 4);
 
@@ -6761,11 +6995,11 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     await session.waitForPane((screen) => screen.includes("config: 1 configuration issue (ctrl+o to view)"), TIMEOUT);
     await session.sendHexBytes(CTRL_O);
     await session.waitForPane(
-      (screen) => screen.includes("invalid_shortcuts") && screen.includes("/permissions ask is not available from shortcuts"),
+      (screen) => screen.includes("the shortcuts map is ignored") && screen.includes("/permissions ask is not available from shortcuts"),
       TIMEOUT,
     );
     await session.sendKeys("Escape");
-    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("invalid_shortcuts"), TIMEOUT);
+    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("the shortcuts map is ignored"), TIMEOUT);
 
     // The key does nothing: no command runs, no draft is staged, and the permission mode stays auto.
     await session.sendKeys("Up");
@@ -7817,6 +8051,35 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       );
       // Ctrl+U in `quit` clears only the text before the cursor.
       await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  // Polls the frames until the list draws `expected` highlighted.
+  async function waitForHighlightedSkill(open: TmuxSession, expected: string) {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const highlighted = highlightedSkill(await open.capturePaneEscapes());
+      if (highlighted === expected) return;
+      if (Date.now() > deadline) throw new Error(`the $ list highlights "${highlighted}", not "${expected}"`);
+      await Bun.sleep(25);
+    }
+  }
+
+  test(
+    "a $ word typed while another $ list shows starts its own list on its first row",
+    async () => {
+      const { fixture, open } = await start(false);
+      // With no query yet, the list starts at the fx skill.
+      await open.sendLiteralText("$");
+      await waitForHighlightedSkill(open, "workflow-helper");
+      await open.sendKeys("Down");
+      await waitForHighlightedSkill(open, "zig-best-practices");
+      // A `$` right after the first starts another `$` word, a new query.
+      await open.sendLiteralText("$");
+      await open.waitForPane((pane) => composerContains(pane, "$$") && listRow(pane, "workflow-helper"), 5_000);
+      await waitForHighlightedSkill(open, "workflow-helper");
       await quit(open, fixture);
     },
     TEST_TIMEOUT,

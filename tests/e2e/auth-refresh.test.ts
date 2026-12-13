@@ -2320,10 +2320,12 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
 }
 
 // A refresh answered with a redirect is a failed request: fx does not follow
-// it or read its invalid_grant, and keeps the login. The same body from the
-// token endpoint itself retires the login.
+// it or read its invalid_grant, and keeps the login. So is one answered with
+// a 429 or a 5xx, often a proxy's or a CDN's page: fx keeps the login and
+// says the refresh failed for now. The same body in a 400 from the token
+// endpoint itself retires the login.
 const refreshRefusals = [
-  ...([301, 302, 303, 307, 308] as const).flatMap((status) => [
+  ...([301, 302, 303, 307, 308, 429, 502] as const).flatMap((status) => [
     { provider: "codex", status, keeps: true } as const,
     { provider: "grok", status, keeps: true } as const,
   ]),
@@ -2377,8 +2379,10 @@ for (const { provider, status, keeps } of refreshRefusals) {
         const trace = readFileSync(tracePath, "utf8");
         if (keeps) {
           expect(readFileSync(authPath, "utf8")).toBe(seeded);
-          expect(trace).toContain(`refresh request redirected status=${status}`);
+          const answer = status < 400 ? "redirected" : "rejected";
+          expect(trace).toContain(`refresh request ${answer} status=${status}`);
           expect(trace).not.toContain("retiring terminal");
+          expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
         } else {
           expect(existsSync(authPath)).toBe(false);
           expect(trace).toContain("retiring terminal");
@@ -2387,6 +2391,91 @@ for (const { provider, status, keeps } of refreshRefusals) {
         gateway.stop();
         fake.stop();
         rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// The same rule for the fx login, whose refresh first reads the issuer's
+// discovery document. Discovery never answers an OAuth error, so a 429 or a
+// 5xx there that quotes invalid_grant used to say the login was refused.
+const fxLoginRefusals = [
+  { endpoint: "discovery", status: 429, keeps: true },
+  { endpoint: "discovery", status: 502, keeps: true },
+  { endpoint: "token", status: 429, keeps: true },
+  { endpoint: "token", status: 502, keeps: true },
+  { endpoint: "token", status: 400, keeps: false },
+] as const;
+for (const { endpoint, status, keeps } of fxLoginRefusals) {
+  test(
+    `an fx login refresh whose ${endpoint} endpoint answers ${status} with invalid_grant ${keeps ? "keeps" : "retires"} the login`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-fx-login-refusal-${endpoint}-${status}-e2e-`);
+      const paths: string[] = [];
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          const refusal = Response.json({ error: "invalid_grant" }, { status });
+          if (path === "/.well-known/openid-configuration") {
+            if (endpoint === "discovery") return refusal;
+            return Response.json({
+              issuer: issuerUrl,
+              device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+              token_endpoint: `${issuerUrl}/oauth/token`,
+            });
+          }
+          if (path === "/oauth/token") return refusal;
+          return new Response("not found", { status: 404 });
+        },
+      });
+      afterTest.push(() => issuer.stop(true));
+      const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+      writeFxLogin(home, issuerUrl);
+      const authPath = join(home, ".fx", "auth.json");
+      const seeded = readFileSync(authPath, "utf8");
+      const tracePath = join(home, "trace.log");
+      writeFileSync(tracePath, "");
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+
+      const result = await runFx(["ask", "--json", "--no-save", "refresh first"], {
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TRACE_LOG: tracePath,
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(
+        { code: result.code, signal: result.signal },
+        `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      ).toEqual({ code: 1, signal: null });
+      expect(paths).toEqual(
+        endpoint === "discovery"
+          ? ["/.well-known/openid-configuration"]
+          : ["/.well-known/openid-configuration", "/oauth/token"],
+      );
+      expect(gateway.requests).toHaveLength(0);
+      const trace = readFileSync(tracePath, "utf8");
+      if (keeps) {
+        expect(readFileSync(authPath, "utf8")).toBe(seeded);
+        expect(trace).not.toContain("retiring terminal");
+        expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
+      } else {
+        expect(existsSync(authPath)).toBe(false);
+        expect(trace).toContain("retiring terminal");
       }
     },
     TIMEOUT,

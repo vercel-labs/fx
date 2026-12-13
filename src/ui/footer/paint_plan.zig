@@ -23,6 +23,7 @@ const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const menu_frame = @import("menu_frame.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
@@ -77,6 +78,9 @@ pub const FooterPlannerInput = struct {
     place_mid_line_active: bool,
     input_extra: u16,
     input_visible: bool = true,
+    /// The composer column draws the sign-in flow's key field, which takes
+    /// the keys (`surface_frame`).
+    key_field_shows: bool = false,
     composer_top_chrome_rows: u16 = 1,
     picker_rows: u16,
     footer_gap_active: bool = false,
@@ -649,6 +653,15 @@ fn pushSteeringRows(
     }
 }
 
+/// Whether the footer draws the sign-in picker or its key field, which the
+/// hint row names. The picker shows when it is the menu block's top surface
+/// (`composer_menu.Surface`), and the key field with the composer. A prompt
+/// over either hides it here as it takes its keys (`modalPromptShows`).
+fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
+    const shown = input.key_field_shows or (input.show_picker and input.picker_kind == .auth);
+    return if (shown) .shown else .hidden;
+}
+
 pub fn composeFooterFrame(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -768,6 +781,20 @@ pub fn composeFooterFrame(
             const menu_rows = try mcp_host_menu_presentation.composeRows(
                 alloc,
                 ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
+            }
+        } else if (input.picker_kind == .monitors and ctx.monitor_menu.active()) {
+            const menu_rows = try monitor_menu_presentation.composeRows(
+                alloc,
+                ctx.monitor_menu,
                 shell.layout.cols,
                 input.picker_rows,
             );
@@ -994,6 +1021,7 @@ pub fn composeFooterFrame(
     try pushFooterBandRow(alloc, &frame, plan, rows.bottom_divider, &bottom_row);
 
     var danger_status_visible = false;
+    var hint_row_is_status_line = false;
     var hint_row = if (approval_active)
         try approval_ui.composeInlineApprovalHintRow(
             alloc,
@@ -1015,6 +1043,13 @@ pub fn composeFooterFrame(
             shell.layout.cols,
             ctx.ctrl_c_pending,
             mcp_host_menu_presentation.hintVariants(ctx.mcp_host_menu),
+        )
+    else if (input.show_picker and input.picker_kind == .monitors and ctx.monitor_menu.active())
+        try input_presentation.composeVariantHintRow(
+            alloc,
+            shell.layout.cols,
+            ctx.ctrl_c_pending,
+            monitor_menu_presentation.hintVariants(ctx.monitor_menu),
         )
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
@@ -1040,6 +1075,7 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
     else blk: {
+        hint_row_is_status_line = true;
         danger_status_visible = input_presentation.dangerStatusText(
             approval_active,
             ctx,
@@ -1049,10 +1085,12 @@ pub fn composeFooterFrame(
             alloc,
             approval_active,
             ctx,
+            signInOnScreen(input),
             shell.layout.cols,
         );
     };
     frame.danger_status_visible = danger_status_visible;
+    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, approval_active);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
     if (input.input_visible) {

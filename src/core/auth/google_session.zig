@@ -798,7 +798,10 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
         }
     }
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    // The record grows around its tokens, so each block its growth gives back is wiped.
+    // Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer {
         std.crypto.secureZero(u8, out.writer.buffer);
         out.deinit();
@@ -1473,6 +1476,18 @@ test "loading a saved Google session file gives back no block that still holds i
         try testing.expectError(error.GoogleSessionTooLarge, loadFromDir(scan.allocator(), &tmp.dir));
         try scan.expectWiped();
     }
+}
+
+test "saving a Google session gives back no block that still holds its tokens" {
+    // The writer grows as the record is written, after the tokens are in it.
+    var record = try parse(testing.allocator, testSecretRecord(quoted_session_token));
+    defer record.deinit(testing.allocator);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const text = try stringify(scan.allocator(), record);
+    const holds_tokens = std.mem.find(u8, text, quoted_session_token) != null;
+    secret.zeroAndFree(scan.allocator(), text);
+    try testing.expect(holds_tokens);
+    try scan.expectWiped();
 }
 
 /// The most bytes of an input that `fuzzRecord` reads. A saved input past it

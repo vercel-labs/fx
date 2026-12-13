@@ -14,6 +14,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 const host = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
+const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -411,11 +412,13 @@ const AgentTextEnd = enum {
 
     /// How the text ends once `text` follows text that ended at `end`. Text
     /// streams in chunks, so a chunk of line breaks alone adds to the line
-    /// breaks before it. Line breaks before any text show nothing.
+    /// breaks before it. Line breaks before any text show nothing. A `\r\n`
+    /// counts as one line break, and a lone `\r` changes nothing.
     fn after(end: AgentTextEnd, text: []const u8) AgentTextEnd {
         if (text.len == 0) return end;
-        const breaks = text.len - std.mem.trimEnd(u8, text, "\n").len;
-        if (breaks == text.len) return switch (end) {
+        const rest = std.mem.trimEnd(u8, text, "\r\n");
+        const breaks = std.mem.count(u8, text[rest.len..], "\n");
+        if (rest.len == 0) return if (breaks == 0) end else switch (end) {
             .none => .none,
             .open_line => if (breaks == 1) .line_break else .blank_line,
             .line_break, .blank_line => .blank_line,
@@ -436,6 +439,17 @@ const AgentTextEnd = enum {
         };
     }
 };
+
+/// How much of a notice's text to keep so that it ends with at most a blank
+/// line, with `\r\n` as one line break.
+fn keptForBlankLine(text: []const u8) usize {
+    var end = std.mem.trimEnd(u8, text, "\r\n").len;
+    var breaks: usize = 0;
+    while (end < text.len and breaks < AgentTextEnd.blank_line_breaks) : (end += 1) {
+        if (text[end] == '\n') breaks += 1;
+    }
+    return end;
+}
 
 /// What a turn reads of the session's model route.
 const RouteView = struct {
@@ -478,7 +492,7 @@ const ModelRoute = struct {
     resolver: gateway_provider.CapabilityResolver,
 
     /// Copies the active session's route. Call with `subagent_authority_mutex` held.
-    fn take(alloc: Allocator, state: *const server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
+    fn take(alloc: Allocator, state: *server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
         const model = try alloc.dupe(u8, active.model);
         errdefer alloc.free(model);
         const api_key = try alloc.dupe(u8, active.api_key);
@@ -565,9 +579,13 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// Mode captured at prompt dispatch.
     captured_mode: ?[]const u8 = null,
+    /// The permission mode of a context that brings its own: a subagent's
+    /// admission, or an `fx mcp call` request's. Null for a prompt's own
+    /// context, which reads the session's live mode (`permissionMode`), so
+    /// a change the client makes during the turn applies at its next tool
+    /// step.
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
     observer: ?*observation.Observer = null,
@@ -721,7 +739,7 @@ const AcpContext = struct {
     fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        const content = std.mem.trimStart(u8, plain, "\n");
+        const content = std.mem.trimStart(u8, plain, "\r\n");
         const leading = plain[0 .. plain.len - content.len];
         // Line breaks alone start no paragraph: they only add to how the text
         // ends. fx sets the line breaks around its notice itself, so the
@@ -742,7 +760,7 @@ const AcpContext = struct {
             .notice => if (content.len == 0)
                 plain[0..@min(plain.len, self.text_end.paragraphBreak().len)]
             else
-                content[0..@min(content.len, std.mem.trimEnd(u8, content, "\n").len + AgentTextEnd.blank_line_breaks)],
+                content[0..keptForBlankLine(content)],
         };
         const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
         defer if (lead.len > 0) self.alloc.free(chunk);
@@ -1117,6 +1135,15 @@ const AcpContext = struct {
         try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .failed, err_text, command_result_json);
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
+    }
+
+    /// The permission mode this context's actions run under now: its own
+    /// when it brings one, else the session's live mode. A session that is no
+    /// longer active gets ask. Takes `subagent_authority_mutex`, so a caller
+    /// that holds it reads `captured_permission_mode orelse
+    /// session.permission_mode` itself, as `toolContext` does.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.livePermissionMode(self.state, self.session_id) orelse .ask;
     }
 
     /// Copies the route this turn sends as `alloc`'s, in one step under the
@@ -1892,11 +1919,12 @@ const TurnSignIn = struct {
     }
 };
 
-/// Runs a prompt turn under the mode and permission policy captured at
-/// dispatch. Mid-turn session/set_mode changes only affect later prompts.
-/// `usage_total` gets the usage of every turn the prompt runs, its own and
-/// each report turn after it, as each ends: the response reports the whole
-/// prompt's usage (`publishPromptOutcome` in `server.zig`).
+/// Runs a prompt turn under the mode captured at dispatch. Each tool step
+/// takes the session's permission mode as it is then, so a change during the
+/// turn applies at its next tool step. `usage_total` gets the usage of every
+/// turn the prompt runs, its own and each report turn after it, as each ends:
+/// the response reports the whole prompt's usage (`publishPromptOutcome` in
+/// `server.zig`).
 pub fn handlePrompt(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1908,49 +1936,85 @@ pub fn handlePrompt(
     return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
-/// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
-/// with non-text content blocks (images, resources, resource links, etc.) or
+/// A prompt that runs one of fx's own commands instead of a turn. ACP
+/// clients list them from `output_contracts.StatusSnapshot.native_acp_commands`.
+pub const PromptCommand = enum { compact, rename };
+
+/// What the server found a prompt to be before its worker started.
+pub const Preclassified = union(enum) {
+    turn,
+    command: PromptCommand,
+};
+
+/// Pure, I/O-free check for a prompt that holds only `/compact`, or
+/// `/rename` with or without a title. Rejects any prompt with non-text
+/// content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
-/// fast-paths out without JSON parsing when neither `"compact"` nor a `\u`
-/// escape, which could spell it, appears in `params_raw`, so the reader
-/// thread never touches the filesystem or decodes attachments (`RULES.md`
-/// R2.1, R2.4).
+/// fast-paths out without JSON parsing when neither command's name nor a
+/// `\u` escape, which could spell one, appears in `params_raw`, so the
+/// reader thread never touches the filesystem or decodes attachments
+/// (`RULES.md` R2.1, R2.4). A session whose store keeps no title takes
+/// `/rename` as prompt text, and a libfx kernel `/compact`.
+pub fn promptCommand(
+    state: *const server.ServerState,
+    session: *const server.ActiveSessionState,
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) Allocator.Error!?PromptCommand {
+    if (comptime host_target.is_wasm) return null;
+    const raw = params_raw orelse return null;
+    if (std.mem.find(u8, raw, "compact") == null and
+        std.mem.find(u8, raw, "rename") == null and
+        std.mem.find(u8, raw, "\\u") == null) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
+        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
+        hasRerunMeta(obj)) return null;
+    const prompt_arr = obj.get("prompt") orelse return null;
+    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return null;
+
+    var command: ?PromptCommand = null;
+    for (prompt_arr.array.items) |block| {
+        if (block != .object) return null;
+        const kind = block.object.get("type") orelse return null;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return null;
+        const content = block.object.get("text") orelse return null;
+        if (content != .string) return null;
+        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (command != null) return null;
+        command = commandOfText(trimmed) orelse return null;
+    }
+    const found = command orelse return null;
+    return switch (found) {
+        .compact => if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) null else found,
+        .rename => if (session.sink.keeps(.title)) found else null,
+    };
+}
+
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
     alloc: Allocator,
     params_raw: ?[]const u8,
 ) Allocator.Error!bool {
-    if (comptime host_target.is_wasm) return false;
-    if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) return false;
-    const raw = params_raw orelse return false;
-    if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const obj = parsed.value.object;
-    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
-        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
-        hasRerunMeta(obj)) return false;
-    const prompt_arr = obj.get("prompt") orelse return false;
-    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
+    return try promptCommand(state, session, alloc, params_raw) == .compact;
+}
 
-    var matched = false;
-    for (prompt_arr.array.items) |block| {
-        if (block != .object) return false;
-        const kind = block.object.get("type") orelse return false;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return false;
-        const content = block.object.get("text") orelse return false;
-        if (content != .string) return false;
-        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        if (matched or !std.mem.eql(u8, trimmed, "/compact")) return false;
-        matched = true;
-    }
-    return matched;
+const rename_command = "/rename";
+
+fn commandOfText(trimmed: []const u8) ?PromptCommand {
+    if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
+    if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
+    const after = trimmed[rename_command.len..];
+    if (after.len == 0 or after[0] == ' ' or after[0] == '\t') return .rename;
+    return null;
 }
 
 /// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
@@ -2037,7 +2101,6 @@ fn handleManualCompact(
         .session_id = session.session_id,
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
-        .captured_permission_mode = captured_permission_mode,
     };
     defer ctx.deinitPublishedToolCalls();
 
@@ -2128,8 +2191,7 @@ fn handleManualCompact(
         .user_hooks = state.hooksRuntime(),
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
-    }, &deps, ctx.user_turn_id, &session.cancel_flag);
-    user_hooks.mode = captured_permission_mode;
+    }, &deps, ctx.user_turn_id, &session.cancel_flag, captured_permission_mode);
     const pre_compact = user_hooks.preCompact(arena, "manual");
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (pre_compact.blocked_notice) |notice| {
@@ -2181,6 +2243,145 @@ fn handleManualCompact(
     }
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     return noContextToCompactOutcome(session);
+}
+
+/// `/rename <title>` names the session `title`. A bare `/rename` asks the
+/// title model, with the session's sign-in, for a title from the newest
+/// messages, waiting at most `session_title_generation.default_timeout_ms`
+/// or until the client cancels. A title is saved as the person's own and
+/// goes to the client in a `session_info_update`. When the model gives
+/// none, the session keeps its title and a warning note says why.
+fn handleRename(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+    captured_mode: []const u8,
+    captured_permission_mode: PermissionMode,
+    prompt_text: []const u8,
+) !TerminalOutcome {
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = state,
+        .session_id = session.session_id,
+        .user_turn_id = nextPromptTurnId(),
+        .captured_mode = captured_mode,
+        .captured_permission_mode = captured_permission_mode,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    const command_text = std.mem.trim(u8, prompt_text, " \t\r\n");
+    if (!std.mem.startsWith(u8, command_text, rename_command)) {
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_params, .message = "usage: /rename [title]" } };
+    }
+    const after_name = command_text[rename_command.len..];
+    var generated: ?[]u8 = null;
+    defer if (generated) |title| alloc.free(title);
+    const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
+        switch (try titleFromRecentMessages(state, alloc, session)) {
+            .title => |title| generated = title,
+            .cancelled => return .{ .stop_reason = .cancelled },
+            .kept => |kept| {
+                try sendKeptTitleNote(&ctx, session, kept.why, kept.detail);
+                return .{ .stop_reason = .end_turn };
+            },
+        }
+        break :named generated.?;
+    };
+    const title = session_display_metadata.validateTitle(raw_title) catch |err| {
+        if (generated != null) {
+            try sendKeptTitleNote(&ctx, session, session_title_generation.failureText(.unsanitizable), "");
+            return .{ .stop_reason = .end_turn };
+        }
+        return .{ .rpc_error = .{ .code = ErrorCode.invalid_params, .message = switch (err) {
+            error.EmptyTitle => "usage: /rename [title]",
+            error.TitleTooLong => std.fmt.comptimePrint("Title is too long (at most {d} bytes)", .{session_display_metadata.max_title_bytes}),
+            error.MultilineTitle => "Title must be one line",
+            error.InvalidTitle => "Title must be printable text",
+        } } };
+    };
+    {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        session.sink.rename(title) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={s}", .{@errorName(err)});
+            return .{ .rpc_error = .{
+                .code = ErrorCode.internal_error,
+                .message = sessions.v2StorageFaultMessage("Session title could not be saved", err) orelse "Session title could not be saved",
+            } };
+        };
+    }
+    debug_trace.logf("session", "event=title_rename_apply result=installed surface=acp session={s}", .{session.session_id});
+    try sessions.sendActiveSessionInfoUpdate(state, alloc);
+    const note = try alloc.print("Renamed to \"{s}\".", .{title});
+    defer alloc.free(note);
+    sendRenameNote(&ctx, .info, note);
+    return .{ .stop_reason = .end_turn };
+}
+
+/// `Kept "<title>": <why> (<detail>).`, for a bare `/rename` that gave no title.
+fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why: []const u8, detail: []const u8) !void {
+    const alloc = ctx.alloc;
+    var current = try session_display_metadata.deriveFromHistory(alloc, session.session_rt.agent.history.items);
+    defer current.deinit(alloc);
+    const info = try session.sink.info(alloc);
+    defer if (info) |saved| if (saved.title) |title| alloc.free(title);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    defer note.deinit();
+    const title = if (info) |saved| saved.title orelse current.title else current.title;
+    try note.writer.print("Kept \"{s}\": {s}", .{ title, why });
+    if (detail.len > 0) try note.writer.print(" ({s})", .{detail});
+    try note.writer.writeAll(".");
+    sendRenameNote(ctx, .warning, note.written());
+}
+
+fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(severity, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
+    // The title, saved or kept, is unchanged by a note the client never got.
+    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+}
+
+const RecentTitle = union(enum) {
+    /// Owned by the caller's allocator.
+    title: []u8,
+    cancelled,
+    kept: struct { why: []const u8, detail: []const u8 = "" },
+};
+
+fn titleFromRecentMessages(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+) !RecentTitle {
+    const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
+        return .{ .kept = .{ .why = "nothing to name yet: send a message first" } };
+    defer alloc.free(excerpt);
+    const call = switch (acpTitleCall(state, session)) {
+        .ready => |ready| ready,
+        .unavailable => |why| return .{ .kept = .{ .why = why } },
+    };
+    const outcome = try session_title_generation.run(alloc, .{
+        .stream_provider = call.stream,
+        .model = call.model,
+        .api_key = session.api_key,
+        .credential_source = session.credential_source,
+        .account_id = session.account_id,
+        .gateway_team = state.gateway_team,
+        .session_id = session.sink.id(),
+        .prompt_excerpt = excerpt,
+        .source = .recent_messages,
+        .cancel_flag = &session.cancel_flag,
+        .shared_sign_in = auth_runtime.SharedSignIn.forSource(session.credential_source, session.account_id, state.gateway_team),
+        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+    });
+    return switch (outcome) {
+        .generated => |title| .{ .title = title },
+        .unavailable => |failure| if (failure.reason == .cancelled)
+            .cancelled
+        else
+            .{ .kept = .{ .why = session_title_generation.failureText(failure.reason), .detail = failure.detail } },
+    };
 }
 
 const PromptExitScope = struct {
@@ -2254,7 +2455,7 @@ pub fn handlePromptWithInputId(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
     v2_input_id: ?u64,
-    preclassified_manual_compact: ?bool,
+    preclassified: ?Preclassified,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -2363,12 +2564,18 @@ pub fn handlePromptWithInputId(
         };
     }
 
-    const is_manual_compact = preclassified_manual_compact orelse
-        try isManualCompactParams(state, session, alloc, msg.params_raw);
-    if (is_manual_compact) {
-        server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
-        scope.unused_v2_input_id = null;
-        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
+    const classified: Preclassified = preclassified orelse
+        if (try promptCommand(state, session, alloc, msg.params_raw)) |command| .{ .command = command } else .turn;
+    switch (classified) {
+        .turn => {},
+        .command => |command| {
+            server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+            scope.unused_v2_input_id = null;
+            return switch (command) {
+                .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
+                .rename => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+            };
+        },
     }
 
     // The prompt's attached files stay out of the instructions: the runtime
@@ -2384,7 +2591,6 @@ pub fn handlePromptWithInputId(
         .session_id = session.session_id,
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
-        .captured_permission_mode = captured_permission_mode,
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
@@ -2501,8 +2707,9 @@ pub fn handlePromptWithInputId(
             session.model,
             if (found.yielded) .yielded else .interrupted,
         );
-        // The log holds the turn's own pieces; the continuation writes only the notice.
-        try session.sink.store(try session.sink.continueTurn(&entry.execution, found.crashes));
+        // The log holds the turn's own pieces; the continuation writes only the
+        // notice, or the whole turn when it asks an open question again (D116).
+        try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
@@ -2765,29 +2972,22 @@ fn maybeStartAcpTitleTask(
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;
-    const bundle = state.cfg.provider_set.select(session.provider);
-    const provider_title_model = bundle.title_model orelse return;
-    // A Token Pass session of a team with Token Pass titles itself with a
-    // Token Pass model.
-    const title_model = if (session.provider == .gateway)
-        token_pass_team.modelForSideCall(.title, session.model, provider_title_model)
-    else
-        provider_title_model;
-    const agent_stream = bundle.agent_stream orelse return;
+    const call = switch (acpTitleCall(state, session)) {
+        .ready => |ready| ready,
+        .unavailable => return,
+    };
     const excerpt = session_title_generation.promptExcerpt(prompt_text) orelse return;
-    // A custom connection may need no key; its adapter checks the one it gets.
-    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) return;
     const task = session_title_generation.Task.create(.{
         .observer = observer,
         .session_id = session_id,
-        .model = title_model,
+        .model = call.model,
         .prompt_excerpt = excerpt,
         .api_key = if (session.api_key.len > 0) session.api_key else null,
         .gateway_team = state.gateway_team,
         .account_id = session.account_id,
         .credential_source = session.credential_source,
         .reads_shared_sign_in = true,
-        .stream_provider = agent_stream,
+        .stream_provider = call.stream,
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
     }) catch return;
     task.spawn() catch |err| {
@@ -2796,6 +2996,34 @@ fn maybeStartAcpTitleTask(
         return;
     };
     session.title_task = task;
+}
+
+/// The model and route a title request for the ACP session takes, or why
+/// none can go.
+const AcpTitleCall = union(enum) {
+    ready: struct {
+        model: []const u8,
+        stream: agent_stream_provider.Provider,
+    },
+    unavailable: []const u8,
+};
+
+fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
+    const no_model: AcpTitleCall = .{ .unavailable = "this provider has no title model" };
+    const bundle = state.cfg.provider_set.select(session.provider);
+    const provider_title_model = bundle.title_model orelse return no_model;
+    // A Token Pass session of a team with Token Pass titles itself with a
+    // Token Pass model.
+    const title_model = if (session.provider == .gateway)
+        token_pass_team.modelForSideCall(.title, session.model, provider_title_model)
+    else
+        provider_title_model;
+    const agent_stream = bundle.agent_stream orelse return no_model;
+    // A custom connection may need no key; its adapter checks the one it gets.
+    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
+        return .{ .unavailable = "the title model needs a sign-in that this provider takes" };
+    }
+    return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
 }
 
 /// Gives the title task a short grace after the turn, then installs the
@@ -2987,7 +3215,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.state.context_limits,
         .unrestricted,
         &session.cancel_flag,
@@ -3559,6 +3787,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .snapshot_root_permission_mode = snapshotSessionPermissionMode,
         .instruction_read_allowed = if (ctx.state.cfg.allowsNativeTools()) instructionReadAllowed else null,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = if (ctx.state.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
@@ -3566,6 +3795,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -3582,7 +3812,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .cancel_intent = &session.cancel_intent,
+        .turn_cancel = .{ .marks = &session.turn_marks, .turn = session.prompt_turn },
         .recovery_checkpoint = if (session.sink.keeps(.checkpoints))
             .{
                 .set = SessionCallbacks.requestCheckpoint,
@@ -3617,6 +3847,13 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     };
     if (ctx.state.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
     return deps;
+}
+
+/// The permission mode at this tool step, so a mode the client chose during
+/// the turn applies at its next one (`AcpContext.permissionMode`).
+fn snapshotSessionPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return ctx.permissionMode();
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending
@@ -3974,12 +4211,11 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = if (ctx.state.active_session) |*active| active else unreachable;
     try ctx.state.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.state.workspace_root,
         .access_scope = ctx.state.workspace_access.scope(ctx.state.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        .permission_mode = ctx.permissionMode(),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -4011,7 +4247,7 @@ fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.state.active_session) |session| {
+    if (ctx.state.active_session) |*session| {
         const mode = ctx.captured_mode orelse session.mode;
         if (try ctx.state.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.state), mode, call.name)) |reason| {
             return .{ .result = .{ .failure = reason } };
@@ -4425,6 +4661,15 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .display_target = display_target,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
+        try ctx.toolContext(arena),
+        advertised_dynamic_tool_names,
+    );
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -5322,19 +5567,20 @@ fn retainAcpGrant(raw_ctx: *anyopaque, tool_name: []const u8, target_path: []con
 
 fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // push_event takes the event, so it frees it on every return.
+    defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
     switch (event) {
         .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
         // A libfx steer cuts a streaming reply short, as in the fx CLI, but
         // waits once the model streams a tool call's arguments.
         .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
             server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
-                .thinking, .generating => .reply,
+                .working, .thinking, .generating => .reply,
                 .running, .waiting_for_subagent => .tools,
             });
         },
         else => {},
     }
-    worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
 }
 
 fn pushRouteRecoveryStatus(
@@ -6307,6 +6553,32 @@ test "a native resume keeps a saved record that sends at once and drops one that
 /// Keeps a test's frames off stdout, which the test runner reads as its protocol.
 fn discardFrameForTest(_: ?*anyopaque, _: []const u8) anyerror!void {}
 
+test "a libfx steer cuts short a step that is Working, Thinking, or Generating, and waits for one that runs tools" {
+    const cases = [_]struct { types.TurnPhase, bool }{
+        .{ .working, true },
+        .{ .thinking, true },
+        .{ .generating, true },
+        .{ .running, false },
+        .{ .waiting_for_subagent, false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed phase: {s}\n", .{@tagName(case[0])});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        try session.steering.enqueue(alloc, "use tabs");
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
+        try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
+    }
+}
+
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
@@ -6318,7 +6590,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending
     var mcp_state: mcp_host.Host = undefined;
     try mcp_state.catalog.init(std.testing.allocator, std.testing.io, &mcp_runtime_state, .{});
     defer mcp_state.catalog.deinit();
-    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
     {
         var check = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer check.deinit();
@@ -7445,6 +7717,8 @@ test "fx's notice that a client without notices reads as text is its own paragra
         .{ .before = "answer to remember plums", .after = "", .joined = "answer to remember plums\n\n" ++ notice },
         .{ .before = "a line\n", .after = "", .joined = "a line\n\n" ++ notice },
         .{ .before = "a paragraph\n\n", .after = "", .joined = "a paragraph\n\n" ++ notice },
+        .{ .before = "a paragraph\r\n\r\n", .after = "", .joined = "a paragraph\r\n\r\n" ++ notice },
+        .{ .before = "a line\r\n", .after = "", .joined = "a line\r\n\n" ++ notice },
         .{ .before = "", .after = "", .joined = notice },
         .{ .before = "", .after = "the reply", .joined = notice ++ "\n\nthe reply" },
     };
@@ -7469,6 +7743,9 @@ test "fx's notice that a client without notices reads as text is its own paragra
     const Run = struct { steps: []const Step, joined: []const u8 };
     const runs = [_]Run{
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .system = notice } }, .joined = "a line\n\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\r\n" }, .{ .reply = "\r\n" }, .{ .system = notice } }, .joined = "a line\r\n\r\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\r" }, .{ .system = notice } }, .joined = "a line\n\r\n" ++ notice },
+        .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\r\nthe reply" } }, .joined = notice ++ "\n\r\nthe reply" },
         .{ .steps = &.{ .{ .system = notice }, .{ .system = notice } }, .joined = notice ++ "\n\n" ++ notice },
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\x1b[0m" }, .{ .system = notice }, .{ .reply = "\x1b[1m" }, .{ .reply = "the reply" } }, .joined = "a line\n\n" ++ notice ++ "\n\nthe reply" },
         .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\nthe reply" } }, .joined = notice ++ "\n\nthe reply" },
@@ -9119,6 +9396,32 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
 }
 
+test "a prompt's own context follows the session's permission mode, and a captured mode wins" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .yolo);
+    defer state.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var prompt_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id };
+    const deps = agentRuntimeDeps(&prompt_ctx);
+    const snapshot = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(PermissionMode.yolo, snapshot(deps.ctx));
+
+    // The client lowers the mode while the turn runs.
+    state.active_session.?.permission_mode = .ask;
+    try std.testing.expectEqual(PermissionMode.ask, snapshot(deps.ctx));
+    try std.testing.expectEqual(PermissionMode.ask, (try prompt_ctx.toolContext(arena)).permission_mode);
+
+    var child_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id, .captured_permission_mode = .auto };
+    try std.testing.expectEqual(PermissionMode.auto, child_ctx.permissionMode());
+
+    var gone_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "closed_session" };
+    state.active_session.?.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.ask, gone_ctx.permissionMode());
+}
+
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
     var rules = types.PermissionRuleSet{
         .rules = try alloc.alloc(types.PermissionRule, 1),
@@ -9350,7 +9653,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     })).result;
-    const session = state.active_session orelse return error.TestExpectedEqual;
+    const session = if (state.active_session) |*active| active else return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,

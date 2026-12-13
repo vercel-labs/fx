@@ -33,7 +33,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
 const model_provider = @import("../config/model_provider.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
@@ -154,6 +153,8 @@ pub const Fact = enum {
     /// places it, so a resume places it once, and the turn's end, which
     /// hands back the ones it never placed (`inputsPlaced`).
     input_placement,
+    /// The session's title, which the person may choose (`rename`).
+    title,
     /// The whole session, as one snapshot that each save writes again whole
     /// (`wholeSessionChanged`). A store that keeps it keeps no other fact
     /// one by one.
@@ -325,12 +326,12 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => false,
             .v2 => switch (fact) {
-                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
+                .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs, .title => true,
                 .checkpoints, .input_placement, .whole_session => false,
             },
             .journal => switch (fact) {
                 .turns, .turn_pieces, .checkpoints, .inputs, .input_placement => true,
-                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session => false,
+                .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .whole_session, .title => false,
             },
             .snapshot_store => fact == .whole_session,
         };
@@ -547,8 +548,8 @@ pub const SessionSink = union(enum) {
 
     /// The person cancelled the open turn: the store marks it cancelling
     /// before fx says it is cancelled (D108). For the session log, the host
-    /// set the flag that `watchCancel` gave it, and this wakes the cancel
-    /// marker, which marks every watched session whose flag is set. A
+    /// asked for the turn's mark in the record `watchTurns` gave it, and this
+    /// wakes the cancel marker, which marks that turn's log turn. A
     /// journal sends its mark, `turn_cancelling`, now, before the cancel
     /// flag is set, so the turn's end comes after it
     /// (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). The caller
@@ -560,12 +561,21 @@ pub const SessionSink = union(enum) {
         }
     }
 
-    /// Gives the store the host's flag that says the person cancelled the
-    /// open turn (`turnCancelling`). `flag` outlives the session.
-    pub fn watchCancel(self: SessionSink, flag: *const std.atomic.Value(bool)) void {
+    /// Gives the store the host's record of its turns' cancels
+    /// (`turnCancelling`, `Session.watchTurns`). `marks` outlives the session.
+    pub fn watchTurns(self: SessionSink, marks: *session_adapter.TurnMarks) void {
         switch (self) {
             .none, .snapshot_store, .journal => {},
-            .v2 => |log| log.watchCancel(flag),
+            .v2 => |log| log.watchTurns(marks),
+        }
+    }
+
+    /// The writes that come from now on are host turn `turn`'s
+    /// (`Session.turnBegins`).
+    pub fn turnBegins(self: SessionSink, turn: u64) void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| log.turnBegins(turn),
         }
     }
 
@@ -684,6 +694,14 @@ pub const SessionSink = union(enum) {
         };
     }
 
+    /// A title the person chose. A generated title never replaces it.
+    pub fn rename(self: SessionSink, title: []const u8) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.rename(title),
+        }
+    }
+
     /// The client's own system prompt for the session.
     pub fn clientSystemPrompt(self: SessionSink, text: []const u8) !void {
         switch (self) {
@@ -741,7 +759,8 @@ pub const SessionSink = union(enum) {
                 // Each change writes only its own field of what the log
                 // keeps, and a model only as the pair that runs: with the
                 // provider the session runs on, when that provider is the
-                // session's own and not the environment's.
+                // session's own and not the environment's. A speed writes
+                // both speeds, as one fact (`withSpeedChoice`).
                 var next = stored;
                 switch (change) {
                     .provider => |chosen| {
@@ -753,12 +772,12 @@ pub const SessionSink = union(enum) {
                         .model = .{ .value = model, .source = .flag },
                     })),
                     .effort => |effort| next.effort = effort,
-                    .fast_mode => |fast| next.fast_mode = fast,
-                    .ultrafast_mode => |ultrafast| next.ultrafast_mode = ultrafast,
+                    .fast_mode => |fast| next = stored.withSpeedChoice(.{ .fast_mode = fast }),
+                    .ultrafast_mode => |ultrafast| next = stored.withSpeedChoice(.{ .ultrafast_mode = ultrafast }),
                 }
                 try log.setPreferences(next);
             },
-            .snapshot_store => {
+            .snapshot_store => |handle| {
                 var next = live;
                 switch (change) {
                     .provider => return error.SessionPersistenceUnavailable,
@@ -767,7 +786,12 @@ pub const SessionSink = union(enum) {
                     .fast_mode => |fast| next.fast_mode = .{ .value = fast, .source = .flag },
                     .ultrafast_mode => |ultrafast| next.ultrafast_mode = .{ .value = ultrafast, .source = .flag },
                 }
-                try self.wholeSessionChanged(runtime, next);
+                const speed: ?session_codec.SpeedChoice = switch (change) {
+                    .fast_mode => |fast| .{ .fast_mode = fast },
+                    .ultrafast_mode => |ultrafast| .{ .ultrafast_mode = ultrafast },
+                    .provider, .model, .effort => null,
+                };
+                try saveWholeSession(handle.stored(), runtime, next, speed);
             },
         }
     }
@@ -1208,16 +1232,7 @@ pub const SessionSink = union(enum) {
             .none, .v2, .journal => return error.SessionPersistenceUnavailable,
             .snapshot_store => |handle| handle.stored(),
         };
-        const alloc = stored.alloc;
-        var next = try stored.state.dupe(alloc);
-        var next_owned = true;
-        defer if (next_owned) next.deinit(alloc);
-        const history = try runtime.snapshotHistory(alloc);
-        types.freeHistoryTurnSlice(alloc, next.history);
-        next.history = history;
-        try takeLive(alloc, &next, runtime, live);
-        try saveWhole(stored, next);
-        next_owned = false;
+        try saveWholeSession(stored, runtime, live, null);
     }
 
     /// The history was compacted to `history`, which `runtime` takes after
@@ -1403,6 +1418,24 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
     alloc.free(next.preferences.model);
     next.preferences = kept;
     next.preferences.model = model;
+}
+
+/// Saves the whole session with `runtime`'s history and `live`'s choices.
+/// For a speed the client chose (`speed`), the saved speeds are first the
+/// session's own pair with that choice (`withSpeedChoice`), so both change
+/// together, as the session log saves them.
+fn saveWholeSession(stored: *SnapshotStored, runtime: *session_runtime.SessionRuntime, live: LiveSession, speed: ?session_codec.SpeedChoice) !void {
+    const alloc = stored.alloc;
+    var next = try stored.state.dupe(alloc);
+    var next_owned = true;
+    defer if (next_owned) next.deinit(alloc);
+    const history = try runtime.snapshotHistory(alloc);
+    types.freeHistoryTurnSlice(alloc, next.history);
+    next.history = history;
+    if (speed) |choice| next.preferences = next.preferences.withSpeedChoice(choice);
+    try takeLive(alloc, &next, runtime, live);
+    try saveWhole(stored, next);
+    next_owned = false;
 }
 
 /// Saves `next` as the whole session in place of `stored`'s last save, naming
@@ -1764,183 +1797,6 @@ test "src/acp reaches the session log only through the sink" {
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
     return false;
-}
-
-/// The sink's calls, the stores' constructors and doors, and the `session/*`
-/// handlers whose store depends on the build target: a whole session's
-/// save, a store's open, a preference the store keeps, a journal's wait for
-/// its host, and fx-core.wasm's own session handlers. `Store.open`, the
-/// session log store's constructor, is matched as the pair of names.
-const target_store_calls = [_][]const u8{
-    "wholeSessionChanged",   "wholeSessionCompacted",  "commitWasmSessionLocked", "createSnapshot",
-    "loadSnapshot",          "listSnapshots",          "removeSnapshot",          "createLog",
-    "openLog",               "openLogStore",           "openFromEnv",             "preferenceChosen",
-    "snapshot_door",         "journal_flush",          "js_host_journal",         "handleNewWasmSession",
-    "handleLoadWasmSession", "handleListWasmSessions", "handleRemoveWasmSession",
-};
-
-/// The names that pick the build target: `host_target.is_wasm`, a wasm
-/// architecture check, such as `builtin.target.cpu.arch.isWasm()` or
-/// `.wasm32`, and the session log's host capability.
-const target_pick_names = [_][]const u8{ "is_wasm", "isWasm", "wasm32", "wasm64", "durable_sessions" };
-
-/// Whether `token` names a store call: one of `target_store_calls`, or the
-/// `open` of `Store.open`.
-fn namesStoreCall(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) bool {
-    const name = tree.tokenSlice(token);
-    if (isOneOf(name, &target_store_calls)) return true;
-    return std.mem.eql(u8, name, "open") and token >= 2 and
-        tree.tokenTag(token - 1) == .period and std.mem.eql(u8, tree.tokenSlice(token - 2), "Store");
-}
-
-/// Whether `node` lies in one of `source`'s tests.
-fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, node: std.zig.Ast.Node.Index) bool {
-    const first = tree.firstToken(node);
-    for (tests) |range| if (first >= range[0] and first <= range[1]) return true;
-    return false;
-}
-
-/// Adds to `picks` each name a declaration outside the tests gives a pick
-/// of the build target, such as `const on_wasm = host_target.is_wasm;` or
-/// `const logs = !on_wasm;`, until no new name comes. A declaration whose
-/// value only depends on the pick, such as an import that `if` chooses, is
-/// no alias.
-fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, picks: *std.ArrayList([]const u8)) !void {
-    var added = true;
-    while (added) {
-        added = false;
-        for (0..tree.nodes.len) |index| {
-            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-            const decl = tree.fullVarDecl(node) orelse continue;
-            if (inTest(tree, tests, node)) continue;
-            const value = decl.ast.init_node.unwrap() orelse continue;
-            switch (tree.nodeTag(value)) {
-                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma => {},
-                else => continue,
-            }
-            const name = tree.tokenSlice(decl.ast.mut_token + 1);
-            if (isOneOf(name, picks.items)) continue;
-            var token = tree.firstToken(value);
-            while (token <= tree.lastToken(value)) : (token += 1) {
-                if (tree.tokenTag(token) == .identifier and isOneOf(tree.tokenSlice(token), picks.items)) {
-                    try picks.append(alloc, name);
-                    added = true;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// The lines of the functions outside `source`'s tests, a container's
-/// members too, that pick the build target beside one of
-/// `target_store_calls`, but `allowed_function`'s: each picks the build
-/// target beside store work, which the sink picks once instead. A pick is
-/// one of `target_pick_names` or a name a declaration gives one
-/// (`addPickAliases`). Zig's own parser reads the file, so a comment or a
-/// string is never counted.
-fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_function: ?[]const u8, found: *std.ArrayList(usize)) !void {
-    var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
-    defer tree.deinit(alloc);
-    var tests: std.ArrayList([2]std.zig.Ast.TokenIndex) = .empty;
-    defer tests.deinit(alloc);
-    for (0..tree.nodes.len) |index| {
-        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        if (tree.nodeTag(node) == .test_decl) try tests.append(alloc, .{ tree.firstToken(node), tree.lastToken(node) });
-    }
-    var picks: std.ArrayList([]const u8) = .empty;
-    defer picks.deinit(alloc);
-    try picks.appendSlice(alloc, &target_pick_names);
-    try addPickAliases(alloc, &tree, tests.items, &picks);
-    for (0..tree.nodes.len) |index| {
-        const decl: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
-        if (tree.nodeTag(decl) != .fn_decl or inTest(&tree, tests.items, decl)) continue;
-        var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, decl) orelse continue;
-        const name_token = proto.name_token orelse continue;
-        if (allowed_function) |allowed| if (std.mem.eql(u8, tree.tokenSlice(name_token), allowed)) continue;
-        var picked = false;
-        var stores = false;
-        var token = tree.firstToken(decl);
-        while (token <= tree.lastToken(decl)) : (token += 1) {
-            if (tree.tokenTag(token) != .identifier) continue;
-            if (isOneOf(tree.tokenSlice(token), picks.items)) picked = true;
-            if (namesStoreCall(&tree, token)) stores = true;
-        }
-        if (picked and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
-    }
-    sort_utils.sort(usize, found.items, {}, std.sort.asc(usize));
-}
-
-test "a build target pick beside store work is found in a function, a member, by an alias or an architecture check, but not in the allowed one, a test, a comment, or a string" {
-    const alloc = std.testing.allocator;
-    var found: std.ArrayList(usize) = .empty;
-    defer found.deinit(alloc);
-    try targetPicksBesideStore(alloc,
-        \\fn save(session: anytype) !void {
-        \\    if (comptime host_target.is_wasm) try sessions.commitWasmSessionLocked(session);
-        \\}
-        \\fn dispatch(method: anytype) void {
-        \\    if (comptime host_target.is_wasm) return handleNewWasmSession(method);
-        \\}
-        \\fn hostKind() bool {
-        \\    return host_target.is_wasm;
-        \\}
-        \\fn store(sink: anytype) !void {
-        \\    // host_target.is_wasm
-        \\    _ = "is_wasm";
-        \\    try sink.wholeSessionChanged(undefined, undefined);
-        \\}
-        \\test "x" {
-        \\    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);
-        \\}
-        \\const Nested = struct {
-        \\    fn openStore(alloc: anytype) void {
-        \\        if (comptime !host_target.is_wasm) _ = session_adapter.Store.open(alloc, "/h");
-        \\    }
-        \\};
-        \\const gate_on_wasm = host_target.is_wasm;
-        \\const no_logs = !gate_on_wasm;
-        \\fn flush(state: anytype) !void {
-        \\    if (comptime no_logs) return state.cfg.journal_flush.?();
-        \\}
-        \\fn arch(state: anytype) void {
-        \\    if (comptime @import("builtin").target.cpu.arch.isWasm()) state.store = openLogStore(state.alloc, null);
-        \\}
-        \\const tools = if (host_target.is_wasm) @import("tools.zig") else struct {};
-        \\fn useTools(sink: anytype) !void {
-        \\    tools.run();
-        \\    try sink.preferenceChosen(undefined, undefined, undefined, undefined);
-        \\}
-        \\fn open(file: anytype) void {
-        \\    if (host_target.is_wasm) file.open();
-        \\}
-    , "dispatch", &found);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 19, 25, 28 }, found.items);
-}
-
-const TargetPickCheck = struct {
-    alloc: Allocator,
-    found: *std.ArrayList(usize),
-
-    fn visit(self: TargetPickCheck, path: []const u8, source: [:0]const u8) !void {
-        self.found.clearRetainingCapacity();
-        // The `session/*` dispatch picks fx-core.wasm's handler set, which
-        // differs from the native one in far more than the store (hooks,
-        // MCP, the client's system prompt, catalogs): host kind.
-        const allowed: ?[]const u8 = if (std.mem.eql(u8, path, "server.zig")) "dispatch" else null;
-        try targetPicksBesideStore(self.alloc, source, allowed, self.found);
-        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} picks the build target beside store work; the sink picks it once\n", .{ path, line });
-        if (self.found.items.len != 0) return error.BoundaryViolation;
-    }
-};
-
-test "src/acp picks the build target beside store work only in its session dispatch" {
-    const alloc = std.testing.allocator;
-    var found: std.ArrayList(usize) = .empty;
-    defer found.deinit(alloc);
-    const checked = try visitSources(alloc, "acp", TargetPickCheck{ .alloc = alloc, .found = &found }, TargetPickCheck.visit);
-    try std.testing.expect(checked > 10);
 }
 
 /// The calls that return an `Unstored` mark, alone or in `Checkpointed`.

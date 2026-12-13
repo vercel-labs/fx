@@ -29,6 +29,7 @@ const collections = @import("../shared/collections.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -36,10 +37,12 @@ const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
+const error_words = @import("../shared/error_words.zig");
 const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -178,7 +181,7 @@ pub const ResumeTarget = union(enum) {
 
 pub const LaunchModifiers = struct {
     context_limit_overrides: []config_runtime.context_limits.Override = &.{},
-    /// `--tool-placement <tool>=<toolbox|direct>`, in order; never saved.
+    /// `--tool-placement <tool>=<always|on_demand>`, in order; never saved.
     tool_placement_overrides: []config_runtime.tool_placement.Override = &.{},
     additional_directories: [][]u8 = &.{},
     saved_directories_suppressed: bool = false,
@@ -365,6 +368,8 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    /// For the warnings `fx permissions` gives about rules that name MCP tools.
+    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -1524,6 +1529,51 @@ const CliTeamValidationContext = struct {
     }
 };
 
+/// Says why the gateway endpoint setting cannot be used, when the Gateway
+/// credential failed to load for that reason; it has no stand-in, so the
+/// command ends there. True when it wrote.
+fn writeGatewayEndpointFailure(
+    alloc: Allocator,
+    deps: RunDeps,
+    comptime command: []const u8,
+    format: output_contracts.OutputFormat,
+    startup: *const startup_state.StartupState,
+) !bool {
+    if (startup.provider != .gateway) return false;
+    const failure = startup.credential_load_failure orelse return false;
+    const text = gateway_endpoint.failureText(failure.err) orelse return false;
+    if (format == .json) {
+        try writeJsonCommandFailureCode(alloc, deps, command, @errorName(failure.err), text);
+    } else {
+        try writeStderr(deps, "fx " ++ command ++ ": ");
+        try writeStderr(deps, text);
+        try writeStderr(deps, "\n");
+    }
+    return true;
+}
+
+/// Writes `note` and a newline to stdout, when there is one.
+fn writeNoteLine(deps: RunDeps, note: ?[]const u8) !void {
+    const text = note orelse return;
+    try writeStdout(deps, text);
+    try writeStdout(deps, "\n");
+}
+
+/// Saves the fx login as the credential choice after `fx teams` changed the
+/// team. False, after it says so, when the save failed.
+fn saveTeamsLoginChoice(alloc: Allocator, deps: RunDeps) !bool {
+    var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
+    defer attempt.deinit(alloc);
+    switch (attempt) {
+        .failure => |failure| {
+            debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
+            try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
+            return false;
+        },
+        .outcome => return true,
+    }
+}
+
 /// Whether AI Gateway is the saved provider with a model for it.
 fn gatewayReadyForTeams(alloc: Allocator, cfg: Config) bool {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return false;
@@ -1540,6 +1590,9 @@ fn validateCliTeamCredential(
     candidate: credentials.Credential,
 ) std.mem.Allocator.Error!login_flow.TeamValidationResult {
     const context: *CliTeamValidationContext = @ptrCast(@alignCast(raw.?));
+    // While the gateway endpoint is set, the login goes to no Gateway
+    // address, so the team is kept unchecked for when the setting is removed.
+    if (credentials.gatewayEndpointRefuses(candidate.source)) return .accepted;
     const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
     if (access.authorizationCredential() == null) return .rejected;
     const provider = context.cfg.provider_set.gateway.model_catalog orelse return .rejected;
@@ -2286,12 +2339,16 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
         } else if (globalLaunchErrorMessage(err)) |message| {
             try writer.writer.print("fx: {s}\n", .{message});
         } else {
-            try writer.writer.print("fx: invalid global launch option: {s}\n", .{@errorName(err)});
+            try writer.writer.print("fx: could not read the launch options: {f}\n", .{error_words.of(err)});
         }
         try writer.writer.writeAll(builtin_commands.launch_usage);
         try writeStderr(deps, writer.written());
         return usage_failure;
     };
+    try writeOlderPlacementWarning(alloc, deps, switch (parsed_launch) {
+        .interactive => |launch| launch.modifiers.tool_placement_overrides,
+        .noninteractive => |launch| launch.global_args.modifiers.tool_placement_overrides,
+    });
     switch (parsed_launch) {
         .interactive => |*launch| {
             if (launch.requested_resume) |*target| {
@@ -2322,6 +2379,20 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
             return runNonInteractiveWithDeps(alloc, &noninteractive, cfg, deps);
         },
     }
+}
+
+/// One warning for the older words, such as `toolbox`, that a run's
+/// `--tool-placement` values used: what each is now, and the release that
+/// stops taking them.
+fn writeOlderPlacementWarning(alloc: Allocator, deps: RunDeps, overrides: []const config_runtime.tool_placement.Override) !void {
+    const words = config_runtime.tool_placement.olderWordsOf(overrides);
+    if (words.count() == 0) return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.writeAll("fx: --tool-placement: ");
+    try config_runtime.tool_placement.writeCommandLineWarning(&line.writer, words, command_specs.old_spelling_removal);
+    try line.writer.writeByte('\n');
+    try writeStderr(deps, line.written());
 }
 
 fn runNonInteractiveWithDeps(
@@ -2478,6 +2549,7 @@ fn runNonInteractiveWithDeps(
                     try runGeminiPasteSetup(alloc, deps, "fx login google")
                 else
                     try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
+                if (saved and login_provider != .google) try writeNoteLine(deps, gateway_endpoint.inUseNote());
                 return if (saved) .handled_success else .handled_failure;
             }
             // A hung-up terminal still ends the login before any request
@@ -2525,6 +2597,7 @@ fn runNonInteractiveWithDeps(
                         try writeStdout(deps, line);
                         try writeStdout(deps, "\n");
                     }
+                    try writeNoteLine(deps, gateway_endpoint.inUseNote());
                 },
                 .codex => try writeStdout(deps, "Signed in with Codex.\n"),
                 .grok => try writeStdout(deps, "Signed in with Grok.\n"),
@@ -2658,6 +2731,7 @@ fn runNonInteractiveWithDeps(
                     deps,
                     if (result.session_deleted) "Signed out of fx.\n" else "No fx login session found.\n",
                 );
+                try writeNoteLine(deps, gateway_endpoint.logoutNote());
             }
             if (result.remote_revocation_failed) {
                 try writeStderr(deps, if (result.retry_kept) login_flow.remote_revocation_retry_warning else login_flow.remote_revocation_warning);
@@ -2685,7 +2759,11 @@ fn runNonInteractiveWithDeps(
                 .hangup_watch = &hangup_watch,
             };
             defer validation_context.deinit();
-            const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
+            // While the gateway endpoint is set, the login goes to no Gateway
+            // address, so no team is checked.
+            const team_check: ?auth_runtime.GatewayTeamCheck = if (credentials.gatewayEndpointRefuses(.fx_login))
+                null
+            else if (cfg.provider_set.gateway.model_catalog) |provider|
                 .{ .catalog_provider = provider, .models_path = cfg.models_path }
             else
                 null;
@@ -2729,20 +2807,18 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, message);
                 return .handled_failure;
             };
+            // While the gateway endpoint is set, the team and its login apply
+            // once the setting is removed: the provider stays as it is.
+            if (gateway_endpoint.isSet()) {
+                if (!try saveTeamsLoginChoice(alloc, deps)) return .handled_failure;
+                try writeNoteLine(deps, gateway_endpoint.inUseNote());
+                return .handled_success;
+            }
             // AI Gateway did not answer for the team, but it is already the
             // provider with a model: keep both, use the login, and warn. Its
             // model list is not needed until the next prompt.
             if (validation_context.unanswered) |unanswered| {
-                var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
-                defer attempt.deinit(alloc);
-                switch (attempt) {
-                    .failure => |failure| {
-                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
-                        try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
-                        return .handled_failure;
-                    },
-                    .outcome => {},
-                }
+                if (!try saveTeamsLoginChoice(alloc, deps)) return .handled_failure;
                 const reason = try login_flow.teamUnansweredText(alloc, unanswered.slug, unanswered.status);
                 defer alloc.free(reason);
                 const warning = try alloc.print("{s}\n", .{reason});
@@ -2851,6 +2927,24 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
             const rules = try permissionRulesForSnapshot(alloc, startup.permission_rules);
             defer if (rules.rules.len > 0) alloc.free(rules.rules);
+            // An exact allow of an MCP tool is checked against the trusted configured servers; an MCP config fx
+            // can't read costs only that warning.
+            const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, startup.workspace_root) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                debug_trace.logf("permission", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+                break :blk &.{};
+            } else &.{};
+            defer {
+                for (mcp_servers) |name| alloc.free(name);
+                if (mcp_servers.len > 0) alloc.free(mcp_servers);
+            }
+            const exact_allows = try mcp_tool_names.exactAllowNames(alloc, rules);
+            defer alloc.free(exact_allows);
+            var permission_only_names: std.ArrayList([]const u8) = .empty;
+            defer permission_only_names.deinit(alloc);
+            for (exact_allows) |name| {
+                if (mcp_tool_names.namesNoAlias(name, mcp_servers)) try permission_only_names.append(alloc, name);
+            }
 
             const text = try (output_contracts.PermissionsSnapshot{
                 .workspace_root = startup.workspace_root,
@@ -2858,6 +2952,7 @@ fn runNonInteractiveWithDeps(
                 .grants = &.{},
                 .rules = rules,
                 .runtime_grants_available = false,
+                .mcp_permission_only_names = permission_only_names.items,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -2941,6 +3036,7 @@ fn runNonInteractiveWithDeps(
             // quietly before it asks for the list.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            if (try writeGatewayEndpointFailure(alloc, deps, "models", opts.format, &startup)) return .handled_failure;
 
             const catalog_access = startup.modelCatalogAccess();
             var available_providers = cfg.provider_set;
@@ -3197,6 +3293,7 @@ fn runNonInteractiveWithDeps(
             // quietly before it asks for the credits.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            if (try writeGatewayEndpointFailure(alloc, deps, "credits", opts.format, &startup)) return .handled_failure;
 
             const credits = cfg.provider_set.select(startup.provider).credits orelse
                 gateway_provider.unavailable_credits_provider;
@@ -3266,6 +3363,7 @@ fn runNonInteractiveWithDeps(
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the usage.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
+            if (try writeGatewayEndpointFailure(alloc, deps, "usage", opts.format, &startup)) return .handled_failure;
 
             var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
             defer dashboard.deinit();
@@ -3983,11 +4081,8 @@ fn writeConfigDiagnostics(
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
             try notice_writer.writer.print("fx: {s}: {s}", .{ label, text });
         } else {
-            try notice_writer.writer.print(
-                "fx: config {s}: {s}",
-                .{ @tagName(diagnostic.layer), @tagName(diagnostic.cause) },
-            );
-            try config_runtime.writeDiagnosticMetadata(&notice_writer.writer, diagnostic);
+            try notice_writer.writer.writeAll("fx: ");
+            try config_runtime.writeDiagnosticLine(&notice_writer.writer, diagnostic);
         }
         try notice_writer.writer.writeByte('\n');
         const notice = try notice_writer.toOwnedSlice();
@@ -4199,7 +4294,9 @@ fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, de
     // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
     // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
     var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
-        try writeStderrLine(alloc, deps, "fx hook: could not read settings: {s}\n", @errorName(err));
+        const line = try alloc.print("fx hook: could not read settings: {f}\n", .{error_words.of(err)});
+        defer alloc.free(line);
+        try writeStderr(deps, line);
         return .handled_failure;
     };
     defer detailed.deinit(alloc);
@@ -4272,7 +4369,38 @@ test "fx hook with a malformed settings file treats hooks as off, names the prob
     );
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "experimental.hooks is off") != null);
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "malformed_settings") != null);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n") != null);
+}
+
+test "a config problem names its file and says what is wrong in words, never a cause's code" {
+    const alloc = std.testing.allocator;
+    var model_key = "model".*;
+    var backup = "/Users/example/.fx/settings.json.bak".*;
+    const diagnostics = [_]config_runtime.ConfigDiagnostic{
+        .{ .layer = .user, .cause = .malformed_settings },
+        .{ .layer = .user, .cause = .invalid_tool_placement },
+        .{ .layer = .user, .cause = .retired_skill_match_fuzzy },
+        .{ .layer = .user, .cause = .invalid_context_limits },
+        .{ .layer = .project, .cause = .ignored_project_user_only_setting, .setting_key = &model_key },
+        .{ .layer = .user, .cause = .manual_backup_available, .recovery_path = &backup },
+        .{ .layer = .user, .cause = .invalid_permission_mode_override },
+    };
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    try writeConfigDiagnostics(alloc, capture.deps(), &diagnostics);
+    try std.testing.expectEqualStrings(
+        "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
+            "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
+            config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
+            "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
+            "since fx now loads a skill only when it is asked for by name\n" ++
+            "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
+            config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
+            "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
+            "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++
+            "fx: FX_PERMISSION_MODE has a value fx can't use; it accepts ask, auto, or full-access\n",
+        capture.stderr.written(),
+    );
 }
 
 test "fx hook reads list, ls, and show with --json" {
@@ -4727,6 +4855,30 @@ test "a deps writer still writes its stream when the stream it is quiet after fa
     try err.emit(message);
     try std.testing.expectEqual(message.len, recorder.bytes);
     try std.testing.expect(err.failure == null);
+}
+
+/// Keeps every byte written to it.
+const StderrCapture = struct {
+    out: std.Io.Writer.Allocating,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *StderrCapture = @ptrCast(@alignCast(ctx.?));
+        try self.out.writer.writeAll(bytes);
+    }
+};
+
+fn loadHookSettingsDenied(_: Allocator, _: []const u8) anyerror!config_runtime.DetailedSettings {
+    return error.AccessDenied;
+}
+
+test "fx hook says in words why it could not read the settings" {
+    var capture: StderrCapture = .{ .out = .init(std.testing.allocator) };
+    defer capture.out.deinit();
+    const deps: RunDeps = .{ .stderr_ctx = &capture, .write_stderr = StderrCapture.write, .load_hook_settings = loadHookSettingsDenied };
+    const rest = [_][:0]const u8{"list"};
+    const result = try runTopLevelHook(std.testing.allocator, &rest, undefined, deps);
+    try std.testing.expect(result == .handled_failure);
+    try std.testing.expectEqualStrings("fx hook: could not read settings: access was denied\n", capture.out.written());
 }
 
 test "a deps writer whose terminal hung up keeps the hang-up for its caller" {
@@ -5200,6 +5352,9 @@ fn modelDetails(
 /// could not make is named as one. The caller owns the text.
 fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     if (failure.category == .transport) {
+        if (provider == .gateway) if (gateway_endpoint.baseUrl()) |base| if (gateway_endpoint.unreachableText(base)) |text| {
+            return alloc.print("could not list models: {s}", .{text});
+        };
         return alloc.print(
             "could not list models: couldn't connect to {s}; check your network connection or firewall",
             .{model_catalog.serviceName(provider)},
@@ -5284,14 +5439,14 @@ fn writeSessionList(
     page: session_store.SessionListPage,
     opts: SessionListOptions,
 ) !RunResult {
+    var next_cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
     const next_cursor = if (page.has_more and page.summaries.items.len > 0)
-        try formatSessionListCursor(
-            alloc,
-            page.summaries.items[page.summaries.items.len - 1],
-        )
+        try session_store.formatListCursor(&next_cursor_buf, .{
+            .updated_at_ms = page.summaries.items[page.summaries.items.len - 1].updated_at_ms,
+            .id = page.summaries.items[page.summaries.items.len - 1].id,
+        })
     else
         null;
-    defer if (next_cursor) |cursor| alloc.free(cursor);
 
     const text = try (output_contracts.SessionListSnapshot{
         .sessions = page.summaries.items,
@@ -6202,9 +6357,12 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
         error.InvalidPermissionModeValue => agent_run_flags.valueRule(.permission_mode),
-        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox or <tool>=direct",
+        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=always or <tool>=on_demand",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
-        error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox or direct",
+        error.InvalidToolPlacementValue => "--tool-placement takes always or on_demand after the tool's name",
+        error.UnknownContextLimit => "--context-limit names one of these limits: " ++ config_runtime.context_limits.name_list,
+        error.InvalidContextLimitOverride => "--context-limit takes <limit>=<bytes> or <limit>=off",
+        error.InvalidContextLimitValue => "--context-limit takes a whole number of bytes or off after its limit's name",
         else => null,
     };
 }
@@ -6398,7 +6556,7 @@ fn resolvedConfigEntries(
     state.model_source = detailed.model_source orelse .compiled_default;
     try startup_state.resolveSettings(alloc, &state, &detailed);
     const selection = try config_runtime.selectProviderModel(cfg.default_model, &detailed.settings, null, config_runtime.modelEnvOverride());
-    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set);
+    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set, .of(&detailed));
     // Values borrow from `state`, which is freed on return.
     for (entries) |*entry| entry.value = try dupeJsonValue(arena, entry.value);
     return entries;
@@ -6472,6 +6630,13 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
         defer alloc.free(warning);
         try writeStderrLine(alloc, deps, message_line, warning);
+    }
+    const older = cli_config.olderWordOf(opts.key.?, opts.value);
+    if (older.count() > 0) {
+        var warning: std.Io.Writer.Allocating = .init(alloc);
+        defer warning.deinit();
+        try config_runtime.tool_placement.writeCommandLineWarning(&warning.writer, older, command_specs.old_spelling_removal);
+        try writeStderrLine(alloc, deps, message_line, warning.written());
     }
     return .handled_success;
 }
@@ -6911,7 +7076,7 @@ fn appendMcpAreaChecks(
         try checks.append(alloc, .{
             .name = .mcp_config,
             .status = .fail,
-            .detail = try details.print("the MCP config could not be read: {s}", .{reason}),
+            .detail = try details.print("the MCP config could not be read: {f}", .{error_words.named(reason)}),
             .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
         });
     };
@@ -7261,7 +7426,8 @@ fn parseSessionListArgs(args: []const [:0]const u8) !SessionListOptions {
                 if (options.paging_flag == null) options.paging_flag = "--limit";
             },
             .cursor => {
-                options.continuation = try parseSessionListCursor(match.value.?);
+                options.continuation = session_store.parseListCursor(match.value.?) catch
+                    return error.InvalidLocalSurfaceArgs;
                 if (options.paging_flag == null) options.paging_flag = "--cursor";
             },
             .json => options.format = .json,
@@ -7318,38 +7484,6 @@ fn parseUsageArgs(args: []const [:0]const u8) !UsageOptions {
         },
     };
     return options;
-}
-
-fn parseSessionListCursor(raw: []const u8) !session_store.ResumableSessionContinuation {
-    if (raw.len == 0 or raw.len > 320) return error.InvalidLocalSurfaceArgs;
-    var fields = std.mem.splitScalar(u8, raw, ':');
-    if (!std.mem.eql(u8, fields.next() orelse return error.InvalidLocalSurfaceArgs, "v1")) {
-        return error.InvalidLocalSurfaceArgs;
-    }
-    const updated_text = fields.next() orelse return error.InvalidLocalSurfaceArgs;
-    const id = fields.next() orelse return error.InvalidLocalSurfaceArgs;
-    if (fields.next() != null) return error.InvalidLocalSurfaceArgs;
-    session_store.validateSessionId(id) catch return error.InvalidLocalSurfaceArgs;
-    const updated_at_ms = std.fmt.parseInt(i64, updated_text, 10) catch
-        return error.InvalidLocalSurfaceArgs;
-    var canonical: [320]u8 = undefined;
-    const encoded = std.mem.print(
-        &canonical,
-        "v1:{d}:{s}",
-        .{ updated_at_ms, id },
-    ) catch return error.InvalidLocalSurfaceArgs;
-    if (!std.mem.eql(u8, encoded, raw)) return error.InvalidLocalSurfaceArgs;
-    return .{ .updated_at_ms = updated_at_ms, .id = id };
-}
-
-fn formatSessionListCursor(
-    alloc: Allocator,
-    summary: session_store.SessionSummary,
-) ![]u8 {
-    return alloc.print(
-        "v1:{d}:{s}",
-        .{ summary.updated_at_ms, summary.id },
-    );
 }
 
 fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
@@ -8338,6 +8472,8 @@ test "parse session list args supports bounded canonical pagination" {
     try std.testing.expectEqual(@as(usize, 2), paged.limit);
     try std.testing.expectEqual(@as(i64, 20), paged.continuation.?.updated_at_ms);
     try std.testing.expectEqualStrings("session-a", paged.continuation.?.id);
+    const far_past = try parseSessionListArgs(&.{ @constCast("--cursor"), @constCast("v1:-9223372036854775808:session-a") });
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), far_past.continuation.?.updated_at_ms);
 
     const repeated = try parseSessionListArgs(&.{ "--all", "--all", "--limit=5", "--limit", "3" });
     try std.testing.expectEqual(session_store.SessionListScope.all_workspaces, repeated.scope);
@@ -8942,6 +9078,71 @@ test "global workspace launch option errors use user-facing copy" {
         try std.testing.expectEqualStrings("", capture.stdout.written());
         try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.expected));
         try std.testing.expect(std.mem.endsWith(u8, capture.stderr.written(), "<command>\n"));
+    }
+}
+
+test "a bad --context-limit says what it takes, in words" {
+    const cases = [_]struct {
+        args: []const [:0]const u8,
+        expected: []const u8,
+    }{
+        .{
+            .args = &.{ @constCast("--context-limit"), @constCast("nope=1"), @constCast("status") },
+            .expected = "fx: --context-limit names one of these limits: " ++ config_runtime.context_limits.name_list ++ "\n",
+        },
+        .{
+            .args = &.{ @constCast("--context-limit"), @constCast("skill_catalog_bytes"), @constCast("status") },
+            .expected = "fx: --context-limit takes <limit>=<bytes> or <limit>=off\n",
+        },
+        .{
+            .args = &.{ @constCast("--context-limit"), @constCast("skill_catalog_bytes=-1"), @constCast("status") },
+            .expected = "fx: --context-limit takes a whole number of bytes or off after its limit's name\n",
+        },
+    };
+
+    for (cases) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+
+        const result = try runIfRequestedWithDeps(std.testing.allocator, case.args, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.expected));
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "invalid global launch option") == null);
+    }
+}
+
+test "--tool-placement takes always and on_demand quietly, and the older words with one warning that names the new words" {
+    const cases = [_]struct { args: []const [:0]const u8, stderr: []const u8 }{
+        .{ .args = &.{ @constCast("--tool-placement"), @constCast("web_search=on_demand"), @constCast("--tool-placement=shell=Always"), @constCast("--version") }, .stderr = "" },
+        .{
+            .args = &.{ @constCast("--tool-placement"), @constCast("web_search=toolbox"), @constCast("--version") },
+            .stderr = "fx: --tool-placement: toolbox is now on_demand; fx " ++ command_specs.old_spelling_removal ++ " stops taking the older word\n",
+        },
+        .{
+            .args = &.{ @constCast("--tool-placement"), @constCast("web_search=toolbox"), @constCast("--tool-placement"), @constCast("shell=direct"), @constCast("--tool-placement"), @constCast("web_fetch=toolbox"), @constCast("--version") },
+            .stderr = "fx: --tool-placement: toolbox is now on_demand, and direct is now always; fx " ++ command_specs.old_spelling_removal ++ " stops taking the older words\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(std.testing.allocator, case.args, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunResult.handled_success, result);
+        try std.testing.expectEqualStrings("0.0.0\n", capture.stdout.written());
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+
+    const refused = [_]struct { arg: [:0]const u8, message: []const u8 }{
+        .{ .arg = "shell", .message = "fx: --tool-placement takes <tool>=always or <tool>=on_demand\n" },
+        .{ .arg = "shell=hidden", .message = "fx: --tool-placement takes always or on_demand after the tool's name\n" },
+    };
+    for (refused) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("--tool-placement"), @constCast(case.arg), @constCast("--version") }, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.message));
     }
 }
 
@@ -10294,7 +10495,7 @@ test "runIfRequested local json success appends exactly one newline" {
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("status"), @constCast("--json") }, testConfig(), deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
+        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
         capture.stdout.written(),
     );
     try std.testing.expect(!std.mem.endsWith(u8, capture.stdout.written(), "\n\n"));
@@ -10380,8 +10581,15 @@ test "status and doctor inspect MCP configuration once per command" {
     try std.testing.expect(std.mem.find(
         u8,
         doctor_capture.stdout.written(),
-        "\"detail\":\"failed to load ~/.fx/mcp.json: McpConfigInvalidJson\"",
+        "\"detail\":\"failed to load ~/.fx/mcp.json: it is not valid JSON\"",
     ) != null);
+
+    // Doctor's text says why in words in its header and its check alike.
+    var text_capture = CaptureOutput.init(alloc);
+    defer text_capture.deinit();
+    _ = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp") }, cfg, text_capture.deps());
+    try std.testing.expect(std.mem.find(u8, text_capture.stdout.written(), "could not be read: it is not valid JSON") != null);
+    try std.testing.expect(std.mem.find(u8, text_capture.stdout.written(), "McpConfigInvalidJson") == null);
 }
 
 test "writeRenderedJsonLine falls back to heap and appends exactly one newline" {
@@ -10635,7 +10843,7 @@ test "doctor mcp still names the servers it did not check when a config issue sh
     try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
 }
 
-const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: access was denied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
 
 test "doctor mcp says the MCP config could not be read, not that no server is configured" {
     const alloc = std.testing.allocator;

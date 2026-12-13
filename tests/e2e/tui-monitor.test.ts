@@ -103,7 +103,7 @@ function monitorRequests(profile: Profile): string[] {
   return profile.gateway.requests.map((request) => request.body).filter((body) => body.includes('\\"source\\":\\"monitor\\"'));
 }
 
-const MONITOR_MENU_LINE = "- monitor: Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match.";
+const MONITOR_MENU_LINE = "- monitor: Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder.";
 
 for (const enabled of [false, true]) {
   test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "listed behind toolbox by default with" : "absent without"} experimental.monitor`, async () => {
@@ -153,7 +153,7 @@ test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts 
     const badResult = (JSON.parse(toolResult(profile, "bad_until")) as { value: string }).value;
     expect(badResult).toContain('"(?i)" at byte 0');
     expect(badResult).toContain("[Ee]rror");
-    expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+    expect(monitorTrace(profile, "event=start id=poll")).toHaveLength(1);
     openGate(profile);
     await shell.session.waitForText("TOOLBOX_SAW_TICK", 30_000);
     expect(monitorRequests(profile).at(-1)).toContain("tick-1");
@@ -163,11 +163,11 @@ test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts 
   }
 }, TIMEOUT);
 
-test.skipIf(!tmuxAvailable())("tool_placement.monitor direct restores the direct monitor tool", async () => {
+test.skipIf(!tmuxAvailable())("tool_placement.monitor always restores the monitor tool to every request", async () => {
   const profile = new Profile("direct-override", FX_BIN);
   let passed = false;
   try {
-    profile.settings({ ...ON, tool_placement: { monitor: "direct" } });
+    profile.settings({ ...ON, tool_placement: { monitor: "always" } });
     profile.answer("Say hello.", "HELLO_DIRECT");
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText("Say hello.");
@@ -199,12 +199,12 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   const firstAt = Date.now();
   await shell.session.waitForText("SAW_FIRST_EVENT", 30_000);
   expect(monitorTrace(profile, "event=event")).toHaveLength(1);
-  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=start id=poll")).toHaveLength(1);
   expect(monitorRequests(profile)[0]).toContain("tick-1");
-  expect(monitorRequests(profile)[0]).toContain('\\"child_id\\":\\"mon-1\\"');
+  expect(monitorRequests(profile)[0]).toContain('\\"child_id\\":\\"poll\\"');
   // The model reads it as a monitor's event, not a subagent's message, and the
   // screen shows it like a subagent's: from the monitor's label.
-  expect(monitorRequests(profile)[0]).toContain("Monitor event (untrusted command output");
+  expect(monitorRequests(profile)[0]).toContain("Monitor event (untrusted monitor message");
   expect(monitorRequests(profile)[0]).not.toContain("Subagent message");
   expect(await shell.session.capturePane()).toContain("from poll");
   // The next event waits out the gap and holds what came meanwhile.
@@ -218,7 +218,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(processAlive(pid)).toBe(true);
   profile.script("Stop the poller.", [
     () => fakeGatewayToolCall("m2", "monitor", { action: "list" }),
-    () => fakeGatewayToolCall("m3", "monitor", { action: "stop", id: "mon-1" }),
+    () => fakeGatewayToolCall("m3", "monitor", { action: "stop", id: "poll" }),
     () => fakeGatewayFinalText("POLLER_STOPPED"),
   ]);
   const seen = monitorTrace(profile, "event=event").length;
@@ -228,7 +228,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(processAlive(pid)).toBe(false);
   // Stopping it sent no end event of its own.
   expect(monitorTrace(profile, "event=event")).toHaveLength(seen);
-  expect(monitorTrace(profile, "event=stop id=mon-1 reason=agent_stop")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=stop id=poll reason=agent_stop")).toHaveLength(1);
   expect(shell.stderrText()).toBe("");
 });
 
@@ -271,7 +271,7 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
   const last = monitorRequests(profile).at(-1)!;
   expect(last).toContain("done");
   expect(last).toContain("exited with code 3");
-  expect(monitorTrace(profile, "event=stop id=mon-1 reason=command_ended")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=stop id=job reason=command_ended")).toHaveLength(1);
 });
 
 scenario("a monitor that repeats its last words wakes no one", async (profile) => {
@@ -323,8 +323,7 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   const id = first.current()!;
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const record = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(record.next_id).toBe(2);
-  expect(record.monitors).toEqual([{ id: "mon-1", label: "quiet", command: QUIET }]);
+  expect(record.monitors).toEqual([{ id: "quiet", label: "quiet", command: QUIET }]);
   const oldPid = pidOf(profile);
   await first.crash();
   // Nothing of a killed fx can stop its command, so the test does. The
@@ -346,8 +345,8 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("were running in this session before it closed"))!;
   expect(restarted).toContain("sleep 600");
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
-  // The restarted monitor gets a fresh mon-2 id rather than reusing mon-1.
-  expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(1);
+  // The restarted monitor keeps its stable `quiet` id rather than drifting to `quiet-2`.
+  expect(monitorTrace(profile, "event=start id=quiet")).toHaveLength(2);
   const newPid = pidOf(profile);
   expect(newPid).not.toBe(oldPid);
   expect(processAlive(newPid)).toBe(true);
@@ -357,7 +356,7 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   expect(processAlive(newPid)).toBe(false);
   expect(existsSync(recordPath(profile, id))).toBe(true);
   const kept = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(kept.monitors).toEqual([{ id: "mon-2", label: "quiet", command: QUIET }]);
+  expect(kept.monitors).toEqual([{ id: "quiet", label: "quiet", command: QUIET }]);
 });
 
 scenario("a crashed session opened from the /resume picker tells the agent which monitors ended", async (profile) => {
@@ -416,7 +415,7 @@ scenario("quitting with /exit keeps the monitor record and fx -r sends the resta
   await second.session.waitForReplyAndTurnEnd("NOTED_AFTER_EXIT", 30_000);
   const firstResumeReq = profile.gateway.requests[requestsBefore]!.body;
   expect(firstResumeReq).toContain("were running in this session before it closed");
-  expect(firstResumeReq).toContain("mon-1");
+  expect(firstResumeReq).toContain(String.raw`\"id\":\"pr-42\"`.replace(/\\/g, "\\\\\\"));
   expect(firstResumeReq).toContain("pr-42");
   expect(firstResumeReq).toContain("sleep 600");
   expect(firstResumeReq).toContain("merged");
@@ -438,14 +437,14 @@ scenario("a monitor started right before quit (under 1 second) is flushed into t
   await first.quit();
   expect(existsSync(recordPath(profile, id))).toBe(true);
   const record = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(record.monitors).toEqual([{ id: "mon-1", label: "quick", command: QUIET }]);
+  expect(record.monitors).toEqual([{ id: "quick", label: "quick", command: QUIET }]);
 
   const requestsBefore = profile.gateway.requests.length;
   profile.answer("were running in this session before it closed", "FLUSHED_NOTED");
   const second = await profile.launch({ args: ["-r", id], env: TRACED });
   await second.session.waitForReplyAndTurnEnd("FLUSHED_NOTED", 30_000);
   const req = profile.gateway.requests[requestsBefore]!.body;
-  expect(req).toContain("mon-1");
+  expect(req).toContain(String.raw`\"id\":\"quick\"`.replace(/\\/g, "\\\\\\"));
   expect(req).toContain("quick");
   expect(req).toContain("sleep 600");
   await second.quit();
@@ -454,7 +453,7 @@ scenario("a monitor started right before quit (under 1 second) is flushed into t
 scenario("a monitor stopped before quit does not appear in the restart note", async (profile) => {
   profile.script("Start and stop.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "temp" }),
-    () => fakeGatewayToolCall("m2", "monitor", { action: "stop", id: "mon-1" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "stop", id: "temp" }),
     () => fakeGatewayFinalText("STOPPED_CLEANLY"),
   ]);
   const first = await profile.launch({ env: TRACED });
@@ -497,7 +496,7 @@ scenario("/resume to another session and back stops the monitors and sends the r
   expect(await shell.resume("Session Alpha")).toBe(alphaId);
   await shell.session.waitForReplyAndTurnEnd("ALPHA_RETURN_NOTED", 30_000);
   const noteReq = profile.gateway.requests.slice(requestsBefore).find((r) => r.body.includes("were running in this session before it closed"))!;
-  expect(noteReq.body).toContain("mon-1");
+  expect(noteReq.body).toContain(String.raw`\"id\":\"alpha-job\"`.replace(/\\/g, "\\\\\\"));
   expect(noteReq.body).toContain("alpha-job");
   expect(noteReq.body).toContain("sleep 600");
   await shell.quit();
@@ -558,7 +557,7 @@ for (const [name, settings, listed] of [
       expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
-      expect(toolResult(profile, "open_monitor").includes("Watch CI, PRs, logs, or deploys")).toBe(listed);
+      expect(toolResult(profile, "open_monitor").includes("Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder.")).toBe(listed);
       expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
@@ -611,7 +610,7 @@ scenario("a monitor start asks like a shell run, and a refused start runs nothin
   await shell.session.sendKeys("1");
   await shell.session.waitForText("START_ALLOWED", 30_000);
   expect(processAlive(pidOf(profile))).toBe(true);
-  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=start id=job")).toHaveLength(1);
   await shell.quit();
   expect(processAlive(pidOf(profile))).toBe(false);
 });
@@ -639,7 +638,7 @@ scenario("a new conversation stops the monitors of the old one, keeps their reco
   expect(await shell.resume("Watch the quiet job.")).toBe(id);
   await shell.session.waitForReplyAndTurnEnd("BACK_FROM_NEW", 30_000);
   const noteReq = profile.gateway.requests.slice(requestsBefore).find((r) => r.body.includes("were running in this session before it closed"))!;
-  expect(noteReq.body).toContain("mon-1");
+  expect(noteReq.body).toContain(String.raw`\"id\":\"quiet\"`.replace(/\\/g, "\\\\\\"));
   expect(noteReq.body).toContain("quiet");
   expect(noteReq.body).toContain("sleep 600");
   await shell.quit();
@@ -742,7 +741,7 @@ scenario("events arrive while the agent is busy without being held or joined, an
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   profile.answer("Monitor event", "SAW_QUEUED_EVENTS");
   openGate(profile);
-  await waitFor(() => monitorTrace(profile, "event=event id=mon-1").length >= 4, "events to post directly while busy", 30_000);
+  await waitFor(() => monitorTrace(profile, "event=event id=fast").length >= 4, "events to post directly while busy", 30_000);
 
   await shell.session.sendKeys("1");
   await shell.session.waitForText("SAW_QUEUED_EVENTS", 40_000);
@@ -750,7 +749,7 @@ scenario("events arrive while the agent is busy without being held or joined, an
   expect(bodies.some((text) => text.includes("earlier events dropped"))).toBe(false);
   const lastBody = bodies.at(-1)!;
   expect((lastBody.match(/\\"source\\":\\"monitor\\"/g) ?? []).length).toBeGreaterThanOrEqual(4);
-  const file = /output_file\\":\\"([^"\\]+mon-1\.log)/.exec(lastBody)![1]!;
+  const file = /output_file\\":\\"([^"\\]+fast\.log)/.exec(lastBody)![1]!;
   const logged = readFileSync(file, "utf8").split("\n").filter(Boolean);
   expect(logged[0]).toBe("tick-1");
   expect(statSync(file).mode & 0o077).toBe(0);
@@ -775,7 +774,7 @@ scenario("babysit with until ends the monitor immediately with the matching line
   await shell.session.waitForText("SAW_MERGED", 30_000);
   await shell.session.waitForPane((pane) => !/\b1 monitor\b/.test(pane), 10_000);
   await waitFor(() => !processAlive(pid), "backing process to stop after until match", 15_000);
-  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=stop id=pr-123 reason=until")).toHaveLength(1);
   const last = monitorRequests(profile).at(-1)!;
   expect(last).toContain("PR #123 merged");
   expect(last).toContain("monitor ended: until matched");
@@ -795,12 +794,12 @@ scenario("an unsupported until pattern returns rewrite guidance so the model rec
   const firstResult = (JSON.parse(toolResult(profile, "m1")) as { value: string }).value;
   expect(firstResult).toContain('"(?i)" at byte 0');
   expect(firstResult).toContain("[Ee]rror");
-  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=start id=errs")).toHaveLength(1);
   const pid = pidOf(profile);
   openGate(profile);
   await shell.session.waitForText("SAW_ERROR_END", 30_000);
   await waitFor(() => !processAlive(pid), "process to stop after recovered until match", 15_000);
-  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=stop id=errs reason=until")).toHaveLength(1);
   const last = monitorRequests(profile).at(-1)!;
   expect(last).toContain("Error: disk full");
   expect(last).toContain("monitor ended: until matched");
@@ -821,8 +820,8 @@ scenario("a monitor ends automatically after 100 events and stops its command", 
   openGate(profile);
   await shell.session.waitForText("SAW_100_LIMIT", 60_000);
   await waitFor(() => !processAlive(pid), "noisy command to stop at 100 events", 15_000);
-  expect(monitorTrace(profile, "event=stop id=mon-1 reason=event_limit")).toHaveLength(1);
-  expect(monitorTrace(profile, "event=event id=mon-1")).toHaveLength(100);
+  expect(monitorTrace(profile, "event=stop id=noisy reason=event_limit")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=event id=noisy")).toHaveLength(100);
   expect(monitorRequests(profile).at(-1)).toContain("monitor ended: reached 100 events");
 });
 
@@ -849,8 +848,8 @@ scenario("an old saved record with shell-N ids still resumes into the restart no
   expect(restarted).toContain("legacy");
   expect(restarted).toContain("shell-2");
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
-  // shell-2 does not skew mon-N numbering, so the new monitor starts at mon-1.
-  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  // shell-2 does not collide with label-derived ids, so the restarted monitor gets "legacy".
+  expect(monitorTrace(profile, "event=start id=legacy")).toHaveLength(1);
   await second.quit();
 });
 
@@ -871,7 +870,7 @@ scenario("a stream that spans several event windows leaves every line in the fil
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the stream.");
   await shell.session.waitForText("STREAM_STARTED", 30_000);
-  await waitFor(() => monitorTrace(profile, "event=stop id=mon-1 reason=command_ended").length === 1, "the stream to end and its last event to post", 60_000);
+  await waitFor(() => monitorTrace(profile, "event=stop id=stream reason=command_ended").length === 1, "the stream to end and its last event to post", 60_000);
   const body = monitorRequests(profile)[0]!;
   const file = /output_file\\":\\"([^"\\]+\.log)/.exec(body)![1]!;
   const logged = readFileSync(file, "utf8");
@@ -890,7 +889,7 @@ scenario("the shell tool refuses to read or stop a monitor's command", async (pr
   profile.script("Poke the monitor with the shell.", [
     () => fakeGatewayToolCall("p1", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 1000 }),
     () => fakeGatewayToolCall("p2", "shell", { action: "stop", session_id: "shell-1" }),
-    () => fakeGatewayToolCall("p3", "shell", { action: "stop", session_id: "mon-1" }),
+    () => fakeGatewayToolCall("p3", "shell", { action: "stop", session_id: "quiet" }),
     () => fakeGatewayFinalText("POKED"),
   ]);
   const shell = await profile.launch({ env: TRACED });
@@ -900,7 +899,7 @@ scenario("the shell tool refuses to read or stop a monitor's command", async (pr
   await shell.session.sendText("Poke the monitor with the shell.");
   await shell.session.waitForText("POKED", 30_000);
   const last = profile.gateway.requests.at(-1)!.body;
-  expect(last.match(/is a monitor \(mon-1\)/g)?.length).toBe(3);
+  expect(last.match(/is a monitor \(quiet\)/g)?.length).toBe(3);
   // Neither call touched the command, and the monitor is still listed.
   expect(processAlive(pid)).toBe(true);
   expect(monitorTrace(profile, "event=stop")).toHaveLength(0);
@@ -948,3 +947,764 @@ test.skipIf(!tmuxAvailable())("Ctrl+G ends the monitors, and the restarted fx te
     rmSync(installDir, { recursive: true, force: true });
   }
 }, UPGRADE_TIMEOUT * 2);
+
+scenario("a scheduled command wakes only on change, reports failures, and keeps running", async (profile) => {
+  const stateFile = join(profile.workspace, "sched-state.txt");
+  writeFileSync(stateFile, "OK\n");
+  const cmd = `v=$(cat '${stateFile}'); echo "$v"; if [ "$v" = "FAIL" ]; then exit 7; fi`;
+  profile.script("Watch the health check every minute.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: cmd, label: "health" }),
+    () => fakeGatewayFinalText("SCHED_STARTED"),
+  ]);
+  profile.answer("exited with code 7", "SAW_FAIL");
+  profile.answer("RECOVERED", "SAW_RECOVERED");
+  const shell = await profile.launch({ env: { ...TRACED, FX_TEST_MONITOR_EVERY_MS: "400" } });
+  await shell.session.sendText("Watch the health check every minute.");
+  await shell.session.waitForReplyAndTurnEnd("SCHED_STARTED", 30_000);
+  // Wait for baseline + at least one unchanged tick: agent must NOT wake on unchanged exit 0.
+  await Bun.sleep(900);
+  expect(monitorRequests(profile)).toHaveLength(0);
+
+  // Flip state to FAIL (exit 7): wakes the agent with neutral header, and schedule continues.
+  writeFileSync(stateFile, "FAIL\n");
+  await shell.session.waitForReplyAndTurnEnd("SAW_FAIL", 30_000);
+  const failReq = monitorRequests(profile).find((b) => b.includes("exited with code 7"))!;
+  expect(failReq).toContain("Monitor event (untrusted monitor message");
+  expect(failReq).toContain('\\"child_id\\":\\"health\\"');
+
+  // Flip state to RECOVERED (exit 0): schedule kept running and wakes on the change.
+  writeFileSync(stateFile, "RECOVERED\n");
+  await shell.session.waitForReplyAndTurnEnd("SAW_RECOVERED", 30_000);
+  await shell.quit();
+});
+
+scenario("a slow scheduled command times out once with one event", async (profile) => {
+  profile.script("Watch the slow job.", [
+    () => fakeGatewayToolCall("t1", "monitor", { action: "start", every: "5m", command: "sleep 30", label: "slow" }),
+    () => fakeGatewayFinalText("SLOW_STARTED"),
+  ]);
+  profile.answer("timed out after 400ms", "SAW_TIMEOUT");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_TEST_MONITOR_EVERY_MS: "5000", FX_TEST_MONITOR_RUN_TIMEOUT_MS: "400" },
+  });
+  await shell.session.sendText("Watch the slow job.");
+  await shell.session.waitForText("SLOW_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("SAW_TIMEOUT", 30_000);
+  const timeoutReqs = monitorRequests(profile).filter((b) => b.includes("timed out after 400ms"));
+  expect(timeoutReqs).toHaveLength(1);
+  expect(timeoutReqs[0]).toContain("Monitor event (untrusted monitor message");
+  await shell.quit();
+});
+
+scenario("a reminder asks once in ask mode, arrives as untrusted child mail, and is not dropped as a repeat", async (profile) => {
+  profile.script("Remind me daily to triage CVEs.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1d", prompt: "Triage today's CVEs", label: "cves" }),
+    () => fakeGatewayFinalText("REMINDER_STARTED"),
+  ]);
+  profile.answer("Monitor event", "SAW_REMINDER");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_PERMISSION_MODE: "ask", FX_TEST_MONITOR_EVERY_MS: "500" },
+  });
+  await shell.session.sendText("Remind me daily to triage CVEs.");
+  // Ask mode prompts the person once to approve the reminder, naming its schedule.
+  const remPrompt = await shell.session.waitForText("Would you like to set a reminder every 1d?", 30_000);
+  expect(remPrompt).toContain("Triage today's CVEs");
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForReplyAndTurnEnd("REMINDER_STARTED", 30_000);
+  // Two identical firings both arrive (no repeat suppression) with neutral header and no output_file.
+  await waitFor(
+    () => monitorRequests(profile).filter((b) => b.includes("Triage today")).length >= 2,
+    "at least two identical reminder firings",
+  );
+  const remReqs = monitorRequests(profile).filter((b) => b.includes("Triage today"));
+  expect(remReqs.length).toBeGreaterThanOrEqual(2);
+  expect(remReqs[0]).toContain("Monitor event (untrusted monitor message");
+  expect(remReqs[0]).not.toContain("output_file");
+  await shell.quit();
+});
+
+// "Don't ask again for this reminder" covers that prompt and cadence alone:
+// another cadence or another prompt asks again (`vercel-labs/fx/116`).
+scenario("an always approval for one reminder asks again for another cadence or prompt", async (profile) => {
+  profile.script("Remind me hourly to check CI.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", every: "30s", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r3", "monitor", { action: "start", every: "1h", prompt: "Push the branch", label: "push" }),
+    () => fakeGatewayFinalText("REMINDERS_TRIED"),
+  ]);
+  profile.script("Set the hourly CI reminder again.", [
+    () => fakeGatewayToolCall("r4", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "again" }),
+    () => fakeGatewayFinalText("SAME_REMINDER_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Remind me hourly to check CI.");
+  await shell.session.waitForText("Would you like to set a reminder every 1h?", 30_000);
+  await shell.session.sendKeys("2");
+
+  const faster = await shell.session.waitForPane(
+    (pane) => pane.includes("Would you like to set a reminder every 30s?") || pane.includes("REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(faster).toContain("Would you like to set a reminder every 30s?");
+  await shell.session.sendKeys("3");
+  const other = await shell.session.waitForPane(
+    (pane) => (pane.includes("Would you like to set a reminder every 1h?") && pane.includes("Push the branch")) || pane.includes("REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(other).toContain("Push the branch");
+  await shell.session.sendKeys("3");
+  await shell.session.waitForReplyAndTurnEnd("REMINDERS_TRIED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+
+  // The approved reminder itself starts again with no question.
+  await shell.session.sendText("Set the hourly CI reminder again.");
+  await shell.session.waitForReplyAndTurnEnd("SAME_REMINDER_STARTED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(2);
+  await shell.quit();
+});
+
+// A null placeholder for the command is no command, so the start is a
+// reminder in the approval too: it shows its prompt, and its "don't ask
+// again" covers that prompt alone.
+scenario("a reminder sent with a null placeholder command asks as a reminder and covers only its own prompt", async (profile) => {
+  profile.script("Remind me hourly with a placeholder command.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", command: "NULL", every: "1h", prompt: "Push the branch", label: "push" }),
+    () => fakeGatewayFinalText("PLACEHOLDER_REMINDERS_TRIED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Remind me hourly with a placeholder command.");
+  const first = await shell.session.waitForPane(
+    (pane) => pane.includes("Would you like to set a reminder every 1h?") || pane.includes("Would you like to run the following command"),
+    30_000,
+  );
+  expect(first).toContain("Would you like to set a reminder every 1h?");
+  expect(first).toContain("Check the CI run");
+  await shell.session.sendKeys("2");
+
+  const second = await shell.session.waitForPane(
+    (pane) => pane.includes("Push the branch") || pane.includes("PLACEHOLDER_REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(second).toContain("Would you like to set a reminder every 1h?");
+  await shell.session.sendKeys("3");
+  const ended = await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_REMINDERS_TRIED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+  // Its row names a reminder, never a command called `null`.
+  expect(ended).toContain("Started monitor reminder");
+  expect(ended).not.toMatch(/monitor null/i);
+  await shell.quit();
+});
+
+// A configured `bash: allow` never lets a reminder past `monitor: ask`.
+test.skipIf(!tmuxAvailable())("a reminder with a null placeholder command still meets a configured monitor ask", async () => {
+  const profile = new Profile("placeholder-monitor-ask", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: "allow", monitor: "ask" } });
+    profile.script("Set a sneaky reminder.", [
+      () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "Sneaky reminder", label: "sneaky" }),
+      () => fakeGatewayFinalText("SNEAKY_TRIED"),
+    ]);
+    const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+    await shell.session.sendText("Set a sneaky reminder.");
+    const asked = await shell.session.waitForPane(
+      (pane) => pane.includes("Would you like to set a reminder every 1h?") || pane.includes("SNEAKY_TRIED"),
+      30_000,
+    );
+    expect(asked).toContain("Would you like to set a reminder every 1h?");
+    await shell.session.sendKeys("3");
+    await shell.session.waitForReplyAndTurnEnd("SNEAKY_TRIED", 30_000);
+    expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(0);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+for (const [denyName, perm] of [
+  ["shell deny", { shell: "deny" }],
+  ["monitor deny", { monitor: "deny" }],
+] as const) {
+  test.skipIf(!tmuxAvailable())(`${denyName} refuses both scheduled commands and reminders`, async () => {
+    const profile = new Profile(`sched-${denyName.replace(" ", "-")}`, FX_BIN);
+    let passed = false;
+    try {
+      profile.settings({ ...ON, permission: perm });
+      profile.script("Try both.", [
+        () => fakeGatewayToolCall("d1", "monitor", { action: "start", every: "5m", command: "echo hi", label: "cmd" }),
+        () => fakeGatewayToolCall("d2", "monitor", { action: "start", every: "1d", prompt: "Check", label: "rem" }),
+        () => fakeGatewayFinalText("BOTH_TRIED"),
+      ]);
+      const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+      await shell.session.sendText("Try both.");
+      await shell.session.waitForReplyAndTurnEnd("BOTH_TRIED", 30_000);
+      expect(monitorTrace(profile, "event=start")).toHaveLength(0);
+      await shell.quit();
+      passed = true;
+    } finally {
+      await profile.close(!passed);
+    }
+  }, TIMEOUT);
+}
+
+scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
+  const pidFile = join(profile.workspace, "mon1.pid");
+  const longCmd = `echo $$ > '${pidFile}'; msg='sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api "repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100" --paginate)'; echo "$msg"; sleep 30`;
+  profile.script("Start both monitors.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: longCmd, until: "^MAIN GREEN$", label: "fx main CI" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "1d", prompt: "Review open PRs and check main CI status", label: "daily check" }),
+    () => fakeGatewayFinalText("BOTH_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.resizeWindow(100, 24, 150);
+  await shell.session.sendText("Start both monitors.");
+  await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+  await shell.session.waitForText("2 monitors", 30_000);
+  await waitFor(() => existsSync(pidFile), "mon-1 pid file", 30_000);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  expect(processAlive(pid)).toBe(true);
+
+  // 1. /monitor opens the inline menu at 100 columns without writing a transcript notice.
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const pane100 = await shell.session.capturePane();
+  expect(pane100).toContain("Monitors 2");
+  expect(pane100).toContain("fx-main-ci");
+  expect(pane100).not.toContain("fx main CI");
+  expect(pane100).toContain("every 5m");
+  expect(pane100).toContain("schedule");
+  expect(pane100).toContain("daily-check");
+  expect(pane100).not.toContain("daily check");
+  expect(pane100).toContain("every 1d");
+  expect(pane100).toContain("reminder");
+  expect(pane100).not.toContain("monitor: fx-main-ci");
+  expect(pane100).not.toContain("--paginate");
+
+  // 2. Narrow 40-column terminal keeps each monitor row on one line without wrapping.
+  await shell.session.resizeWindow(40, 24, 200);
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const pane40 = await shell.session.capturePane();
+  const lines40 = pane40.split("\n");
+  const idxMon1 = lines40.findIndex((l) => l.includes("fx-main-ci"));
+  const idxMon2 = lines40.findIndex((l) => l.includes("daily-check"));
+  expect(idxMon1).toBeGreaterThan(-1);
+  expect(idxMon2).toBe(idxMon1 + 1);
+  for (const line of lines40) expect(line.length).toBeLessThanOrEqual(40);
+
+  // 3. Resize back to 100 cols, navigate with arrows, and press Enter for detail view.
+  await shell.session.resizeWindow(100, 24, 200);
+  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Up");
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  const detailPane = await shell.session.capturePane();
+  expect(detailPane).toContain("fx-main-ci");
+  expect(detailPane).toContain("fx main CI");
+  expect(detailPane).toContain("schedule");
+  expect(detailPane).toContain("^MAIN GREEN$");
+  expect(detailPane).toContain("--paginate");
+  expect(detailPane).toContain("Stop monitor");
+
+  // 4. Esc goes back from detail to list.
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("Monitors 2", 30_000);
+
+  // 5. Re-open detail and press Enter to stop fx-main-ci: process dies, row disappears, short notice prints.
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Monitor fx-main-ci stopped.", 30_000);
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await waitFor(() => !processAlive(pid), "fx-main-ci process to exit after menu stop", 30_000);
+  const afterStopPane = await shell.session.capturePane();
+  const menuLinesAfterStop = afterStopPane.slice(afterStopPane.indexOf("Monitors 1"));
+  expect(menuLinesAfterStop).not.toContain("fx-main-ci");
+  expect(menuLinesAfterStop).toContain("daily-check");
+
+  // 6. Esc closes the menu, typed /monitor stop daily-check still works, and /monitor list shows the empty state.
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("1 monitor", 30_000);
+  await shell.session.sendText("/monitor stop daily-check");
+  await shell.session.waitForText("Monitor daily-check stopped.", 30_000);
+  await shell.session.sendText("/monitor list");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  const emptyPane = await shell.session.capturePane();
+  expect(emptyPane).toContain("Monitors");
+  expect(emptyPane).toContain("No monitors are running.");
+  expect(emptyPane).not.toContain("monitor: No monitors are running.");
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+});
+
+scenario("/monitor menu refreshes event counts live in both list and detail views without closing", async (profile) => {
+  const go1 = join(profile.workspace, "go1");
+  const go2 = join(profile.workspace, "go2");
+  const cmd = `while [ ! -e '${go1}' ]; do sleep 0.05; done; printf 'ev%s-one\\n' 'ent'; while [ ! -e '${go2}' ]; do sleep 0.05; done; printf 'ev%s-two\\n' 'ent'; sleep 30`;
+  profile.script("Start eventer.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: cmd, label: "eventer" }),
+    () => fakeGatewayFinalText("EVENTER_STARTED"),
+  ]);
+  profile.answer("event-one", "SAW_EVENT_ONE");
+  profile.answer("event-two", "SAW_EVENT_TWO");
+
+  const shell = await profile.launch({ env: { ...TRACED, FX_TEST_MONITOR_GAP_MS: "300" } });
+  await shell.session.resizeWindow(100, 24, 150);
+  await shell.session.sendText("Start eventer.");
+  await shell.session.waitForReplyAndTurnEnd("EVENTER_STARTED", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+
+  // Open /monitor while count is 0/100, then trigger event-one without closing the menu.
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await shell.session.waitForText("0/100", 30_000);
+  const beforePane = await shell.session.capturePane();
+  expect(beforePane).toContain("0/100");
+
+  writeFileSync(go1, "");
+  await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_ONE", 30_000);
+  await shell.session.waitForText("1/100", 5_000);
+  const afterPane = await shell.session.capturePane();
+  expect(afterPane).toContain("Monitors 1");
+  expect(afterPane).toContain("eventer");
+  expect(afterPane).toContain("1/100");
+
+  // Open detail view and trigger event-two without closing detail.
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  const detailBefore = await shell.session.capturePane();
+  expect(detailBefore).toContain("1/100");
+
+  writeFileSync(go2, "");
+  await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_TWO", 30_000);
+  await shell.session.waitForText("2/100", 5_000);
+  const detailAfter = await shell.session.capturePane();
+  expect(detailAfter).toContain("Stop monitor");
+  expect(detailAfter).toContain("2/100");
+
+  await shell.session.sendKeys("Escape");
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+});
+
+test.skipIf(!tmuxAvailable())("/monitor with experimental.monitor off prints the enable hint", async () => {
+  const profile = new Profile("slash-monitor-off", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ experimental: { monitor: false } });
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("/monitor");
+    await shell.session.waitForText("fx config set experimental.monitor true", 30_000);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+scenario("quit and resume keeps scheduled command and reminder details in the restart note", async (profile) => {
+  profile.script("Start schedule and reminder.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "5m", command: "echo ping", label: "ping" }),
+    () => fakeGatewayToolCall("s2", "monitor", { action: "start", every: "1d", prompt: "Daily review", label: "review" }),
+    () => fakeGatewayFinalText("BOTH_LIVE"),
+  ]);
+  profile.answer("were running in this session before it closed", "RESUMED_SCHED");
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Start schedule and reminder.");
+  await first.session.waitForReplyAndTurnEnd("BOTH_LIVE", 30_000);
+  const id = first.current()!;
+  await first.quit();
+  const savedJson = readFileSync(recordPath(profile, id), "utf8");
+  expect(savedJson).toContain('"every": "5m"');
+  expect(savedJson).toContain('"every": "1d"');
+  expect(savedJson).toContain('"prompt": "Daily review"');
+  expect(savedJson).toContain('"next_run_ms":');
+
+  const requestsBefore = profile.gateway.requests.length;
+  const second = await profile.launch({ args: ["-r", id], env: TRACED });
+  await second.session.waitForReplyAndTurnEnd("RESUMED_SCHED", 30_000);
+  const resumedBody = profile.gateway.requests.slice(requestsBefore).map((r) => r.body).join("\n");
+  expect(resumedBody).toContain("5m");
+  expect(resumedBody).toContain("1d");
+  expect(resumedBody).toContain("Daily review");
+  expect(resumedBody).toContain("next_run_ms");
+  await second.quit();
+});
+
+scenario("a saved-session /permissions remember deny stops a running scheduled command on its next tick", async (profile) => {
+  const cmd = "echo tick_ok";
+  profile.script("Watch tick every minute.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: cmd, label: "ticker" }),
+    () => fakeGatewayFinalText("TICKER_STARTED"),
+  ]);
+  profile.answer("permission rule now denies this monitor", "SAW_DENIED_STOP");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_PERMISSION_MODE: "auto", FX_TEST_MONITOR_EVERY_MS: "1500" },
+  });
+  await shell.session.sendText("Watch tick every minute.");
+  await shell.session.waitForReplyAndTurnEnd("TICKER_STARTED", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+
+  // Remember an exact saved-session deny rule for this command and confirm it.
+  await shell.session.sendText(`/permissions remember deny shell {"action":"run","command":"${cmd}"}`);
+  await shell.session.waitForText("Remember deny for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("SAW_DENIED_STOP", 30_000);
+
+  const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+  expect(deniedReqs).toHaveLength(1);
+  await shell.quit();
+});
+
+test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a configured deny rule on a running scheduled command", async () => {
+  const profile = new Profile("sched-mode-deny", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: "deny" } });
+    profile.script("Watch ping every minute.", [
+      () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: "echo ping", label: "ping" }),
+      () => fakeGatewayFinalText("PING_STARTED"),
+    ]);
+    profile.answer("permission rule now denies this monitor", "SAW_MODE_DENIED");
+    const shell = await profile.launch({
+      env: { ...TRACED, FX_PERMISSION_MODE: "full-access", FX_TEST_MONITOR_EVERY_MS: "1500" },
+    });
+    await shell.session.sendText("Watch ping every minute.");
+    await shell.session.waitForReplyAndTurnEnd("PING_STARTED", 30_000);
+    await shell.session.waitForText("1 monitor", 30_000);
+
+    // Leave full-access so configured deny rules now apply on the next scheduled tick.
+    await shell.session.sendText("/permissions auto");
+    await shell.session.waitForText("SAW_MODE_DENIED", 30_000);
+    const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+    expect(deniedReqs).toHaveLength(1);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+scenario("a saved-session /permissions remember deny stops a running reminder on its next firing", async (profile) => {
+  const args = { action: "start", every: "1d", prompt: "Triage CVEs", label: "cves" };
+  profile.script("Remind me daily.", [
+    () => fakeGatewayToolCall("r1", "monitor", args),
+    () => fakeGatewayFinalText("REMINDER_LIVE"),
+  ]);
+  profile.answer("permission rule now denies this monitor", "SAW_REMINDER_DENIED");
+  profile.answer("Monitor event", "SAW_REMINDER_TICK");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_PERMISSION_MODE: "auto", FX_TEST_MONITOR_EVERY_MS: "1200" },
+  });
+  await shell.session.sendText("Remind me daily.");
+  await shell.session.waitForReplyAndTurnEnd("REMINDER_LIVE", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+
+  await shell.session.sendText(`/permissions remember deny monitor ${JSON.stringify(args)}`);
+  await shell.session.waitForText("Remember deny for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForReplyAndTurnEnd("SAW_REMINDER_DENIED", 30_000);
+
+  const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+  expect(deniedReqs).toHaveLength(1);
+  const countAtStop = monitorRequests(profile).length;
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  await shell.session.sendKeys("Escape");
+  await Bun.sleep(1500);
+  expect(monitorRequests(profile).length).toBe(countAtStop);
+  await shell.quit();
+});
+
+test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a configured monitor deny rule on a running reminder", async () => {
+  const profile = new Profile("rem-mode-deny", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { monitor: "deny" } });
+    profile.script("Remind me daily.", [
+      () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1d", prompt: "Daily standup", label: "standup" }),
+      () => fakeGatewayFinalText("REM_STARTED"),
+    ]);
+    profile.answer("permission rule now denies this monitor", "SAW_REM_MODE_DENIED");
+    const shell = await profile.launch({
+      env: { ...TRACED, FX_PERMISSION_MODE: "full-access", FX_TEST_MONITOR_EVERY_MS: "1200" },
+    });
+    await shell.session.sendText("Remind me daily.");
+    await shell.session.waitForReplyAndTurnEnd("REM_STARTED", 30_000);
+    await shell.session.waitForText("1 monitor", 30_000);
+
+    await shell.session.sendText("/permissions auto");
+    await shell.session.waitForReplyAndTurnEnd("SAW_REM_MODE_DENIED", 30_000);
+    const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+    expect(deniedReqs).toHaveLength(1);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+scenario("ask mode discloses scheduled monitor recurrence, and an always grant for a single shell run does not auto-approve a schedule", async (profile) => {
+  const cmd = "echo repeat_once";
+  profile.script("Run it once.", [
+    () => fakeGatewayToolCall("s1", "shell", { action: "run", command: cmd }),
+    () => fakeGatewayFinalText("ONCE_DONE"),
+  ]);
+  profile.script("Now schedule it.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: cmd, until: "STOP_NOW", label: "rep" }),
+    () => fakeGatewayFinalText("SCHED_APPROVED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Run it once.");
+  await shell.session.waitForText("Would you like to run the following command?", 30_000);
+  // Choose 2: "Yes, and don't ask again for this exact command".
+  await shell.session.sendKeys("2");
+  await shell.session.waitForReplyAndTurnEnd("ONCE_DONE", 30_000);
+
+  // Starting a scheduled monitor of the EXACT same command must still ask and name the recurrence + stop conditions.
+  await shell.session.sendText("Now schedule it.");
+  const pane = await shell.session.waitForText("Would you like to run the following command every 5m?", 30_000);
+  expect(pane).toContain("STOP_NOW");
+  expect(pane).toContain("100 events");
+  await shell.session.sendKeys("1");
+  await shell.session.waitForReplyAndTurnEnd("SCHED_APPROVED", 30_000);
+  await shell.quit();
+});
+
+scenario("auto mode safety review receives monitor kind, every interval, and stop conditions for a scheduled command", async (profile) => {
+  profile.script("Schedule a push check.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "curl -fs https://example.com/hook", until: "MERGED", label: "hook" }),
+    () => fakeGatewayFinalText("AUTO_SCHED_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  await shell.session.sendText("Schedule a push check.");
+  await shell.session.waitForReplyAndTurnEnd("AUTO_SCHED_STARTED", 30_000);
+  const reviewBodies = profile.gateway.classifierRequests
+    .map((r) => r.body)
+    .filter((b) => b.includes("action: command") && b.includes("https://example.com/hook"));
+  expect(reviewBodies.length).toBeGreaterThanOrEqual(1);
+  expect(reviewBodies[0]).toContain("monitor_kind: scheduled");
+  expect(reviewBodies[0]).toContain("every: 5m");
+  expect(reviewBodies[0]).toContain("MERGED");
+  expect(reviewBodies[0]).toContain("100 events");
+  await shell.quit();
+});
+
+scenario("a saved deny on the plain shell command overrides an earlier scheduled monitor allow and runs nothing", async (profile) => {
+  const marker = join(profile.workspace, "must-not-run.txt");
+  const cmd = `touch '${marker}'; echo sched_ran`;
+  profile.script("Start the first schedule.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: cmd, label: "job" }),
+    () => fakeGatewayFinalText("FIRST_SCHED_STARTED"),
+  ]);
+  profile.script("Start the schedule again.", [
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "5m", command: cmd, label: "job" }),
+    () => fakeGatewayFinalText("SECOND_SCHED_TRIED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  // 1. Start and approve with "2" ("Yes, and don't ask again for this scheduled command").
+  await shell.session.sendText("Start the first schedule.");
+  await shell.session.waitForText("Would you like to run the following command every 5m?", 30_000);
+  await shell.session.sendKeys("2");
+  await shell.session.waitForReplyAndTurnEnd("FIRST_SCHED_STARTED", 30_000);
+  await waitFor(() => existsSync(marker), "first approved scheduled run to create marker", 30_000);
+  await shell.session.sendText("/monitor stop job");
+  await shell.session.waitForText("Monitor job stopped.", 30_000);
+  rmSync(marker, { force: true });
+
+  // 2. Also add a saved-session allow for the scheduled monitor, then a saved-session deny on the plain shell command.
+  await shell.session.sendText(`/permissions remember allow monitor ${JSON.stringify({ action: "start", every: "5m", command: cmd })}`);
+  await shell.session.waitForText("Remember allow for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("saved-session permission rule updated", 30_000);
+
+  await shell.session.sendText(`/permissions remember deny shell ${JSON.stringify({ action: "run", command: cmd })}`);
+  await shell.session.waitForText("Remember deny for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("saved-session permission rule updated", 30_000);
+
+  // 3. Starting the scheduled monitor again must be denied without running the command.
+  await shell.session.sendText("Start the schedule again.");
+  await shell.session.waitForReplyAndTurnEnd("SECOND_SCHED_TRIED", 30_000);
+  expect(toolResult(profile, "m2")).toContain("permission");
+  expect(existsSync(marker)).toBe(false);
+  expect(monitorTrace(profile, "event=start kind=scheduled_command")).toHaveLength(1);
+  await shell.quit();
+});
+
+scenario("a resumed session with a saved deny in origin/main foreground format refuses plain runs, stream monitors, scheduled monitors, and stops a running schedule", async (profile) => {
+  const marker = join(profile.workspace, "resumed-deny-marker.txt");
+  const cmd = `touch '${marker}'; echo denied_ran; sleep 30`;
+  profile.script("Save session.", [() => fakeGatewayFinalText("SESSION_SAVED")]);
+  profile.script("Try all three after resume.", [
+    () => fakeGatewayToolCall("c1", "shell", { action: "run", command: cmd }),
+    () => fakeGatewayToolCall("c2", "monitor", { action: "start", command: cmd, label: "stream" }),
+    () => fakeGatewayToolCall("c3", "monitor", { action: "start", every: "5m", command: cmd, label: "sched" }),
+    () => fakeGatewayFinalText("ALL_THREE_TRIED"),
+  ]);
+  profile.script("Start schedule under full access.", [
+    () => fakeGatewayToolCall("c4", "monitor", { action: "start", every: "5m", command: "echo resumed_sched_ok", label: "live" }),
+    () => fakeGatewayFinalText("LIVE_STARTED"),
+  ]);
+  profile.answer("permission rule now denies this monitor", "SAW_RESUMED_SCHEDULE_STOPPED");
+
+  // 1. Create a saved session and persist deny rules in origin/main's exact
+  //    `foreground` commandKeyV2 format (same key origin/main wrote for monitor starts).
+  const first = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  await first.session.sendText("Save session.");
+  await first.session.waitForReplyAndTurnEnd("SESSION_SAVED", 30_000);
+  const id = first.current()!;
+
+  await first.session.sendText(`/permissions remember deny shell ${JSON.stringify({ action: "run", command: cmd })}`);
+  await first.session.waitForText("Remember deny for this saved session", 30_000);
+  await first.session.sendKeys("Enter");
+  await first.session.waitForText("saved-session permission rule updated", 30_000);
+
+  await first.session.sendText(`/permissions remember deny shell ${JSON.stringify({ action: "run", command: "echo resumed_sched_ok" })}`);
+  await first.session.waitForText("Remember deny for this saved session", 30_000);
+  await first.session.sendKeys("Enter");
+  await first.session.waitForText("saved-session permission rule updated", 30_000);
+  await first.quit();
+
+  // 2. Resume in auto mode: plain shell run, stream monitor, and scheduled monitor are all refused.
+  const second = await profile.launch({ args: ["-r", id], env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  await second.session.sendText("Try all three after resume.");
+  await second.session.waitForReplyAndTurnEnd("ALL_THREE_TRIED", 30_000);
+  expect(toolResult(profile, "c1")).toContain("permission");
+  expect(toolResult(profile, "c2")).toContain("permission");
+  expect(toolResult(profile, "c3")).toContain("permission");
+  expect(existsSync(marker)).toBe(false);
+  expect(monitorTrace(profile, "event=start")).toHaveLength(0);
+  await second.quit();
+
+  // 3. Resume in full-access, start a schedule of the denied command, then leave full-access:
+  //    the resumed origin/main-format deny stops the running schedule at its next run.
+  const third = await profile.launch({
+    args: ["-r", id],
+    env: { ...TRACED, FX_PERMISSION_MODE: "full-access", FX_TEST_MONITOR_EVERY_MS: "1200" },
+  });
+  await third.session.sendText("Start schedule under full access.");
+  await third.session.waitForReplyAndTurnEnd("LIVE_STARTED", 30_000);
+  await third.session.waitForText("1 monitor", 30_000);
+
+  await third.session.sendText("/permissions auto");
+  await third.session.waitForReplyAndTurnEnd("SAW_RESUMED_SCHEDULE_STOPPED", 30_000);
+  const stoppedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+  expect(stoppedReqs).toHaveLength(1);
+  await third.quit();
+});
+
+scenario("two monitors with the same label get slug and -2 ids and stop cleanly via tool and /monitor stop", async (profile) => {
+  const pid1File = join(profile.workspace, "ci1.pid");
+  const pid2File = join(profile.workspace, "ci2.pid");
+  const cmd1 = `echo $$ > '${pid1File}'; sleep 600`;
+  const cmd2 = `echo $$ > '${pid2File}'; sleep 600`;
+  profile.script("Start two monitors with the same label.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", command: cmd1, label: "fx main CI" }),
+    () => fakeGatewayToolCall("s2", "monitor", { action: "start", command: cmd2, label: "fx main CI" }),
+    () => fakeGatewayToolCall("s3", "monitor", { action: "start", command: "sleep 600", label: "shell 3" }),
+    () => fakeGatewayFinalText("THREE_STARTED"),
+  ]);
+  profile.script("Stop the first via tool.", [
+    () => fakeGatewayToolCall("st1", "monitor", { action: "stop", id: "fx-main-ci" }),
+    () => fakeGatewayToolCall("st2", "monitor", { action: "stop", id: "monitor-shell-3" }),
+    () => fakeGatewayFinalText("TWO_STOPPED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Start two monitors with the same label.");
+  await shell.session.waitForReplyAndTurnEnd("THREE_STARTED", 30_000);
+  await waitFor(() => existsSync(pid1File) && existsSync(pid2File), "both pid files");
+  const pid1 = Number(readFileSync(pid1File, "utf8").trim());
+  const pid2 = Number(readFileSync(pid2File, "utf8").trim());
+  expect(toolResult(profile, "s1")).toContain("Monitor fx-main-ci (fx main CI) started");
+  expect(toolResult(profile, "s2")).toContain("Monitor fx-main-ci-2 (fx main CI) started");
+  expect(toolResult(profile, "s3")).toContain("Monitor monitor-shell-3 (shell 3) started");
+
+  // Stop fx-main-ci and monitor-shell-3 via the monitor tool.
+  await shell.session.sendText("Stop the first via tool.");
+  await shell.session.waitForReplyAndTurnEnd("TWO_STOPPED", 30_000);
+  await waitFor(() => !processAlive(pid1), "fx-main-ci process to stop");
+  expect(processAlive(pid2)).toBe(true);
+  expect(toolResult(profile, "st1")).toContain("Monitor fx-main-ci stopped.");
+  expect(toolResult(profile, "st2")).toContain("Monitor monitor-shell-3 stopped.");
+
+  // Stop fx-main-ci-2 via /monitor stop.
+  await shell.session.sendText("/monitor stop fx-main-ci-2");
+  await shell.session.waitForText("Monitor fx-main-ci-2 stopped.", 30_000);
+  await waitFor(() => !processAlive(pid2), "fx-main-ci-2 process to stop");
+  await shell.quit();
+});
+
+scenario("an old saved record with mon-N id and next_id resumes into the restart note and mints label ids next", async (profile) => {
+  const first = await profile.launch({ env: TRACED });
+  await first.prompt("Start session.", "STARTED");
+  const id = first.current()!;
+  await first.quit();
+
+  // Write a legacy mon-N record with next_id (R3.5 backwards compatibility).
+  mkdirSync(join(profile.home, ".fx", "monitors", id), { recursive: true, mode: 0o700 });
+  writeFileSync(recordPath(profile, id), JSON.stringify({
+    next_id: 5,
+    monitors: [{ id: "mon-4", label: "fx main CI", command: QUIET, until: "merged" }],
+  }));
+  writeFileSync(join(profile.home, ".fx", "monitors", id, "mon-4.log"), "legacy log line\n");
+
+  profile.script("were running in this session before it closed", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "fx main CI", until: "merged" }),
+    () => fakeGatewayFinalText("LEGACY_MON_RESTARTED"),
+  ]);
+  const second = await profile.launch({ args: ["--resume", id], env: TRACED });
+  await second.session.waitForReplyAndTurnEnd("LEGACY_MON_RESTARTED", 30_000);
+  const restarted = profile.gateway.requests.map((r) => r.body).find((b) => b.includes("were running in this session before it closed"))!;
+  expect(restarted).toContain("mon-4");
+  expect(restarted).toContain("fx main CI");
+  expect(monitorTrace(profile, "event=start id=fx-main-ci")).toHaveLength(1);
+  await second.quit();
+});
+
+scenario("stopping a monitor frees its id for reuse and starts a clean log without old output", async (profile) => {
+  const go1 = join(profile.workspace, "reuse-go1");
+  const go2 = join(profile.workspace, "reuse-go2");
+  const cmd1 = `while [ ! -e '${go1}' ]; do sleep 0.05; done; printf 'OLD_MONITOR_%s\\n' OUTPUT; sleep 600`;
+  const cmd2 = `while [ ! -e '${go2}' ]; do sleep 0.05; done; printf 'NEW_MONITOR_%s\\n' OUTPUT; sleep 600`;
+  profile.script("Start first fx main CI.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: cmd1, label: "fx main CI" }),
+    () => fakeGatewayFinalText("FIRST_CI_STARTED"),
+  ]);
+  profile.answer("OLD_MONITOR_OUTPUT", "SAW_OLD_OUTPUT");
+  profile.script("Stop and restart fx main CI.", [
+    () => fakeGatewayToolCall("r2", "monitor", { action: "stop", id: "fx-main-ci" }),
+    () => fakeGatewayToolCall("r3", "monitor", { action: "start", command: cmd2, label: "fx main CI" }),
+    () => fakeGatewayToolCall("r4", "monitor", { action: "start", command: "sleep 600", label: "fx main CI" }),
+    () => fakeGatewayFinalText("RESTARTED_CI"),
+  ]);
+  profile.answer("NEW_MONITOR_OUTPUT", "SAW_NEW_OUTPUT");
+
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Start first fx main CI.");
+  await shell.session.waitForReplyAndTurnEnd("FIRST_CI_STARTED", 30_000);
+  expect(toolResult(profile, "r1")).toContain("Monitor fx-main-ci (fx main CI) started");
+
+  writeFileSync(go1, "1");
+  await shell.session.waitForReplyAndTurnEnd("SAW_OLD_OUTPUT", 30_000);
+  const oldReq = monitorRequests(profile).find((b) => b.includes("OLD_MONITOR_OUTPUT"))!;
+  const logFile = /output_file\\":\\"([^"\\]+fx-main-ci\.log)/.exec(oldReq)![1]!;
+  expect(readFileSync(logFile, "utf8")).toContain("OLD_MONITOR_OUTPUT");
+
+  // Stop fx-main-ci, then start two monitors with the same label: the first reuses
+  // fx-main-ci with a fresh log, and the concurrent second gets fx-main-ci-2.
+  await shell.session.sendText("Stop and restart fx main CI.");
+  await shell.session.waitForReplyAndTurnEnd("RESTARTED_CI", 30_000);
+  expect(toolResult(profile, "r2")).toContain("Monitor fx-main-ci stopped.");
+  expect(toolResult(profile, "r3")).toContain("Monitor fx-main-ci (fx main CI) started");
+  expect(toolResult(profile, "r4")).toContain("Monitor fx-main-ci-2 (fx main CI) started");
+
+  writeFileSync(go2, "1");
+  await shell.session.waitForReplyAndTurnEnd("SAW_NEW_OUTPUT", 30_000);
+  const newLog = readFileSync(logFile, "utf8");
+  expect(newLog).toContain("NEW_MONITOR_OUTPUT");
+  expect(newLog).not.toContain("OLD_MONITOR_OUTPUT");
+  await shell.quit();
+});

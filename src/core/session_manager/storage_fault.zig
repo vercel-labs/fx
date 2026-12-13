@@ -29,6 +29,9 @@ pub const Fault = struct {
     fail_next_sync: bool = false,
     /// One-shot: the next read fails, so the reader gets `fail_error`.
     fail_next_read: bool = false,
+    /// One-shot: the next cut of a file's length fails with `fail_error`,
+    /// as when a log cut back after a failed write cannot be cut.
+    fail_next_set_length: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
@@ -53,6 +56,9 @@ pub const Fault = struct {
     /// The design closes every written file only after a sync, so tests
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
+    /// Guards each file's `synced` length: a sync on one thread and the cut
+    /// of a failed snapshot on another can note it at once.
+    synced_lock: Io.Mutex = .init,
 
     pub const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
@@ -186,6 +192,11 @@ pub const Fault = struct {
         return f.fail_next_read;
     }
 
+    pub fn takeSetLengthFailure(f: *Fault) bool {
+        defer f.fail_next_set_length = false;
+        return f.fail_next_set_length;
+    }
+
     /// Before the first write to an inode, everything already in it is
     /// durable (it survived the last reboot or was synced).
     pub fn noteBeforeWrite(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
@@ -205,11 +216,15 @@ pub const Fault = struct {
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
         const st = file.handle.stat(s.io) catch return error.Io;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = st.size;
     }
 
     pub fn noteSetLength(f: *Fault, file: storage.File, new_length: u64) void {
         const st = file.handle.stat(f.io) catch return;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
     }
 

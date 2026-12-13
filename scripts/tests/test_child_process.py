@@ -297,15 +297,24 @@ class ChildProcessTests(Scratch):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum.name):
                 fifo = self.fifo(signum.name)
+                # A test run started with the signal ignored, as `nohup`
+                # starts one with SIGHUP ignored, starts each script with it
+                # ignored too. Python keeps an ignored signal ignored, and so
+                # does child_process, so the script never ended and the wait
+                # timed out. The script sets the signal's default action, which
+                # it has when started from a terminal, so the test holds however
+                # its run was started.
                 script = self.script(
                     """
-                    import sys
+                    import signal, sys
                     from scripts import zig_facts
+                    signal.signal(int(sys.argv[3]), signal.SIG_DFL)
                     zig_facts.zig_run(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], 60)
                     print("the script went on")
                     """,
                     CHILD,
                     str(fifo),
+                    str(int(signum)),
                 )
                 pid = self.watch(read_pid(fifo))
                 script.send_signal(signum)
@@ -314,11 +323,18 @@ class ChildProcessTests(Scratch):
                 self.assertTrue(gone(pid), "the child still runs")
 
     def test_ctrl_c_stops_the_fuzzer_group(self) -> None:
+        # A test run that a shell starts in the background, as `cmd &`,
+        # starts with SIGINT ignored, and so does each script it starts.
+        # Python keeps an ignored signal ignored, and so does child_process,
+        # so the script never took the Ctrl-C and the wait timed out. The
+        # script sets Python's own handler, which it has when started from a
+        # terminal, so the test holds however its run was started.
         fifo = self.fifo()
         script = self.script(
             """
-            import pathlib, sys
+            import pathlib, signal, sys
             from scripts import fuzz_nightly
+            signal.signal(signal.SIGINT, signal.default_int_handler)
             fuzz_nightly.run_process(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], pathlib.Path("."), 60)
             """,
             GRANDCHILD,

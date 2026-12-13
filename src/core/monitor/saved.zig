@@ -17,19 +17,26 @@ const regex = @import("../regex/regex.zig");
 const Allocator = std.mem.Allocator;
 
 const folder_name = "monitors";
-const max_file_bytes: usize = 64 * 1024;
+const max_file_bytes: usize = 96 * 1024;
 const max_entries: usize = 16;
 const max_text_bytes: usize = 4096;
 const max_id_bytes: usize = 64;
+const max_every_bytes: usize = 32;
 
 /// The longest command a monitor may start with, so the record holds it whole.
 pub const max_command_bytes: usize = max_text_bytes;
 
+/// The longest reminder prompt a monitor may start with.
+pub const max_prompt_bytes: usize = max_text_bytes;
+
 pub const Entry = struct {
     id: []const u8 = "",
     label: []const u8,
-    command: []const u8,
+    command: []const u8 = "",
     until: ?[]const u8 = null,
+    every: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    next_run_ms: ?i64 = null,
 };
 
 /// Monitors read back from a record. Strings live in `arena`.
@@ -69,13 +76,13 @@ fn recordPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 
     return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }
 
-/// Saves `entries` and `next_id` as the session's record, or removes the record
-/// when there are no active monitors.
-pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry) !void {
+/// Saves `entries` as the session's record, or removes the record when there
+/// are no active monitors.
+pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, entries: []const Entry) !void {
     const path = try recordPath(alloc, home, session_id);
     defer alloc.free(path);
     if (entries.len == 0) return remove(path);
-    const text = try encode(alloc, next_id, entries);
+    const text = try encode(alloc, entries);
     defer alloc.free(text);
     const folder = try profile_paths.rootPath(alloc, home, &.{folder_name});
     defer alloc.free(folder);
@@ -118,18 +125,12 @@ pub fn load(alloc: Allocator, home: []const u8, session_id: []const u8) ?Loaded 
 }
 
 /// The record's text. Caller owns the result.
-fn encode(alloc: Allocator, next_id: u64, entries: []const Entry) ![]u8 {
+fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
-    var min_next: u64 = @max(next_id, 1);
     const bounded = entries[0..@min(entries.len, max_entries)];
-    for (bounded) |entry| {
-        if (parseMonitorNumber(entry.id)) |number| min_next = @max(min_next, number +| 1);
-    }
-    try json.objectField("next_id");
-    try json.write(min_next);
     try json.objectField("monitors");
     try json.beginArray();
     for (bounded) |entry| {
@@ -141,13 +142,35 @@ fn encode(alloc: Allocator, next_id: u64, entries: []const Entry) ![]u8 {
         }
         try json.objectField("label");
         try json.write(capped(entry.label));
-        try json.objectField("command");
-        try json.write(capped(entry.command));
+        if (entry.command.len > 0) {
+            try json.objectField("command");
+            try json.write(capped(entry.command));
+        }
         if (entry.until) |pattern| {
             const capped_until = cappedTo(pattern, regex.max_pattern_bytes);
             if (capped_until.len > 0) {
                 try json.objectField("until");
                 try json.write(capped_until);
+            }
+        }
+        if (entry.every) |every| {
+            const capped_every = cappedTo(every, max_every_bytes);
+            if (capped_every.len > 0) {
+                try json.objectField("every");
+                try json.write(capped_every);
+            }
+        }
+        if (entry.prompt) |prompt| {
+            const capped_prompt = capped(prompt);
+            if (capped_prompt.len > 0) {
+                try json.objectField("prompt");
+                try json.write(capped_prompt);
+            }
+        }
+        if (entry.next_run_ms) |next_run| {
+            if (next_run > 0) {
+                try json.objectField("next_run_ms");
+                try json.write(next_run);
             }
         }
         try json.endObject();
@@ -181,19 +204,31 @@ fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
     for (list.array.items) |item| {
         if (entries.items.len >= max_entries) break;
         if (item != .object) continue;
-        const command = textField(item.object, "command", max_text_bytes) orelse continue;
-        if (command.len == 0) continue;
+        const command = textField(item.object, "command", max_text_bytes) orelse "";
+        const every_raw = textField(item.object, "every", max_every_bytes);
+        const every = if (every_raw) |value| (if (value.len > 0) value else null) else null;
+        const prompt_raw = textField(item.object, "prompt", max_text_bytes);
+        const prompt = if (prompt_raw) |value| (if (value.len > 0) value else null) else null;
+        // Every entry needs either a command or a reminder prompt with `every`.
+        if (command.len == 0 and (prompt == null or every == null)) continue;
         const id = textField(item.object, "id", max_id_bytes) orelse "";
         if (parseMonitorNumber(id)) |number| {
             next_id = @max(next_id, number +| 1);
         }
         const until_raw = textField(item.object, "until", regex.max_pattern_bytes);
         const until = if (until_raw) |pattern| (if (pattern.len > 0) pattern else null) else null;
+        const next_run_ms: ?i64 = if (item.object.get("next_run_ms")) |value|
+            (if (value == .integer and value.integer > 0) value.integer else null)
+        else
+            null;
         entries.append(arena, .{
             .id = id,
             .label = textField(item.object, "label", max_text_bytes) orelse "",
             .command = command,
             .until = until,
+            .every = every,
+            .prompt = prompt,
+            .next_run_ms = next_run_ms,
         }) catch return discard(&loaded);
     }
     if (entries.items.len == 0) return discard(&loaded);
@@ -236,8 +271,11 @@ pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
         std.json.Stringify.value(.{
             .id = if (entry.id.len > 0) entry.id else null,
             .label = entry.label,
-            .command = entry.command,
+            .command = if (entry.command.len > 0) entry.command else null,
+            .every = entry.every,
+            .prompt = entry.prompt,
             .until = entry.until,
+            .next_run_ms = entry.next_run_ms,
         }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
         out.writer.writeByte('\n') catch return error.OutOfMemory;
     }
@@ -245,33 +283,29 @@ pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
 }
 
 test "a record reads back what was saved" {
-    const text = try encode(std.testing.allocator, 4, &.{
-        .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
-        .{ .id = "mon-2", .label = "log \"a\"", .command = "tail -f build.log" },
+    const text = try encode(std.testing.allocator, &.{
+        .{ .id = "fx-main-ci", .label = "fx main CI", .command = "gh pr checks 9 --watch", .until = "merged" },
+        .{ .id = "log-a", .label = "log \"a\"", .command = "tail -f build.log" },
     });
     defer std.testing.allocator.free(text);
     var loaded = decode(std.testing.allocator, text).?;
     defer loaded.deinit();
-    try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
-    try std.testing.expectEqualStrings("mon-1", loaded.entries[0].id);
-    try std.testing.expectEqualStrings("ci", loaded.entries[0].label);
+    try std.testing.expectEqualStrings("fx-main-ci", loaded.entries[0].id);
+    try std.testing.expectEqualStrings("fx main CI", loaded.entries[0].label);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
-    try std.testing.expectEqualStrings("mon-2", loaded.entries[1].id);
+    try std.testing.expectEqualStrings("log-a", loaded.entries[1].id);
     try std.testing.expectEqualStrings("tail -f build.log", loaded.entries[1].command);
     try std.testing.expectEqualStrings("log \"a\"", loaded.entries[1].label);
     try std.testing.expect(loaded.entries[1].until == null);
 }
 
-test "a saved record keeps next_id, mon-N ids, and until, and reads old shell-N records" {
+test "a saved record reads old next_id, mon-N, and shell-N records" {
     const alloc = std.testing.allocator;
-    const text = try encode(alloc, 1, &.{
-        .{ .id = "mon-3", .label = "PR 123", .command = "gh pr checks 123 --watch", .until = "merged" },
-    });
-    defer alloc.free(text);
-    var loaded = decode(alloc, text).?;
+    const old_mon = "{\"next_id\":5,\"monitors\":[{\"id\":\"mon-3\",\"label\":\"PR 123\",\"command\":\"gh pr checks 123 --watch\",\"until\":\"merged\"}]}";
+    var loaded = decode(alloc, old_mon).?;
     defer loaded.deinit();
-    try std.testing.expectEqual(@as(u64, 4), loaded.next_id);
+    try std.testing.expectEqual(@as(u64, 5), loaded.next_id);
     try std.testing.expectEqualStrings("mon-3", loaded.entries[0].id);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
 
@@ -306,7 +340,7 @@ test "a text cut at the cap never splits a character" {
     const alloc = std.testing.allocator;
     // Byte 4096 falls inside the two bytes of "é".
     const long = text_utils.repeat("a", max_text_bytes - 1) ++ "\u{e9}b";
-    const text = try encode(alloc, 1, &.{.{ .label = long, .command = long }});
+    const text = try encode(alloc, &.{.{ .label = long, .command = long }});
     defer alloc.free(text);
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
     var loaded = decode(alloc, text).?;
@@ -369,14 +403,13 @@ test "a saved record is loaded, then cleared when the monitors end" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }});
+    try save(alloc, home, "abc123", &.{.{ .id = "ci", .label = "ci", .command = "true", .until = "ok" }});
     var loaded = load(alloc, home, "abc123").?;
     defer loaded.deinit();
-    try std.testing.expectEqual(@as(u64, 3), loaded.next_id);
-    try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
+    try std.testing.expectEqualStrings("ci", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ok", loaded.entries[0].until.?);
     try std.testing.expect(load(alloc, home, "other") == null);
-    try save(alloc, home, "abc123", 3, &.{});
+    try save(alloc, home, "abc123", &.{});
     try std.testing.expect(load(alloc, home, "abc123") == null);
     // Clearing what is gone is fine.
     clear(alloc, home, "abc123");
@@ -408,11 +441,10 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     defer loaded.deinit();
     try std.testing.expect(loaded.entries.len >= 1 and loaded.entries.len <= max_entries);
     try std.testing.expect(loaded.next_id >= 1);
-    const text = try encode(alloc, loaded.next_id, loaded.entries);
+    const text = try encode(alloc, loaded.entries);
     defer alloc.free(text);
     var again = decode(alloc, text).?;
     defer again.deinit();
-    try std.testing.expectEqual(loaded.next_id, again.next_id);
     try std.testing.expectEqual(loaded.entries.len, again.entries.len);
     for (loaded.entries, again.entries) |first, second| {
         try std.testing.expectEqualStrings(first.id, second.id);
@@ -423,9 +455,52 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
         } else {
             try std.testing.expect(second.until == null);
         }
+        if (first.every) |value| {
+            try std.testing.expectEqualStrings(value, second.every.?);
+        } else {
+            try std.testing.expect(second.every == null);
+        }
+        if (first.prompt) |value| {
+            try std.testing.expectEqualStrings(value, second.prompt.?);
+        } else {
+            try std.testing.expect(second.prompt == null);
+        }
+        try std.testing.expectEqual(first.next_run_ms, second.next_run_ms);
     }
     const reminder = try note(alloc, loaded.entries);
     defer alloc.free(reminder);
+}
+
+test "scheduled command and reminder records round-trip and stay compatible with legacy records" {
+    const alloc = std.testing.allocator;
+    const text = try encode(alloc, &.{
+        .{ .id = "health", .label = "health", .command = "curl -fs https://example.com/health", .every = "5m", .next_run_ms = 1_765_400_000_000 },
+        .{ .id = "triage", .label = "triage", .prompt = "Triage today's CVEs", .every = "1d", .next_run_ms = 1_765_486_400_000 },
+    });
+    defer alloc.free(text);
+    var loaded = decode(alloc, text).?;
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+    try std.testing.expectEqualStrings("5m", loaded.entries[0].every.?);
+    try std.testing.expectEqual(@as(?i64, 1_765_400_000_000), loaded.entries[0].next_run_ms);
+    try std.testing.expectEqualStrings("Triage today's CVEs", loaded.entries[1].prompt.?);
+    try std.testing.expectEqualStrings("1d", loaded.entries[1].every.?);
+    try std.testing.expectEqualStrings("", loaded.entries[1].command);
+
+    const restart = try note(alloc, loaded.entries);
+    defer alloc.free(restart);
+    try std.testing.expect(std.mem.find(u8, restart, "\"every\":\"5m\"") != null);
+    try std.testing.expect(std.mem.find(u8, restart, "\"prompt\":\"Triage today's CVEs\"") != null);
+    try std.testing.expect(std.mem.find(u8, restart, "\"next_run_ms\":1765486400000") != null);
+
+    // Old pre-schedule shell-N record stays readable (RULES.md R3.5).
+    var old = decode(alloc, "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"ci\",\"command\":\"gh pr checks 1 --watch\"}]}").?;
+    defer old.deinit();
+    try std.testing.expectEqual(@as(usize, 1), old.entries.len);
+    try std.testing.expectEqualStrings("shell-2", old.entries[0].id);
+    try std.testing.expect(old.entries[0].every == null);
+    try std.testing.expect(old.entries[0].prompt == null);
+    try std.testing.expect(old.entries[0].next_run_ms == null);
 }
 
 test "restart note wording fits quit, switch, close, restart, and crash" {

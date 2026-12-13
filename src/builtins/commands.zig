@@ -227,6 +227,14 @@ const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_in
 /// How many recent runs `fx hook log` shows when `--limit` is not given. Its
 /// help and its parser read it from here.
 pub const hook_log_default_limit = 20;
+
+/// Longest text `fx ask --json` shows of one tool call argument string or
+/// result, in bytes.
+pub const ask_tool_call_text_max_bytes = 4096;
+const ask_tool_call_detail = std.fmt.comptimePrint(
+    "Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
+    .{ ask_tool_call_text_max_bytes, ask_tool_call_text_max_bytes },
+);
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
 const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
@@ -401,6 +409,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             "Operational progress and diagnostics are written to stderr. JSON `output` keeps accumulated assistant Markdown; `final_output` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, `partial` is `true`.",
             "JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.",
             "JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.",
+            ask_tool_call_detail,
             "--system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.",
             "With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.",
         },
@@ -789,7 +798,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--tool-placement <spec>",
-        .description = "Move a built-in tool: tool=toolbox or tool=direct; repeatable",
+        .description = "Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable",
     },
     .{
         .usage = "--provider <name>",
@@ -997,7 +1006,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .launch_instance, .command = "/launch", .help_entry = "/launch [profile]", .completion_description = "start another fx instance on this host", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close the fx instance on screen", .presentation_category = .session },
     .{ .kind = .show_agents, .command = "/agents", .help_entry = "/agents", .completion_description = "list the open agents and switch to one", .presentation_category = .session },
-    .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename the current session", .presentation_category = .session, .has_args = true, .requires_args = true, .accepts_payload = true },
+    .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = command_specs.rename_description, .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .logout, .command = "/logout", .help_entry = "/" ++ logout_usage, .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
@@ -1031,6 +1040,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
+    .{ .kind = .monitor, .command = "/monitor", .help_entry = "/monitor [list|stop <id>]", .completion_description = "list or stop running monitors", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
@@ -1164,6 +1174,7 @@ test "built-in slash commands register exact active order" {
         "/workspace",
         "/shell",
         "/sandbox",
+        "/monitor",
         "/trust",
         "/version",
         "/quit",
@@ -1428,4 +1439,14 @@ test "packed command registries match source tables entry by entry" {
             try std.testing.expectEqual(src.kind, (slash_registry.lookup(alias) orelse return error.TestExpectedEqual).kind);
         }
     }
+}
+
+test "--tool-placement help says always and on_demand, not the older words" {
+    for (top_level_flags_src) |flag| {
+        if (!std.mem.eql(u8, flag.usage, "--tool-placement <spec>")) continue;
+        try std.testing.expectEqualStrings("Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable", flag.description);
+        try std.testing.expect(std.mem.find(u8, flag.description, "toolbox") == null);
+        return;
+    }
+    return error.TestExpectedEqual;
 }

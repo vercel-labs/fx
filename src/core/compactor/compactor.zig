@@ -338,6 +338,7 @@ fn finished(
             .removed_turn_count = chosen.cut.turns,
             .compaction_count = latestCompactionCount(history) + 1,
             .kept_turns = chosen.retained_history.len,
+            .open_turn_in_parts = if (payload.open) |open| open.last_part > 0 else false,
         },
         .model_text = try out.dupe(u8, model_text),
         .retained_history = chosen.retained_history,

@@ -470,6 +470,22 @@ reused as ideas; no v1 code is shared.
 - **Versioning:** `v` is on every line, and only the manager writes it.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
+  - A session's lines keep `v` 1 until the host raises it
+    (`Session.raiseVersion`), before the first line an older reader would
+    get wrong. Version 2 is the first `compacted` line that leaves a turn in
+    progress without its text, which the compactor's part records hold
+    (`OpenTurn.last_part`, `tests/tla/compaction/OpenTurnParts.tla`).
+  - A raise lasts: a resume writes with the highest `v` of the tail it
+    checked and of the newest `compacted` line, and a fork with the highest
+    `v` it copied, since an open checks only the last lines. So an older fx
+    refuses to resume a raised session (`UnsupportedVersion`).
+  - An older fx can still fork a raised session: it copies the lines and
+    adds its own as `v` 1. When its own lines fill the tail, as with an input
+    waiting at the fork point, it opens the fork writable, and a compaction
+    there saves the turn in progress from the line's text, which a new-form
+    line holds as a fixed marker: the saved record says it is partial and
+    that the session log holds the whole turn. A newer fx that opens the
+    fork writes `v` 2 again, from the newest `compacted` line.
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -2790,7 +2806,11 @@ not drop the cached prompt):
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
   person did not choose and the prompt is not lost; it prints first, so a
-  restart that then fails to start prints it too. A bare `fx -r -- <prompt>`
+  restart that then fails to start prints it too. An exit that does not run
+  the restart, because it could not save the session or an update restarts
+  fx instead, says the same once: the prompt it would have printed, how to
+  resume the session from its folder, and that the prompt it would have
+  sent was not sent. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
   shows and goes to the composer of the session the person opens, unsent,
   and a restart prints it with the words that the launch named no session.
@@ -2876,6 +2896,11 @@ not drop the cached prompt):
     (`snapshot_write_failed`); the open goes on with what it counted, and
     the next open writes it. Only a cut that fails too fails the open. A
     second fx waits on the flock (D38).
+  - **Every snapshot:** the snapshot after an append's or an import's batch
+    writes the same way. A write that fails is cut back and reported, the
+    batch already written stands and is synced, and the next snapshot waits
+    as long as after one that was written. Only a cut that fails too fails
+    the append or the import.
   - **Gave up:** a fold that gives up on the inputs (past the cap, or a
     settle of an id no line accepted) writes `open_inputs_unknown: true`, so
     an open does not count them again for nothing. An older fx ignores the
@@ -2883,7 +2908,8 @@ not drop the cached prompt):
   - **History:** the snapshot line sends nothing and starts no page, as a
     `closed` line, so pages, cursors and the newest-end marker are as before.
   - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay`,
-    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`.
+    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`,
+    over both `OpenWriteFails` and `SnapshotWriteFails`.
 
   **Why:** a long chat opened with three reads of its whole log, two of
   them for fields its snapshot lacked, on every open. **Alternative:** count
@@ -2924,6 +2950,77 @@ not drop the cached prompt):
   from line 1 and kept them all in memory. **Alternative:** fold the owed
   reports into the snapshot, which needs the host's report rules in the
   manager and a new record an older fx reads as damage.
+- **D116 Decision:** a fork takes the saved permission rules its source
+  has when it forks, allows and denies, not the ones it had at the fork
+  point. `/permissions remember` and `/permissions revoke` save the whole
+  rule set as one `permissions` setting, at any time, so a fork that
+  copied lines 2..S (D5) kept only what was saved by the end of turn S: a
+  deny saved later was missing, and an allow revoked later came back.
+  - **Write:** when the source saved its rules after S, the fork's first
+    batch ends, after the copies' registrations (D97), with one more
+    `permissions` line holding the source's newest value, read from the
+    source's lines after S up to the first damaged line. The source is
+    not written. Every fork goes through the manager's fork: `/fork` in
+    the app, `fx session fork`, and `fx session recover`.
+  - **Ids:** each rule keeps its id and the value keeps its next id, as
+    the rules saved before S always did. The fork has its own setting, so
+    a revoke by id changes only the session it runs in, and its later
+    rules get ids after the copied ones.
+  - **Session approvals:** `always` answers live only in the process
+    that gave them and are not saved rules, so a fork does not take them.
+  - **Model:** `Fork.tla` `ForkTakesNewestRules`, checked by
+    `Fork.mutants.cfg`.
+
+  **Why:** the person saved a rule for this conversation's work, and a
+  fork goes on with that work, so a deny must hold there as in the
+  source. **Alternative:** new ids in the fork, which keep nothing apart
+  that the fork's own setting does not already, and change the ids of the
+  rules before S; or copy the source's rules in each host that forks,
+  which every new fork path would have to repeat.
+
+- **D116 Decision:** a question that a stop left open is asked again when
+  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
+  direct or through `toolbox`, whose result was not recorded when fx
+  stopped, so a resume answers it as one that may have partly run (D28).
+  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  - **When:** a continued turn asks each such call of its newest step
+    before its first model request, on every host that continues a stopped
+    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
+    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
+    control dir answer that waits for the call (the Mac app) answers it
+    first, and then nothing is asked.
+  - **What:** the same call, under the id and arguments the model gave it,
+    goes through the host's own question path, so it gets the answer a live
+    call gets: the terminal's box with the same questions and options in
+    the same order, laid out for the terminal's size now; on ACP and libfx,
+    which ask no one, the answer that no question can be shown. Drafts are
+    not saved, so the box starts empty.
+  - **Once:** no model request goes out before the answer. The answer takes
+    the place of the may-have-partly-run result, and the save before the
+    first request holds it, so a later stop keeps it and asks nothing. A
+    stop while the question shows again leaves the call open, and the next
+    resume asks again.
+  - **Count:** before the question shows again, the continuation writes the
+    turn with the call saved as running, as a live call is saved before it
+    runs (D28), so its count of abrupt deaths reaches the log first. A
+    question that kills fx each time it shows still meets the crash-loop
+    guard (`tests/tla/recovery/Resume.tla` `Rerun`), and a turn at the
+    guard asks nothing. The continuation writes the whole turn (the copy
+    format), since its answer replaces the one the stopped turn holds.
+  - **Cancel:** Esc on the question cancels the turn, as it does live: the
+    turn ends cancelled, and the next launch does not resume it.
+  - **Subagents:** a subagent's question goes to its parent as a message,
+    which is not safe to send twice, so a subagent's open call keeps the
+    may-have-partly-run result. When the parent asks the person for it,
+    that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
+
+  **Why:** the box closed with the window, and the resumed turn told the
+  model the question may have partly run, so the turn went on without the
+  person's answer. **Alternative:** show the box from the app before the
+  turn is queued, which needs a second question path beside the worker's.
 
 ## Design Risks And Failure Behavior
 

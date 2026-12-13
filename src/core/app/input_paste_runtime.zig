@@ -16,11 +16,14 @@ const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const input_reset = @import("../input/input_reset.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const paste_framing = @import("../input/paste_framing.zig");
+const registered_entities = @import("../input/registered_entities.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 pub const PasteCaptureTarget = struct {
     owner: paste_framing.Owner,
@@ -72,7 +75,40 @@ const ImagePasteStage = struct {
         self.images.deinit(alloc);
         self.tokens.deinit(alloc);
     }
+
+    /// Adds the space after a placeholder that ends the paste when the draft
+    /// text at `insert_end` of `draft`, where the paste ends, would touch it.
+    fn separateTrailingImage(self: *ImagePasteStage, alloc: std.mem.Allocator, draft: []const u8, insert_end: usize) !void {
+        if (self.tokens.items.len == 0) return;
+        const last = &self.tokens.items[self.tokens.items.len - 1];
+        if (last.span.raw_end != self.replacement.items.len) return;
+        if (!registered_entities.imageSeparatorNeeded(draft, insert_end)) return;
+        try self.replacement.append(alloc, ' ');
+        last.owns_trailing_separator = true;
+    }
 };
+
+test "a paste that ends in an image gets the space only where text would touch it" {
+    const alloc = std.testing.allocator;
+    const Case = struct { pasted: []const u8, draft: []const u8, insert_end: usize, after: []const u8 };
+    const cases = [_]Case{
+        .{ .pasted = "[Image #1]", .draft = "", .insert_end = 0, .after = "[Image #1] " },
+        .{ .pasted = "[Image #1]", .draft = "tail", .insert_end = 0, .after = "[Image #1] " },
+        .{ .pasted = "[Image #1]", .draft = " tail", .insert_end = 0, .after = "[Image #1]" },
+        .{ .pasted = "[Image #1]", .draft = "\ntail", .insert_end = 0, .after = "[Image #1]" },
+        .{ .pasted = "[Image #1] ", .draft = "", .insert_end = 0, .after = "[Image #1] " },
+        .{ .pasted = "[Image #1],", .draft = "", .insert_end = 0, .after = "[Image #1]," },
+    };
+    for (cases) |case| {
+        var stage: ImagePasteStage = .{};
+        defer stage.deinit(alloc);
+        try stage.replacement.appendSlice(alloc, case.pasted);
+        try stage.tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+        try stage.separateTrailingImage(alloc, case.draft, case.insert_end);
+        try std.testing.expectEqualStrings(case.after, stage.replacement.items);
+        try std.testing.expectEqual(case.after.len > case.pasted.len, stage.tokens.items[0].owns_trailing_separator);
+    }
+}
 
 fn stripPastedImageSlashPrefix(stage: *ImagePasteStage) bool {
     const prefix_len = pastedImageSlashPrefixLen(stage.replacement.items) orelse return false;
@@ -105,10 +141,23 @@ test "pasted image slash removes only a prefix before a captured path" {
     try std.testing.expectEqualStrings("/image missing.png", stage.replacement.items);
 }
 
+/// Decoded text, such as a terminal paste event's, that lands while a
+/// bracketed paste is still arriving: the person's paste keeps every byte.
+pub const paste_arriving_notice = "clipboard paste not added while another paste was arriving; paste again";
+
 /// The notice for a paste whose owner takes no text, such as a decision
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
+/// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
+pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
+
 pub const no_text_notice = "this prompt doesn't take pasted text";
+
+/// The notices for clipboard text or an image that ends after a masked key
+/// field opened: it is dropped, never held, so it can neither mix with the
+/// key nor land in the draft after it, and the person pastes again.
+pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
+pub const key_field_image_notice = "image not attached while the key field is open; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
 pub fn secretTooLongNotice(owner: paste_framing.Owner) []const u8 {
@@ -206,6 +255,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            // A turn that does not wait for the sign-in hides its picker, and
+            // the composer takes the paste (`composer_menu.SignInPicker.place`).
+            const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
             const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (prompt_shows and agent.approval_prompt.isAmending())
@@ -214,12 +266,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .decision_prompt
             else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
-            else if (authCodeEntryActive(app))
+            else if (sign_in_shows and authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
             else if (prompt_shows and waitCardActive(agent))
                 .decision_prompt
-            else if (authPickerEntryActive(app))
+            else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
             else
                 .composer;
@@ -286,6 +338,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return;
             }
 
+            if (app.input_runtime.paste.active()) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
             openPasteCapture(app, capture);
             // A failed copy is traced once, by the reset, with every byte
             // of `text`.
@@ -306,6 +359,23 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .{ @tagName(capture.owner), app.input_runtime.paste.byteCount() },
             );
             try finishPaste(app, agent, max_input_len);
+        }
+
+        /// Drops decoded text that lands while a bracketed paste is still
+        /// arriving, and says so. Opening a capture for it would reset that
+        /// paste: the bytes it already took would be lost, and the rest would
+        /// arrive as keys, so a carriage return in it would submit.
+        fn dropDecodedPasteWhilePasteArrives(app: *App, owner: paste_framing.Owner, byte_count: usize) !void {
+            debug_trace.logf(
+                "input",
+                "decoded paste dropped owner={s} bytes={d} open_paste_owner={s} reason=paste_arriving",
+                .{ @tagName(owner), byte_count, @tagName(app.input_runtime.paste.owner) },
+            );
+            try app.writeDomainNotice(.{
+                .topic = "input",
+                .tone = .neutral,
+                .body = paste_arriving_notice,
+            }, true);
         }
 
         pub fn handleActivePasteByte(app: *App, byte: u8) !void {
@@ -341,12 +411,18 @@ pub fn PasteEditRuntime(comptime App: type) type {
             );
             // The paste is kept, but input that followed its end marker in the
             // same delivery never runs: it may be clipboard content after an
-            // end marker embedded in the paste.
+            // end marker embedded in the paste. The trace says what the bytes
+            // were by kind. A terminal's report that came right after a paste
+            // is no input the person typed, so only other bytes get a status
+            // note (RULES.md R3.8).
+            var dropped_other_bytes: usize = 0;
             if (finish.dropped_suffix_bytes > 0) {
+                const shape = app.input_runtime.paste.suffixShape();
+                dropped_other_bytes = shape.other_bytes;
                 debug_trace.logf(
                     "input",
-                    "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker",
-                    .{ @tagName(owner), finish.dropped_suffix_bytes },
+                    "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker terminal_reports={d} report_bytes={d} other_bytes={d}",
+                    .{ @tagName(owner), finish.dropped_suffix_bytes, shape.reports, shape.report_bytes, shape.other_bytes },
                 );
             }
             if (finish.reply_bytes > 0) {
@@ -357,13 +433,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 );
             }
             try finishPaste(app, agent, max_input_len);
-            if (finish.dropped_suffix_bytes > 0) {
-                try app.writeDomainNotice(.{
-                    .topic = "input",
-                    .tone = .warning,
-                    .body = "Input that arrived right after the paste was ignored.",
-                }, true);
-            }
+            if (dropped_other_bytes > 0) try status_note.showOn(app, .{
+                .topic = "input",
+                .tone = .warning,
+                .body = suffix_dropped_notice,
+            });
             return true;
         }
 
@@ -372,11 +446,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn rejectUnsupportedPaste(app: *App, reason: paste_framing.ResetReason, render_reason: render_request.Reason) !void {
             app.input_runtime.paste.resetWithTrace(reason);
             app.shell.render_requests.request(render_reason);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .@"error",
                 .body = "Pasted text contains unsupported bytes and was not added to the draft.",
-            }, true);
+            });
         }
 
         /// True when every payload byte of the paste was one the owner's filter dropped.
@@ -399,6 +473,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
+            // A composer paste that began before a key field opened would end
+            // in the field's line, which nothing else writes while the field
+            // takes keys (`provider_picker_runtime.keyFieldTakesKeys`).
+            if (app.input_runtime.paste.owner == .composer and provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) {
+                return dropComposerPasteOverKeyField(app);
+            }
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.
             if (app.input_runtime.paste.owner == .auth_picker and !captureTakesText(app, .auth_picker)) {
@@ -598,17 +678,32 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
+        /// Drops a composer paste that ends while a key field takes keys, and
+        /// says so. The paste's bytes are zeroed, as they may hold the key.
+        fn dropComposerPasteOverKeyField(app: *App) !void {
+            const paste = &app.input_runtime.paste;
+            debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
+            paste.beginHandling();
+            paste.finishSecretHandled();
+            app.shell.render_requests.request(.footer);
+            try status_note.showOn(app, .{
+                .topic = "input",
+                .tone = .neutral,
+                .body = key_field_paste_notice,
+            });
+        }
+
         fn dropAuthPickerPaste(app: *App) !void {
             const paste = &app.input_runtime.paste;
             debug_trace.logf("input", "sign-in paste dropped bytes={d} reason=no_key_field", .{paste.carried_bytes});
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = no_text_notice,
-            }, true);
+            });
         }
 
         /// Whether a menu holds the composer as its search
@@ -727,13 +822,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
         /// clipboard image.
         pub fn insertClipboardText(app: *App, agent: *AppAgent, text: []const u8, max_input_len: usize) !void {
-            // Cannot happen from key input: routeActivePasteByte hands every byte to
-            // an open paste before handleByte runs, so Ctrl+V never arrives while one
-            // is open. Kept so a future caller cannot reset a live capture.
-            if (app.input_runtime.paste.owner != .none) {
-                debug_trace.logf("input", "clipboard text dropped bytes={d} reason=paste_in_progress", .{text.len});
-                return;
-            }
             try pasteDecodedText(app, agent, composerTarget(app, agent, max_input_len), text, max_input_len);
         }
 
@@ -842,6 +930,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 try input_limit_feedback.report(App, app, .composer, bytes.len);
                 return;
             }
+            // The images matter more than the space after them: a draft with
+            // room for only the paste gets the paste alone.
+            if (replacement.canReplaceSelectionOrInsert(stage.replacement.items.len + 1, max_input_len)) {
+                const insert_end = if (app.input_runtime.edit_state.selectionRange()) |selection|
+                    selection.end
+                else
+                    app.input_runtime.edit_state.cursor;
+                try stage.separateTrailingImage(app.alloc, app.input_runtime.edit_state.input.items, insert_end);
+            }
 
             const next_image_id = std.math.add(
                 usize,
@@ -885,6 +982,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                         .raw_end = structured_start + token.span.raw_end,
                     },
                     .id = token.id,
+                    .owns_trailing_separator = token.owns_trailing_separator,
                 });
             }
 

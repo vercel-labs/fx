@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vt = @import("../../core/terminal/engine.zig");
+const frame_surface = @import("../render_engine/frame_surface.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,6 +21,9 @@ pub const Expected = struct {
     /// How many flow rows `wire` holds. No row past them is in the run, also
     /// when the screen's next row is as blank as a row past the flow.
     rows: u16,
+    /// How the frame shows the cells fx owns; the rows are compared as the
+    /// frame shows them.
+    presentation: frame_surface.FramePresentation = .styled,
 };
 
 /// A bug a test plants in the run, so that it can show its laws catch it
@@ -162,7 +166,10 @@ test "a screen follows the progress without an append only when every planned ro
 /// The rows of `expected` as a terminal `cols` wide shows them, from its
 /// first row.
 pub fn expectedGrid(alloc: Allocator, cols: u16, expected: Expected) !vt.Grid {
-    var grid = try vt.Grid.init(alloc, cols, expected.rows + 1);
+    // The flow rows and one row under them, so the line feed after the
+    // last row does not scroll the grid.
+    const grid_rows = std.math.add(u16, expected.rows, 1) catch return error.ScreenProofTooManyRows;
+    var grid = try vt.Grid.init(alloc, cols, grid_rows);
     errdefer grid.deinit();
     // The append turns autowrap on before its document, so a line longer
     // than the width wraps here as it did on the terminal.
@@ -172,6 +179,7 @@ pub fn expectedGrid(alloc: Allocator, cols: u16, expected: Expected) !vt.Grid {
     // a row that holds one is compared, not refused.
     grid.over_limit = .drop;
     try grid.feed(expected.wire);
+    for (grid.cells) |*cell| cell.style = frame_surface.presentedStyle(expected.presentation, cell.style);
     return grid;
 }
 

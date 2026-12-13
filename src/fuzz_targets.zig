@@ -35,12 +35,15 @@ test {
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
+    _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_flags.zig");
+    _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/session/session_display_metadata.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/upgrade/update_target.zig");
@@ -54,6 +57,7 @@ test {
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
@@ -67,10 +71,13 @@ test {
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
+    _ = @import("core/mcp/tool_names.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
+    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/saved.zig");
+    _ = @import("core/monitor/schedule.zig");
     _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/output/turn_clock.zig");
@@ -88,6 +95,7 @@ test {
     _ = @import("core/rex_rule/records.zig");
     _ = @import("core/session/session_codec.zig");
     _ = @import("core/session/session_event.zig");
+    _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/debug_trace.zig");
@@ -121,6 +129,7 @@ test {
     _ = @import("gateway/client.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
+    _ = @import("gateway/google_gemini.zig");
     _ = @import("gateway/google_gemini_models.zig");
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/responses_protocol.zig");
@@ -136,9 +145,11 @@ test {
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
+    _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
+    _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

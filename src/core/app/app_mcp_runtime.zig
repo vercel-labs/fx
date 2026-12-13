@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -114,6 +115,9 @@ pub const State = struct {
     host_status_buf: [120]u8 = undefined,
     host_status_len: usize = 0,
     host_status_at_ms: i64 = 0,
+    /// When the status line's MCP text last changed to say something, so a status note shown before it gives way
+    /// (`App.statusNoteText`).
+    host_status_said_ms: i64 = 0,
     /// When the host loaded or `startHostServers` last started its servers;
     /// the status line waits for them to finish starting from then.
     host_started_ms: i64 = 0,
@@ -302,7 +306,9 @@ pub const State = struct {
         if (outcome != .cancelled) if (self.host_reload.readStamp()) |stamp| {
             self.host_config_stamp = stamp;
         };
+        const finished_wait = input_loop_guard.beginFinishedWait(self.host_reload.finished() != null);
         self.host_reload.finish();
+        finished_wait.end();
         self.applyReload(outcome, .start_servers);
         self.hostChanged();
         self.host_reload_due = self.host_reload_again;
@@ -372,11 +378,16 @@ pub const State = struct {
         return self.host_status_buf[0..self.host_status_len];
     }
 
+    /// When the status line's MCP text last changed to say something, in milliseconds.
+    pub fn hostStatusSaidMs(self: *const State) i64 {
+        return self.host_status_said_ms;
+    }
+
     /// Rebuilds the status line's MCP text, at most every 250 ms since
     /// servers change on their own; true when it changed. The text lives in
     /// the hint row, which is one row whatever it says, so a change never
     /// moves the footer (`src/ui/resize_tests.zig` "the MCP status line that
-    /// counts the servers fx connects goes from a full screen and leaves the
+    /// names a server needing attention goes from a full screen and leaves the
     /// composer on the bottom row").
     fn refreshHostStatus(self: *State, now_ms: i64) bool {
         if (self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
@@ -386,12 +397,14 @@ pub const State = struct {
         if (std.mem.eql(u8, text, self.hostStatusText())) return false;
         @memcpy(self.host_status_buf[0..text.len], text);
         self.host_status_len = text.len;
+        if (text.len > 0) self.host_status_said_ms = now_ms;
         return true;
     }
 
     /// The status line's MCP text, from the servers' statuses now: what
-    /// needs the user, else how many servers fx is connecting in their first
-    /// attempt (`status_words.connecting`).
+    /// needs the user. A server that only connects needs nothing, so the line
+    /// says nothing of it (`tests/tla/mcp_host/HostLifecycle.tla`
+    /// `RefreshQuietWhileConnecting`).
     fn hostStatusLine(self: *State, buf: []u8, now_ms: i64) []const u8 {
         const sink = self.host_sink orelse return "";
         const lease = self.leaseHost() orelse return "";
@@ -401,7 +414,6 @@ pub const State = struct {
         const a = arena.allocator();
         // The status line never shows sign-in state, so it doesn't wait for it.
         const statuses = lease.host.runtime.statusesNow(a) catch return "";
-        const connecting = mcp_status_words.connectingCount(statuses);
         sink.mutex.lockUncancelable(io_mod.getIo());
         const news: ?[]const u8 = if (sink.news) |text|
             (if (now_ms - sink.news_at_ms < mcp_menu.news_ms) a.dupe(u8, text) catch null else null)
@@ -415,7 +427,7 @@ pub const State = struct {
         // While servers start, what needs the user waits so the count shows
         // once, not climbing; sign-in news still shows at once.
         if (self.host_started_ms != 0 and !mcp_menu.startupSettled(statuses, now_ms - self.host_started_ms))
-            return mcp_menu.statusLine(buf, &.{}, signing_in, news, 0, connecting);
+            return mcp_menu.statusLine(buf, &.{}, signing_in, news, 0);
         if (self.host_status_dismiss_requested) {
             var seen: mcp_menu.Seen = .{};
             seen.record(statuses);
@@ -425,9 +437,9 @@ pub const State = struct {
         // After a prompt, what the user already saw stays in /mcp.
         if (self.host_status_seen) |*seen| {
             const fresh = a.alloc(std.meta.Elem(@TypeOf(statuses)), statuses.len) catch return "";
-            return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0, connecting);
+            return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0);
         }
-        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notesCount(), connecting);
+        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notesCount());
     }
 
     /// The user sent a prompt: what needs attention has been seen, so the
@@ -469,6 +481,26 @@ pub const State = struct {
         const h = self.host orelse return null;
         h.leases += 1;
         return .{ .state = self, .host = h };
+    }
+
+    /// Of `names`, the ones a listed tool has as its permission name and not
+    /// as its alias (`Catalog.permissionOnlyNames`), for the warning
+    /// `/permissions` gives about an exact allow of one. In `alloc`, which
+    /// should be an arena; empty when there is no host.
+    pub fn permissionOnlyNames(self: *State, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.permissionOnlyNames(alloc, names);
+    }
+
+    /// The permission names of the tools the catalog has listed, for the
+    /// warnings `/permissions` gives about rules that name an MCP tool the way
+    /// an older fx did. In `alloc`, which should be an arena; empty when there
+    /// is no host.
+    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.permissionNames(alloc);
     }
 
     /// Who serves the MCP tool `name` (`Catalog.toolIdentity`), copied into
@@ -641,6 +673,10 @@ pub const State = struct {
                 .not_saved => |n| {
                     const server = safeText(aa, n.server, 160);
                     const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
+                    sink.pushLocked(text, true);
+                },
+                .tool_left_out => |n| {
+                    const text = a.print("fx left out {s}'s tool {s}: the name fx would give it already names another tool, so the model can't use it.", .{ safeText(aa, n.server, 160), safeText(aa, n.tool, 160) }) catch return;
                     sink.pushLocked(text, true);
                 },
             }
@@ -1035,7 +1071,10 @@ pub const State = struct {
         }
         // Its address and outcome go to the transcript, as a typed login's do.
         sink.markTyped(name);
-        lease.host.runtime.login(name, mcp_verbs.canOpenBrowser()) catch |err| {
+        const known = input_loop_guard.beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
+        const signed_in = lease.host.runtime.login(name, mcp_verbs.canOpenBrowser());
+        known.end();
+        signed_in catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
             sink.mutex.lockUncancelable(io_mod.getIo());
             _ = sink.untype(name);

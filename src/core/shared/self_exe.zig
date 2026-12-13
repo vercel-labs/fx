@@ -81,6 +81,33 @@ fn productionPathForPeerReexec(alloc: Allocator) ![]u8 {
     return alloc.dupe(u8, path_z);
 }
 
+/// The fx installed where this one started, in `out`: the path a command
+/// that runs fx should name, or a restart into the installed build should
+/// start. Unlike `pathForPeerReexec`, which keeps this build, it names
+/// whatever is installed at the path now.
+pub fn installedPath(out: []u8) std.process.ExecutablePathError![]const u8 {
+    const len = try std.process.executablePath(io_mod.getIo(), out);
+    return withoutDeletedSuffix(out[0..len]);
+}
+
+/// `installedPath`, owned by the caller.
+pub fn installedPathAlloc(alloc: Allocator) (std.process.ExecutablePathError || Allocator.Error)![]u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return alloc.dupe(u8, try installedPath(&buf));
+}
+
+const linux_deleted_suffix = " (deleted)";
+
+/// Once an update renamed the new fx over this one's file, Linux names this
+/// one "<path> (deleted)", and `<path>` names the new fx. A binary whose own
+/// name ends that way keeps it: the file at the whole path is this one.
+fn withoutDeletedSuffix(path: []const u8) []const u8 {
+    if (comptime builtin.target.os.tag != .linux) return path;
+    if (!std.mem.endsWith(u8, path, linux_deleted_suffix)) return path;
+    if (sameFile(path, linux_self_exe) catch false) return path;
+    return path[0 .. path.len - linux_deleted_suffix.len];
+}
+
 fn onDiskPathIsExecutable(path: []const u8) bool {
     if (!std.Io.Dir.path.isAbsolute(path)) return false;
     var file = std.Io.Dir.cwd().openFile(io_mod.getIo(), path, .{}) catch return false;
@@ -193,4 +220,38 @@ test "on-disk probe rejects a replaced binary so the peer path falls back" {
 
     // Peer paths must be absolute.
     try std.testing.expect(!onDiskPathIsExecutable("fx"));
+}
+
+test "the installed path is this fx's own, with no deleted mark" {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try installedPath(&buf);
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(path));
+    try std.testing.expect(!std.mem.endsWith(u8, path, linux_deleted_suffix));
+    const owned = try installedPathAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(owned);
+    try std.testing.expectEqualStrings(path, owned);
+}
+
+test "a path that Linux marks deleted names the fx installed there, unless that file is this one" {
+    if (builtin.target.os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqualStrings("/opt/fx/bin/fx", withoutDeletedSuffix("/opt/fx/bin/fx"));
+    try std.testing.expectEqualStrings("/no/such/fx", withoutDeletedSuffix("/no/such/fx (deleted)"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir_path);
+    // Another file that happens to have the name: the mark is the kernel's.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "other (deleted)", .data = "" });
+    const other = try std.Io.Dir.path.join(alloc, &.{ dir_path, "other (deleted)" });
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings(other[0 .. other.len - linux_deleted_suffix.len], withoutDeletedSuffix(other));
+    // A binary whose own name ends that way: the file at the whole path is this one.
+    const running = try std.process.executablePathAlloc(io_mod.getIo(), alloc);
+    defer alloc.free(running);
+    try tmp.dir.symLink(std.testing.io, running, "fx (deleted)", .{});
+    const own = try std.Io.Dir.path.join(alloc, &.{ dir_path, "fx (deleted)" });
+    defer alloc.free(own);
+    try std.testing.expectEqualStrings(own, withoutDeletedSuffix(own));
 }

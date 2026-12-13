@@ -1095,10 +1095,7 @@ fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_
     return .{
         .cursor_row = cursor_row,
         .phase = .after_document_append,
-        .first_row_off_frame = 1,
-        .band_kept_by_paint = true,
         .scrolled_rows = scrolled_rows,
-        .top_kept_by_frame = true,
     };
 }
 
@@ -6909,11 +6906,11 @@ test "clearTranscript frees entries and command output blocks" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "hidden-command-line\n", true);
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     runtime.clearTranscript(alloc);
 
     // Every entry is gone, so no resumed row is owed any more.
-    try std.testing.expect(!runtime.installed_flow_unwritten);
+    try std.testing.expect(!runtime.flow_unwritten);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
@@ -7551,7 +7548,7 @@ test "appendUserTurnOwnedWithSkillTokens stores selected skill metadata for refl
     const rendered = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "$review then ") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\x1b[38;5;252mreview") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, shared_theme.fx_dark.user_card_accent_style ++ "review") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "$review then $review") == null);
 }
 
@@ -10309,9 +10306,9 @@ test "current compact projection groups tool rows without mutating entries" {
     try std.testing.expect(std.mem.find(
         u8,
         compact.bytes,
-        "\x1b[38;5;255m●\x1b[0m \x1b[38;5;245mRead a file\x1b[0m\n" ++
-            "\x1b[38;5;245m├ Read file\x1b[0m\n" ++
-            "\x1b[38;5;245m└ \x1b[38;5;245mEdit failed\x1b[0m\x1b[38;5;245m\x1b[0m",
+        shared_theme.fx_dark.user_card_marker_style ++ "●\x1b[0m " ++ shared_theme.fx_dark.statusline_style ++ "Read a file\x1b[0m\n" ++
+            shared_theme.fx_dark.statusline_style ++ "├ Read file\x1b[0m\n" ++
+            shared_theme.fx_dark.statusline_style ++ "└ " ++ shared_theme.fx_dark.dim_style ++ "Edit failed\x1b[0m" ++ shared_theme.fx_dark.statusline_style ++ "\x1b[0m",
     ) != null);
     try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
 }
@@ -11612,7 +11609,7 @@ test "completed tool status projection keeps lifecycle styling without activity 
     try expectRawEntryBytes(
         &runtime,
         runtime.notebook.entries.items[0].raw_bytes.id,
-        "\x1b[38;5;250m●\x1b[0m Ran pwd\x1b[0m \x1b[38;5;245mpwd\x1b[0m\n",
+        shared_theme.fx_dark.system_notice_text_style ++ "●\x1b[0m Ran pwd\x1b[0m \x1b[38;5;245mpwd\x1b[0m\n",
     );
     try std.testing.expect(runtime.activityProjection() == .none);
     try std.testing.expectEqual(@as(usize, 0), runtime.toolActivityRecordCount());
@@ -13793,7 +13790,7 @@ test "a rewrite inside rows owed behind the live view still gets every row writt
     defer runtime.deinit(alloc);
     // A resumed flow's first frame paints the live view and owes every row
     // above it.
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
     const first = runtime.transcript_commit_state.stable;
     try std.testing.expectEqual(@as(u32, 0), first.history_visual_offset);
@@ -14609,8 +14606,8 @@ test "grouped completed command rows shell-highlight quoted strings over the row
     // The action label keeps the row's ambient style; the command verb and
     // quoted string pick up syntax palette colors and return to the row base
     // after their closes.
-    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran \x1b[38;5;245m\x1b[38;5;252mprintf\x1b[39m\x1b[38;5;245m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;250m'hello world'\x1b[39m\x1b[38;5;245m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran " ++ shared_theme.fx_dark.statusline_style ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m" ++ shared_theme.fx_dark.statusline_style) != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.string_style ++ "'hello world'\x1b[39m" ++ shared_theme.fx_dark.statusline_style) != null);
 }
 
 test "multi-word command labels stay intact when a syntax token follows" {
@@ -14640,10 +14637,10 @@ test "multi-word command labels stay intact when a syntax token follows" {
 
     // A first-space split would open the base style between "Timed" and
     // "out"; the recorded label keeps both words ahead of the base open.
-    try std.testing.expect(std.mem.find(u8, source.bytes, "Timed out \x1b[38;5;245m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Timed out " ++ shared_theme.fx_dark.statusline_style) != null);
     // The command word colors; the bare number argument stays plain.
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;252msleep\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;250m5\x1b[39m") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.function_style ++ "sleep\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.number_style ++ "5\x1b[39m") == null);
 }
 
 test "retint rewrites custom theme colors on a variant flip" {

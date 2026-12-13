@@ -9,14 +9,16 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts
+from scripts import check_boundaries, zig_facts, zig_text
 from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -61,8 +63,6 @@ NAMED_FILES = (
     "src/core/session/session_adapter.zig",
     # The session log's owner, a folder the session-log-writer rule allows.
     "src/core/session_manager/api.zig",
-    # The tmux door.
-    "src/ui/tmux_command.zig",
     # GatewayRouting's own file, which the gateway-routing rule allows.
     "src/core/config/model_capabilities.zig",
     # The turn settings' owner, a file the turn-settings rule allows.
@@ -87,6 +87,17 @@ NAMED_FILES = (
     "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
+)
+# The files and folders the reach rules ban, each of which must be in the
+# tree; a folder gets a placeholder file.
+NO_REACH_PLACES = tuple(
+    dict.fromkeys(
+        place
+        for rules in check_boundaries.RULES.values()
+        for rule in rules
+        if isinstance(rule, check_boundaries.NoReach)
+        for place in (*rule.banned, *rule.step_banned)
+    )
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -183,6 +194,9 @@ class Repo:
             shutil.copy(check, self.path / "scripts" / check.name)
         self.write({name: "" for name in NAMED_FILES})
         self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
+        self.write({place if place.endswith(".zig") else f"{place}/placeholder.zig": "" for place in NO_REACH_PLACES})
+        # The toolbox rule's constant, which its module must declare.
+        self.write({"src/core/tooling/toolbox.zig": 'pub const tool_name = "toolbox";\n'})
 
     def write(self, files: dict[str, str | bytes]) -> None:
         """Writes each file; a name the file system refuses skips the case."""
@@ -368,12 +382,21 @@ class BoundaryCheckTests(unittest.TestCase):
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
         # mods-store reads the files it names without git, so it has no git
-        # error to show.
-        for name in ("agents", "recovery", "toolbox"):
+        # error to show. The #5561 deep review: the reach, door and start
+        # rules needed their named files before git was asked.
+        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_outside_a_repository_a_file_listed_before_a_folder_shows_git_s_error(self) -> None:
+        # The #5671 deep review: in a rule's list, a missing file before a
+        # folder was named before git was asked for the folder.
+        shutil.rmtree(self.repo.path / ".git")
+        with self.assertRaises(check_boundaries.CheckError) as raised:
+            check_boundaries.Tree(self.repo.path).sources(("src/core/gone.zig", "src"))
+        self.assertIn("git ls-files failed", str(raised.exception))
 
     def test_a_check_runs_in_a_repository_whose_folder_name_ends_in_a_line_break(self) -> None:
         # The callers' command substitution dropped the line break and
@@ -422,6 +445,18 @@ class BoundaryCheckTests(unittest.TestCase):
         result = self.repo.check("mods-store")
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
+
+    def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
+        # The #5542 deep review: a banned file or folder that moved left the
+        # rule nothing to guard, and it passed.
+        for name, gone in (("agents", "src/core/terminal"), ("agents", "src/main.zig"), ("session-store", "src/core/session/libfx_journal.zig")):
+            with self.subTest(name, gone=gone):
+                repo = Repo(self)
+                target = repo.path / gone
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+                result = repo.check(name)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
 
     def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
         # The test-review of #4220: a rule about a module that moved checked
@@ -1489,6 +1524,9 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |x| break :blk x,\n"
                     "    }\n"
                     "}\n"
+                    # The store picks named by a string, which @field takes.
+                    'const by_field = @field(runtime_profile.host, "durable_sessions");\n'
+                    'const by_name = @field(server, "has_v2_session_store");\n'
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1507,7 +1545,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83, 89, 92, 95):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83, 89, 92, 95, 99, 100):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
@@ -1758,6 +1796,15 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
             ('fn helper() void {}\ntest "t" {}\n', set()),
             # Two declarations that use only each other.
             ('fn ping() void {\n    pong();\n}\nfn pong() void {\n    ping();\n}\ntest "t" {}\n', set()),
+            # Two tests use it, or only the second test does.
+            ('fn helper() void {}\ntest "a" {\n    helper();\n}\ntest "b" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\ntest "a" {}\ntest "b" {\n    helper();\n}\n', {"helper"}),
+            # A comment or a string that names it is no use: one in production
+            # code leaves it the tests', and one in a test does not make it theirs.
+            ('fn helper() void {}\nfn run() void {\n    // helper();\n}\ntest "t" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\nfn run() void {\n    _ = "helper";\n}\ntest "t" {\n    helper();\n}\n', {"helper"}),
+            ('fn helper() void {}\ntest "t" {\n    // helper();\n}\n', set()),
+            ('fn helper() void {}\ntest "t" {\n    _ = "helper";\n}\n', set()),
         ):
             with self.subTest(source=source):
                 self.assertEqual(expected, test_only_declarations(zig_facts.read_text(source)))
@@ -1983,10 +2030,10 @@ class StartDoorTests(unittest.TestCase):
 
 
 class TmuxDoorTests(unittest.TestCase):
-    """Only src/ui/tmux_command.zig runs tmux (FXC-3256): a unit test that ran
-    tmux itself cleared a live pane's history on the developer's server."""
+    """No file under src/ runs tmux (FXC-3256): a unit test that ran tmux
+    itself cleared a live pane's history on the developer's server."""
 
-    def test_a_tmux_call_past_the_door_is_found_in_code_and_tests(self) -> None:
+    def test_a_tmux_call_is_found_in_code_and_tests_in_every_file(self) -> None:
         repo = Repo(self)
         repo.write(
             {
@@ -2021,7 +2068,7 @@ class TmuxDoorTests(unittest.TestCase):
                     '    try std.testing.expect(inTmux("tmux"));\n'
                     "}\n"
                 ),
-                # The door itself.
+                # The file that once held fx's tmux door has no exception.
                 "src/ui/tmux_command.zig": 'const argv = .{ "tmux", "-S", "s" };\n',
             }
         )
@@ -2036,9 +2083,10 @@ class TmuxDoorTests(unittest.TestCase):
             # In a test too.
             b'src/ui/pane.zig:15:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });',
             b'src/ui/pane.zig:16:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });',
+            b'src/ui/tmux_command.zig:1: const argv = .{ "tmux", "-S", "s" };',
         ):
             self.assertIn(line, result.stderr)
-        for line in (b"src/ui/term.zig:", b"src/ui/tmux_command.zig:", b"pane.zig:6:"):
+        for line in (b"src/ui/term.zig:", b"pane.zig:6:"):
             self.assertNotIn(line, result.stderr)
 
 
@@ -2288,6 +2336,66 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertEqual(code, result.returncode, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_the_rule_needs_the_constant_it_names(self) -> None:
+        # The #5542 deep review: a renamed constant left the rule nothing to
+        # match, and it passed.
+        # The #5561 deep review: a function of that name, or the constant
+        # with another text, passed too.
+        for text in (
+            'pub const name = "toolbox";\n',
+            'const tool_name = "toolbox";\n',
+            'test "tool_name" {}\n',
+            'pub fn tool_name() []const u8 {\n    return "toolbox";\n}\n',
+            'export fn tool_name() void {}\n',
+            'pub const tool_name = "other";\n',
+            'pub var tool_name = "toolbox";\n',
+            # The #5671 deep review: a line match read the text in a comment
+            # or in the type, not the value Zig gives the constant.
+            'pub const tool_name: // = "toolbox";\n[]const u8 = "other";\n',
+            'pub const tool_name: struct {\n    const x = "toolbox";\n} = .{};\n',
+            'export const tool_name = "toolbox";\n',
+            # The #5722 deep review: Zig refuses `comptime` at container
+            # level, and the rule took it.
+            'pub const tool_name = comptime "toolbox";\n',
+            'const name = comptime "toolbox";\npub const tool_name = name;\n',
+            # The #5746 deep review: names that name each other, and
+            # `comptime` in or around parentheses, give no text.
+            'const a = b;\nconst b = a;\npub const tool_name = a;\n',
+            'pub const tool_name = (comptime "toolbox");\n',
+            'pub const tool_name = comptime ("toolbox");\n',
+            # The #5722 gate: Zig rejects a constant that names a
+            # container-level var, and the rule took it.
+            'var name: []const u8 = "toolbox";\npub const tool_name = name;\n',
+            'var name: []const u8 = "toolbox";\nconst alias = name;\npub const tool_name = alias;\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b'src/core/tooling/toolbox.zig does not declare pub const tool_name = "toolbox" that a boundary rule names', result.stderr)
+
+    def test_the_rule_takes_the_constant_with_a_type_or_over_lines(self) -> None:
+        for text in (
+            'pub const tool_name: []const u8 = "toolbox";\n',
+            'pub const tool_name =\n    "toolbox";\n',
+            # The #5671 deep review: Zig gives each of these the value
+            # "toolbox", and a line match refused them.
+            'pub const built = true; pub const tool_name = "toolbox";\n',
+            'pub const tool_name = // comment\n    "toolbox";\n',
+            'pub const tool_name: []const u8 = "toolbox" // comment\n;\n',
+            'pub const @"tool_name" = "toolbox";\n',
+            'pub const tool_name =\n    \\\\toolbox\n;\n',
+            'pub const tool_name = "\\x74oolbox";\n',
+            'pub const tool_name: if (@sizeOf(u8) == 1) []const u8 else void = "toolbox";\n',
+            'const name = "toolbox";\npub const tool_name = name;\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_the_rule_needs_toolbox_zig(self) -> None:
         repo = Repo(self)
         (repo.path / "src" / "core" / "tooling" / "toolbox.zig").unlink()
@@ -2464,10 +2572,12 @@ class ConstantWalkTests(unittest.TestCase):
             + "    _ = @field(w, " + " ++ ".join(['"a"'] * 6000) + ");\n"
             + '    _ = @field(w, "agent_turn_settings");\n'
             + "}\n"
-            # Two names that double their length at each step, past it.
-            + 'const d0 = if (c) "a" else "b";\n'
-            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 17))
-            + "fn g(w: anytype) void {\n    _ = @field(w, d16);\n}\n"
+            # 256 names of 600 bytes joined to each other: 65536 names too long
+            # to keep, each of which costs one byte of the budget.
+            + "const half = "
+            + " ++ ".join([f'(if (c) "{"a" * 75}" else "{"b" * 75}")'] * 8)
+            + ";\n"
+            + "fn g(w: anytype) void {\n    _ = @field(w, half ++ half);\n}\n"
         )
         repo = Repo(self)
         repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
@@ -2476,12 +2586,12 @@ class ConstantWalkTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
 
     def test_a_file_whose_joins_build_too_much_is_an_error(self) -> None:
-        # Each part doubles the names, up to max_joined, so each step builds
-        # 256 names one byte longer than the step before.
+        # Eight two-way parts give 256 names, and each "a" after them makes
+        # all 256 one byte longer, so each step builds more than the last.
         text = (
             "const c = true;\n"
             "fn f(w: anytype) void {\n"
-            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 1000) + ");\n"
+            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 8 + ['"a"'] * 1000) + ");\n"
             + "}\n"
         )
         repo = Repo(self)
@@ -2489,6 +2599,641 @@ class ConstantWalkTests(unittest.TestCase):
         result = repo.check("turn-settings")
         self.assertNotEqual(0, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/speed.zig: its @field names join to more than 16777216 bytes", result.stderr)
+
+def decoys(count: int, last: str) -> str:
+    """An `if` chain of `count` other names, then `last` in its final else."""
+    return " else ".join(f'if (flag) "d{i}"' for i in range(count)) + f" else {last}"
+
+
+class CappedJoinTests(unittest.TestCase):
+    """A ++ that could give more names than zig_facts keeps fails the check
+    (vercel-labs/fx/85, RULES.md R4.2): the names past the cap could hold the
+    one a rule looks for, so a capped result never reads as whole."""
+
+    def cyclic_decoys(self, name: str) -> str:
+        # n fills with 256 decoys before t, later in the file, gives the name:
+        # flag picks t, so Zig reads no cycle.
+        return (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "{name}" else n) ++ "";\n'
+        )
+
+    def assert_capped(self, result: subprocess.CompletedProcess[bytes], path: str) -> None:
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertIn(f"{path}: a ++ in its @field names can give more than 256 names".encode(), result.stderr)
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_turn_settings_check(self) -> None:
+        text = self.cyclic_decoys("agent_turn_settings") + "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_session_store_check(self) -> None:
+        text = self.cyclic_decoys("v2") + "fn f(s: anytype) void {\n    _ = @field(s, n);\n}\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": text,
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        self.assert_capped(repo.check("session-store"), "src/acp/new.zig")
+
+    def test_a_full_cycle_member_is_read_again_when_a_later_one_gives_a_name(self) -> None:
+        # t gives only the field name: its way back to n joins n's names to
+        # one too long to keep. So n, full after the first pass, must be
+        # read again, and it then has 257 names.
+        text = (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "agent_turn_settings" else (n ++ "{"x" * 1100}")) ++ "";\n'
+            "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_join_with_more_names_than_the_cap_fails_the_check(self) -> None:
+        text = (
+            "const flag = true;\n"
+            + "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, (" + decoys(300, '"agent_turn_settings"') + ') ++ "");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_every_field_name_a_rule_looks_for_is_shorter_than_a_dropped_join(self) -> None:
+        # zig_facts drops a joined name longer than max_name_bytes, which is
+        # safe only while no rule looks for a name that long.
+        source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
+        limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
+        names = [
+            name
+            for rules in check_boundaries.RULES.values()
+            for rule in rules
+            if isinstance(rule, check_boundaries.FieldSwitchScan)
+            for name in rule.fields
+        ]
+        self.assertTrue(names)
+        for name in names:
+            self.assertLess(len(name.encode()), limit, name)
+
+
+class ResolveWalkTests(unittest.TestCase):
+    """zig_facts reads a name through the constants in scope in a loop, each
+    node once (#5169's review, follow-up 1): a chain of any length is read
+    whole, `comptime` is read through, and a name that names itself ends."""
+
+    def test_a_process_start_through_many_constants_or_comptime_is_found(self) -> None:
+        text = (
+            'const std = comptime @import("std");\n'
+            "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 70))
+            + "const loop = loop.spawn;\n"
+            + "fn start(io: std.Io) !void {\n"
+            + '    _ = try p69.spawn(io, .{ .argv = &.{"x"} });\n'
+            + '    _ = try std.process.run(gpa, io, .{ .argv = &.{"x"} });\n'
+            + "    _ = try loop(io);\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/run.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        result = repo.check("process-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        first = text.splitlines().index("fn start(io: std.Io) !void {") + 2
+        self.assertIn(f'src/tools/run.zig:{first}: _ = try p69.spawn(io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertIn(f'src/tools/run.zig:{first + 1}: _ = try std.process.run(gpa, io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
+
+
+class ConstStringsChainTests(unittest.TestCase):
+    """zig_facts reads each constant of a chain once for the whole file
+    (#5722's deep review): reading the chain again for every constant took
+    16.6 s and 2.3 GB for 16,000 constants, in every check."""
+
+    def test_every_constant_of_a_chain_written_last_first_gets_its_text(self) -> None:
+        # The gate of #5746: the first constant reads the whole chain in one
+        # walk, so a text written back only to the walk's first node left
+        # every other constant of the chain with none.
+        count = 50
+        text = f"pub const tool_name = c{count - 1};\n" + "".join(f"const c{i} = c{i - 1};\n" for i in range(count - 1, 0, -1)) + 'const c0 = "toolbox";\n'
+        found = {name: (public, value) for _line, public, name, value in zig_facts.read_text(text).const_strings}
+        expected = {f"c{i}": (False, "toolbox") for i in range(count)} | {"tool_name": (True, "toolbox")}
+        self.assertEqual(expected, found)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the address-space limit is read on Linux")
+    def test_a_long_chain_of_constants_is_read_within_a_memory_bound(self) -> None:
+        count = 20_000
+        text = 'const c0 = "toolbox";\n' + "".join(f"const c{i} = c{i - 1};\n" for i in range(1, count)) + f"pub const tool_name = c{count - 1};\n"
+        program = zig_facts.tool()
+        limit = 1 << 30
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "chain.zig").write_text(text)
+            listing = root / "paths"
+            listing.write_bytes(b"chain.zig\0")
+            output = root / "facts"
+            result = subprocess.run(
+                [str(program), str(root), str(listing), str(output)],
+                capture_output=True,
+                timeout=300,
+                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit)),
+            )
+            self.assertEqual(0, result.returncode, result.stderr[-500:])
+            entry = json.loads(output.read_bytes().splitlines()[0])
+        found = {zig_facts.text(name): (bool(public), zig_facts.text(value)) for _line, public, name, value in entry["const_strings"]}
+        self.assertEqual((True, "toolbox"), found["tool_name"])
+        self.assertEqual(count + 1, len(found))
+
+
+class NameChainLookupTests(unittest.TestCase):
+    """zig_facts follows each name's chain of constants once for the whole
+    file, whichever fact reads it first (#5746's deep review): eql, starts,
+    and fields followed the chain again for every call that named it, so N
+    calls through a chain of N constants took N times N lookups."""
+
+    def test_calls_through_long_chains_look_each_name_up_at_most_twice(self) -> None:
+        count = 1_000
+        end = count - 1
+        call = f"    _ = std.mem.eql(u8, n, s{end});\n    _ = @field(w, s{end});\n    _ = try p{end}.spawn(io, .{{}});\n"
+        text = (
+            'const std = @import("std");\n'
+            'const s0 = "agent_turn_settings";\n'
+            + "".join(f"const s{i} = s{i - 1};\n" for i in range(1, count))
+            + "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, count))
+            + "fn f(w: anytype, n: []const u8, io: std.Io) !void {\n"
+            + call * count
+            + "}\n"
+        )
+        program = zig_facts.tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "chain.zig").write_text(text)
+            listing = root / "paths"
+            listing.write_bytes(b"chain.zig\0")
+            output = root / "facts"
+            result = subprocess.run([str(program), str(root), str(listing), str(output), "--lookups"], capture_output=True, timeout=300)
+            self.assertEqual(0, result.returncode, result.stderr[-500:])
+            entry = json.loads(output.read_bytes().splitlines()[0])
+        # A name is looked up once to follow its chain and once more for
+        # const_strings. Every word counts as a name here, so the bound is
+        # generous; reading each chain again took about 4 times N times N.
+        names = len(re.findall(r"[A-Za-z_]\w*", text))
+        self.assertLessEqual(entry["lookups"], 2 * names)
+        facts = zig_facts.read_text(text)
+        self.assertEqual([("str", "agent_turn_settings")] * count, [eql.values[-1] for eql in facts.eql])
+        self.assertEqual([("agent_turn_settings",)] * count, [names for _line, _in_test, names in facts.fields])
+        self.assertEqual([("std", "process", "spawn")] * count, [start.path for start in facts.starts])
+
+
+class QuotedNameTests(unittest.TestCase):
+    """zig_facts reads a quoted name as the name it spells, as Zig does, so a
+    constant declared one way and named the other is the same constant."""
+
+    def test_a_quoted_constant_named_plain_and_a_plain_one_named_quoted_are_found(self) -> None:
+        text = (
+            'const @"quoted_alias" = "agent_turn_settings";\n'
+            'const plain_alias = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, quoted_alias);\n"
+            '    _ = @field(w, @"plain_alias");\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (4, 5):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+
+class DestructureTests(unittest.TestCase):
+    """zig_facts reads a destructured value through `comptime`, as it reads
+    a constant's (#5518's review): `const a, const b = comptime .{ x, y };`
+    binds a to x and b to y."""
+
+    def test_a_field_name_and_a_process_start_through_a_comptime_destructure_are_found(self) -> None:
+        text = (
+            'const std = @import("std");\n'
+            "fn f(w: anytype, io: std.Io) !void {\n"
+            '    const p, const k = comptime .{ std.process, "agent_turn_settings" };\n'
+            "    _ = @field(w, k);\n"
+            '    _ = try p.spawn(io, .{ .argv = &.{"x"} });\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": WORKER_RUNTIME,
+                "src/core/session/speed.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        fields = repo.check("turn-settings")
+        self.assertEqual(1, fields.returncode, fields.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", fields.stderr)
+        starts = repo.check("process-door")
+        self.assertEqual(1, starts.returncode, starts.stderr)
+        self.assertIn(b'src/core/session/speed.zig:5: _ = try p.spawn(io, .{ .argv = &.{"x"} });', starts.stderr)
+
+
+class ResolveEdgeTests(unittest.TestCase):
+    """What Source.resolve reads (#5518's review): for the eql facts, a chain
+    past the old limit of 64 and a comptime value give the name, and two
+    constants that name each other give none; a field of a string gives no
+    @field name."""
+
+    PRELUDE = NameFrontDoorTests.PRELUDE
+    found = NameFrontDoorTests.found
+
+    def test_a_compare_through_many_constants_or_comptime_is_found(self) -> None:
+        cases = {
+            "through 70 constants": 'const t0 = "toolbox";\n'
+            + "".join(f"const t{i} = t{i - 1};\n" for i in range(1, 70))
+            + "fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, t69);\n}\n",
+            "through a comptime value": 'fn f(n: []const u8) bool {\n    const own = comptime "toolbox";\n    return std.mem.eql(u8, n, own);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b": return std.mem.eql(u8, n, ", result.stderr)
+
+    def test_two_constants_that_name_each_other_are_no_name(self) -> None:
+        text = "const a = b;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, a);\n}\n"
+        result = self.found(text)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_field_of_a_string_is_no_field_name(self) -> None:
+        # The eql facts read each string inside an argument by itself, so a
+        # whole argument is read only as a @field name.
+        text = (
+            "fn f(w: anytype) void {\n"
+            '    _ = @field(w, "agent_turn_settings".len);\n'
+            "    _ = @field(w, (\n        \\\\agent_turn_settings\n    ).len);\n"
+            "}\n"
+        )
+        self.assertTrue(zig_accepts(text.encode()), text)
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(0, result.returncode, result.stderr)
+
+
+def peak_kilobytes(command: list[str]) -> int:
+    """The most memory the child `command` held, in KB."""
+    child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _pid, status, usage = os.wait4(child.pid, 0)
+    child.returncode = os.waitstatus_to_exitcode(status)
+    assert child.returncode == 0, command
+    # Linux counts KB, macOS bytes.
+    return usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+
+
+class ResolveMemoryTests(unittest.TestCase):
+    """Source.resolve reuses one visited set and one field list for a file
+    (#5518's review), so a file that names one long chain many times holds
+    about as much memory as one that names it once."""
+
+    def test_a_long_chain_named_many_times_holds_no_more_memory(self) -> None:
+        tool = str(zig_facts.tool())
+        chain = 'const std = @import("std");\nconst p0 = std.process;\n' + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
+        peaks = []
+        with tempfile.TemporaryDirectory() as folder:
+            for calls in (1, 1000):
+                path = pathlib.Path(folder) / f"calls_{calls}.zig"
+                path.write_text(chain + "fn f(io: std.Io) !void {\n" + "    _ = try p1999.spawn(io, .{});\n" * calls + "}\n")
+                listing = pathlib.Path(folder) / f"calls_{calls}.list"
+                listing.write_bytes(path.name.encode() + b"\0")
+                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"calls_{calls}.out")]))
+        self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
+
+
+# The cases of the check that was session_sink.zig's targetPicksBesideStore
+# (#5215, #5704, #5812, #5814), as it read them: a pick in a function, a
+# member, by an alias, an architecture check, or an @field name, but not in
+# the allowed one, a test, a comment, or a string.
+TARGET_PICK_FIXTURE = (
+    'fn save(session: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try sessions.commitWasmSessionLocked(session);\n'
+    '}\n'
+    'fn dispatch(method: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n'
+    '}\n'
+    'fn hostKind() bool {\n'
+    '    return host_target.is_wasm;\n'
+    '}\n'
+    'fn store(sink: anytype) !void {\n'
+    '    // host_target.is_wasm\n'
+    '    _ = "is_wasm";\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'test "x" {\n'
+    '    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);\n'
+    '}\n'
+    'const Nested = struct {\n'
+    '    fn openStore(alloc: anytype) void {\n'
+    '        if (comptime !host_target.is_wasm) _ = session_adapter.Store.open(alloc, "/h");\n'
+    '    }\n'
+    '};\n'
+    'const gate_on_wasm = host_target.is_wasm;\n'
+    'const no_logs = !gate_on_wasm;\n'
+    'fn flush(state: anytype) !void {\n'
+    '    if (comptime no_logs) return state.cfg.journal_flush.?();\n'
+    '}\n'
+    'fn arch(state: anytype) void {\n'
+    '    if (comptime @import("builtin").target.cpu.arch.isWasm()) state.store = openLogStore(state.alloc, null);\n'
+    '}\n'
+    'const tools = if (host_target.is_wasm) @import("tools.zig") else struct {};\n'
+    'fn useTools(sink: anytype) !void {\n'
+    '    tools.run();\n'
+    '    try sink.preferenceChosen(undefined, undefined, undefined, undefined);\n'
+    '}\n'
+    'fn open(file: anytype) void {\n'
+    '    if (host_target.is_wasm) file.open();\n'
+    '}\n'
+    'fn byField(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const field_pick = @field(host_target, "isW\\x61sm");\n'
+    'fn byFieldAlias(state: anytype) !void {\n'
+    '    if (comptime field_pick) return state.cfg.journal_flush.?();\n'
+    '}\n'
+    'fn byOtherField(sink: anytype) !void {\n'
+    '    _ = @field(sink, "name");\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+# A quoted name and a store call named by @field, as Zig reads them.
+TARGET_PICK_QUOTED = (
+    'fn quoted(sink: anytype) !void {\n'
+    '    if (comptime host_target.@"is_wasm") try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn byFieldStore(sink: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try @field(sink, "wholeSessionChanged")(undefined, undefined);\n'
+    '}\n'
+    'const @"quoted_pick" = host_target.is_wasm;\n'
+    'fn quotedAlias(sink: anytype) !void {\n'
+    '    if (comptime quoted_pick) try sink.createSnapshot(undefined, undefined, undefined);\n'
+    '}\n'
+    'fn otherField(sink: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(sink, "name");\n'
+    '}\n'
+)
+# A builtin call is an alias only when it is an @field call.
+TARGET_PICK_ALIASES = (
+    'const Chosen = @as(type, if (host_target.is_wasm) struct {} else struct {});\n'
+    'fn useChosen(sink: anytype) !void {\n'
+    '    _ = Chosen;\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const PickType = @TypeOf(host_target.is_wasm);\n'
+    'fn useType(sink: anytype) !void {\n'
+    '    _ = PickType;\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'const by_field = @field(host_target, "is_wasm");\n'
+    'fn useField(sink: anytype) !void {\n'
+    '    if (comptime by_field) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+# The forms the hand-made reader missed (#5812 review, FXC-4071): Store.open
+# named by @field four ways, an @field name as a multiline string, joined
+# with ++, through a constant, and from an if.
+TARGET_PICK_FORMS = (
+    'const c = true;\n'
+    'const pick_name = "is_wasm";\n'
+    'fn storeOpenByField(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(session_adapter.Store, "open")(alloc, "/h");\n'
+    '}\n'
+    'fn storeOpenByFieldPlain(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(Store, "open")(alloc, "/h");\n'
+    '}\n'
+    'fn storeByFieldThenOpen(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(session_adapter, "Store").open(alloc, "/h");\n'
+    '}\n'
+    'fn storeByFieldTwice(alloc: anytype) void {\n'
+    '    if (comptime host_target.is_wasm) _ = @field(@field(session_adapter, "Store"), "open")(alloc, "/h");\n'
+    '}\n'
+    'fn multilinePick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target,\n'
+    '        \\\\is_wasm\n'
+    '    )) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn multilineStore(sink: anytype) !void {\n'
+    '    if (comptime host_target.is_wasm) try @field(sink,\n'
+    '        \\\\wholeSessionChanged\n'
+    '    )(undefined, undefined);\n'
+    '}\n'
+    'fn joinedPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, "is_" ++ "wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn constantPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, pick_name)) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn branchPick(sink: anytype) !void {\n'
+    '    if (comptime @field(host_target, if (c) "wasm32" else "is_wasm")) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    'fn noPick(sink: anytype) !void {\n'
+    '    _ = @field(host_target, "is_" ++ "native");\n'
+    '    try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+    # A function and an alias that a test holds are not checked.
+    'test "t" {\n'
+    '    const S = struct {\n'
+    '        fn inTest(sink: anytype) !void {\n'
+    '            if (comptime host_target.is_wasm) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '        }\n'
+    '    };\n'
+    '    const test_pick = host_target.is_wasm;\n'
+    '    _ = .{ S, test_pick };\n'
+    '}\n'
+    'fn usesTestPick(sink: anytype) !void {\n'
+    '    if (comptime test_pick) try sink.wholeSessionChanged(undefined, undefined);\n'
+    '}\n'
+)
+TARGET_PICK_FORMS_FOUND = (
+    "storeOpenByField",
+    "storeOpenByFieldPlain",
+    "storeByFieldThenOpen",
+    "storeByFieldTwice",
+    "multilinePick",
+    "multilineStore",
+    "joinedPick",
+    "constantPick",
+    "branchPick",
+)
+SESSION_SINK_STUB = "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n"
+
+
+def function_lines(text: str, names: tuple[str, ...]) -> list[int]:
+    """The line of each function of `names` in `text`."""
+    return [number for number, line in enumerate(text.splitlines(), 1) for name in names if line.startswith(f"fn {name}(")]
+
+
+class TargetPickScanTests(unittest.TestCase):
+    """The session-store rule's TargetPickScan, on zig_facts' names: no
+    function in src/acp picks the build target beside store work, but the
+    session/* dispatch in server.zig (FXC-4071)."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        repo = Repo(self)
+        repo.write({"src/acp/server.zig": "fn dispatch() void {}\n", **files, "src/core/session/session_sink.zig": SESSION_SINK_STUB})
+        result = repo.check("session-store")
+        lines: dict[str, set[int]] = {}
+        for path, number in re.findall(rb"\n(src/acp/[\w.]+):(\d+): ", result.stderr):
+            lines.setdefault(path.decode(), set()).add(int(number))
+        self.assertEqual(1 if lines else 0, result.returncode, result.stderr)
+        return lines
+
+    def test_the_cases_of_the_old_check_give_the_same_lines(self) -> None:
+        lines = self.found({"src/acp/server.zig": TARGET_PICK_FIXTURE, "src/acp/quoted.zig": TARGET_PICK_QUOTED, "src/acp/aliases.zig": TARGET_PICK_ALIASES})
+        self.assertEqual({1, 19, 25, 28, 39, 43}, lines.get("src/acp/server.zig"))
+        self.assertEqual({1, 4, 8}, lines.get("src/acp/quoted.zig"))
+        self.assertEqual({12}, lines.get("src/acp/aliases.zig"))
+
+    def test_store_open_and_picks_named_by_field_in_any_form_are_found(self) -> None:
+        lines = self.found({"src/acp/forms.zig": TARGET_PICK_FORMS})
+        self.assertEqual(set(function_lines(TARGET_PICK_FORMS, TARGET_PICK_FORMS_FOUND)), lines.get("src/acp/forms.zig"))
+
+    def test_the_allowed_function_is_read_by_its_quoted_name_too(self) -> None:
+        self.assertEqual({}, self.found({"src/acp/server.zig": 'fn @"dispatch"(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n'}))
+
+    def test_the_allowed_function_is_allowed_only_in_its_own_file(self) -> None:
+        dispatch = "fn dispatch(method: anytype) void {\n    if (comptime host_target.is_wasm) return handleNewWasmSession(method);\n}\n"
+        self.assertEqual({"src/acp/other.zig": {1}}, self.found({"src/acp/server.zig": dispatch, "src/acp/other.zig": dispatch}))
+
+    def test_an_alias_declared_before_the_one_it_names_is_an_alias(self) -> None:
+        # Read in file order, last_pick names first_pick, which is not yet an
+        # alias when last_pick is read: aliases are read until none is added.
+        text = (
+            "const last_pick = !first_pick;\n"
+            "const first_pick = host_target.is_wasm;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (comptime last_pick) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/order.zig": {3}}, self.found({"src/acp/order.zig": text}))
+
+    def test_an_alias_through_orelse_or_catch_is_an_alias(self) -> None:
+        text = (
+            "const on = maybe orelse host_target.is_wasm;\n"
+            "const off = load() catch host_target.is_wasm;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (comptime on) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (comptime off) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/sides.zig": {3, 6}}, self.found({"src/acp/sides.zig": text}))
+
+    def test_a_wrapped_value_or_an_at_field_object_that_takes_a_pick_is_no_alias(self) -> None:
+        # #5814's review: `comptime` or parentheses around @as, @TypeOf, or an
+        # `if` that only takes the pick, and an @field call whose object takes
+        # it, are no alias; an @field call named by the pick still is.
+        text = (
+            'const Chosen = comptime @as(type, if (host_target.is_wasm) struct {} else struct {});\n'
+            'fn useChosen(sink: anytype) !void {\n'
+            '    _ = Chosen;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const PickType = (@TypeOf(host_target.is_wasm));\n'
+            'fn useType(sink: anytype) !void {\n'
+            '    _ = PickType;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const Tools = (if (host_target.is_wasm) struct {} else struct {});\n'
+            'fn useTools(sink: anytype) !void {\n'
+            '    _ = Tools;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const ChosenName = @field(if (host_target.is_wasm) struct { const name = 1; } else struct { const name = 2; }, "name");\n'
+            'fn useName(sink: anytype) !void {\n'
+            '    _ = ChosenName;\n'
+            '    try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'const still_pick = comptime @field(host_target, "is_wasm");\n'
+            'fn useStillPick(sink: anytype) !void {\n'
+            '    if (comptime still_pick) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+        )
+        self.assertEqual({"src/acp/wrapped.zig": {22}}, self.found({"src/acp/wrapped.zig": text}))
+
+    def test_a_switch_or_a_labeled_block_that_gives_the_pick_is_an_alias(self) -> None:
+        # The old check took these through their comptime or parentheses; a
+        # switch or a block can give the pick itself, so at any wrapping
+        # each is an alias.
+        text = (
+            "const by_arch = comptime switch (builtin.target.cpu.arch) {\n"
+            "    .wasm32 => true,\n"
+            "    else => false,\n"
+            "};\n"
+            "const by_block = comptime blk: {\n"
+            "    break :blk host_target.is_wasm;\n"
+            "};\n"
+            "const by_group = (blk: {\n"
+            "    break :blk host_target.is_wasm;\n"
+            "});\n"
+            "fn byArch(sink: anytype) !void {\n"
+            "    if (comptime by_arch) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn byBlock(sink: anytype) !void {\n"
+            "    if (comptime by_block) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn byGroup(sink: anytype) !void {\n"
+            "    if (comptime by_group) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {11, 14, 17}}, self.found({"src/acp/branches.zig": text}))
+
+    def test_a_wrapped_value_that_holds_a_pick_is_an_alias_as_in_the_old_check(self) -> None:
+        # The old check took any value in parentheses or `comptime` that held
+        # a pick; so does this one, but for #5814's `if` and type-only
+        # builtins. `@as(T, x)` is read as `x`.
+        text = (
+            'const by_compare = comptime @intFromBool(host_target.is_wasm) > 0;\n'
+            'const by_arch_order = (@intFromEnum(builtin.cpu.arch) >= @intFromEnum(Arch.wasm32));\n'
+            'const by_try = comptime (try detect(host_target.is_wasm));\n'
+            'const by_index = comptime table[@intFromBool(host_target.is_wasm)];\n'
+            'const by_as = comptime @as(bool, host_target.is_wasm);\n'
+            'const by_builtin = comptime @intFromBool(host_target.is_wasm);\n'
+            'fn use_by_compare(sink: anytype) !void {\n'
+            '    if (comptime by_compare) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_arch_order(sink: anytype) !void {\n'
+            '    if (comptime by_arch_order) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_try(sink: anytype) !void {\n'
+            '    if (comptime by_try) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_index(sink: anytype) !void {\n'
+            '    if (comptime by_index) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_as(sink: anytype) !void {\n'
+            '    if (comptime by_as) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+            'fn use_by_builtin(sink: anytype) !void {\n'
+            '    if (comptime by_builtin) try sink.wholeSessionChanged(undefined, undefined);\n'
+            '}\n'
+        )
+        self.assertEqual({"src/acp/wrapped_picks.zig": {7, 10, 13, 16, 19, 22}}, self.found({"src/acp/wrapped_picks.zig": text}))
+
+    def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
+        for rule in check_boundaries.RULES["session-store"]:
+            if isinstance(rule, check_boundaries.TargetPickScan):
+                for path, _function in rule.picks_allowed_in:
+                    self.assertTrue((ROOT / path).is_file(), path)
+
 
 if __name__ == "__main__":
     unittest.main()

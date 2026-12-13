@@ -31,6 +31,7 @@ import {
   commandMoreCount,
   findFooters,
   readQuiescence,
+  OBSERVABILITY_TOOL_MARKER,
   TERMINAL_TOOL_MARKER,
   PROMPT_TEXT,
   traceCountersFromTrace,
@@ -44,6 +45,7 @@ import {
   waitForStableProbe,
   writeRuntimeEvidence,
 } from "./evidence";
+import { freshFxExitPath, fxExitWritten } from "./fx-exit";
 import {
   isNativeScenario,
   nativeScenarioHelpLines,
@@ -84,7 +86,19 @@ type ScenarioContext = {
   fixture: Fixture;
   manifest: RenderLabManifest;
   binarySha256: string;
+  /// Where the shell writes the exit status of the fx it launched last,
+  /// until a wait sees it (`waitForFxExit`).
+  fxExitPath: string | null;
 };
+
+/// How long `waitForFxExit` waits for fx to end after `/quit`.
+const FX_EXIT_TIMEOUT_MS = 20_000;
+
+/// The pane's names for the run's artifact folder and the fx binary. The
+/// launch line names both through them, so the rows it wraps to do not grow
+/// with the length of `--out` or of the checkout's path.
+export const PANE_RUN_VARIABLE = "RENDER_LAB_RUN";
+export const PANE_FX_VARIABLE = "RENDER_LAB_FX";
 
 type FxLaunchOptions = {
   stderrPath?: string;
@@ -294,7 +308,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
       width: 120,
       height: 40,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await capture(context, session, "shell-started");
     await runShellCommand(context, session, "pwd", fixture.work, "shell-pwd");
@@ -443,7 +457,7 @@ async function runActiveToolPlacement(
       width: 100,
       height: 52,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await launchFx(context, session, "active-tool", {
       stderrPath: join(artifactDir, "stderr.log"),
@@ -686,7 +700,7 @@ async function runUserCardResizeReplayScrollback(
       width: 120,
       height: 40,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await launchFx(context, session, "user-card", {
       stderrPath: join(artifactDir, "stderr.log"),
@@ -810,7 +824,7 @@ async function runTuiObservabilityGauntlet(
         "Run /help for commands",
         OBSERVABILITY_TRANSCRIPT_HEAD,
         OBSERVABILITY_TRANSCRIPT_TAIL,
-        "OBSERVABILITY_TOOL_OUTPUT",
+        OBSERVABILITY_TOOL_MARKER,
         OBSERVABILITY_FINAL_MARKER,
       ],
     },
@@ -830,7 +844,7 @@ async function runTuiObservabilityGauntlet(
       width: 120,
       height: 36,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await runShellCommand(
       context,
@@ -883,8 +897,9 @@ async function runTuiObservabilityGauntlet(
       20_000,
     );
     await session.waitForPane(
-      (pane) => pane.includes("OBSERVABILITY_TOOL_OUTPUT"),
+      (pane) => pane.includes(OBSERVABILITY_TOOL_MARKER),
       10_000,
+      `the approved command's folded row ${JSON.stringify(OBSERVABILITY_TOOL_MARKER)}`,
     );
     await capture(context, session, "observability-tool-completed");
     if (!existsSync(join(fixture.work, "render-lab-observability-approved.txt"))) {
@@ -1089,7 +1104,7 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
       width: 88,
       height: 20,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await runShellCommand(
       context,
@@ -1119,7 +1134,14 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
       gatewayChatUrl: gateway.chatUrl,
       gatewayModelsUrl: gateway.modelsUrl,
     });
-    await capture(context, session, "overflow-initial-bottom-anchored-frame");
+    const anchoredFrame = await capture(context, session, "overflow-initial-bottom-anchored-frame");
+    // The shell-marker checks read only the rows on the grid, so a marker
+    // that the launch line pushed off would pass them unseen.
+    for (const marker of manifest.markers.shell.slice(1)) {
+      if (!anchoredFrame.grid.some((row) => row.trim() === marker)) {
+        throw new Error(`${marker} is not on the grid when fx starts, so the shell-marker checks cannot see it`);
+      }
+    }
 
     await session.sendLiteral("/");
     await capture(context, session, "overflow-slash-menu-expanded");
@@ -1619,6 +1641,21 @@ async function launchFx(
   label: string,
   options: FxLaunchOptions = {},
 ): Promise<void> {
+  await session.sendText(fxLaunchLine(context, label, options));
+  await capture(context, session, `${label}-fx-launch-requested`);
+  await session.waitForPane((pane) => pane.includes("Run /help for commands"), 25_000);
+  await capture(context, session, `${label}-fx-prompt-visible`);
+}
+
+/// The line `launchFx` types to start fx under `label`, after which the shell
+/// writes fx's exit status to the file `waitForFxExit` reads. It deletes the
+/// status an earlier launch under the same label left there first
+/// (`freshFxExitPath`).
+export function fxLaunchLine(
+  context: { manifest: Pick<RenderLabManifest, "artifactDir" | "tapePath">; fxExitPath: string | null },
+  label: string,
+  options: FxLaunchOptions = {},
+): string {
   const environment = [
     options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shellQuote(options.gatewayApiKey)}` : null,
     options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shellQuote(options.gatewayChatUrl)}` : null,
@@ -1626,13 +1663,19 @@ async function launchFx(
     options.permissionMode ? `FX_PERMISSION_MODE=${shellQuote(options.permissionMode)}` : null,
   ].filter((entry): entry is string => entry !== null).join(" ");
   const environmentPrefix = environment.length > 0 ? `${environment} ` : "";
-  const stderrRedirect = options.stderrPath ? ` 2>${shellQuote(options.stderrPath)}` : "";
-  await session.sendText(
-    `${environmentPrefix}FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}${stderrRedirect}`,
-  );
-  await capture(context, session, `${label}-fx-launch-requested`);
-  await session.waitForPane((pane) => pane.includes("Run /help for commands"), 25_000);
-  await capture(context, session, `${label}-fx-prompt-visible`);
+  const runPath = (path: string) => runPathWord(context.manifest, path);
+  const stderrRedirect = options.stderrPath ? ` 2>${runPath(options.stderrPath)}` : "";
+  const exitPath = freshFxExitPath(context.manifest.artifactDir, label);
+  context.fxExitPath = exitPath;
+  return `${environmentPrefix}FX_RECORD=${runPath(context.manifest.tapePath)} FX_RECORD_INPUT=1 "$${PANE_FX_VARIABLE}"${stderrRedirect}; echo "$?" > ${runPath(exitPath)}`;
+}
+
+/// `path` as a word of a typed launch line: a path in the run's artifact
+/// folder through the pane's `PANE_RUN_VARIABLE`, any other path as it is.
+function runPathWord(manifest: Pick<RenderLabManifest, "artifactDir">, path: string): string {
+  const runPrefix = `${manifest.artifactDir}/`;
+  if (!path.startsWith(runPrefix)) return shellQuote(path);
+  return `"$${PANE_RUN_VARIABLE}"/${shellQuote(path.slice(runPrefix.length))}`;
 }
 
 function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixture {
@@ -1964,8 +2007,27 @@ async function quitFx(context: ScenarioContext, session: RenderLabTmux, label: s
   await session.sendKeys("Enter");
   await session.sendKeys("Enter");
   await capture(context, session, `${label}-fx-quit-requested`);
+  await waitForFxExit(context);
   await session.waitForPane((pane) => pane.includes(PROMPT_TEXT), 15_000);
   await capture(context, session, `${label}-post-quit-shell-prompt`);
+}
+
+/// Waits until the shell has written the exit status of the fx it launched
+/// last, which it does only once fx has exited. The shell's prompt is no
+/// sign of that: the line that launched fx already shows it.
+async function waitForFxExit(context: ScenarioContext): Promise<void> {
+  const exitPath = context.fxExitPath;
+  if (exitPath === null) return;
+  const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
+  while (!fxExitWritten(exitPath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so the next command could reach fx`,
+      );
+    }
+    await sleep(100);
+  }
+  context.fxExitPath = null;
 }
 
 async function resize(
@@ -2145,6 +2207,8 @@ class RenderLabTmux {
       SHELL_A_BEFORE_FIRST: opts.manifest.markers.shell[0] ?? "",
       SHELL_A_BETWEEN_LAUNCHES: opts.manifest.markers.shell[1] ?? "",
       SHELL_A_BEFORE_THIRD: opts.manifest.markers.shell[2] ?? "",
+      [PANE_RUN_VARIABLE]: opts.manifest.artifactDir,
+      [PANE_FX_VARIABLE]: FX_BIN,
     });
 
     tmux(renderLabSessionArgs(name, opts.width, opts.height, opts.fixture.work, command), env);
@@ -2215,14 +2279,14 @@ class RenderLabTmux {
     };
   }
 
-  async waitForPane(predicate: (pane: string) => boolean, timeoutMs: number): Promise<string> {
+  async waitForPane(predicate: (pane: string) => boolean, timeoutMs: number, waitingFor = "pane predicate"): Promise<string> {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const pane = this.capturePane();
       if (predicate(pane)) return pane;
       await sleep(250);
     }
-    throw new Error(`timed out waiting for pane predicate\n${this.capturePane()}`);
+    throw new Error(`timed out waiting for ${waitingFor}\n${this.capturePane()}`);
   }
 
   async waitForEnd(timeoutMs: number): Promise<void> {
