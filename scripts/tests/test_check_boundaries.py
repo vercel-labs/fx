@@ -3648,22 +3648,43 @@ class TreeViewKeepTests(unittest.TestCase):
         self.assertIsNotNone(facts.code)
 
 
+# What each list of paths in a rule may hold, as each rule's docstring says
+# and in the order the scans read them: "file", a file only, or "place", a
+# folder or a file that ends in `.zig`. The test keeps its own copy, so a
+# wrong kind in check_boundaries fails it (#6098's review).
+RULE_PATH_KINDS = {
+    check_boundaries.NoReach: (("banned", "place"), ("step_banned", "place")),
+    check_boundaries.Scan: (("allowed", "place"), ("allowed_in", "file")),
+    check_boundaries.DoorScan: (("allowed", "place"), ("allowed_in", "file"), ("allowed_decls", "file")),
+    check_boundaries.FieldSwitchScan: (("allowed", "place"),),
+    check_boundaries.TargetPickScan: (("picks_allowed_in", "file"),),
+    check_boundaries.StartDoor: (("allowed", "file"), ("exceptions", "file")),
+}
+
+# The scan of each kind of rule above.
+RULE_SCANS = {
+    check_boundaries.NoReach: check_boundaries.no_reach,
+    check_boundaries.Scan: check_boundaries.scan,
+    check_boundaries.DoorScan: check_boundaries.door_scan,
+    check_boundaries.FieldSwitchScan: check_boundaries.field_switch_scan,
+    check_boundaries.TargetPickScan: check_boundaries.target_pick_scan,
+    check_boundaries.StartDoor: check_boundaries.start_door,
+}
+
+
+def entry_path(entry: str | tuple[str, ...]) -> str:
+    """The path of an entry of a list of paths: the entry, or its first item."""
+    return entry if isinstance(entry, str) else entry[0]
+
+
 class NeedOnceTests(unittest.TestCase):
     """Every scan needs each file and folder its rule's own lists name once,
-    in the rule's order, however many entries name it (#6060's review). The
-    files of its sources are needed by Tree.sources, which this leaves out."""
+    in the rule's order, each as its list may hold it (#6060's and #6098's
+    reviews). The files of its sources are needed by Tree.sources, which this
+    leaves out."""
 
-    def test_each_scan_needs_each_path_once(self) -> None:
+    def test_each_scan_needs_each_path_once_as_its_list_holds_it(self) -> None:
         cb = check_boundaries
-        # Each scan and the fields of paths it needs; each field is doubled.
-        kinds = {
-            cb.Scan: (cb.scan, ("allowed", "allowed_in")),
-            cb.NoReach: (cb.no_reach, ("banned", "step_banned")),
-            cb.DoorScan: (cb.door_scan, ("allowed", "allowed_in", "allowed_decls")),
-            cb.StartDoor: (cb.start_door, ("allowed", "exceptions")),
-            cb.FieldSwitchScan: (cb.field_switch_scan, ("allowed",)),
-            cb.TargetPickScan: (cb.target_pick_scan, ("picks_allowed_in",)),
-        }
         tree = cb.Tree(ROOT)
         real = tree.need
         real_sources = tree.sources
@@ -3680,15 +3701,23 @@ class NeedOnceTests(unittest.TestCase):
         seen: set[type] = set()
         for name, rules in cb.RULES.items():
             for rule in rules:
-                if type(rule) not in kinds:
+                if type(rule) not in RULE_PATH_KINDS:
                     continue
-                run, fields = kinds[type(rule)]
-                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field in fields})
-                needed: list[str] = []
+                kinds = RULE_PATH_KINDS[type(rule)]
+                # Each list doubled: each path must still be needed once.
+                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field, _kind in kinds})
+                expected = list(
+                    dict.fromkeys(
+                        (entry_path(entry), kind == "place" and not entry_path(entry).endswith(".zig"))
+                        for field, kind in kinds
+                        for entry in getattr(rule, field)
+                    )
+                )
+                needed: list[tuple[str, bool]] = []
 
                 def need(path: str, folder: bool = False) -> None:
                     if not listing:
-                        needed.append(path)
+                        needed.append((path, folder))
                     real(path, folder)
 
                 with (
@@ -3696,10 +3725,77 @@ class NeedOnceTests(unittest.TestCase):
                     mock.patch.object(tree, "need", need),
                     mock.patch.object(tree, "sources", sources),
                 ):
-                    run(tree, doubled)
-                    self.assertEqual(list(dict.fromkeys(needed)), needed)
+                    RULE_SCANS[type(rule)](tree, doubled)
+                    self.assertEqual(expected, needed)
                     seen.add(type(rule))
-        self.assertEqual(set(kinds), seen)
+        self.assertEqual(set(RULE_PATH_KINDS), seen)
+
+
+class PathKindTests(unittest.TestCase):
+    """A folder in a list of a rule that names files only fails the check,
+    as it did before #6098; a folder in a list that may hold folders does
+    not (#6098's review)."""
+
+    folder = "src/core/recovery"
+    # The entries of these lists are (path, name) or (path, function,
+    # reason); the others' entries are paths.
+    widths = {"allowed_in": 2, "allowed_decls": 2, "picks_allowed_in": 2, "exceptions": 3}
+
+    def with_folder(self, rule: object, field: str) -> object:
+        width = self.widths.get(field, 1)
+        entry = self.folder if width == 1 else (self.folder, *(["f"] * (width - 1)))
+        return dataclasses.replace(rule, **{field: (entry,)})
+
+    def rules(self) -> list[tuple[str, object]]:
+        found = {}
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                found.setdefault(type(rule), (name, rule))
+        self.assertTrue(set(RULE_PATH_KINDS) <= set(found))
+        return [found[kind] for kind in RULE_PATH_KINDS]
+
+    def test_a_folder_in_a_list_of_files_fails_the_check(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            for field, kind in RULE_PATH_KINDS[type(rule)]:
+                if kind != "file":
+                    continue
+                checked += 1
+                with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                        RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
+        self.assertEqual(6, checked)
+
+    def test_a_folder_named_as_a_place_and_as_a_file_fails_the_check(self) -> None:
+        # The same folder in a list of places and a list of files of one
+        # rule: it is needed once as each, and the file check fails.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            kinds = RULE_PATH_KINDS[type(rule)]
+            places = [field for field, kind in kinds if kind == "place"]
+            files = [field for field, kind in kinds if kind == "file"]
+            for place in places:
+                for field in files:
+                    checked += 1
+                    both = self.with_folder(self.with_folder(rule, place), field)
+                    with self.subTest(name, place=place, file=field):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                            RULE_SCANS[type(rule)](tree, both)
+        self.assertEqual(3, checked)
+
+    def test_a_folder_in_a_list_of_places_is_accepted(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            for field, kind in RULE_PATH_KINDS[type(rule)]:
+                if kind != "place":
+                    continue
+                checked += 1
+                with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
+                    RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
+        self.assertEqual(5, checked)
 
 
 class ScratchListMemoryTests(unittest.TestCase):
