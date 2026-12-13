@@ -914,6 +914,8 @@ pub fn appendPinnedToolStatusAtomic(
 /// Appends `text` as a line of `class` that stays live, so it can change in
 /// place wherever later lines put it, until its pin is released
 /// (`settlePinnedLineAtomic`, `releasePinnedLineAtomic`). Returns its entry id.
+/// The line is no replaceable line: a replaceable line before it stays as it
+/// is, and a later trailing replace never takes the pinned line.
 pub fn appendPinnedLineAtomic(
     self: anytype,
     alloc: Allocator,
@@ -939,6 +941,8 @@ pub fn appendPinnedLineAtomic(
     const entry_index = rawEntryIndex(&shadow, entry_id) orelse
         return error.MissingLifecycleTranscriptEntry;
     shadow.notebook.entries.items[entry_index].raw_bytes.lifecycle_pinned = true;
+    shadow.notebook.replaceable_last_line = false;
+    shadow.notebook.replaceable_start = 0;
     try pruneOrphanedCommandState(&shadow, alloc);
     try rebuildTranscriptCacheFromEntries(
         &shadow,
@@ -952,10 +956,25 @@ pub fn appendPinnedLineAtomic(
         self,
         &shadow,
         alloc,
-        "atomic_pinned_tool_status_append",
+        pinnedLineAppendReason(class),
         .preserve_same_epoch,
     );
     return entry_id;
+}
+
+/// The trace reason of `appendPinnedLineAtomic` for a line of `class`.
+fn pinnedLineAppendReason(class: RawEntryClass) []const u8 {
+    return switch (class) {
+        .welcome => "atomic_pinned_welcome_append",
+        .turn_summary => "atomic_pinned_turn_summary_append",
+        .tool_status => "atomic_pinned_tool_status_append",
+        .command_output => "atomic_pinned_command_output_append",
+        .diff_block => "atomic_pinned_diff_block_append",
+        .question_resolution => "atomic_pinned_question_resolution_append",
+        .turn_cancellation => "atomic_pinned_turn_cancellation_append",
+        .subagent_status => "atomic_pinned_subagent_status_append",
+        .unknown_raw => "atomic_pinned_line_append",
+    };
 }
 
 fn appendSemanticNoticeEntry(
