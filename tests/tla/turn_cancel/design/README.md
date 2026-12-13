@@ -66,4 +66,6 @@ When fx cannot save the cancel, because the disk is full or memory ran out:
 
 The line keeps saying "Cancelling…", because fx cannot promise that the turn will not start again. Once fx can save again, the next turn's first save also ends this turn, and the line then says "Cancelled".
 
+On Linux a full disk does not stop the cancel: each session log keeps a little space past its end, and the cancel is saved there, so the line says "Cancelled". On macOS this waits for a test on APFS.
+
 TODO: Q1 in `DESIGN.md`: after a crash on a full disk, is it fine that the session log keeps a superseded copy of the crashed turn's continuation?

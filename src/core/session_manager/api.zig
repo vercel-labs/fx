@@ -764,6 +764,17 @@ pub fn testRecounts() u64 {
     return if (builtin.is_test) session_mod.test_recounts.load(.monotonic) else 0;
 }
 
+/// Test builds: the disk is full, or has room again: every session log
+/// refuses each batch that needs more blocks than it holds, and the open
+/// turn's cancel mark still lands in its reserve (D117).
+pub fn testDiskFull(full: bool) void {
+    if (builtin.is_test) storage.test_disk_full.store(full, .release);
+}
+
+/// Whether a session log keeps a reserve for the cancel mark on this system
+/// (D117).
+pub const reserve_supported = storage.reserve_supported;
+
 /// Test builds: a log whose snapshots read as an older fx wrote them.
 pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
 
