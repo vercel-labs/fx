@@ -3767,6 +3767,24 @@ class PathKindTests(unittest.TestCase):
                         RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
         self.assertEqual(6, checked)
 
+    def test_a_folder_named_as_a_place_and_as_a_file_fails_the_check(self) -> None:
+        # The same folder in a list of places and a list of files of one
+        # rule: it is needed once as each, and the file check fails.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            kinds = RULE_PATH_KINDS[type(rule)]
+            places = [field for field, kind in kinds if kind == "place"]
+            files = [field for field, kind in kinds if kind == "file"]
+            for place in places:
+                for field in files:
+                    checked += 1
+                    both = self.with_folder(self.with_folder(rule, place), field)
+                    with self.subTest(name, place=place, file=field):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                            RULE_SCANS[type(rule)](tree, both)
+        self.assertEqual(3, checked)
+
     def test_a_folder_in_a_list_of_places_is_accepted(self) -> None:
         tree = check_boundaries.Tree(ROOT)
         checked = 0
