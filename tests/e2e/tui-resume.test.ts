@@ -54,7 +54,7 @@ import {
 } from "./tmux-helpers";
 import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
-import { writtenBytes, writtenBytesAfterExit } from "./tape-writes";
+import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
@@ -1434,16 +1434,25 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-async function expectAltExitToPreserveNormalViewport(tapePath: string): Promise<void> {
+/// Checks the first frame fx drew after it left the alternate screen. The
+/// leave must come after the last enter and after `after`, an offset the
+/// caller knows, and fx records a write after the terminal takes it, so the
+/// check waits until the tape holds the leave and the end of that frame.
+async function expectAltExitToPreserveNormalViewport(tapePath: string, after = -1): Promise<void> {
+  const enterAlternate = Buffer.from("\x1b[?1049h");
+  const leaveAlternate = Buffer.from("\x1b[?1049l");
+  const synchronizedEnd = Buffer.from("\x1b[?2026l");
   // fx's writes, joined, without the tape's frame headers between them, so a
   // marker that two writes split reads whole (FXC-4005).
-  const tape = await writtenBytes(tapePath, TIMEOUT);
-  const leaveAlternate = Buffer.from("\x1b[?1049l");
+  const tape = await writtenBytesHolding(tapePath, "leave of the alternate screen and the frame after it", (bytes) => {
+    const leave = bytes.lastIndexOf(leaveAlternate);
+    return leave > Math.max(after, bytes.lastIndexOf(enterAlternate)) &&
+      bytes.indexOf(synchronizedEnd, leave + leaveAlternate.length) >= 0;
+  }, TIMEOUT);
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
 
   const bytesAfterExit = tape.subarray(leaveOffset + leaveAlternate.length);
-  const synchronizedEnd = Buffer.from("\x1b[?2026l");
   const firstFrameEnd = bytesAfterExit.indexOf(synchronizedEnd);
   const firstNormalFrame = firstFrameEnd >= 0
     ? bytesAfterExit.subarray(0, firstFrameEnd + synchronizedEnd.length)
@@ -3304,9 +3313,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText(draft);
       await active.waitForText(draft, TIMEOUT);
       await active.sendKeys("C-o");
-      await Bun.sleep(150);
-      const entered = await writtenBytes(tapePath, TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
+      const leaveAlternate = Buffer.from("\x1b[?1049l");
+      const entered = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf(enterAlternate) > bytes.lastIndexOf(leaveAlternate), TIMEOUT);
       const enterOffset = entered.lastIndexOf(enterAlternate);
       expect(enterOffset).toBeGreaterThanOrEqual(0);
 
@@ -3320,11 +3330,11 @@ test.skipIf(!tmuxAvailable())(
       expect(restored).toContain(`┃ ${draft}`);
       expect(restored).not.toContain("press ctrl+c again to exit");
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
-      const leaveAlternate = Buffer.from("\x1b[?1049l");
+      const tape = await writtenBytesHolding(tapePath, "the leave after Ctrl-O's enter", (bytes) =>
+        bytes.lastIndexOf(leaveAlternate) > enterOffset, TIMEOUT);
       const leaveOffset = tape.lastIndexOf(leaveAlternate);
       expect(leaveOffset).toBeGreaterThan(enterOffset);
-      await expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath, enterOffset);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
       if (active) {
@@ -3589,14 +3599,15 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
       const leaveAlternate = Buffer.from("\x1b[?1049l");
-      const tapeBeforeCancel = await writtenBytes(tapePath, TIMEOUT);
+      const tapeBeforeCancel = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf(enterAlternate) > bytes.lastIndexOf(leaveAlternate), TIMEOUT);
       const enterOffset = tapeBeforeCancel.lastIndexOf(enterAlternate);
       expect(enterOffset).toBeGreaterThanOrEqual(0);
 
       await active.sendKeys("C-c");
-      await Bun.sleep(250);
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      const tape = await writtenBytesHolding(tapePath, "the leave after Ctrl-O's enter", (bytes) =>
+        bytes.indexOf(leaveAlternate, enterOffset + enterAlternate.length) > enterOffset, TIMEOUT);
       expect(tape.indexOf(leaveAlternate, enterOffset + enterAlternate.length)).toBeGreaterThan(
         enterOffset,
       );
@@ -3948,12 +3959,16 @@ test.skipIf(!tmuxAvailable())(
     const commandMarker = "CTRL_O_QUESTION_COMMAND_RUNNING";
     const questionMarker = "CTRL_O_QUESTION_PROMPT";
     const doneMarker = "CTRL_O_QUESTION_DONE";
-    const gateway = startFakeGateway([
-      fakeShellRun(
-        "ctrl-o-question-command",
-        `sh -c 'printf "${commandMarker}\\n"; sleep 1'`,
-      ),
-      fakeGatewayToolCall("ctrl-o-question", "ask_user_question", {
+    // The question must reach fx while Ctrl-O's view is open. The command's
+    // sleep alone does not hold it back on a slow runner, so the gateway
+    // sends it only after the tape shows the view open.
+    let releaseQuestion!: () => void;
+    const questionGate = new Promise<void>((resolve) => {
+      releaseQuestion = resolve;
+    });
+    const gatedQuestion = async () => {
+      await questionGate;
+      return fakeGatewayToolCall("ctrl-o-question", "ask_user_question", {
         questions: [
           {
             question: questionMarker,
@@ -3963,9 +3978,18 @@ test.skipIf(!tmuxAvailable())(
             ],
           },
         ],
-      }),
+      });
+    };
+    const gateway = startFakeGateway([
+      fakeShellRun(
+        "ctrl-o-question-command",
+        `sh -c 'printf "${commandMarker}\\n"; sleep 1'`,
+      ),
+      gatedQuestion,
       fakeGatewayFinalText(doneMarker),
     ]);
+    const enterAlternate = Buffer.from("\x1b[?1049h");
+    const leaveAlternate = Buffer.from("\x1b[?1049l");
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
@@ -3981,18 +4005,19 @@ test.skipIf(!tmuxAvailable())(
       // The command's row shows its inline script's steps in short form.
       await active.waitForText("printf, sleep", TIMEOUT);
       await active.sendKeys("C-o");
+      const opened = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf(enterAlternate) > bytes.lastIndexOf(leaveAlternate), TIMEOUT);
+      const enterOffset = opened.lastIndexOf(enterAlternate);
+      releaseQuestion();
       await active.waitForText(questionMarker, TIMEOUT);
 
       // fx records a write after the terminal takes it, so the screen can
       // show the question before the tape holds it (FXC-4202).
-      let tape: Buffer = Buffer.alloc(0);
-      await waitForCondition(
-        async () => (tape = await writtenBytes(tapePath, TIMEOUT)).includes(questionMarker),
-        "the tape to record the question",
-      );
+      const tape = await writtenBytesHolding(tapePath, "the question", (bytes) =>
+        bytes.includes(questionMarker), TIMEOUT);
       const questionOffset = tape.lastIndexOf(Buffer.from(questionMarker));
-      expect(questionOffset).toBeGreaterThanOrEqual(0);
-      expect(tape.lastIndexOf(Buffer.from("\x1b[?1049l"), questionOffset)).toBeGreaterThanOrEqual(0);
+      expect(questionOffset).toBeGreaterThan(enterOffset);
+      expect(tape.lastIndexOf(leaveAlternate, questionOffset)).toBeGreaterThan(enterOffset);
 
       await active.sendLiteralText("1");
       await active.sendKeys("Enter");
@@ -4003,6 +4028,7 @@ test.skipIf(!tmuxAvailable())(
       expect(inline).not.toContain("Use numbers, Up/Down, or tab to choose");
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
+      releaseQuestion();
       if (active) {
         try {
           await active.sendText("/quit");
@@ -4532,7 +4558,8 @@ test.skipIf(!tmuxAvailable())(
         expect(occurrences).toBeGreaterThanOrEqual(1);
         expect(occurrences).toBeLessThanOrEqual(2);
       }
-      const tape = (await writtenBytes(tapePath, TIMEOUT)).toString("latin1");
+      const tape = (await writtenBytesHolding(tapePath, "the alternate screen's leave", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1049l")), TIMEOUT)).toString("latin1");
       expect(countOccurrences(tape, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(tape, "\x1b[?1049l")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
