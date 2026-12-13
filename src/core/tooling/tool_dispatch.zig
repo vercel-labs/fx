@@ -464,6 +464,8 @@ pub const LabelArgKind = enum {
     server,
     selector,
     session_id,
+    /// A monitor's `id`, which names the monitor, not a shell session.
+    id,
     open,
     run,
     search,
@@ -862,7 +864,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .path => tool_args.optionalStringArg(args, "path"),
         .pattern => tool_args.optionalStringArg(args, "pattern"),
         .url => tool_args.optionalStringArg(args, "url"),
-        .command => tool_args.optionalStringArg(args, "command"),
+        // The shell and the monitor tool drop a null placeholder such as
+        // "null" before they run, so a row names no command for it.
+        .command => tool_args.nullablePlaceholderStringArg(args, "command"),
         .description => tool_args.optionalStringArg(args, "description"),
         .source => tool_args.optionalStringArg(args, "source"),
         .resource => tool_args.optionalStringArg(args, "resource"),
@@ -870,7 +874,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .query => tool_args.optionalStringArg(args, "query"),
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
-        .session_id => tool_args.optionalStringArg(args, "session_id"),
+        // The shell drops a null placeholder session_id before it runs.
+        .session_id => tool_args.nullablePlaceholderStringArg(args, "session_id"),
+        .id => tool_args.optionalStringArg(args, "id"),
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
@@ -1535,6 +1541,10 @@ test "toolLabelValue reads the label field named by registered metadata" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("zig build", toolLabelValue(labeled_tool, parsed.value.object).?);
     try std.testing.expect(toolLabelValue(mock_tool, parsed.value.object) == null);
+
+    var placeholder = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"command\":\" null \"}", .{});
+    defer placeholder.deinit();
+    try std.testing.expect(toolLabelValue(labeled_tool, placeholder.value.object) == null);
 }
 
 test "validateRegisteredToolCall distinguishes unregistered valid and rejected calls without execution" {

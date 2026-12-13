@@ -369,6 +369,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// The call's own arguments, as the model wrote them: screens show
         /// them, and each exit door masks them at its writer.
         arguments_json: ?[]const u8 = null,
+        /// Whether the call's own arguments read as a JSON object. When they
+        /// do not, `arguments_json` holds the `{}` the runtime stood in for
+        /// them, which no host shows as the call's arguments.
+        argument_integrity: ToolArgumentIntegrity = .valid,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that
         /// title a call when it starts. Borrowed for this push only; copies

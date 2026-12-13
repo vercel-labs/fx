@@ -593,10 +593,11 @@ pub const State = struct {
         return pasted[1..];
     }
 
-    /// An image's separator stays the image's until a space is typed right
+    /// Gives the image's separator that ends at `cursor` to the person. It
+    /// stays the image's until a space is typed, or pasted alone, right
     /// after it, also after an undo or an edit elsewhere, unlike the
     /// one-shot separator of a completion.
-    fn claimImageSeparator(self: *State, input: []const u8, cursor: usize) bool {
+    pub fn claimImageSeparator(self: *State, input: []const u8, cursor: usize) bool {
         const image = self.imageWithSeparatorEndingAt(input, cursor) orelse return false;
         self.image_tokens.items[image.index].owns_trailing_separator = false;
         return true;

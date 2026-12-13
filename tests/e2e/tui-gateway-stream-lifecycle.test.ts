@@ -17,8 +17,8 @@ import {
 } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { shownFileState } from "./fixtures/shared-helpers";
+import { join } from "node:path";
+import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -61,7 +61,7 @@ import {
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
@@ -188,7 +188,7 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   try {
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the child task.");
-    await waitForPath(join(workspace, "starts"));
+    await waitForPath(join(workspace, "starts"), TIMEOUT);
     // The parent's turn ends with the receipt while its subagent works.
     await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
     const original = childState();
@@ -1139,6 +1139,16 @@ async function waitForCondition(
   throw new Error(`timed out waiting for ${description}`);
 }
 
+/**
+ * Waits for one capture that shows every text in `texts` and returns it. A
+ * wait for one text alone can return a pane drawn before the others, such as
+ * the cancel row while it still reads "Cancelling…", so a test that checks
+ * several texts in one capture waits for all of them here.
+ */
+function waitForAllText(session: TmuxSession, texts: string[], timeoutMs = TIMEOUT): Promise<string> {
+  return session.waitForPane((pane) => texts.every((text) => pane.includes(text)), timeoutMs);
+}
+
 async function waitForEscapedScrollback(
   session: TmuxSession,
   predicate: (scrollback: string) => boolean,
@@ -1417,18 +1427,16 @@ function assertTurnRowFramesShowSubmittedPrompt(
   expect(turnRowFrameCount).toBeGreaterThan(0);
 }
 
-async function assertFirstPostEnterOutputShowsSubmittedPrompt(
+async function assertFirstPaintAfterEnterShowsSubmittedPrompt(
   tapePath: string,
   submittedPrompt: string,
 ) {
   const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
 
-  const firstOutput = frames
-    .slice(enterIndex + 1)
-    .find((frame) => frame.kind === 1);
-  expect(firstOutput).toBeDefined();
-  expect(firstOutput!.payload.includes(Buffer.from(submittedPrompt))).toBe(true);
+  const firstPaint = firstPaintAfter(frames, enterIndex);
+  expect(firstPaint).not.toBeNull();
+  expect(firstPaint!.bytes.includes(Buffer.from(submittedPrompt))).toBe(true);
 }
 
 // Runs `fx replay` on a tape and returns its output. When the replay fails,
@@ -1474,10 +1482,11 @@ function findEnterAfterSubmittedPrompt(
 }
 
 // The tape once it holds the Enter that submitted `submittedPrompt` and the
-// first output after it: fx can read the Enter after the test sends it, and
-// it records output just after it writes it. fx is still writing the tape,
-// so a last frame cut short is left out, as `fx replay` does.
-async function waitForTapeOutputAfterEnter(
+// whole first frame after it: fx can read the Enter after the test sends it,
+// it records output just after it writes it, and the terminal can take one
+// frame in two writes. fx is still writing the tape, so a last frame cut
+// short is left out, as `fx replay` does.
+async function waitForTapePaintAfterEnter(
   tapePath: string,
   submittedPrompt: string,
 ): Promise<ReturnType<typeof readTapeFrames>> {
@@ -1486,8 +1495,8 @@ async function waitForTapeOutputAfterEnter(
     frames = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
     const { promptInputIndex, enterIndex } = submittedPromptInputFrames(frames, submittedPrompt);
     return promptInputIndex >= 0 && enterIndex > promptInputIndex &&
-      frames.slice(enterIndex + 1).some((frame) => frame.kind === 1);
-  }, "tape output after the Enter that submitted the prompt");
+      firstPaintAfter(frames, enterIndex) !== null;
+  }, "tape paint after the Enter that submitted the prompt");
   return frames;
 }
 
@@ -1498,18 +1507,18 @@ async function assertSubmittedPromptRowStaysStableAfterEnter(
 ) {
   const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
-  const firstOutput = frames.slice(enterIndex + 1).find((frame) => frame.kind === 1);
-  expect(firstOutput).toBeDefined();
+  const firstPaint = firstPaintAfter(frames, enterIndex);
+  expect(firstPaint).not.toBeNull();
   const gridDir = join(framesRoot, "frames");
   const frameNames = readdirSync(gridDir)
     .filter((name) => name.endsWith(".grid.txt"))
     .sort();
   const firstGrid = readFileSync(
-    join(gridDir, `${String(firstOutput!.index).padStart(4, "0")}.grid.txt`),
+    join(gridDir, `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
     "utf8",
   );
   const turnGrid = frameNames
-    .filter((name) => Number.parseInt(name, 10) > firstOutput!.index)
+    .filter((name) => Number.parseInt(name, 10) > firstPaint!.last.index)
     .map((name) => readFileSync(join(gridDir, name), "utf8"))
     .find((grid) => grid.includes("Working"));
   expect(turnGrid).toBeDefined();
@@ -1572,14 +1581,6 @@ async function waitForOnlyChildPid(
     await Bun.sleep(25);
   }
   throw new Error(`timed out waiting for one child of wrapper ${parentPid}`);
-}
-
-async function waitForPath(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  try {
-    await waitForCondition(() => existsSync(path), `artifact ${path}`, timeoutMs);
-  } catch (error) {
-    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 async function waitForPaneOrDone(
@@ -1738,7 +1739,7 @@ async function runCanonicalLifecycleFixture(
   });
 
   await session.waitForComposer(TIMEOUT);
-  await waitForPath(join(artifacts, "wrapper.pid"));
+  await waitForPath(join(artifacts, "wrapper.pid"), TIMEOUT);
   const wrapperPid = Number.parseInt(
     readTrimmed(join(artifacts, "wrapper.pid")),
     10,
@@ -1792,7 +1793,7 @@ async function runCanonicalLifecycleFixture(
     }
   }
 
-  await waitForPath(donePath);
+  await waitForPath(donePath, TIMEOUT);
   const pane = await session.capturePane();
   const childStatus = Number.parseInt(
     readTrimmed(join(artifacts, "child.status")),
@@ -1992,6 +1993,52 @@ test("the cursor check after a typed draft reads a paint that two writes split",
         expect({ cut, cursor: cursorAfterLastDraw(readTapeFrames(tapePath), "my draft") }).toEqual({ cut, cursor });
       }
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// FXC-4276: the checks of the first paint after an Enter read the first write
+// after it alone, so a paint that the terminal took in two writes showed only
+// its start: a text in the rest was missed, and a check that a text is absent
+// passed.
+test("the first paint after Enter is read across the writes that split it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-first-paint-joined-"));
+  try {
+    const read = (name: string, frames: { kind: number; payload: string }[]) => {
+      const tapePath = join(dir, `${name}.fxtape`);
+      writeFileSync(tapePath, tapeBytes(frames));
+      return readTapeFrames(tapePath);
+    };
+    const enter = { kind: 2, payload: "\r" };
+    const paint = Buffer.from("\x1b[?2026h\x1b[?25l┃ SUBMITTED\r\n● Thinking\x1b[?2026l\x1b[?25h", "utf8").toString("binary");
+    // The first paint stops at its FRAME_END, before the cursor is shown.
+    const frameEnd = paint.indexOf(FRAME_END) + FRAME_END.length;
+    const painted = paint.slice(0, frameEnd);
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[?25lWorking\x1b[?2026l" };
+    const firstWriteMissed: number[] = [];
+    for (let cut = 1; cut < paint.length; cut += 1) {
+      const frames = read(`split-${cut}`, [enter, { kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]);
+      const first = firstPaintAfter(frames, 0);
+      expect({ cut, bytes: first?.bytes.toString("binary"), last: first?.last.index }).toEqual({ cut, bytes: painted, last: frames[cut < frameEnd ? 2 : 1]!.index });
+      const firstWrite = frames.slice(1).find((frame) => frame.kind === 1)!.payload;
+      if (!firstWrite.includes("SUBMITTED") || !firstWrite.includes("Thinking")) firstWriteMissed.push(cut);
+    }
+    // The old read missed the prompt or "Thinking" at every cut before the
+    // end of "Thinking".
+    const thinkingEnd = paint.indexOf("Thinking") + "Thinking".length;
+    expect(firstWriteMissed).toEqual(Array.from({ length: thinkingEnd - 1 }, (_, index) => index + 1));
+
+    // The rest of a frame begun before the Enter is not the first paint after it.
+    const before = "\x1b[?2026h\x1b[?25l> SUBMITTED draft\x1b[?2026l";
+    for (let cut = 1; cut < before.length; cut += 1) {
+      const frames = read(`before-${cut}`, [{ kind: 1, payload: before.slice(0, cut) }, enter, { kind: 1, payload: before.slice(cut) }, { kind: 1, payload: paint }]);
+      const first = firstPaintAfter(frames, 1);
+      expect({ cut, bytes: first?.bytes.toString("binary"), last: first?.last.index }).toEqual({ cut, bytes: painted, last: frames[3]!.index });
+    }
+
+    // A frame that has not ended is no paint yet.
+    expect(firstPaintAfter(read("unfinished", [enter, { kind: 1, payload: paint.slice(0, frameEnd - 1) }]), 0)).toBeNull();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -4530,7 +4577,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // keeps each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
-      const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+      const full = await waitForAllText(session, ["recovered on try 2", "Gateway error · retrying (try 2)", "server asked to wait 4 s"]);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
@@ -4660,7 +4707,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Answer once credits are back.");
-      const pane = await session!.waitForText("I added credits, retry", TIMEOUT);
+      const pane = await waitForAllText(session!, ["I added credits, retry", "Switch to another model", "Cancel this turn"]);
       expect(pane).toContain("Switch to another model");
       expect(pane).toContain("Cancel this turn");
       await session!.sendKeys("Enter");
@@ -6111,7 +6158,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await waitForCondition(() => stream.started, "stream start");
       await session.waitForText("Working", TIMEOUT);
       await session.sendLiteral(draft);
-      const pane = await session.waitForText(draft, TIMEOUT);
+      const pane = await waitForAllText(session, [draft, "Working"]);
 
       const cursor = cursorAfterLastDraw(await readWholeStdoutFrames(tapePath, TIMEOUT), draft);
 
@@ -6316,7 +6363,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertFirstPaintAfterEnterShowsSubmittedPrompt(tapePath, submittedPrompt);
       await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
@@ -6404,7 +6451,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertFirstPaintAfterEnterShowsSubmittedPrompt(tapePath, submittedPrompt);
       await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
@@ -6659,14 +6706,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         `┋ ${SPLIT_NEW_USER_PROMPT}`,
       );
       expect(cutoffPane).toMatch(/Working|Generating/);
-      const tapeFrames = await waitForTapeOutputAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
+      const tapeFrames = await waitForTapePaintAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
       const enterIndex = findEnterAfterSubmittedPrompt(tapeFrames, SPLIT_NEW_USER_PROMPT);
-      const firstOutput = tapeFrames.slice(enterIndex + 1).find((frame) => frame.kind === 1)!;
-      expect(firstOutput).toBeDefined();
+      const firstPaint = firstPaintAfter(tapeFrames, enterIndex);
+      expect(firstPaint).not.toBeNull();
       const framesRoot = join(root, "steering-frames");
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const firstGrid = readFileSync(
-        join(framesRoot, "frames", `${String(firstOutput.index).padStart(4, "0")}.grid.txt`),
+        join(framesRoot, "frames", `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
         "utf8",
       );
       const firstRows = firstGrid.split(/\r?\n/);
@@ -6823,11 +6870,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the prepared check.");
-        await waitForPath(startPath);
+        await waitForPath(startPath, TIMEOUT);
         // The yield's row change must rewrite a row a frame has committed, so
         // the yield waits for the test, and typing waits for the row: a key
         // cancels the frame fx is building.
-        await waitForPath(yieldHeldPath);
+        await waitForPath(yieldHeldPath, TIMEOUT);
         await session.waitForText("● Running sh check.sh", TIMEOUT);
         for (let index = 0; index < lines.length; index++) {
           if (index > 0) await session.sendKeys("M-Enter");
@@ -6852,7 +6899,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           "retained frame after steering adoption",
         );
         writeFileSync(releasePath, "go");
-        await waitForPath(effectPath);
+        // The shell's >> creates the file before printf writes in it, so wait
+        // for the text, not only for the file (FXC-4344).
+        await waitForFileState(effectPath, (state) => (state ?? "").includes("once"), {
+          timeoutMs: TIMEOUT,
+          describe: "the text once",
+        });
         finalHold.release?.();
         await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
         await session.waitForComposer(TIMEOUT);
@@ -7390,7 +7442,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendText(`/image ${imagePath}`);
       await session.waitForText("attached image: steering-image.png", TIMEOUT);
       await session.sendText(steering);
-      const pendingPane = await session.waitForText("┋", TIMEOUT);
+      const pendingPane = await waitForAllText(session, ["┋", steering]);
       expect(pendingPane).toContain(steering);
       expect(pendingPane).not.toContain("Esc to steer now");
       expect(steeringGateway.requests).toHaveLength(1);
@@ -7610,10 +7662,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(trace).toContain("event=prompt_steering_consumed");
         expect(trace).not.toContain("event=cancel_requested");
 
-        // The command was never stopped: released, it runs to its end.
+        // The command was never stopped: released, it runs to its end. The
+        // shell creates the file before printf writes to it, so the test
+        // waits for the text, not the file.
         writeFileSync(releasePath, "release\n");
-        await waitForCondition(() => existsSync(finishedPath), "background command completion");
-        expect(readFileSync(finishedPath, "utf8")).toBe("BACKGROUND_STEERING_TOOL_DONE");
+        const finishedText = () => (existsSync(finishedPath) ? readFileSync(finishedPath, "utf8") : "");
+        await waitForCondition(
+          () => finishedText() === "BACKGROUND_STEERING_TOOL_DONE",
+          "background command completion",
+        );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         expect(session.isAlive()).toBe(true);
         expect(session.isPaneAlive()).toBe(true);
@@ -8964,10 +9021,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Working", TIMEOUT);
 
       await session.sendKeys("C-c");
-      const afterFirst = await session.waitForText(
+      // The question shows on the row while it still reads "▪ Cancelling…",
+      // before the cancel is kept, so the wait is for the kept row too.
+      const afterFirst = await waitForAllText(session, [
         "What can fx do differently?",
-        TIMEOUT,
-      );
+        "▪ Cancelled",
+      ]);
       await waitForCondition(() => hold.cancelled, "stream cancellation");
       expect(afterFirst).toContain("▪ Cancelled");
       expect(afterFirst).not.toContain("⊘ Cancelled");
@@ -9863,7 +9922,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // Ctrl+O keeps core's row, with the whole command.
       await session.sendKeys("C-o");
-      const full = await session.waitForPane((pane) => pane.includes('output for "blob"'), TIMEOUT);
+      const full = await waitForAllText(session, ['output for "blob"', "Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1"]);
       expect(full).toContain("Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1");
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -10263,10 +10322,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
           await session.waitForComposer(TIMEOUT);
           await session.sendText("Run the MCP fixture with the exact sentinel.");
-          const approval = await session.waitForText(
+          const approval = await waitForAllText(session, [
             "Allow this MCP tool call?",
-            TIMEOUT,
-          );
+            "MCP tool",
+            "Arguments for this request",
+            "Allow once",
+            "Allow this MCP tool for this session",
+            "Deny",
+            "Fixture to echo · Arguments for this request",
+            `{"text":"${argumentSentinel}"}`,
+          ]);
           expect(approval).toContain("MCP tool");
           expect(approval).toContain("Arguments for this request");
           expect(approval).toContain("Allow once");
@@ -10373,10 +10438,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the MCP fixture with overlong arguments.");
-      const approval = await session.waitForText(
+      const approval = await waitForAllText(session, [
         "Allow this MCP tool call?",
-        TIMEOUT,
-      );
+        "Fixture to echo · ",
+        "FXC194_OVER",
+        "…",
+      ]);
       expect(approval).toContain("Fixture to echo · ");
       expect(approval).not.toContain(dynamicToolName);
       expect(approval).toContain("FXC194_OVER");
@@ -10613,17 +10680,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(compact).not.toContain(`Running ${unsupportedToolName}`);
 
       await session.resizeWindow(72, 24);
-      const resized = await session.waitForText(header, TIMEOUT);
+      const resized = await waitForAllText(session, [header, `Couldn't run ${unsupportedToolName}`, `Ran ${supportedCommand}`]);
       expect(resized).toContain(`Couldn't run ${unsupportedToolName}`);
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
       // Ctrl+O gives each call its own line with its mark, without the tree
       // marks, and a failed call says what it tried, as its compact row does.
-      const full = await session.waitForText(
+      const full = await waitForAllText(session, [
         `● Couldn't run ${unsupportedToolName}`,
-        TIMEOUT,
-      );
+        `● Ran ${supportedCommand}`,
+      ]);
       expect(full).toContain(`● Couldn't run ${unsupportedToolName}`);
       expect(full).toContain(`● Ran ${supportedCommand}`);
       expect(countOccurrences(full, `Couldn't run ${unsupportedToolName}`)).toBe(1);
@@ -11461,7 +11528,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.resizeWindow(80, 24);
       await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
       await session.sendKeys("C-o");
-      const fullAtTail = await session.waitForText(finalText, TIMEOUT);
+      const fullAtTail = await waitForAllText(session, [finalText, `● Ran ${thirdCommand}`]);
       let fullAtNested = fullAtTail;
       for (let page = 0; page < 10 && !fullAtNested.includes(
         "● Ran cd ./vercel/packages/cli/test/fixtures/unit/commands/git/connect/unlink",

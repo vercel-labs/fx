@@ -463,7 +463,7 @@ def run_checked(
 
     if cancelled_by is not None:
         # The script's handler of the signal did not raise.
-        raise PgsoError(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
+        raise PipelineCancelled(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
 
     def fail(status: str, message: str) -> CommandFailed:
         """The CommandFailed to raise after its status is logged. A log that

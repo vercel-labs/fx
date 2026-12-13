@@ -94,6 +94,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const exit_door = @import("../shared/exit_door.zig");
 const local_time = @import("../shared/local_time.zig");
 const ask_tool_call_json = @import("ask_tool_call_json.zig");
+const observation = @import("../agent/runtime/observation.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -571,7 +572,13 @@ const ToolCallRecord = struct {
     /// The JSON text of `arguments` (`ask_tool_call_json.maskArguments`).
     arguments_json: ?[]u8 = null,
     times: ?ask_tool_call_json.CallTimes = null,
+    /// What `result` shows: set when the result is taken
+    /// (`attachFinalResultsLocked`), only for a call the runtime settled.
     result_preview: ?ask_tool_call_json.ResultPreview = null,
+    /// The tool's own whole output, masked before any cut, so a secret whose
+    /// key the runtime's budget cut away stays masked. `result` shows it
+    /// only when no PostToolUse hook replaced the output.
+    own_result_preview: ?ask_tool_call_json.ResultPreview = null,
     action: ?ShellAction = null,
     error_category: ?workspace_diagnostics.ToolCallOutcome = null,
     error_code: ?[]u8 = null,
@@ -587,6 +594,20 @@ const ToolCallClock = struct {
     call_id: []u8,
     started_ms: i64,
     ended_ms: ?i64 = null,
+};
+
+/// One call the runtime settled: its `tool_result` observation. A hook's
+/// replacement is masked on its own, as `preview`; otherwise the record's
+/// own masked output stands for what the model read.
+const FinalToolResult = struct {
+    call_id: []u8,
+    hook_replaced: bool,
+    preview: ?ask_tool_call_json.ResultPreview,
+
+    fn deinit(self: FinalToolResult, alloc: Allocator) void {
+        alloc.free(self.call_id);
+        if (self.preview) |preview| preview.deinit(alloc);
+    }
 };
 
 const PendingToolProgress = struct {
@@ -644,6 +665,7 @@ fn freeToolCallRecord(alloc: Allocator, record: ToolCallRecord) void {
     alloc.free(record.call_id);
     if (record.arguments_json) |json| alloc.free(json);
     if (record.result_preview) |preview| preview.deinit(alloc);
+    if (record.own_result_preview) |preview| preview.deinit(alloc);
     if (record.error_code) |code| alloc.free(code);
     if (record.command_result_json) |json| alloc.free(json);
     if (record.ask_question_text) |text| alloc.free(text);
@@ -974,6 +996,13 @@ const AskContext = struct {
     tool_call_clocks_mutex: std.Io.Mutex = .init,
     /// The clock the tool call times read; tests pass a fixed one.
     read_clock_ms: *const fn () i64 = io_mod.milliTimestamp,
+    /// The final output of each call, in the order the runtime settled them,
+    /// in `--json` and `--stream-events` modes. Guarded by
+    /// `tool_call_records_mutex`.
+    final_tool_results: std.ArrayList(FinalToolResult) = .empty,
+    /// Hands this run the runtime's `tool_result` observations
+    /// (`observeToolResult`); set up by `toolResultObserver`.
+    tool_result_observer: observation.Observer = undefined,
     stream_events_mutex: std.Io.Mutex = .init,
     web_search_progress_mutex: std.Io.Mutex = .init,
     step_count: usize = 0,
@@ -1114,6 +1143,8 @@ const AskContext = struct {
         self.tool_call_records.deinit(self.alloc);
         for (self.tool_call_clocks.items) |clock| self.alloc.free(clock.call_id);
         self.tool_call_clocks.deinit(self.alloc);
+        for (self.final_tool_results.items) |final| final.deinit(self.alloc);
+        self.final_tool_results.deinit(self.alloc);
         if (self.resolved_provider) |provider| self.alloc.free(provider);
         if (self.served_model) |model| self.alloc.free(model);
         self.loaded_skills.deinit(self.alloc);
@@ -3209,6 +3240,7 @@ fn takeSubagentUsage(ctx: *AskContext, alloc: Allocator) ![]subagent_usage.Entry
 fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
+    attachFinalResultsLocked(ctx);
     const owned = if (ctx.tool_call_records.items.len > 0)
         try alloc.dupe(ToolCallRecord, ctx.tool_call_records.items)
     else
@@ -3217,10 +3249,84 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
     return owned;
 }
 
+/// Gives each record the result of its call: the n-th record of a call id
+/// takes the n-th settled result of that id, since both keep the order the
+/// calls settled in. A hook's replacement shows when a hook replaced the
+/// output, else the record's own masked output; a record the runtime never
+/// settled shows none. Results left over, for a call with no record, are freed.
+fn attachFinalResultsLocked(ctx: *AskContext) void {
+    var used = std.bit_set.Dynamic.initEmpty(ctx.alloc, ctx.final_tool_results.items.len) catch {
+        // Out of memory: the records go out without `result`, never with the tool's own output.
+        clearFinalResultsLocked(ctx);
+        return;
+    };
+    defer used.deinit(ctx.alloc);
+    for (ctx.tool_call_records.items) |*record| {
+        if (record.result_preview != null) continue;
+        const own = record.own_result_preview;
+        record.own_result_preview = null;
+        var own_shown = false;
+        for (ctx.final_tool_results.items, 0..) |*final, index| {
+            if (used.isSet(index) or !std.mem.eql(u8, final.call_id, record.call_id)) continue;
+            used.set(index);
+            if (final.hook_replaced) {
+                record.result_preview = final.preview;
+                final.preview = null;
+            } else {
+                record.result_preview = own;
+                own_shown = true;
+            }
+            break;
+        }
+        if (!own_shown) if (own) |preview| preview.deinit(ctx.alloc);
+    }
+    for (ctx.final_tool_results.items) |final| final.deinit(ctx.alloc);
+    ctx.final_tool_results.clearRetainingCapacity();
+}
+
+fn clearFinalResultsLocked(ctx: *AskContext) void {
+    for (ctx.final_tool_results.items) |final| final.deinit(ctx.alloc);
+    ctx.final_tool_results.clearRetainingCapacity();
+}
+
+/// The observer that `agentRuntimeDeps` hands the runtime in `--json` and
+/// `--stream-events` modes, so `result` shows only the output the model
+/// read after PostToolUse hooks.
+fn toolResultObserver(ctx: *AskContext) *observation.Observer {
+    ctx.tool_result_observer = .{ .sink = .{ .context = @ptrCast(ctx), .emit_fn = observeToolResult } };
+    return &ctx.tool_result_observer;
+}
+
+fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const result = switch (event) {
+        .tool_result => |value| value,
+        else => return,
+    };
+    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
+        // The record then has no `result`, never the tool's own output.
+        debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={s}", .{ result.call.name, @errorName(err) });
+    };
+}
+
+/// Notes that the runtime settled `call_id`. A hook's replacement is masked
+/// here, on its own; the tool's own output was masked whole when its record
+/// was made, before the runtime's budget could cut a secret from its key.
+fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool) Allocator.Error!void {
+    const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
+    errdefer if (preview) |value| value.deinit(ctx.alloc);
+    const owned_id = try ctx.alloc.dupe(u8, call_id);
+    errdefer ctx.alloc.free(owned_id);
+    ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
+    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
+}
+
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = @ptrCast(ctx),
         .agent_stream_provider = ctx.agentStreamProvider(),
+        .observer = if (ctx.output_mode.capturesJson()) toolResultObserver(ctx) else null,
         .render_assistant_text = ctx.output_mode.isTerminal(),
         .tool_registry = ctx.toolRegistry(),
         .label_door = labelDoor(ctx),
@@ -4186,25 +4292,25 @@ fn appendToolCallRecord(
     errdefer if (ask_question_text) |text| ctx.alloc.free(text);
     const call_id = try ctx.alloc.dupe(u8, call.id);
     errdefer ctx.alloc.free(call_id);
+    const own_result_preview = if (result) |execution|
+        try ask_tool_call_json.previewResult(ctx.alloc, execution.model_output)
+    else
+        null;
+    errdefer if (own_result_preview) |preview| preview.deinit(ctx.alloc);
     const arguments_json = if (call.argument_integrity == .valid)
         try ask_tool_call_json.maskArguments(ctx.alloc, ran.name, ran.arguments_json)
     else
         null;
     errdefer if (arguments_json) |json| ctx.alloc.free(json);
-    const result_preview = if (result) |execution|
-        try ask_tool_call_json.previewResult(ctx.alloc, execution.model_output)
-    else
-        null;
-    errdefer if (result_preview) |preview| preview.deinit(ctx.alloc);
     const times = try toolCallEnded(ctx, call.id);
 
     try ctx.tool_call_records.append(ctx.alloc, .{
         .name = name,
         .status = owned_status,
         .call_id = call_id,
+        .own_result_preview = own_result_preview,
         .arguments_json = arguments_json,
         .times = times,
-        .result_preview = result_preview,
         .action = action,
         .error_category = if (is_shell) error_category else null,
         .error_code = error_code,
@@ -4810,8 +4916,11 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
     defer target_arena.deinit();
     // The lifecycle carries the arguments as the model wrote them, as a
-    // screen shows them; this line leaves fx, so they are masked here.
-    const arguments_json: ?[]const u8 = if (started.arguments_json) |raw|
+    // screen shows them; this line leaves fx, so they are masked here. A
+    // call whose arguments did not read shows none, as its record does.
+    const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
+        null
+    else if (started.arguments_json) |raw|
         try ask_tool_call_json.maskArguments(target_arena.allocator(), started.tool_name, raw)
     else
         null;
@@ -11445,6 +11554,11 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
         null,
         null,
     );
+    observeToolResult(&ctx, 0, .{ .tool_result = .{
+        .call = .{ .id = "call_shell_1", .name = "shell", .arguments_json = "{}" },
+        .output = model_output,
+        .status = .success,
+    } });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -11471,6 +11585,97 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     try std.testing.expectEqualStrings("built ok, API_KEY=[redacted] set", result_object.get("text").?.string);
     try std.testing.expectEqual(@as(i64, model_output.len), result_object.get("bytes").?.integer);
     try std.testing.expect(!result_object.get("truncated").?.bool);
+}
+
+test "fx ask json shows a tool call's final output after a hook replaced it, never the tool's own output" {
+    const alloc = std.testing.allocator;
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+    const observer = deps.observer orelse return error.MissingObserver;
+
+    // The tool's own output reaches the record first; the hook's replacement
+    // is what the runtime settles and observes.
+    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "sanitized by hook", .status = .success, .hook_replaced = true } });
+    // A reused id takes its own final output, in order.
+    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"b.txt\"}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW-2" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "second", .status = .success, .hook_replaced = true } });
+    // A call the runtime never settled has no result.
+    try appendToolCallRecord(&ctx, .{ .id = "unsettled", .name = "read_file", .arguments_json = "{}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW-3" }, null, null);
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const rendered = try renderFinalJsonResult(alloc, result);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "CONFIDENTIAL") == null);
+    try std.testing.expectEqualStrings("sanitized by hook", result.tool_calls[0].result_preview.?.text);
+    try std.testing.expectEqualStrings("second", result.tool_calls[1].result_preview.?.text);
+    try std.testing.expect(result.tool_calls[2].result_preview == null);
+}
+
+test "fx ask json masks a tool's whole output before the runtime's budget can cut a secret from its key" {
+    const alloc = std.testing.allocator;
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const observer = agentRuntimeDeps(&ctx).observer orelse return error.MissingObserver;
+
+    // The key sits in the middle the budget leaves out; its block runs on
+    // into the tail the model reads.
+    const own_output = "1\tname: demo\n2\tdeploy_token:\n3\t  opaque-head-part\n4\t  opaque-tail-part\n";
+    const budgeted = "1\tname: demo\n[... output cut ...]\n4\t  opaque-tail-part\n";
+    try appendToolCallRecord(&ctx, .{ .id = "big", .name = "read_file", .arguments_json = "{\"path\":\"c.yaml\"}" }, "success", .{ .model_output = own_output }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success } });
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const shown = result.tool_calls[0].result_preview.?;
+    try std.testing.expect(std.mem.find(u8, shown.text, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, shown.text, "name: demo") != null);
+    try std.testing.expectEqual(own_output.len, shown.bytes);
+}
+
+test "fx ask --stream-events tool_start shows null arguments for a call whose arguments fx could not read" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .stream_events;
+
+    // The runtime stands `{}` in for arguments it could not read.
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "bad" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{}",
+        .argument_integrity = .non_object_json,
+    } });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n"), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("arguments").? == .null);
+}
+
+test "fx ask hands the runtime no observer outside its JSON modes" {
+    const alloc = std.testing.allocator;
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+    try std.testing.expect(agentRuntimeDeps(&ctx).observer == null);
 }
 
 test "fx ask JSON capture cleans up every allocation failure" {
@@ -14051,6 +14256,11 @@ test "fx ask shows the same start and end times for a tool call in its stream ev
         .outcome = .{ .kind = .denied, .summary = "Denied a.txt" },
     } });
     TestClock.now_ms += 90;
+    observeToolResult(&ctx, 0, .{ .tool_result = .{
+        .call = .{ .id = "denied", .name = "read_file", .arguments_json = "{}" },
+        .output = "denied",
+        .status = .failure,
+    } });
     try appendToolCallRecord(&ctx, .{ .id = "denied", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "error", .{ .status = .failure, .model_output = "denied" }, .rejected, "rejected");
 
     try pushToolLifecycle(&ctx, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });

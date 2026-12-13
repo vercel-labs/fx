@@ -17,6 +17,9 @@ pub const Owner = enum {
     /// The `/login` key field or a device sign-in. Its text goes to the key
     /// field when the paste ends; a device sign-in has no text field.
     auth_picker,
+    /// A compact command menu, which draws in the composer's place and takes
+    /// no text: the paste is counted, never kept, and dropped with a notice.
+    compact_menu,
 };
 
 /// How long a paste that ends on a stall may wait for its next read. A paste
@@ -50,7 +53,7 @@ pub const InputLimits = struct {
     pub fn forOwner(self: InputLimits, owner: Owner) usize {
         return switch (owner) {
             .composer => self.composer_bytes,
-            .none, .decision_prompt, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.decision_bytes,
+            .none, .decision_prompt, .question_freeform, .approval_amendment, .auth_code, .auth_picker, .compact_menu => self.decision_bytes,
         };
     }
 };
@@ -108,7 +111,7 @@ fn acceptsPastedByte(owner: Owner, byte: u8) bool {
         .question_freeform => byte == '\r' or byte == '\n' or is_printable,
         .approval_amendment => byte == '\r' or byte == '\n' or byte == '\t' or is_printable,
         .auth_code, .auth_picker => is_printable,
-        .none, .decision_prompt => false,
+        .none, .decision_prompt, .compact_menu => false,
     };
 }
 
@@ -140,6 +143,9 @@ pub const State = struct {
     seen_bytes_at_last: usize = 0,
     /// Every byte the paste has seen, its end marker included.
     seen_bytes: usize = 0,
+    /// How many key fields had opened when the paste began, which its owner
+    /// gives (`input_paste_runtime.PasteCaptureTarget`) and reads at its end.
+    key_entries_opened: u32 = 0,
     buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
@@ -235,7 +241,7 @@ pub const State = struct {
 
         switch (self.owner) {
             .none => return,
-            .decision_prompt => {},
+            .decision_prompt, .compact_menu => {},
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 if (byte == 0x1b) {
                     self.end_candidate_buffer_len = self.buffer.items.len;
@@ -249,7 +255,7 @@ pub const State = struct {
 
         switch (self.owner) {
             .none => {},
-            .decision_prompt => self.decision_bytes -|= paste_end_marker.len,
+            .decision_prompt, .compact_menu => self.decision_bytes -|= paste_end_marker.len,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.buffer.items.len = @min(
                     self.buffer.items.len,
@@ -313,7 +319,7 @@ pub const State = struct {
     pub fn byteCount(self: *const State) usize {
         return switch (self.owner) {
             .none => 0,
-            .decision_prompt => self.decision_bytes,
+            .decision_prompt, .compact_menu => self.decision_bytes,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.buffer.items.len,
         };
     }
@@ -399,8 +405,8 @@ pub const State = struct {
                 if (self.decision_bytes > 0) {
                     debug_trace.logf(
                         "input",
-                        "decision prompt paste dropped bytes={d} reason=new_paste_stale_state",
-                        .{self.decision_bytes},
+                        "{s} paste dropped bytes={d} reason=new_paste_stale_state",
+                        .{ ownerLabel(if (self.owner == .compact_menu) .compact_menu else .decision_prompt), self.decision_bytes },
                     );
                 }
                 if (self.carried_bytes > 0) {
@@ -413,10 +419,10 @@ pub const State = struct {
             },
             .decision_prompt_active, .session_reset, .shutdown => {
                 switch (self.owner) {
-                    .decision_prompt => debug_trace.logf(
+                    .decision_prompt, .compact_menu => debug_trace.logf(
                         "input",
-                        "decision prompt paste dropped bytes={d} reason={s}",
-                        .{ self.decision_bytes, resetReasonName(reason) },
+                        "{s} paste dropped bytes={d} reason={s}",
+                        .{ ownerLabel(self.owner), self.decision_bytes, resetReasonName(reason) },
                     ),
                     .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                         if (self.carried_bytes > 0) {
@@ -455,6 +461,7 @@ pub const State = struct {
         self.last_bytes_ms = 0;
         self.seen_bytes_at_last = 0;
         self.seen_bytes = 0;
+        self.key_entries_opened = 0;
         self.buffer.clearRetainingCapacity();
     }
 
@@ -465,7 +472,7 @@ pub const State = struct {
     ) Allocator.Error!void {
         switch (self.owner) {
             .none => return,
-            .decision_prompt => self.decision_bytes +|= 1,
+            .decision_prompt, .compact_menu => self.decision_bytes +|= 1,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.carried_bytes +|= 1;
                 const captured_byte: u8 = if (self.owner == .question_freeform and byte == '\t')
@@ -561,6 +568,7 @@ fn ownerLabel(owner: Owner) []const u8 {
         .approval_amendment => "approval amendment",
         .auth_code => "authorization code",
         .auth_picker => "sign-in",
+        .compact_menu => "compact menu",
     };
 }
 
@@ -824,6 +832,21 @@ test "paste framing begin clears a stale carried count without a finish" {
     state.begin(.composer, std.math.maxInt(usize));
     try std.testing.expectEqual(@as(usize, 0), state.carried_bytes);
     try std.testing.expectEqualStrings("", state.buffer.items);
+}
+
+test "paste framing forgets the key field count of a paste it finishes or resets" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    for (0..3) |finish| {
+        state.begin(.composer, std.math.maxInt(usize));
+        state.key_entries_opened = 7;
+        switch (finish) {
+            0 => state.finishHandled(),
+            1 => state.finishSecretHandled(),
+            else => state.resetWithTrace(.session_reset),
+        }
+        try std.testing.expectEqual(@as(u32, 0), state.key_entries_opened);
+    }
 }
 
 test "paste framing leaves carried bytes unchanged by a same-epoch suffix" {

@@ -2429,6 +2429,16 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
     }
 }
 
+test "the settings writer keeps an explicit zero step limit, a result cap, and a tool choice" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}", .{});
+    defer parsed.deinit();
+
+    const json = try serializeJson(alloc, parsed.value);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}\n", json);
+}
+
 fn validateCandidate(
     alloc: Allocator,
     bytes: []const u8,

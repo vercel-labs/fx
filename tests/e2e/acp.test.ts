@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
-import { shownFileState } from "./fixtures/shared-helpers";
+import { waitForPath } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -2396,6 +2396,60 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
+test("ACP shell's completed and replayed updates hold no escape byte and no link whose address could hide part of it", async () => {
+  // FXC-4351: the completed update carries the command's whole output, and a
+  // client often shows it in place of what streamed. The command prints a
+  // color, a link whose address holds a control byte, and one whose address
+  // turns text around; each keeps only its text.
+  const command = "printf '\\033[31mred\\033[0m \\033]8;;https://a.example/\\001x\\033\\\\docs\\033]8;;\\033\\\\ \\033]8;;https://b.example/\\342\\200\\256gpj.exe\\007more\\033]8;;\\007 done\\n'";
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "shell", { request: { action: "run", command } }, "call_shell_escapes"));
+  const updatesFor = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_shell_escapes")
+    .map((message: any) => message.params.update);
+  const completedText = (updates: any[]) => updates
+    .filter((update: any) => update.status === "completed")
+    .map((update: any) => update.content?.[0]?.content?.text);
+  const expectNoHiddenText = (updates: any[]) => {
+    for (const update of updates.filter((update: any) => update.sessionUpdate === "tool_call_update")) {
+      const shown = JSON.stringify({ content: update.content, command_result: update.command_result });
+      expect(shown).not.toContain("\\u001b");
+      expect(shown).not.toContain("\\u0001");
+      expect(shown).not.toContain("\u202e");
+    }
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Run the command.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    const live = updatesFor(prompt.messages);
+    expect(completedText(live)).toEqual(["red docs more done\n"]);
+    expectNoHiddenText(live);
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    const replayed = updatesFor(client.rawLines.map(line => JSON.parse(line)));
+    expect(completedText(replayed)).toEqual(["red docs more done\n"]);
+    expectNoHiddenText(replayed);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
@@ -2944,14 +2998,6 @@ function createPromptPermissionBoundary(root: string) {
       FX_TEST_ACP_PERMISSION_RELEASE: release,
     },
   };
-}
-
-async function waitForPath(path: string, timeoutMs = 3_000): Promise<void> {
-  try {
-    await waitForCondition(path, () => existsSync(path), timeoutMs);
-  } catch (error) {
-    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 async function waitForCondition(
@@ -10592,7 +10638,7 @@ describe("acp: model-independent", () => {
         const promptId = 40;
         sendPrompt(client, promptId, "Create the marker with the shell tool.");
         // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
-        await waitForPath(pidFile, TIMEOUT);
+        await waitForPath(pidFile, TIMEOUT, 20);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         const childPid = Number(readFileSync(childPidFile, "utf8").trim());
         expect(processAlive(pid)).toBe(true);
@@ -10671,7 +10717,7 @@ describe("acp: model-independent", () => {
         const promptId = 40;
         sendPrompt(client, promptId, "Create the marker with the shell tool.");
         // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
-        await waitForPath(pidFile, TIMEOUT);
+        await waitForPath(pidFile, TIMEOUT, 20);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         expect(processAlive(pid)).toBe(true);
 
@@ -10743,7 +10789,7 @@ describe("acp: model-independent", () => {
 
         sendPrompt(client, 40, "Create the marker with the shell tool.");
         // The hook writes its pid before it sleeps: wait for that file, with a deadline.
-        await waitForPath(pidFile, TIMEOUT);
+        await waitForPath(pidFile, TIMEOUT, 20);
         const pid = Number(readFileSync(pidFile, "utf8").trim());
         expect(processGroupAlive(pid)).toBe(true);
 
@@ -13567,7 +13613,7 @@ describe("acp: model-independent", () => {
         await client.readLine();
         const prompt = await runPrompt(client, "Say hello.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(firstPid, 5_000);
+        await waitForPath(firstPid, 5_000, 20);
         expect(existsSync(secondPid)).toBe(false);
         expect(existsSync(projectPid)).toBe(false);
       } finally {
@@ -15519,7 +15565,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "ask" }, 4);
         sendPrompt(client, 5, "Write a file that requires permission.");
-        await waitForPath(boundary.permissionReady, 5_000);
+        await waitForPath(boundary.permissionReady, 5_000, 20);
 
         // The end of input while the prompt runs closes fx at once, before
         // the held permission request begins (`tests/tla/acp_eof/AcpEof.tla`
@@ -15568,7 +15614,7 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "ask" }, 4);
         sendPrompt(client, 5, "Write a file while session/close arrives.");
-        await waitForPath(boundary.permissionReady, 5_000);
+        await waitForPath(boundary.permissionReady, 5_000, 20);
 
         client.send({
           jsonrpc: "2.0",
@@ -15576,7 +15622,7 @@ describe("acp: model-independent", () => {
           method: "session/close",
           params: { sessionId },
         });
-        await waitForPath(boundary.reapReady, 5_000);
+        await waitForPath(boundary.reapReady, 5_000, 20);
         releasePromptBoundary(boundary);
 
         const closeResp = await readResponse(client, 6, 5_000);
@@ -16841,7 +16887,7 @@ describe("acp: model-independent", () => {
         // The first prompt loads the supplied server's tools, starting it.
         const started = await runPrompt(client, "Start the supplied server.", TIMEOUT);
         expect(started.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(suppliedPid, 5_000);
+        await waitForPath(suppliedPid, 5_000, 20);
         expect(existsSync(profilePid)).toBe(false);
         const suppliedProcess = Number(readFileSync(suppliedPid, "utf8").trim());
         expect(processAlive(suppliedProcess)).toBe(true);
@@ -18214,7 +18260,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const first = await runPrompt(client, "Complete the first prompt.", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         client.send({
           jsonrpc: "2.0",
@@ -18222,7 +18268,7 @@ describe("acp: model-independent", () => {
           method: "session/list",
           params: {},
         });
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const listed = await client.readLine() as any;
@@ -18260,10 +18306,10 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const first = await runPrompt(client, "Complete the first prompt.", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         sendPrompt(client, 91, "Complete the second prompt.");
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const second = await readResponse(client, 91);
@@ -18303,10 +18349,10 @@ describe("acp: model-independent", () => {
           code: -32602,
           message: "Empty prompt",
         });
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         sendPrompt(client, 93, "Complete the valid prompt.");
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const valid = await readResponse(client, 93);
@@ -18358,7 +18404,7 @@ describe("acp: model-independent", () => {
           code: -32603,
           message: "ModelError",
         });
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         client.send({
           jsonrpc: "2.0",
@@ -18366,7 +18412,7 @@ describe("acp: model-independent", () => {
           method: "session/list",
           params: {},
         });
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         releasePromptBoundary(boundary);
 
         const listed = await readResponse(client, 95);
@@ -18642,10 +18688,10 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const prompt = await runPrompt(client, "Complete before shutdown.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
-        await waitForPath(boundary.terminalReady);
+        await waitForPath(boundary.terminalReady, 3_000, 20);
 
         client.endStdin();
-        await waitForPath(boundary.reapReady);
+        await waitForPath(boundary.reapReady, 3_000, 20);
         expect(client.closed).toBe(false);
         releasePromptBoundary(boundary);
 
@@ -19036,6 +19082,158 @@ describe("acp: model-independent", () => {
       TIMEOUT,
     );
   }
+
+  test(
+    "a login saved after initialize and first used by a switch to AI Gateway checks the team's Token Pass, so the next new session starts on its default",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-late-login-provider-switch-");
+      let creditsRequests = 0;
+      // A catalog without Token Pass marks, so only the credits answer can
+      // name the team's default, and session/new waits for it.
+      const gateway = startFakeGateway([], {
+        models: tokenPassCatalog(false),
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          creditsRequests += 1;
+          return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+        },
+      });
+      try {
+        // A chat saved on a Gemini API key; AI Gateway, the launch provider, has no sign-in yet.
+        const [savedId] = copyV1Fixture(root.home, "plain", 1, root.workspace);
+        const metadata = join(root.home, ".fx", "sessions", savedId!, "session.json");
+        writeFileSync(metadata, JSON.stringify({ ...JSON.parse(readFileSync(metadata, "utf8")), provider: "google", model: "gemini-4-hydrogen" }));
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            AI_GATEWAY_API_KEY: undefined,
+            FX_MODEL: undefined,
+            GEMINI_API_KEY: "fake-gemini-key",
+            FX_DISABLE_KEYCHAIN: "1",
+            // Anything that leaves loopback goes to a closed port.
+            HTTPS_PROXY: "http://127.0.0.1:9",
+            HTTP_PROXY: "http://127.0.0.1:9",
+            NO_PROXY: "127.0.0.1,localhost,::1",
+          },
+        });
+        const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        const google = await client.request("session/load", { sessionId: savedId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(google.error).toBeUndefined();
+        // `fx acp login` ran in the client's terminal and saved the login.
+        writeSeededFxAuth(root.home, "team_123");
+        const switched = await client.request("session/set_config_option", { sessionId: savedId, configId: "provider", value: "gateway" }, 3) as any;
+        expect(switched.error).toBeUndefined();
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(created.error).toBeUndefined();
+        expect(created.result.configOptions.find((option: any) => option.id === "model").currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(creditsRequests).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a login saved after initialize and first used by session/new starts that session on the team's Token Pass default when nothing chose a model",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-late-login-start-model-");
+      const gateway = startFakeGateway([], {
+        models: tokenPassCatalog(true),
+        usage: tokenPassCreditsReply(true),
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), AI_GATEWAY_API_KEY: undefined, FX_MODEL: undefined, FX_DISABLE_KEYCHAIN: "1" },
+        });
+        const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        // `fx acp login` ran in the client's terminal and saved the login.
+        writeSeededFxAuth(root.home, "team_123");
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const model = created.result.configOptions.find((option: any) => option.id === "model");
+        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a damaged Google login still gets the terminal login on initialize, and session/new names it with auth_required",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-google-damaged-");
+      try {
+        writeFileSync(join(root.home, ".fx", "google-auth.json"), "{\"schema_version\":1,\"accounts\":", { mode: 0o600 });
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "",
+            GEMINI_API_KEY: "",
+            FX_PROVIDER: "google",
+            FX_MODEL: "gemini-4-hydrogen",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            // Anything that leaves loopback goes to a closed port.
+            FX_TEST_GOOGLE_TOKEN_URL: "http://127.0.0.1:9/token",
+            HTTPS_PROXY: "http://127.0.0.1:9",
+            HTTP_PROXY: "http://127.0.0.1:9",
+          },
+        });
+        const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+        expect(initialized.error).toBeUndefined();
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toEqual({ code: -32000, message: "Your saved Google sign-in is damaged. Run fx login google to sign in again." });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a signed-out initialize with --fast or a non-default --effort on a team model still offers the terminal login",
+    async () => {
+      for (const flags of [["--fast"], ["--effort", "high"]]) {
+        const root = createIsolatedRoot("fx-acp-missing-auth-speed-flags-");
+        // The catalog an unsigned request gets lists no team model.
+        const gateway = startFakeGateway([], { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            args: ["acp", "--model", "private/blue-hornbill", ...flags],
+            env: { ...fakeGatewayEnv(root, gateway), AI_GATEWAY_API_KEY: "", FX_MODEL: undefined, FX_DISABLE_KEYCHAIN: "1" },
+          });
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+          expect([flags, initialized.error]).toEqual([flags, undefined]);
+          expect([flags, initialized.result.authMethods.map((method: any) => method.id)]).toEqual([flags, ["terminal-login"]]);
+          expect([flags, gateway.modelRequests.length]).toEqual([flags, 0]);
+          expect([flags, client.stderr]).toEqual([flags, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "session/load, session/resume, and a provider switch with no sign-in for it answer auth_required with the login hint",
@@ -24428,7 +24626,7 @@ describe("acp: model-independent", () => {
 
         sendPrompt(client, 7601, "Start the subagent that calls MCP tools.");
         // The subagent's call is out at the server, held.
-        await waitForPath(hold.started, TIMEOUT);
+        await waitForPath(hold.started, TIMEOUT, 20);
         pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
 
         client.send({ jsonrpc: "2.0", id: 7602, method: "session/load", params: { sessionId, mcpServers: [server] } });
@@ -24499,7 +24697,7 @@ describe("acp: model-independent", () => {
           await client.request("session/set_mode", { modeId: "auto" }, 3);
 
           sendPrompt(client, 7611, "Start the subagent that calls MCP tools.");
-          await waitForPath(hold.started, TIMEOUT);
+          await waitForPath(hold.started, TIMEOUT, 20);
           pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
 
           client.send({ jsonrpc: "2.0", id: 7612, method: "session/load", params: { sessionId, mcpServers: after } });
@@ -24577,7 +24775,7 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "auto" }, 3);
 
         sendPrompt(client, 7631, "Start the subagent that calls MCP tools.");
-        await waitForPath(hold.started, TIMEOUT);
+        await waitForPath(hold.started, TIMEOUT, 20);
         pid = Number(readFileSync(join(root.root, "fixture.pid"), "utf8").trim());
         client.send({ jsonrpc: "2.0", id: 7632, method: "session/load", params: { sessionId, mcpServers: [changed] } });
         const reloaded = await readUntilResponses(client, [7631, 7632], TIMEOUT);
@@ -24624,7 +24822,7 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "full-access" }, 4);
         sendPrompt(client, 8301, "Start the subagent that runs the command.");
-        await waitForPath(started, TIMEOUT);
+        await waitForPath(started, TIMEOUT, 20);
         client.send({ jsonrpc: "2.0", id: 8302, method: "session/load", params: { sessionId, mcpServers: [] } });
         const ended = await readUntilResponses(client, [8301, 8302], TIMEOUT);
         expect(ended.responses.get(8301).result.stopReason).toBe("cancelled");
@@ -25584,7 +25782,7 @@ describe("acp: model-independent", () => {
           const sessionId = await startAutoSession(client);
           await client.request("session/set_mode", { modeId: "full-access" }, 4);
           sendPrompt(client, 8301, "Start the subagent that runs the command.");
-          await waitForPath(started, TIMEOUT);
+          await waitForPath(started, TIMEOUT, 20);
           if (after === "after session/cancel") {
             client.send({ jsonrpc: "2.0", id: 8302, method: "session/cancel", params: {} });
             const ended = await readUntilResponses(client, [8301, 8302], TIMEOUT);
@@ -25650,8 +25848,8 @@ describe("acp: model-independent", () => {
         const sessionId = await startAutoSession(client);
         await client.request("session/set_mode", { modeId: "full-access" }, 4);
         sendPrompt(client, 8311, "Start the two subagents that run the commands.");
-        await waitForPath(startedOne, TIMEOUT);
-        await waitForPath(startedTwo, TIMEOUT);
+        await waitForPath(startedOne, TIMEOUT, 20);
+        await waitForPath(startedTwo, TIMEOUT, 20);
 
         const shellPids = [startedOne, startedTwo].map((path) => Number(readFileSync(path, "utf8").trim()));
         client.endStdin();
@@ -25783,8 +25981,8 @@ describe("acp: model-independent", () => {
           const firstId: string = first.result.sessionId;
           await client.request("session/set_mode", { modeId: "full-access" }, 4);
           sendPrompt(client, 8411, "Start the two subagents that run the commands.");
-          await waitForPath(startedOne, TIMEOUT);
-          await waitForPath(startedTwo, TIMEOUT);
+          await waitForPath(startedOne, TIMEOUT, 20);
+          await waitForPath(startedTwo, TIMEOUT, 20);
 
           // A crash ends the test at once, with its exit code, instead of at the read timeout.
           const died = client.waitForExit(TIMEOUT).then((code) => {
@@ -27438,7 +27636,7 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     const first = await readUntilResponses(client, [4]);
     expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
     const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
-    await waitForPath(marker, TIMEOUT);
+    await waitForPath(marker, TIMEOUT, 20);
     expect(client.isRunning()).toBe(true);
     expect(client.stderr).toBe("");
     sendPrompt(client, 5, "Second prompt.");

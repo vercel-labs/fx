@@ -15,6 +15,7 @@ from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
+from scripts.tests.imported_helpers import imported_helpers
 
 PGSO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -781,11 +782,27 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         self.assertEqual(
             {
                 "schedule": [],
-                "pull_request": ["scripts/pgso/**", "build.zig", ".github/workflows/pgso-stale-linux-arm64.yml"],
+                "pull_request": [
+                    "scripts/pgso/**",
+                    "scripts/child_process.py",
+                    "scripts/release_dry_run.py",
+                    "scripts/zig_imports.py",
+                    "scripts/zig_verbose.py",
+                    "build.zig",
+                    ".github/workflows/pgso-stale-linux-arm64.yml",
+                ],
                 "workflow_dispatch": [],
             },
             triggers(text),
         )
+
+    def test_linux_runs_on_pull_requests_for_every_helper_the_check_imports(self) -> None:
+        # A change to a script that stale.py imports, directly or through
+        # another, starts the check (FXC-4337).
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        helpers = {helper for helper in imported_helpers("scripts/pgso/stale.py") if not helper.startswith("scripts/pgso/")}
+        self.assertIn("scripts/zig_verbose.py", helpers)
+        self.assertEqual([], sorted(helpers - set(triggers(text)["pull_request"])))
 
     def test_only_the_report_job_may_write_and_only_issues(self) -> None:
         for check in stale.TARGETS.values():

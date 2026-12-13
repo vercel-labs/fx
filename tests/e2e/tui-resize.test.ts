@@ -206,7 +206,10 @@ function styledRows(escapes: string): StyledCell[][] {
       if (line[index] === "\x1b") {
         const rest = line.slice(index);
         const sgr = /^\x1b\[([0-9;:]*)m/.exec(rest);
-        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ?? /^\x1b\[[0-9;?]*[A-Za-z]/.exec(rest);
+        // An OSC, any other CSI, and every other ECMA-35 escape, such as
+        // ESC 7 or ESC ( B, go whole, so no byte of one is left as a cell.
+        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ??
+          /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) ?? /^\x1b[ -/]*[0-~]/.exec(rest);
         if (sgr) style = applyCapturedSgr(style, sgr[1]!);
         index += other ? other[0].length : 1;
         continue;
@@ -230,6 +233,14 @@ function styleOfWord(escapes: string, word: string): CellStyle | null {
 function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
   return got !== null && got.fg === want.fg && got.bg === want.bg && got.bold === want.bold;
 }
+
+// FXC-4280: styledRows left all but the ESC of an escape it did not read, so
+// ESC 7, ESC ( B, or a CSI with an intermediate byte showed as cells.
+test("styledRows leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
+  const rows = styledRows("\x1b[1mab\x1b7c\x1b(Bd\x1b[2 qe\x1b[?25lf");
+  expect(rows.map((cells) => cells.map((cell) => cell.ch).join(""))).toEqual(["abcdef"]);
+  expect(rows[0]!.every((cell) => cell.style.bold)).toBe(true);
+});
 
 /**
  * Checks every cell of the span of words `<prefix>01` to `<prefix><count>`:
@@ -6000,6 +6011,223 @@ describe.skipIf(SKIP)("tui: resize", () => {
         await session.kill();
         session = null;
       }
+    },
+    90_000,
+  );
+
+  test(
+    "a paced quoted list keeps each item's marker and indent wherever a tick ends, also after a resize",
+    async () => {
+      // From #6019's deep review (FXC-4307): a pacer tick that ended inside a
+      // quote's rail made the next tick start with a reset and the restore
+      // log, whose closed dim spans from the lines before ended the wrap's
+      // skip of the restore early. The wrap then drew the item as a plain
+      // quote line: rows under the rail, a bullet alone on its row, and a
+      // mark on a tab's blanks. The transcript keeps the paced text, so a
+      // resize drew the same rows. Many items, sent two lines at a time, give
+      // the ticks many rails to end in.
+      const root = mkdtempSync(join(tmpdir(), "fx-paced-quoted-list-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const items = Array.from(
+        { length: 16 },
+        (_, index) => `> - item${String(index + 1).padStart(2, "0")} alpha beta gamma delta epsilon`,
+      );
+      const lines = [
+        "> 12. [ ] task alpha beta gamma delta",
+        ...items.slice(0, 8),
+        "> - superlongwordthatwr more words here",
+        ...items.slice(8),
+        "> - \t\u0301abc def ghi jkl mno pqr stu",
+      ];
+      // Each row of the quote is an item's first row, with its marker, or a
+      // row of its text under the item's text.
+      const badItemRows = (grid: string[]): string[] => {
+        const bad: string[] = [];
+        let indent = -1;
+        for (const row of grid) {
+          if (!row.startsWith("  │ ")) continue;
+          const body = row.slice("  │ ".length);
+          if (body.startsWith("• ")) indent = "• ".length;
+          else if (body.startsWith("12. ☐ ")) indent = "12. ☐ ".length;
+          else if (indent < 0 || !body.startsWith(" ".repeat(indent)) || body[indent] === " ") bad.push(row);
+        }
+        return bad;
+      };
+      const expectItemRows = (grid: string[]): void => {
+        expect(badItemRows(grid)).toEqual([]);
+        expect(grid.filter((row) => row.startsWith("  │ • ")).length).toBe(18);
+        expect(grid.filter((row) => row.startsWith("  │ 12. ☐ ")).length).toBe(1);
+        expect(grid.join("\n")).not.toContain(" \u0301");
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-paced-quoted-list-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "pacer,resize",
+        },
+        stderrPath,
+        width: 24,
+        height: 70,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Stream a long quoted list.");
+      held.send(lines.slice(0, 2).join("\n") + "\n");
+      await session.waitForText("task alpha", TIMEOUT);
+      // The pacer shows a backlog within about 100 ms, so each part gets ticks
+      // of its own.
+      for (let index = 2; index < lines.length; index += 2) {
+        await Bun.sleep(150);
+        held.send(lines.slice(index, index + 2).join("\n") + "\n");
+      }
+      held.send("\n");
+      await session.waitForText("stu", TIMEOUT);
+      held.release("PACED_LIST_DONE\n");
+      await session.waitForReplyAndTurnEnd("PACED_LIST_DONE", TIMEOUT);
+      expectItemRows(await session.capturePaneGrid());
+      // Later ticks opened with the restore log's replay, so ticks did end
+      // inside the quote's styles.
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+
+      await session.resizeWindow(30, 70, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 1);
+      await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
+      expectItemRows(await session.capturePaneGrid());
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
+    "a paced reply keeps a bold italic theme's markers, and level-6 headings that start as markers stay prose, wherever a tick ends",
+    async () => {
+      // From #6084's deep review (FXC-4335): with a quote and list marker
+      // color that sets bold and italic, the wrap took the ESC[22m in the
+      // marker's close for the whole close, and a tick between the close's
+      // SGRs dropped the marker. A level-6 heading that starts with "│ ",
+      // "• ", or "☐ " after earlier dim lines took a marker's indent,
+      // since the restore held their closed dim spans.
+      const root = mkdtempSync(join(tmpdir(), "fx-paced-themed-markers-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx", "themes"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "themes", "probe-marks.json"),
+        JSON.stringify({
+          type: "dark",
+          name: "probe-marks",
+          colors: {
+            quote: { fg: "#C86432", bg: "#0A141E", bold: true, italic: true },
+            list_marker: { fg: "#64C832", bold: true, italic: true },
+          },
+        }),
+      );
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ theme: "probe-marks" }));
+      writeFileSync(stderrPath, "");
+
+      const lines: string[] = [];
+      for (let index = 1; index <= 8; index += 1) {
+        const id = String(index).padStart(2, "0");
+        lines.push(`> - item${id} alpha beta gamma delta epsilon`);
+        lines.push(`> > - deep${id} alpha beta gamma delta`);
+        lines.push(`${index + 9}. numbered${id} alpha beta gamma`);
+        lines.push(`###### │ hrail${id} alpha beta gamma delta`);
+        lines.push(`###### • hbull${id} alpha beta gamma delta`);
+        lines.push(`###### ☐ hbox${id} alpha beta gamma delta`);
+      }
+      // Each item's rows after its first are under its text, and a
+      // heading's second row, its last two words, starts as prose does.
+      const badRows = (grid: string[]): string[] => {
+        const bad: string[] = [];
+        for (const [index, row] of grid.entries()) {
+          const next = grid[index + 1] ?? "";
+          if (/^ {2}│ • item\d\d /.test(row) && next !== "  │   delta epsilon") bad.push(`${row} / ${next}`);
+          if (/^ {2}│ │ • deep\d\d /.test(row) && next !== "  │ │   gamma delta") bad.push(`${row} / ${next}`);
+          if (/^ {3}\d\d\. numbered\d\d /.test(row) && next !== "       beta gamma") bad.push(`${row} / ${next}`);
+          if (/^ {2}[│•☐] h(rail|bull|box)\d\d /.test(row) && next !== "  gamma delta") bad.push(`${row} / ${next}`);
+        }
+        return bad;
+      };
+      const expectRows = (grid: string[]): void => {
+        expect(badRows(grid)).toEqual([]);
+        expect(grid.filter((row) => /^ {2}│ • item\d\d /.test(row)).length).toBe(8);
+        expect(grid.filter((row) => /^ {2}│ │ • deep\d\d /.test(row)).length).toBe(8);
+        expect(grid.filter((row) => /^ {3}\d\d\. numbered\d\d /.test(row)).length).toBe(8);
+        expect(grid.filter((row) => /^ {2}[│•☐] h(rail|bull|box)\d\d /.test(row)).length).toBe(24);
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-paced-themed-markers-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "pacer,resize",
+        },
+        stderrPath,
+        width: 30,
+        height: 120,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Stream themed lists and headings.");
+      // Each part gets ticks of its own: the pacer shows a backlog within
+      // about 100 ms.
+      for (let index = 0; index < lines.length; index += 3) {
+        held.send(lines.slice(index, index + 3).join("\n") + "\n");
+        await Bun.sleep(150);
+      }
+      held.send("\n");
+      await session.waitForText("hbox08", TIMEOUT);
+      held.release("PACED_THEMED_DONE\n");
+      await session.waitForReplyAndTurnEnd("PACED_THEMED_DONE", TIMEOUT);
+      expectRows(await session.capturePaneGrid());
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+
+      // The transcript keeps the paced text, so a resize draws it again.
+      await session.resizeWindow(31, 120, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 1);
+      await session.resizeWindow(30, 120, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 2);
+      await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
+      expectRows(await session.capturePaneGrid());
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
     },
     90_000,
   );

@@ -80,6 +80,7 @@ const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
+const link_rows = @import("../core/shared/link_rows.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
@@ -1111,12 +1112,7 @@ const AcpContext = struct {
     }
 
     fn sendToolCallCompletedWithCommandResult(self: *AcpContext, tool_call_id: []const u8, result_text: ?[]const u8, command_result_json: ?[]const u8) !void {
-        try self.finishCommandOutput(tool_call_id);
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .completed, result_text, command_result_json);
-        try self.sendUpdate(out.writer.buffered());
-        self.markCardFinished(tool_call_id);
+        try self.sendToolCallFinal(tool_call_id, .completed, result_text, command_result_json);
     }
 
     fn sendToolCallError(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8) !void {
@@ -1124,10 +1120,19 @@ const AcpContext = struct {
     }
 
     fn sendToolCallErrorWithCommandResult(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8, command_result_json: ?[]const u8) !void {
+        try self.sendToolCallFinal(tool_call_id, .failed, err_text, command_result_json);
+    }
+
+    /// A call's final update. Its text is the tool's whole output, which a
+    /// client often shows in place of the output it streamed, so it loses
+    /// its escapes as the streamed output does (`stripAnsiAlloc`).
+    fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8, command_result_json: ?[]const u8) !void {
         try self.finishCommandOutput(tool_call_id);
+        const plain = if (text) |value| try stripAnsiAlloc(self.alloc, value) else null;
+        defer if (plain) |value| if (value.ptr != text.?.ptr) self.alloc.free(value);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, .failed, err_text, command_result_json);
+        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, status, plain, command_result_json);
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
     }
@@ -1814,34 +1819,13 @@ const AcpElicitationResponderContext = struct {
     }
 };
 
-const Osc8Link = struct {
-    uri: []const u8,
-    end: usize,
-};
-
-/// Parses an OSC-8 hyperlink sequence (`ESC ]8;params;uri ST`) starting at
-/// `index`. An empty uri marks the end of a hyperlink span.
-fn parseOsc8Link(text: []const u8, index: usize) ?Osc8Link {
-    if (!std.mem.startsWith(u8, text[index..], "\x1b]8;")) return null;
-    const end = display_width.ansiSequenceEnd(text, index);
-    var body_end = end;
-    if (body_end > index and text[body_end - 1] == 0x07) {
-        body_end -= 1;
-    } else if (body_end >= index + 2 and text[body_end - 2] == 0x1b and text[body_end - 1] == '\\') {
-        body_end -= 2;
-    }
-    const body_start = index + "\x1b]8;".len;
-    if (body_end < body_start) return null;
-    const body = text[body_start..body_end];
-    const separator = std.mem.findScalar(u8, body, ';') orelse return null;
-    return .{ .uri = body[separator + 1 ..], .end = end };
-}
-
 /// Removes ANSI escape sequences so ACP clients receive Markdown-compatible
 /// text. OSC-8 hyperlinks become Markdown links so their targets survive the
-/// conversion. Returns the original slice when no escape byte is present;
+/// conversion; a link whose address fx's own Markdown would not link
+/// (`text_utils.isLinkAddressText`), such as one with a control byte, keeps
+/// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
-fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
+pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
     if (std.mem.findScalar(u8, text, 0x1b) == null) return text;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -1849,20 +1833,21 @@ fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
-            if (parseOsc8Link(text, index)) |link| {
-                if (link.uri.len > 0) {
-                    if (open_link_uri == null) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            // An OSC 8 is read as the terminal reads it (`link_rows`): one
+            // that never ends or has no second `;` links nothing.
+            if (link_rows.linkAddress(text[index..end])) |address| {
+                if (address.len > 0) {
+                    if (open_link_uri == null and text_utils.isLinkAddressText(address)) {
                         try out.append(alloc, '[');
-                        open_link_uri = link.uri;
+                        open_link_uri = address;
                     }
                 } else if (open_link_uri) |uri| {
                     try appendMarkdownLinkClose(alloc, &out, uri);
                     open_link_uri = null;
                 }
-                index = link.end;
-            } else {
-                index = display_width.ansiSequenceEnd(text, index);
             }
+            index = end;
         } else {
             try out.append(alloc, text[index]);
             index += 1;
@@ -2710,7 +2695,7 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the
-        // notice, or the whole turn when it asks an open question again (D116).
+        // notice, or the whole turn when it asks an open question again (D118).
         try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
@@ -8550,6 +8535,150 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
     const unterminated = try stripAnsiAlloc(alloc, "\x1b]8;;https://example.com\x1b\\split chunk");
     defer alloc.free(unterminated);
     try std.testing.expectEqualStrings("[split chunk](https://example.com)", unterminated);
+}
+
+// From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
+// never ends for a link's opener, which no terminal does (`link_rows`).
+test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
+    const alloc = std.testing.allocator;
+    const cut = try stripAnsiAlloc(alloc, "see \x1b]8;;https://example.com");
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings("see ", cut);
+
+    const no_separator = try stripAnsiAlloc(alloc, "\x1b]8;https://example.com\x1b\\docs");
+    defer alloc.free(no_separator);
+    try std.testing.expectEqualStrings("docs", no_separator);
+}
+
+test "stripAnsiAlloc keeps only the text of a link whose address could hide part of it" {
+    // A client shows the Markdown as text, so an address with a control
+    // byte or a character that turns text around makes no link, as fx's own
+    // Markdown makes none (`text_utils.isLinkAddressText`).
+    const alloc = std.testing.allocator;
+    const escape = try stripAnsiAlloc(alloc, "\x1b]8;;a\x1bb\x07c");
+    defer alloc.free(escape);
+    try std.testing.expectEqualStrings("c", escape);
+
+    const control = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07 ready");
+    defer alloc.free(control);
+    try std.testing.expectEqualStrings("docs ready", control);
+
+    const turned = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example/\u{202e}gpj.exe\x1b\\docs\x1b]8;;\x1b\\");
+    defer alloc.free(turned);
+    try std.testing.expectEqualStrings("docs", turned);
+
+    // An opener that makes no link leaves the link already open as it was.
+    const inside = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07");
+    defer alloc.free(inside);
+    try std.testing.expectEqualStrings("[ab](https://a.example)", inside);
+}
+
+/// The most bytes of an input that `fuzzStripAnsi` reads. A saved input past
+/// it reads as empty.
+const acp_strip_ansi_buffer_bytes = 1024;
+
+/// Checks `stripAnsiAlloc` on fuzzed text, and `link_rows.linkAddress` on
+/// each escape sequence in it (FXC-4316). The text must be every byte that
+/// is no escape, in order, and each link's Markdown: a `[` where a link
+/// whose address fx's Markdown would link opens, and `](address)` where it
+/// closes or the text ends. No escape byte reaches the client.
+fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var open_address: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            try expected.append(alloc, text[index]);
+            index += 1;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(text, index);
+        try std.testing.expect(end > index and end <= text.len);
+        const sequence = text[index..end];
+        index = end;
+        const address = link_rows.linkAddress(sequence) orelse {
+            // Null only for no OSC 8, or one with no terminator, or with no
+            // `;` before its terminator.
+            if (std.mem.startsWith(u8, sequence, link_rows.osc8_prefix)) {
+                const terminator_len: usize = if (std.mem.endsWith(u8, sequence, "\x07"))
+                    1
+                else if (std.mem.endsWith(u8, sequence, "\x1b\\"))
+                    2
+                else
+                    0;
+                if (terminator_len > 0 and sequence.len >= link_rows.osc8_prefix.len + terminator_len) {
+                    const payload = sequence[link_rows.osc8_prefix.len .. sequence.len - terminator_len];
+                    try std.testing.expect(std.mem.findScalar(u8, payload, ';') == null);
+                }
+            }
+            continue;
+        };
+        const terminator: []const u8 = if (std.mem.endsWith(u8, sequence, "\x07")) "\x07" else "\x1b\\";
+        const params_end = @intFromPtr(address.ptr) - @intFromPtr(sequence.ptr) - 1;
+        try std.testing.expect(params_end >= link_rows.osc8_prefix.len);
+        const params = sequence[link_rows.osc8_prefix.len..params_end];
+        try std.testing.expect(std.mem.findScalar(u8, params, ';') == null);
+        const rebuilt = try std.mem.concat(alloc, u8, &.{ link_rows.osc8_prefix, params, ";", address, terminator });
+        defer alloc.free(rebuilt);
+        try std.testing.expectEqualStrings(sequence, rebuilt);
+        if (address.len > 0) {
+            if (open_address == null and text_utils.isLinkAddressText(address)) {
+                try expected.append(alloc, '[');
+                open_address = address;
+            }
+        } else if (open_address) |open| {
+            try expected.appendSlice(alloc, "](");
+            try expected.appendSlice(alloc, open);
+            try expected.append(alloc, ')');
+            open_address = null;
+        }
+    }
+    if (open_address) |open| {
+        try expected.appendSlice(alloc, "](");
+        try expected.appendSlice(alloc, open);
+        try expected.append(alloc, ')');
+    }
+
+    const stripped = try stripAnsiAlloc(alloc, text);
+    defer if (stripped.ptr != text.ptr) alloc.free(stripped);
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
+        try std.testing.expect(stripped.ptr == text.ptr and stripped.len == text.len);
+        return;
+    }
+    try std.testing.expectEqualStrings(expected.items, stripped);
+    try std.testing.expect(std.mem.findScalar(u8, stripped, 0x1b) == null);
+}
+
+test "stripAnsiAlloc keeps the text and links of fuzzed escapes as the terminal reads them" {
+    try std.testing.fuzz({}, fuzzStripAnsi, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "plain **markdown** [text](here)",
+            "\x1b[31mred\x1b[0m and \x1b]8;;https://a.example\x1b\\link\x1b]8;;\x1b\\",
+            "\x1b]8;id=1;https://a.example/b;c\x07docs\x1b]8;;\x07 ready",
+            "\x1b]8;id=1\x07no link",
+            "see \x1b]8;;https://a.example",
+            "\x1b]8;;https://a.example\x1b\\open at the end",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;https://b.example\x07b\x1b]8;;\x07",
+            "\x1b]8;;\x07lone close",
+            "Build failed\x1b(B\x1b[m\n",
+            "\x1b",
+            "\x1b[",
+            "\x1b]8;;a\x1bb\x07c",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07",
+            "\x1b]8;;https://a.example/\u{202e}gpj.exe\x1b\\docs\x1b]8;;\x1b\\",
+        }) ++ @import("fuzz_corpus").acp_strip_ansi.*),
+    });
+}
+
+test "every saved input of the acp_strip_ansi fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_strip_ansi, acp_strip_ansi_buffer_bytes);
 }
 
 test "ACP pending tool_call updates keep provider ids stable and dedupe" {

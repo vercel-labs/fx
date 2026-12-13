@@ -1689,8 +1689,10 @@ pub const WorkerRuntime = struct {
     /// Whether a turn other than `turn_id` began after it: its rows and
     /// lines follow `turn_id`'s on the screen, so a notice of `turn_id` says
     /// "Cancelled" below them, never on them
-    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows). False
+    /// for 0, no turn, which no turn begins after.
     pub fn laterTurnBegan(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
@@ -5442,18 +5444,52 @@ test "permission request ids continue from a relaunched process's count and neve
     try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
 }
 
-fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
-    try runtime.postMail(alloc, .{
-        .author = .parent,
-        .prompt = try alloc.dupe(u8, "work"),
-        .images = &.{},
-        .model = try alloc.dupe(u8, "test-model"),
-        .api_key = try alloc.dupe(u8, "test-key"),
-        .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-        .grants = try alloc.alloc(types.PermissionGrant, 0),
+fn enqueueTestCompaction(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
+    const model = try alloc.dupe(u8, "provider/model");
+    errdefer alloc.free(model);
+    const api_key = try alloc.dupe(u8, "key");
+    errdefer alloc.free(api_key);
+    const task: ContextCompactionTask = .{
         .turn_id = turn_id,
-    });
+        .model = model,
+        .api_key = api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+    };
+    runtime.enqueueContextCompaction(task) catch |err| {
+        types.freeHistoryTurnSlice(alloc, task.history);
+        return err;
+    };
+}
+
+test "the queued work test helpers free what they made when an allocation fails" {
+    // From #6035's deep review: queueTestPrompt and the compaction tasks the
+    // tests built left their earlier copies when a later allocation failed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            {
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try queueTestPrompt(alloc, &runtime, 7);
+                try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
+            }
+            {
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try enqueueTestCompaction(alloc, &runtime, 41);
+                try std.testing.expectEqual(ContextCompactionStatus.queued, runtime.contextCompactionStatus());
+            }
+        }
+    }.run, .{});
+}
+
+fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
+    var prompt = try makePrompt(alloc, "work", "test-model");
+    prompt.author = .parent;
+    prompt.turn_id = turn_id;
+    runtime.postMail(alloc, prompt) catch |err| {
+        freeQueuedPrompt(alloc, prompt);
+        return err;
+    };
 }
 
 test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" {
@@ -6121,12 +6157,7 @@ test "manual compaction is a typed worker item and not a prompt" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
 
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
@@ -6146,12 +6177,7 @@ test "session transition queue clearing settles only the dropped compaction iden
         for ([_]bool{ false, true }) |newer_activity| {
             var runtime: WorkerRuntime = .{};
             defer runtime.deinit(alloc);
-            try runtime.enqueueContextCompaction(.{
-                .turn_id = 41,
-                .model = try alloc.dupe(u8, "provider/model"),
-                .api_key = try alloc.dupe(u8, "key"),
-                .history = try alloc.alloc(types.HistoryTurn, 0),
-            });
+            try enqueueTestCompaction(alloc, &runtime, 41);
             const queued = runtime.compactionActivitySnapshot();
             if (newer_activity) _ = runtime.beginCompactionActivity(.manual, null);
             const observed = runtime.compactionActivitySnapshot();
@@ -6185,12 +6211,7 @@ test "queued manual compaction can be cancelled before worker execution" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
 
     try std.testing.expectEqual(ContextCompactionStatus.queued, runtime.contextCompactionStatus());
     try std.testing.expect(runtime.cancelContextCompaction(alloc));
@@ -6205,12 +6226,7 @@ test "running manual compaction cancellation uses the worker cancel flag" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
     defer freeWorkItem(alloc, taken);
@@ -6782,6 +6798,77 @@ test "context compaction acknowledgment commits or fails before worker continuat
             try std.testing.expect(runtime.queued_history[0] == .compacted_summary);
         }
     }
+}
+
+test "a compaction the worker hands over waits behind the finish it pushed before, also after a drain gives the events back" {
+    // The main loop takes them in this order, so it commits the finished
+    // turn before it saves the compaction (`tests/tla/subagent/MainMail.tla`
+    // CommitBeforeCompaction).
+    const Probe = struct {
+        failure: ?anyerror = null,
+        commits: usize = 0,
+
+        fn run(self: *@This(), runtime: *WorkerRuntime) void {
+            runtime.commitContextCompaction(std.testing.allocator, .{
+                .summary = @constCast("<context_handoff>checkpoint</context_handoff>"),
+                .removed_turn_count = 1,
+                .compaction_count = 1,
+            }, null, null, 8) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commits += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    // Turn 41 finished, and the main loop has not committed it yet.
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    // The next turn compacts and waits for the save.
+    var probe: Probe = .{};
+    const thread = try std.Thread.spawn(.{}, Probe.run, .{ &probe, &runtime });
+    var joined = false;
+    defer if (!joined) {
+        runtime.requestShutdown();
+        thread.join();
+    };
+    {
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.pending().len < 2) try runtime.waitForChange();
+    }
+    var taken = runtime.takeEvents();
+    var taken_owned = true;
+    errdefer if (taken_owned) {
+        for (taken.items) |event| freeWorkerEvent(alloc, event);
+        taken.deinit(alloc);
+    };
+    try std.testing.expectEqual(@as(usize, 2), taken.items.len);
+    try std.testing.expect(taken.items[0] == .finish_prompt);
+    try std.testing.expect(taken.items[1] == .context_compaction);
+    // A drain stops before either and gives both back, after a newer event came.
+    const notice: types.SemanticNotice = .{ .topic = "", .tone = .neutral, .body = "newer" };
+    try runtime.pushEvent(alloc, .{ .error_text = &notice });
+    try runtime.giveBackEvents(alloc, taken, 0, .{ .head_segment = null, .budget_stop = false });
+    taken_owned = false;
+    var events = runtime.takeEvents();
+    defer events.deinit(alloc);
+    defer for (events.items) |event| freeWorkerEvent(alloc, event);
+    try std.testing.expectEqual(@as(usize, 3), events.items.len);
+    try std.testing.expect(events.items[0] == .finish_prompt);
+    try std.testing.expect(events.items[1] == .context_compaction);
+    try std.testing.expect(events.items[2] == .error_text);
+    runtime.resolveContextCompaction(alloc, events.items[1].context_compaction.*, &probe, Probe.commit);
+    thread.join();
+    joined = true;
+    try std.testing.expect(probe.failure == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.commits);
 }
 
 test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
@@ -7772,14 +7859,22 @@ test "worker dupeToolResultMemory preserves view_cap_bytes" {
 
 /// A prompt the user typed. A test of another author's prompt sets `author`.
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
+    const prompt_text = try alloc.dupe(u8, text);
+    errdefer alloc.free(prompt_text);
+    const model_copy = try alloc.dupe(u8, model);
+    errdefer alloc.free(model_copy);
+    const api_key = try alloc.dupe(u8, "key");
+    errdefer alloc.free(api_key);
+    const history = try alloc.alloc(types.HistoryTurn, 0);
+    errdefer alloc.free(history);
     return .{
         .author = .user,
-        .prompt = try alloc.dupe(u8, text),
+        .prompt = prompt_text,
         .images = &.{},
-        .model = try alloc.dupe(u8, model),
-        .api_key = try alloc.dupe(u8, "key"),
+        .model = model_copy,
+        .api_key = api_key,
         .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .history = history,
         .grants = try alloc.alloc(types.PermissionGrant, 0),
     };
 }
@@ -8452,12 +8547,7 @@ test "interactive prompt during running manual compaction waits without cancelli
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    try runtime.enqueueContextCompaction(.{
-        .turn_id = 41,
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    });
+    try enqueueTestCompaction(alloc, &runtime, 41);
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
     defer freeWorkItem(alloc, taken);
@@ -10605,8 +10695,11 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     try std.testing.expectEqual(types.PermissionMode.auto, job.permission_mode);
 
     const grant_source = try alloc.alloc(types.PermissionGrant, 1);
+    grant_source[0] = makeGrant(alloc, "read_file", "/tmp/a", 0) catch |err| {
+        alloc.free(grant_source);
+        return err;
+    };
     defer types.freePermissionGrantSlice(alloc, grant_source);
-    grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a", 0);
     try runtime.syncQueuedPromptPermissionState(alloc, grant_source, .{
         .mode = .auto,
     });
@@ -13541,12 +13634,32 @@ test "a plain give-back carries no segment scan or continuation" {
 
 fn makePromptWithHistory(alloc: std.mem.Allocator, text: []const u8, earlier: []const u8) !QueuedPrompt {
     var prompt = try makePrompt(alloc, text, "model");
-    alloc.free(prompt.history);
+    errdefer freeQueuedPrompt(alloc, prompt);
     const history = try alloc.alloc(types.HistoryTurn, 1);
     errdefer alloc.free(history);
     history[0] = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{ .user = .{ .text = @constCast(earlier) } } });
+    alloc.free(prompt.history);
     prompt.history = history;
     return prompt;
+}
+
+test "the test prompt helpers free what they made when an allocation fails" {
+    // From #5973's deep review: makePrompt and makePromptWithHistory left
+    // their earlier copies when a later allocation failed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const plain = try makePrompt(alloc, "hello", "model");
+            defer freeQueuedPrompt(alloc, plain);
+            const with_history = try makePromptWithHistory(alloc, "hello", "earlier");
+            defer freeQueuedPrompt(alloc, with_history);
+            const with_grant = try makePromptWithGrant(alloc, "hello", "model", "read_file", "/tmp/a");
+            defer freeQueuedPrompt(alloc, with_grant);
+            try std.testing.expectEqualStrings("hello", plain.prompt);
+            try std.testing.expectEqualStrings("model", plain.model);
+            try std.testing.expectEqual(@as(usize, 1), with_history.history.len);
+            try std.testing.expectEqualStrings("/tmp/a", with_grant.grants[0].target_path);
+        }
+    }.run, .{});
 }
 
 test "a subagent's worker hands back feedback its cancelled turn left and starts the next run with that run's history" {
@@ -15501,4 +15614,20 @@ test "the pending user prompts count each typed prompt that has not started, kep
     const not_durable = WorkerRuntime.pendingUserPromptsIn(&queued, false);
     try std.testing.expectEqual(@as(usize, 0), not_durable.recorded);
     try std.testing.expectEqual(@as(usize, 3), not_durable.unrecorded);
+}
+
+test "a later turn began after an earlier turn, and after no turn never" {
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    try std.testing.expect(!worker.laterTurnBegan(0));
+    try std.testing.expect(worker.beginDirectProcessing(41));
+    try std.testing.expect(!worker.laterTurnBegan(41));
+    worker.finishProcessing();
+    try std.testing.expect(worker.beginDirectProcessing(42));
+    try std.testing.expect(worker.laterTurnBegan(41));
+    try std.testing.expect(!worker.laterTurnBegan(42));
+    // 0 is no turn: no turn begins after it
+    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
+    try std.testing.expect(!worker.laterTurnBegan(0));
+    worker.finishProcessing();
 }

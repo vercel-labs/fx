@@ -601,6 +601,7 @@ pub fn composeHintRow(
     // the status names a key to press, and the count also shows in the wait
     // row and the agent list.
     var note_buf: [max_status_line_len]u8 = undefined;
+    const fitted_note = fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf);
     const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and ctx.gate_status.len == 0 and
         ctx.hook_status.len == 0 and ctx.status_note.len > 0;
     const status_text = if (ctx.waiting_note.len > 0)
@@ -612,7 +613,7 @@ pub fn composeHintRow(
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
     else if (ctx.status_note.len > 0)
-        fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf)
+        fitted_note
     else if (ctx.trace_status.len > 0)
         ctx.trace_status
     else
@@ -629,29 +630,30 @@ pub fn composeHintRow(
     // composer and needs the same cue. The armed interrupt indicator outranks
     // both: it guards an irreversible cancel of active work.
     const cue_shown = ctx.esc_interrupt_armed or ctx.esc_clear_armed;
-    // A note can tell of input typed into the question, such as an edit over the input limit, so it shows on the
-    // question's row too, beside the whole hint, as on a menu's row (`addStatusNote`), never cutting the hint.
-    const question_note = !cue_shown and question_hint != null and shows_note;
-    // The right side holds the status parts: a status, a note of either tone, the count, and the agent label.
-    const right_is_status = !cue_shown and question_hint == null and danger_text.len == 0;
+    // A note can tell of input typed into a question or a sign-in key, such as an edit over the input limit, so on
+    // those rows it shows beside the whole hint, as on a menu's row (`addStatusNote`), never cutting the hint. Their
+    // right side holds no status, so the note shows whatever status the status line would hold.
+    const side_note = ctx.status_note.len > 0 and !cue_shown and
+        (question_hint != null or (auth_hint != null and !ctx.ctrl_c_pending and danger_text.len == 0));
+    // A note's warning tone is only its color: like any status, it gives way to a cue and never cuts the model line
+    // too far. Only the danger banner keeps its place.
+    const red_note = shows_note and ctx.status_note_warns and fitted_note.len > 0;
     var right: HintRowRight = if (ctx.esc_interrupt_armed)
         .{ .text = esc_interrupt_hint, .kind = .cue }
     else if (ctx.esc_clear_armed)
         .{ .text = "esc again to clear", .kind = .cue }
-    else if (question_hint != null)
+    else if (question_hint != null or side_note)
         .{ .text = "", .kind = .cue }
     else if (danger_text.len > 0)
-        .{ .text = danger_text, .kind = .warning }
-    else if (shows_note and ctx.status_note_warns)
-        .{ .text = indicated_text, .kind = .warning }
+        .{ .text = danger_text, .kind = .danger, .red = true }
     else
-        .{ .text = indicated_text, .kind = .status };
+        .{ .text = indicated_text, .kind = .status, .red = red_note };
     var beside_buf: [max_status_line_len]u8 = undefined;
     var layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
-    // The count gives way first, whatever the tone of the status beside it: a warning note keeps its place.
-    if (right_is_status and (!layout.right_shown or layout.left_cut)) {
+    // The count gives way first, whatever the tone of the status beside it.
+    if (right.kind == .status and (!layout.right_shown or layout.left_cut)) {
         if (without_count) |text| {
-            right = .{ .text = text, .kind = right.kind };
+            right.text = text;
             layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
         }
     }
@@ -666,11 +668,11 @@ pub fn composeHintRow(
     if (layout.right_shown) {
         const tag_col: u16 = @intCast(width_usize - display_width.visibleWidth(right.text) + 1);
         try row_text.appendAbsoluteColumn(alloc, &row, tag_col);
-        try row.appendSlice(alloc, if (right.kind == .warning) ui_render.red_style else ui_render.dim_style);
+        try row.appendSlice(alloc, if (right.red) ui_render.red_style else ui_render.dim_style);
         try row.appendSlice(alloc, right.text);
         try row.appendSlice(alloc, ui_render.reset_style);
     }
-    if (question_note) try addStatusNote(alloc, &row, ctx, width, false);
+    if (side_note) try addStatusNote(alloc, &row, ctx, width, false);
 
     return row;
 }
@@ -715,7 +717,7 @@ fn layoutHintRow(
     const width_usize: usize = width;
     const right_width = display_width.visibleWidth(right.text);
     const right_fits = right_width > 0 and switch (right.kind) {
-        .warning, .cue => width_usize >= right_width,
+        .danger, .cue => width_usize >= right_width,
         .status => width_usize > right_width,
     };
     if (!right_fits) return whole_row;
@@ -760,7 +762,7 @@ const note_gap_columns: usize = 4;
 
 /// Puts the status note at the right end of `row`, the hint row a menu or an approval draws in place of the status
 /// line, so a note about input into the menu still shows. When the row has no room for it, the note takes the row's
-/// place for its few seconds, unless `keep_row`: an approval's keys always stay.
+/// place for its few seconds, unless `keep_row`: an approval's keys and a pending Ctrl+C's quit cue always stay.
 pub fn addStatusNote(alloc: Allocator, row: *std.ArrayList(u8), ctx: RenderContext, width: u16, keep_row: bool) !void {
     if (ctx.status_note.len == 0) return;
     const width_usize: usize = width;
@@ -787,12 +789,13 @@ pub fn addStatusNote(alloc: Allocator, row: *std.ArrayList(u8), ctx: RenderConte
 /// letter or two.
 const min_hint_columns: u16 = 8;
 
-/// The text on the right of the hint row, and how it shares the row: a status
-/// can give way to the left hint, and an esc cue or the red warning that fits
-/// the row never does.
+/// The text on the right of the hint row, how it shares the row, and its tone.
+/// A status, a note of either tone included, can give way to the left hint, and
+/// an esc cue or the danger banner that fits the row never does.
 const HintRowRight = struct {
     text: []const u8,
-    kind: enum { cue, warning, status },
+    kind: enum { cue, danger, status },
+    red: bool = false,
 };
 
 fn buildModelHintLine(approval_active: bool, ctx: RenderContext, width: u16, out: []u8) []const u8 {
@@ -1877,12 +1880,12 @@ test "the hint row reads its left text only up to the columns it has" {
         try appendHintCut(alloc, &row, text.items, 20, "");
         reads[index][0] = display_width.unitReadsForTest() - before;
         try std.testing.expect(std.mem.endsWith(u8, row.items, "\u{2026}"));
-        // The split of the row between that hint and a warning on its right.
+        // The split of the row between that hint and the danger banner on its right.
         var input = InputRuntime{};
         defer input.deinit(alloc);
         var beside: [256]u8 = undefined;
         before = display_width.unitReadsForTest();
-        const layout = layoutHintRow(false, testRenderContext(&input), text.items, false, .{ .text = "warn", .kind = .warning }, 40, &beside);
+        const layout = layoutHintRow(false, testRenderContext(&input), text.items, false, .{ .text = "warn", .kind = .danger, .red = true }, 40, &beside);
         reads[index][1] = display_width.unitReadsForTest() - before;
         try std.testing.expect(layout.right_shown and layout.left_cut);
     }
@@ -2578,6 +2581,126 @@ test "a warning status note shows while a subagent works: the subagents' count g
         try std.testing.expect(std.mem.find(u8, row.items, ui_render.red_style) != null);
         // The model name stays whole.
         try std.testing.expect(std.mem.find(u8, hintRowLeftText(row.items, &left_buf), "gpt-5.1") != null);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 80);
+    }
+}
+
+/// The bytes after the move to a hint row's right-side text, which start with that text's style.
+fn hintRowRightPart(row: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(row, i);
+            if (row[end - 1] == 'G') return row[end..];
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+test "a pending ctrl+c keeps its whole cue beside a warning note, with or without a subagent working" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    for ([_][]const u8{ "", "1 subagent working" }) |working| {
+        var ctx = testRenderContext(&input);
+        ctx.ctrl_c_pending = true;
+        ctx.agent_label = "main ↓";
+        ctx.working_note = working;
+        ctx.status_note_warns = true;
+        var left_buf: [256]u8 = undefined;
+        var right_buf: [512]u8 = undefined;
+
+        // A note too long to fit beside the cue gives way for the cue's few seconds.
+        ctx.status_note = "Copy target not found. Type /copy followed by a space to see targets.";
+        var long = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
+        defer long.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("press ctrl+c again to exit", hintRowLeftText(long.items, &left_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(long.items) <= 80);
+
+        // A note that fits beside the whole cue shows there, in its warning tone.
+        ctx.status_note = "Copy failed.";
+        var short = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
+        defer short.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("press ctrl+c again to exit", hintRowLeftText(short.items, &left_buf));
+        try std.testing.expect(std.mem.startsWith(u8, hintRowRightText(short.items, &right_buf), "Copy failed."));
+        try std.testing.expect(std.mem.startsWith(u8, hintRowRightPart(short.items), ui_render.red_style));
+    }
+}
+
+test "a warning note cut to nothing leaves the agent label in its usual tone" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.agent_label = "main ↓";
+    ctx.status_note = "Copy target not found. Type /copy followed by a space to see targets.";
+    ctx.status_note_warns = true;
+    var right_buf: [256]u8 = undefined;
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 19);
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("main ↓", hintRowRightText(row.items, &right_buf));
+    try std.testing.expect(std.mem.startsWith(u8, hintRowRightPart(row.items), ui_render.dim_style));
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 19);
+}
+
+test "a question row shows a status note while an update, a wait, a gate, or a hook holds the status" {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try syncHintTestQuestion(&prompt);
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const hint = "1–4 choose now    ↑↓ options    enter answer    esc cancel";
+    const note = "No assistant reply to copy right now.";
+    for (0..4) |held| {
+        var ctx = testRenderContext(&input);
+        ctx.question = prompt.projection();
+        switch (held) {
+            0 => ctx.upgrade_status = "update ready: ctrl+g to reload",
+            1 => ctx.waiting_note = "waiting for 1 subagent",
+            2 => ctx.gate_status = "gate: checking",
+            else => ctx.hook_status = "hook: running",
+        }
+        ctx.status_note = note;
+        var left_buf: [256]u8 = undefined;
+        var right_buf: [256]u8 = undefined;
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(hint, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(note, hintRowRightText(row.items, &right_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
+    }
+}
+
+test "a sign-in key row keeps its whole hint and shows a status note beside it, neutral or warning" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const hint = "enter saves     esc cancels     profile file";
+    const note = "Sign-in is unavailable until the current work finishes. Try again then.";
+    for ([_]bool{ false, true }) |warns| {
+        var ctx = testRenderContext(&input);
+        ctx.agent_label = "main ↓";
+        ctx.auth_picker = .{
+            .active = true,
+            .available_sources = .empty,
+            .selected_choice = null,
+            .active_source = null,
+            .include_skip = false,
+            .stage = .api_key,
+            .api_key_inline = true,
+            .api_key_backend_label = "profile file",
+        };
+        ctx.status_note = note;
+        ctx.status_note_warns = warns;
+        var left_buf: [256]u8 = undefined;
+        var right_buf: [256]u8 = undefined;
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .shown, 80);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(hint, hintRowLeftText(row.items, &left_buf));
+        const right = hintRowRightText(row.items, &right_buf);
+        try std.testing.expect(right.len > "Sign-in is".len);
+        try std.testing.expect(std.mem.startsWith(u8, note, std.mem.trimEnd(u8, right, "…")));
+        try std.testing.expectEqual(warns, std.mem.startsWith(u8, hintRowRightPart(row.items), ui_render.red_style));
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 80);
     }
 }

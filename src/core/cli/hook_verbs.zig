@@ -315,7 +315,7 @@ fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: u
 }
 
 /// Appends a problem for each name a hook's matcher spells out that fx no
-/// longer uses (`control_names.retired`): no tool event carries it, so the
+/// longer uses (`control_names.isRetired`): no tool event carries it, so the
 /// hook never runs for it. `copy` copies the file path into `arena`, for a
 /// result that outlives `loaded`.
 fn appendMatcherProblems(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, problems: *std.ArrayList(output_contracts.HookProblem), copy: bool) !void {

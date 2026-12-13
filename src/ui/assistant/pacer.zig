@@ -779,8 +779,16 @@ const RestoreLog = struct {
     }
 
     /// Notes that the shown text ended a line, which ends every span for
-    /// the retint's close pairing but not for the terminal.
+    /// the retint's close pairing (`theme_retint.Retint`) but not for the
+    /// terminal. A line that ends with no style on leaves the terminal
+    /// nothing to draw again either, so the log drops what came before it,
+    /// and a restore inside the next line's marker holds only that line's
+    /// own SGRs, which the reply wrap reads back exactly (FXC-4335).
     fn noteLineEnd(self: *RestoreLog, state: SgrState) void {
+        if (!state.isActive()) {
+            self.clear();
+            return;
+        }
         if (self.len == 0 or self.bytes[self.len - 1] == '\n') return;
         if (self.len == max_bytes) self.collapse(state, "limit");
         self.bytes[self.len] = '\n';
@@ -823,6 +831,10 @@ const RestoreLog = struct {
         self.len = retinted.len;
     }
 };
+
+/// The most bytes a restore after a tick holds after its reset, past which
+/// its log collapses to the state it leaves (`RestoreLog`).
+pub const max_restore_bytes = RestoreLog.max_bytes;
 
 /// The SGR state that every SGR in `bytes` leaves, read from no style.
 fn stateAfter(bytes: []const u8) SgrState {
@@ -3408,6 +3420,162 @@ fn logRestoreAfter(text: []const u8, buf: *[RestoreLog.max_bytes]u8) []const u8 
     return buf[0..pacer.restore_log.writeRestore(buf)];
 }
 
+// From #6019's deep review (FXC-4307): a tick that ended inside a quote's
+// rail or a list's marker made the next one start with a reset and the
+// restore log, whose closed dim spans from the lines before ended the
+// wrap's skip of the restore early. So the wrap took a close inside the
+// restore for the rail's, missed the list marker after it, and drew the
+// item's rows as plain quote rows: rows that start under the rail, a
+// bullet alone on its row, and a mark on a tab's blanks.
+test "a paced quoted list draws the rows of the text it paces wherever a tick ends" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    const bullet = "\x1b[2m\xe2\x80\xa2 \x1b[22m";
+    const box = "\x1b[2m\xe2\x98\x90 \x1b[22m";
+    const text = rail ++ bullet ++ "first item alpha beta gamma\n" ++
+        rail ++ "\x1b[2m12.\x1b[22m " ++ box ++ "task alpha beta gamma\n" ++
+        rail ++ bullet ++ "superlongwordthatwr more words here\n" ++
+        rail ++ bullet ++ "\t\u{301}abc def ghi";
+    for ([_]u16{ 14, 22 }) |cols| {
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        for (1..text.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text[0..split]) != split) continue;
+            var pacer: AssistantPacer = .{};
+            defer pacer.deinit(alloc);
+            var cap: TestCapture = .{};
+            defer cap.deinit();
+            try pacer.enqueue(alloc, text);
+            try pacer.emitLen(cap.callbacks(), split);
+            try pacer.emitLen(cap.callbacks(), text.len - split);
+            const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+            defer alloc.free(got);
+            const got_cells = try cellsWithoutEscapes(alloc, got);
+            defer alloc.free(got_cells);
+            errdefer std.debug.print("tick ends after {f} at {d} columns\n", .{ std.zig.fmtString(text[0..split]), cols });
+            try std.testing.expectEqualStrings(want_cells, got_cells);
+        }
+    }
+}
+
+// From #6084's deep review (FXC-4335): the wrap took the `ESC[22m` of a
+// bold and italic theme's marker close, `ESC[39m ESC[22m ESC[23m`, for the
+// whole close; a tick between two SGRs of such a close dropped the marker;
+// and the restore log's closed dim spans from the lines before made the
+// wrap find a close in a level-6 heading that starts as a rail, a bullet,
+// or a box does, so the heading's rows took a marker's indent.
+test "a paced reply draws the rows of the text it paces in every marker style wherever ticks end" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const opens = [_][]const u8{
+        "",
+        "\x1b[38;2;200;100;50m",
+        "\x1b[1;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50;48;2;10;20;30m",
+        "\x1b[3;48;2;10;20;30m",
+    };
+    for (opens) |open| {
+        var theme = shared_theme.fx_dark;
+        theme.quote_open = open;
+        theme.list_marker_open = open;
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        const marker_open = if (open.len == 0) "\x1b[2m" else open;
+        const marker_close = if (open.len == 0) "\x1b[22m" else shared_theme.closingFor(open);
+        const rail = try std.mem.concat(alloc, u8, &.{ marker_open, "\xe2\x94\x82 ", marker_close });
+        defer alloc.free(rail);
+        const bullet = try std.mem.concat(alloc, u8, &.{ marker_open, "\xe2\x80\xa2 ", marker_close });
+        defer alloc.free(bullet);
+        const box = "\x1b[2m\xe2\x98\x90 \x1b[22m";
+        const text = try std.mem.concat(alloc, u8, &.{
+            rail,
+            bullet,
+            "first item alpha beta gamma\n",
+            rail,
+            marker_open,
+            "12.",
+            marker_close,
+            " " ++ box,
+            "task alpha beta gamma\n",
+            rail,
+            rail,
+            bullet,
+            "nested item alpha beta\n",
+            marker_open,
+            "3.",
+            marker_close,
+            " plain item alpha beta\n",
+            "\x1b[2m\xe2\x94\x82 heading alpha beta gamma\x1b[22m\n",
+            "\x1b[2m\xe2\x80\xa2 heading alpha beta gamma\x1b[22m\n",
+            "\x1b[2m\xe2\x98\x90 heading alpha beta gamma\x1b[22m\n",
+            rail,
+            "\x1b[2m\xe2\x94\x82 quoted heading alpha\x1b[22m",
+        });
+        defer alloc.free(text);
+        for ([_]u16{ 14, 22 }) |cols| {
+            const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+            defer alloc.free(want);
+            const want_cells = try cellsWithoutEscapes(alloc, want);
+            defer alloc.free(want_cells);
+            errdefer std.debug.print("theme marker open {f} at {d} columns\n", .{ std.zig.fmtString(open), cols });
+            for (1..text.len) |split| {
+                if (AssistantPacer.emittablePrefixLenInSlice(text[0..split]) != split) continue;
+                errdefer std.debug.print("tick ends after {f}\n", .{std.zig.fmtString(text[0..split])});
+                try expectPacedCells(alloc, text, &.{ split, text.len - split }, cols, want_cells);
+            }
+            // A tick after every character and SGR, so restores come
+            // between every two SGRs of a close.
+            var units: std.ArrayList(usize) = .empty;
+            defer units.deinit(alloc);
+            var at: usize = 0;
+            while (at < text.len) {
+                const len = AssistantPacer.firstCompleteUnitLen(text[at..]);
+                try units.append(alloc, len);
+                at += len;
+            }
+            try expectPacedCells(alloc, text, units.items, cols, want_cells);
+        }
+    }
+}
+
+/// Checks that `text`, shown by ticks of `lens` bytes, draws `want_cells`
+/// at `cols` columns. Test helper.
+fn expectPacedCells(alloc: Allocator, text: []const u8, lens: []const usize, cols: u16, want_cells: []const u8) !void {
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    var pacer: AssistantPacer = .{};
+    defer pacer.deinit(alloc);
+    var cap: TestCapture = .{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, text);
+    for (lens) |len| try pacer.emitLen(cap.callbacks(), len);
+    const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+    defer alloc.free(got);
+    const got_cells = try cellsWithoutEscapes(alloc, got);
+    defer alloc.free(got_cells);
+    try std.testing.expectEqualStrings(want_cells, got_cells);
+}
+
+/// `rows` without their escapes: the characters and marks they draw, and
+/// their line breaks. Test helper; the caller owns it.
+fn cellsWithoutEscapes(alloc: Allocator, rows: []const u8) ![]u8 {
+    var cells: std.ArrayList(u8) = .empty;
+    errdefer cells.deinit(alloc);
+    var index: usize = 0;
+    while (index < rows.len) {
+        if (rows[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(rows, index), index + 1);
+            continue;
+        }
+        try cells.append(alloc, rows[index]);
+        index += 1;
+    }
+    return cells.toOwnedSlice(alloc);
+}
+
 test "a user link or inline code style with an attribute retints on a live theme flip" {
     // From #4835's ship gate: the foreground kept only its own parameters,
     // so it no longer matched a theme style that also sets bold or italic,
@@ -4091,6 +4259,31 @@ test "the restore log keeps every SGR since the last full reset, with a mark at 
     // A reset that also sets something starts the log with itself.
     pacer.updateSgrFromEmitted("\x1b[0;4my");
     try std.testing.expectEqualStrings("\x1b[0;4m", buf[0..pacer.restore_log.writeRestore(&buf)]);
+}
+
+test "the restore log forgets the lines before one that ends with no style on" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    // A rail's and a bullet's dim spans, closed before their line ends.
+    const text = "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m\xe2\x80\xa2 \x1b[22mitem\n\x1b[2m";
+    pacer.updateSgrFromEmitted(text);
+    try std.testing.expectEqualStrings("\x1b[2m", pacer.restore_log.bytes[0..pacer.restore_log.len]);
+    var buf: [RestoreLog.max_bytes]u8 = undefined;
+    try expectRestoreDrawsAsOriginal(alloc, text, buf[0..pacer.restore_log.writeRestore(&buf)]);
+    // A line that ends with a style on keeps its SGRs and the line end.
+    pacer.updateSgrFromEmitted("\x1b[22m\x1b[1mbold\nmore");
+    try std.testing.expectEqualStrings("\x1b[2m\x1b[22m\x1b[1m\n", pacer.restore_log.bytes[0..pacer.restore_log.len]);
+
+    // A collapsed log is forgotten too.
+    var spans: std.ArrayList(u8) = .empty;
+    defer spans.deinit(alloc);
+    for (0..20) |_| try spans.appendSlice(alloc, "\x1b[38;5;1mw\x1b[39m ");
+    var collapsed = AssistantPacer{};
+    collapsed.updateSgrFromEmitted(spans.items);
+    try std.testing.expect(collapsed.restore_log.collapsed);
+    collapsed.updateSgrFromEmitted("\n");
+    try std.testing.expect(!collapsed.restore_log.collapsed);
+    try std.testing.expectEqual(@as(usize, 0), collapsed.restore_log.len);
 }
 
 test "a restore log past its bound collapses to the state's opens and says so in the trace" {

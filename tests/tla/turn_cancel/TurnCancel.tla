@@ -41,6 +41,12 @@
 (* "Cancelled" on rows (Settle, ext.on), a turn's reopening write is two  *)
 (* steps with a cancel between them (RewriteBegin, RewriteLand), and side *)
 (* writers put items into the open log turn (SideWrite).                  *)
+(*                                                                         *)
+(* #5962's deep review found that the screen can lose a notice: a press    *)
+(* that cancelled no turn kept a notice for "no turn", and only one        *)
+(* earlier notice could wait below a later turn. So the model keeps the    *)
+(* screen's notices (Begins, EscNoTurn, ext.lost): NoticeKept says none   *)
+(* is lost before it settles, and HeldNoticesSettle that each names a turn.*)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -80,7 +86,12 @@ Bugs == {"none",
   \* #5620's deep review
   "notice_final_first",      \* the notice asks "final?" before "a later turn began?", and writes on its rows
   "clear_final_after_write", \* a reopened turn stops being final only once its opening write landed
-  "side_write_any_owner"}    \* a side writer puts its turn's item into another turn's open log turn
+  "side_write_any_owner",    \* a side writer puts its turn's item into another turn's open log turn
+  \* #5962's deep review
+  "no_turn_notice",          \* a press that cancelled no turn keeps a notice, in a one-notice slot
+  "one_closing_slot",        \* one earlier notice waits below a later turn; a second is lost
+  \* #5918's deep review
+  "mark_takes_records"}      \* a live session's lone mark takes the compaction records that wait
 
 ASSUME /\ Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
        /\ Full \in BOOLEAN /\ Space \in {"today", "reserved"}
@@ -111,10 +122,14 @@ VARIABLES
   crashed, resumed,
   disk,   \* full: it refuses new blocks; poisoned: D40 marked the session
           \* failed; reserve: the log's reserve is whole; triedFull: the
-          \* turns whose mark the full disk refused
+          \* turns whose mark the full disk refused; due: compaction records
+          \* wait for the next write to take them
   ext     \* lastBegun: the turn that began last; on: where each "Cancelled" was
           \* written; opening, openingMark: a reopening write in flight, and
-          \* whether it carries its turn's mark
+          \* whether it carries its turn's mark; lost: the turns whose notice
+          \* the screen dropped while it said "Cancelling"; noTurnSlot,
+          \* noTurnParked: no_turn_notice's notice of no turn, on the screen's
+          \* slot or below a later turn
 
 core == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
           running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
@@ -131,9 +146,11 @@ TypeOK ==
   /\ logOwner \in 0..MaxTurns
   /\ logHolds \subseteq Ids
   /\ notice \in [Ids -> {"none", "cancelling", "cancelled"}]
-  /\ disk \in [full : BOOLEAN, poisoned : BOOLEAN, reserve : BOOLEAN, triedFull : SUBSET Ids]
+  /\ disk \in [full : BOOLEAN, poisoned : BOOLEAN, reserve : BOOLEAN, triedFull : SUBSET Ids,
+              due : BOOLEAN]
   /\ ext \in [lastBegun : 0..MaxTurns, on : [Ids -> {"none", "own", "below", "later"}],
-             opening : 0..MaxTurns, openingMark : BOOLEAN]
+             opening : 0..MaxTurns, openingMark : BOOLEAN, lost : SUBSET Ids,
+             noTurnSlot : BOOLEAN, noTurnParked : BOOLEAN]
 
 Init ==
   /\ next = 1 /\ owner = [t \in Ids |-> None] /\ sessOf = [t \in Ids |-> 0]
@@ -150,8 +167,9 @@ Init ==
   /\ ended = {} /\ saved = {}
   /\ notice = [t \in Ids |-> "none"] /\ shownOn = [t \in Ids |-> 0] /\ scr = 0
   /\ crashed = FALSE /\ resumed = {} /\ owed = {}
-  /\ disk = [full |-> FALSE, poisoned |-> FALSE, reserve |-> FALSE, triedFull |-> {}]
-  /\ ext = [lastBegun |-> 0, on |-> [t \in Ids |-> "none"], opening |-> 0, openingMark |-> FALSE]
+  /\ disk = [full |-> FALSE, poisoned |-> FALSE, reserve |-> FALSE, triedFull |-> {}, due |-> FALSE]
+  /\ ext = [lastBegun |-> 0, on |-> [t \in Ids |-> "none"], opening |-> 0, openingMark |-> FALSE,
+            lost |-> {}, noTurnSlot |-> FALSE, noTurnParked |-> FALSE]
 
 Fresh == next <= MaxTurns
 
@@ -526,6 +544,7 @@ Switch ==
   /\ scr' = 1
   /\ notice' = IF Bug = "notice_survives_switch" THEN notice
                ELSE [t \in Ids |-> IF notice[t] = "cancelling" THEN "none" ELSE notice[t]]
+  /\ ext' = [ext EXCEPT !.noTurnSlot = FALSE, !.noTurnParked = FALSE]
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
@@ -562,7 +581,7 @@ MarkSync(ok) ==
 \* The screen says "Cancelled". Design: once the turn can never resume.
 \* The old designs settled on what stood in for that.
 Settle(t) ==
-  /\ notice[t] = "cancelling"
+  /\ notice[t] = "cancelling" /\ t \notin ext.lost
   /\ CASE Bug = "cancelled_when_done" -> t \in ended
        [] Bug = "unlabeled_mark" -> t \in saved \/ flagAck
        [] Bug = "failed_end_counts" -> t \in saved \/ t \in ack
@@ -596,6 +615,19 @@ DiskFills ==
   /\ disk' = [disk EXCEPT !.full = TRUE]
   /\ UNCHANGED core
 
+\* A compaction puts its records, and they wait for the next write, which
+\* lists them with a blob of their map (`Session.writeHeld`, D50). Only a
+\* disk that can fill tells them apart.
+RecordsPut ==
+  /\ Full /\ ~disk.due
+  /\ disk' = [disk EXCEPT !.due = TRUE]
+  /\ UNCHANGED core
+
+\* mark_takes_records: the mark of a session D40 did not fail takes the
+\* records that wait, so it is not a lone mark, needs a new blob and block,
+\* and the reserve never takes it. In the design the lone mark goes alone.
+MarkCarries == Bug = "mark_takes_records" /\ disk.due /\ ~disk.poisoned
+
 \* Whether a write other than the mark lands, when its fault outcome is ok.
 \* On a full disk it needs a new block. reserve_after_write: it lands in
 \* the reserve and asks for the next reserve only after.
@@ -606,7 +638,7 @@ Lands(ok) ==
 \* Whether the mark lands. On a full disk only a whole reserve takes it.
 MarkLands(ok) ==
   /\ ok /\ ~disk.poisoned
-  /\ (~disk.full \/ (Space = "reserved" /\ disk.reserve))
+  /\ (~disk.full \/ (Space = "reserved" /\ disk.reserve /\ ~MarkCarries))
 
 \* A refused write marks the session failed: today, because the refused
 \* write may have left torn bytes (D40). Reserved: the write was refused
@@ -619,6 +651,7 @@ Poisons(lands) ==
 WriteDisk(ok) ==
   disk' = [disk EXCEPT
              !.poisoned = @ \/ Poisons(Lands(ok)),
+             !.due = @ /\ ~Lands(ok),
              !.reserve = CASE Space /= "reserved" -> @
                            [] Lands(ok) /\ disk.full -> FALSE
                            [] Lands(ok) -> TRUE
@@ -629,6 +662,7 @@ WriteDisk(ok) ==
 MarkDisk(ok) ==
   disk' = [disk EXCEPT
              !.poisoned = @ \/ Poisons(MarkLands(ok)),
+             !.due = @ /\ ~(MarkCarries /\ MarkLands(ok)),
              !.reserve = IF disk.full /\ MarkLands(ok) THEN FALSE ELSE @,
              !.triedFull = IF ok /\ disk.full /\ ~MarkLands(ok)
                            THEN @ \cup logHolds ELSE @]
@@ -642,12 +676,48 @@ NoticeRows(t) ==
   ELSE IF Bug = "notice_final_first" THEN "later"
   ELSE "below"
 
+\* How many earlier notices the screen keeps below a later turn: one in
+\* no_turn_notice and one_closing_slot, as many as there are turns in the
+\* design (in fx, as many as the turn marks' ring holds).
+Parks == IF Bug \in {"no_turn_notice", "one_closing_slot"} THEN 1 ELSE MaxTurns
+
+\* The earlier notices below a later turn in e: every notice that still says
+\* "Cancelling" of a turn before the one that began last, but those lost,
+\* and the notice of no turn when it waits there.
+ParkedCount(e) ==
+  Cardinality({t \in Ids : notice[t] = "cancelling" /\ t /= e.lastBegun /\ t \notin e.lost})
+  + (IF e.noTurnParked THEN 1 ELSE 0)
+
+\* Turn t begins: the notice in the screen's slot, of the turn that began
+\* before it or of no turn, moves below t's rows. With no room there, a
+\* turn's notice is lost; a notice of no turn takes the place of one of no
+\* turn, as a notice of the same turn does.
+Begins(e, t) ==
+  LET u == e.lastBegun
+      full == ParkedCount(e) >= Parks
+      real == u /= 0 /\ notice[u] = "cancelling" /\ u \notin e.lost
+  IN [e EXCEPT !.lastBegun = t,
+               !.noTurnSlot = FALSE,
+               !.noTurnParked = @ \/ (e.noTurnSlot /\ ~full),
+               !.lost = IF real /\ full THEN @ \cup {u} ELSE @]
+
+\* The person presses Esc right after the turn that began last ended on its
+\* own, while the screen still shows its rows: the press cancels no turn
+\* (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel), so the screen
+\* keeps no notice for it. no_turn_notice keeps one, for no turn, in its slot.
+EscNoTurn ==
+  /\ Bug = "no_turn_notice"
+  /\ running = 0 /\ ext.lastBegun \in ended /\ notice[ext.lastBegun] = "none"
+  /\ sessOf[ext.lastBegun] = scr /\ ~ext.noTurnSlot
+  /\ ext' = [ext EXCEPT !.noTurnSlot = TRUE]
+  /\ UNCHANGED <<core, disk>>
+
 \* Steps of the session's writers and of the turn that writes: none runs while
 \* the running turn's reopening write is in flight, which holds the session.
 \* Every write but the mark lands only as Lands allows, and the mark as
 \* MarkLands allows (design/SPACE.md).
 SessionStep ==
-  \/ Take /\ ext' = [ext EXCEPT !.lastBegun = running'] /\ UNCHANGED disk
+  \/ Take /\ ext' = Begins(ext, running') /\ UNCHANGED disk
   \/ (Send \/ End) /\ UNCHANGED <<disk, ext>>
   \/ \E ok \in Outcomes, continues \in BOOLEAN :
        FirstWrite(Lands(ok), continues) /\ WriteDisk(ok) /\ UNCHANGED ext
@@ -664,8 +734,10 @@ Next ==
         /\ \/ /\ UNCHANGED <<disk, ext>>
               /\ \/ \E w \in Works : Begin(w) \/ Name(w) \/ Enqueue(w) \/ Fail(w)
                                      \/ Stop(w) \/ StopAct(w) \/ Poll(w)
-                 \/ Other \/ Reapply \/ Close \/ Esc \/ Switch
-           \/ DiskFills /\ UNCHANGED ext
+                 \/ Other \/ Reapply \/ Close \/ Esc
+           \/ Switch /\ UNCHANGED disk
+           \/ EscNoTurn
+           \/ (DiskFills \/ RecordsPut) /\ UNCHANGED ext
            \/ ext.opening = 0 /\ SessionStep
            \/ \E ok \in Outcomes : RewriteLand(Lands(ok)) /\ WriteDisk(ok)
            \/ \E t \in Ids : Settle(t) /\ ext' = [ext EXCEPT !.on[t] = NoticeRows(t)] /\ UNCHANGED disk
@@ -714,5 +786,15 @@ ReserveWhole == (logOpen /\ ~logMarked) => disk.reserve
 
 \* F7: "Cancelled" never lands on a later turn's rows or lines.
 NoticeOffLaterRows == \A t \in Ids : ext.on[t] /= "later"
+
+\* F7: the screen keeps every notice that says "Cancelling" until it settles,
+\* below a later turn too, so each says "Cancelled" once its turn is final
+\* (Settle is then enabled): none is lost, and a press that cancelled no
+\* turn takes no notice's room.
+NoticeKept == ext.lost = {}
+
+\* F7: every notice the screen holds can settle: it names a turn, which can
+\* be final. A notice of no turn never settles and keeps its room for ever.
+HeldNoticesSettle == ~ext.noTurnSlot /\ ~ext.noTurnParked
 
 =============================================================================

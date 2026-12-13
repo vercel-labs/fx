@@ -1767,10 +1767,19 @@ fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
         return end;
     }
-    if (!std.mem.startsWith(u8, sequence, "\x1b]8;")) return null;
-    const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else return null;
+    if (link_rows.linkSequence(sequence) == null) return null;
+    const terminator: usize = if (sequence[sequence.len - 1] == 0x07) 1 else 2;
     if (!text_utils.isLinkAddressText(sequence[2 .. sequence.len - terminator])) return null;
     return end;
+}
+
+// From #5970's review (FXC-4269): it kept an OSC 8 with no second `;`, which
+// the terminal reads as no link.
+test "a table cell keeps an OSC 8 only when it opens or closes a link" {
+    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd("\x1b]8;https://example.com\x1b\\", 0));
+    for ([_][]const u8{ "\x1b]8;id=1;https://example.com\x07", "\x1b]8;;\x1b\\" }) |sequence| {
+        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
+    }
 }
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
@@ -1872,7 +1881,7 @@ const CodeStyle = struct {
     }
 
     fn applySequence(self: *CodeStyle, sequence: []const u8) void {
-        if (sequence.len < 4 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return;
+        if (!isCompleteSgr(sequence)) return;
         if (shared_theme.sgrHasParam(sequence, "38")) {
             self.foreground = sequence;
         } else if (std.mem.eql(u8, sequence, "\x1b[39m") or std.mem.eql(u8, sequence, "\x1b[0m")) {
@@ -1973,6 +1982,8 @@ fn appendCodePanelLine(
     var style: CodeStyle = .{};
     if (remaining.len == 0) {
         try out.append(alloc, '\n');
+        // Its row is work too.
+        try build_checkpoint.consume(checkpoint, 1);
         return;
     }
     while (remaining.len > 0) {
@@ -1982,6 +1993,8 @@ fn appendCodePanelLine(
         if (firstCodeGlyph(prefix) == null) {
             const rune = firstCodeGlyph(remaining) orelse {
                 style.apply(remaining);
+                // Reading the escapes is work too.
+                try build_checkpoint.consume(checkpoint, remaining.len);
                 break;
             };
             if (rune.width > available_width) {
@@ -2047,6 +2060,8 @@ fn renderUnboxedCode(
         var style: CodeStyle = .{};
         if (remaining.len == 0) {
             try out.append(alloc, '\n');
+            // Its row is work too.
+            try build_checkpoint.consume(checkpoint, 1);
         } else while (remaining.len > 0) {
             const continuation_indent = if (continuation and indent_width < cols) indent else "";
             const available_width = @as(usize, cols) - display_width.visibleWidth(continuation_indent);
@@ -2054,6 +2069,8 @@ fn renderUnboxedCode(
             if (firstCodeGlyph(prefix) == null) {
                 const rune = firstCodeGlyph(remaining) orelse {
                     style.apply(remaining);
+                    // Reading the escapes is work too.
+                    try build_checkpoint.consume(checkpoint, remaining.len);
                     break;
                 };
                 if (rune.width > available_width) {
@@ -2722,12 +2739,9 @@ fn urlHost(url: []const u8) []const u8 {
     };
 }
 
-/// URL an fx OSC 8 opener carries: the payload after its first ';'.
+/// URL an OSC 8 opener carries, as the one OSC 8 parser reads it (R1.8).
 fn noticeOpenerUrl(opener: []const u8) []const u8 {
-    const terminator_len: usize = if (opener[opener.len - 1] == 0x07) 1 else 2;
-    const payload = opener[notice_osc8_prefix.len .. opener.len - terminator_len];
-    const separator = std.mem.findScalar(u8, payload, ';') orelse return "";
-    return payload[separator + 1 ..];
+    return link_rows.linkAddress(opener) orelse "";
 }
 
 /// One OSC 8 link on a bare URL. The compact view shows the URL when it fits
@@ -4433,6 +4447,98 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
             return error.TestExpectedError;
         } else |err| try std.testing.expectEqual(error.InputPending, err);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// From #5949's review (FXC-4279): a code line that held only escapes was
+// read whole and counted as no work, so a key pressed meanwhile stopped
+// nothing (R2.1).
+test "a pending key stops a code block whose line holds only escapes" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    var escapes: std.ArrayList(u8) = .empty;
+    defer escapes.deinit(alloc);
+    // More bytes than the checkpoint's work between two polls.
+    for (0..2 * 4096) |_| try escapes.appendSlice(alloc, "\x1b[0m");
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = escapes.items } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
+    }
+}
+
+// From #6048's review (FXC-4317): an empty code line drew its row and
+// counted no work, so a key pressed while a block of blank lines drew
+// stopped nothing (R2.1).
+test "a pending key stops a code block of blank lines" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More lines than the checkpoint's work between two polls.
+    const blank = try alloc.alloc(u8, 2 * 4096);
+    defer alloc.free(blank);
+    @memset(blank, '\n');
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = blank } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
     }
 }
 
@@ -8007,6 +8113,75 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     try std.testing.expect(unboxed_fallback.?.style.fg.eql(.{ .indexed = 245 }));
 }
 
+// FXC-4333: `applySequence` reads SGR framing through `isCompleteSgr`
+// (#6083), which takes the 3-byte ESC[m that the old 4-byte guard refused.
+// ESC[m names no foreground, so it leaves the one a code row carries.
+test "CodeStyle keeps its foreground through ESC[m, cut escapes, and other sequences" {
+    const dim = "\x1b[38;5;245m";
+    const Case = struct { sequence: []const u8, foreground: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .sequence = "\x1b[m", .foreground = dim },
+        .{ .sequence = "\x1b[0m", .foreground = null },
+        .{ .sequence = "\x1b[39m", .foreground = null },
+        .{ .sequence = "\x1b[38;5;196m", .foreground = "\x1b[38;5;196m" },
+        .{ .sequence = "\x1b[38;2;1;2;3m", .foreground = "\x1b[38;2;1;2;3m" },
+        .{ .sequence = "\x1b[38:5:196m", .foreground = "\x1b[38:5:196m" },
+        .{ .sequence = "\x1b[1;38;5;196m", .foreground = "\x1b[1;38;5;196m" },
+        .{ .sequence = "\x1b", .foreground = dim },
+        .{ .sequence = "\x1b[", .foreground = dim },
+        .{ .sequence = "\x1b[38", .foreground = dim },
+        .{ .sequence = "\x1b]8;;https://fx.sh\x1b\\", .foreground = dim },
+        .{ .sequence = "\x1b[?25l", .foreground = dim },
+    };
+    for (cases) |case| {
+        var style: CodeStyle = .{ .foreground = dim };
+        style.applySequence(case.sequence);
+        if (case.foreground) |expected| {
+            try std.testing.expectEqualStrings(expected, style.foreground orelse "");
+        } else {
+            try std.testing.expect(style.foreground == null);
+        }
+    }
+    var plain: CodeStyle = .{};
+    plain.applySequence("\x1b[m");
+    try std.testing.expect(plain.foreground == null);
+}
+
+test "renderCodeBlockForTranscript carries a foreground past ESC[m onto wrapped rows, ruled and unboxed" {
+    const alloc = std.testing.allocator;
+    const Case = struct { stop: []const u8, last: vt_emulator.Color };
+    const cases = [_]Case{
+        .{ .stop = "\x1b[m", .last = .{ .indexed = 196 } },
+        .{ .stop = "\x1b[0m", .last = .default },
+        .{ .stop = "\x1b[39m", .last = .default },
+    };
+    const language = try alloc.dupe(u8, "plain");
+    defer alloc.free(language);
+    for (cases) |case| for ([_]u16{ 6, 1 }) |cols| {
+        const code = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;196mab", case.stop, "cdefghijklmnopqrstuvwxyZ" });
+        defer alloc.free(code);
+        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, cols);
+        defer alloc.free(rendered);
+        var grid = try vt_emulator.Grid.init(alloc, cols, 80);
+        defer grid.deinit();
+        try grid.feed(rendered);
+
+        // The code's last letter is on a wrapped row, which starts with the
+        // foreground the row before it ended with.
+        var last: ?vt_emulator.Cell = null;
+        var row: u16 = 1;
+        while (row <= 80) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = grid.cellAt(row, col).?;
+                if (cell.codepoint == 'Z') last = cell;
+            }
+        }
+        try std.testing.expect(last != null);
+        try std.testing.expect(last.?.style.fg.eql(case.last));
+    };
+}
+
 fn appendUserTestEntry(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator, id: u32, text: []const u8) !void {
     const text_dup = try alloc.dupe(u8, text);
     errdefer alloc.free(text_dup);
@@ -9703,6 +9878,13 @@ fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assi
     return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
 }
 
+// From #5970's review (FXC-4269): it took any OSC 8 with a terminator for a
+// link, also one with no second `;`.
+test "expectOnlyTableEscapes refuses an OSC 8 that opens no link" {
+    try expectOnlyTableEscapes("a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x1b\\");
+    try std.testing.expectError(error.TestUnexpectedResult, expectOnlyTableEscapes("a\x1b]8;https://example.com\x1b\\b"));
+}
+
 /// `out` is UTF-8, every escape in it is a style with only parameter and
 /// intermediate bytes between `ESC [` and `m`, or a link with no control
 /// between its introducer and its end, as `styleEscapeEnd` keeps them, and
@@ -9717,9 +9899,9 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
             const end = display_width.ansiSequenceEnd(out, index);
             const sequence = out[index..end];
             const sgr = isCompleteSgr(sequence);
-            const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else 0;
-            const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
+            const link = link_rows.linkSequence(sequence) != null;
             try std.testing.expect(sgr or link);
+            const terminator: usize = if (sgr) 0 else if (sequence[sequence.len - 1] == 0x07) 1 else 2;
             const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
             if (sgr) {
                 for (body) |body_byte| try std.testing.expect(body_byte >= 0x20 and body_byte <= 0x3f);

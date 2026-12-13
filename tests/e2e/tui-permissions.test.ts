@@ -182,8 +182,13 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
         i += sgr[0].length;
         continue;
       }
-      const osc = /^\x1b\][^\x07\x1b]*(\x07|\x1b\\)/.exec(capture.slice(i));
-      i += osc ? osc[0].length : 1;
+      // An OSC, any other CSI, and every other ECMA-35 escape, such as
+      // ESC 7 or ESC ( B, go whole, so no byte of one is left as a cell.
+      const rest = capture.slice(i);
+      const other = /^\x1b\][^\x07\x1b]*(\x07|\x1b\\)/.exec(rest) ??
+        /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) ??
+        /^\x1b[ -/]*[0-~]/.exec(rest);
+      i += other ? other[0].length : 1;
       continue;
     }
     const char = String.fromCodePoint(capture.codePointAt(i)!);
@@ -245,6 +250,15 @@ function withoutEscapes(text: string): string {
 
 test("withoutEscapes leaves no byte of ESC 7 or ESC ( B", () => {
   expect(withoutEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b[1mpa04")).toBe("pa01pa02pa03pa04");
+});
+
+// FXC-4280: captureBackgrounds left all but the ESC of an escape it did not
+// read, so ESC 7, ESC ( B, or a mode change showed as cells.
+test("captureBackgrounds leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
+  const rows = captureBackgrounds("\x1b[44mpa\x1b7x\x1b(By\x1b[?25lz\x1b[2 qv\x1b[0mw\n\x1b[41mq");
+  expect(rows.map((cells) => cells.map((cell) => cell.char).join(""))).toEqual(["paxyzvw", "q"]);
+  expect(rows[0]!.map((cell) => cell.bg)).toEqual(["44", "44", "44", "44", "44", "44", ""]);
+  expect(rows[1]!.map((cell) => cell.bg)).toEqual(["41"]);
 });
 
 function sessionIdFromHome(root: IsolatedRoot): string {

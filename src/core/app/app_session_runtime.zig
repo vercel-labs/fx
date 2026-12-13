@@ -2081,7 +2081,7 @@ pub fn Runtime(comptime App: type) type {
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
             if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
-            if (comptime @hasField(AppAgent, "closing_cancel_notice")) agent.closing_cancel_notice = null;
+            if (comptime @hasField(AppAgent, "closing_cancel_notices")) agent.closing_cancel_notices = .{};
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -3200,10 +3200,11 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (resumeHandoffPending(app)) return;
-            // While a key field takes keys, its line holds the composer:
-            // prompts added to it would end the field mid-key and leave with
-            // the line. They wait in the log until the field closes.
-            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return;
+            // While a key entry holds the composer, as a key field's line
+            // does until its key saves, prompts added to it would end the
+            // field mid-key or leave with the line. They wait in the log
+            // until the entry lets the composer go.
+            if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
@@ -3613,7 +3614,7 @@ pub fn Runtime(comptime App: type) type {
             // partly run (D28), and a continuation that extends it would keep
             // that answer. An empty base writes the turn in full instead, the
             // copy format, which replaces the stopped turn on replay. So does
-            // one whose open question the turn asks again (D116).
+            // one whose open question the turn asks again (D118).
             const no_base: types.ExecutionMemory = .{};
             const base = if (resumed_answer != null) &no_base else stopped_base;
             if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
@@ -6306,7 +6307,8 @@ pub fn Runtime(comptime App: type) type {
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
             if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
-            const command = tool_args.optionalStringArg(args, "command") orelse return;
+            // The shell drops a null placeholder command before it runs.
+            const command = tool_args.nullablePlaceholderStringArg(args, "command") orelse return;
             const output = if (result.output.len > 0)
                 result.output
             else
@@ -19033,12 +19035,16 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try initSwitchSaveNoticeTestApp(&app);
 
     // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
-    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    // Turns 39 and 40's notices wait below it (#6032's deep review).
+    app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
+    for ([_]u64{ 39, 40 }) |turn| try std.testing.expect(app.agent().closing_cancel_notices.park(.{ .turn = agents.NoticeTurn.of(turn).?, .shown_on = .line }));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
-    // The closed session's close keeps its cancel; the new session's
+    // The closed session's close keeps its cancels; the new session's
     // transcript has no line to change (`tests/tla/recovery/Resume.tla`
-    // ShownCancelKept).
+    // ShownCancelKept, `tests/tla/turn_cancel/TurnCancel.tla`
+    // NoticeOnItsScreen).
     try std.testing.expect(app.agent().cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().closing_cancel_notices.len);
 }
 
 test "a cancelled turn's end that the session saves keeps its cancel, and another turn's end does not (D108)" {
@@ -19056,7 +19062,7 @@ test "a cancelled turn's end that the session saves keeps its cancel, and anothe
     defer app.deinit();
     try initSwitchSaveNoticeTestApp(&app);
 
-    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // An earlier turn's finish saves nothing about turn 41's cancel.
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });

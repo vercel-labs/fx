@@ -69,7 +69,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { ISO_UTC_MS, withoutCallDetails } from "./ask-tool-calls";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
@@ -588,7 +588,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(r.code).toBe(0);
         expect(r.stderr).toBe("");
         expect(r.stdout).toContain(
-          "Usage:\n  fx acp [login] [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]",
+          "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>] [login]",
         );
         expect(r.stdout).toContain("--model <id>");
         expect(r.stdout).toContain("--ultrafast");
@@ -635,7 +635,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(result.stdout).toBe("");
         expect(result.stderr).toBe(
           problem +
-            "usage: fx acp [login] [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
+            "usage: fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>] [login]\n",
         );
       }
     },
@@ -1706,13 +1706,14 @@ describe("cli: closed terminal", () => {
         chmodSync(join(bin, name), 0o700);
       }
       try {
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the model list still waits.
+        // The terminal closes once fx asks for the model list, after the login
+        // is saved, while that answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["login", "codex"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: {
             HOME: home,
@@ -1791,13 +1792,14 @@ describe("cli: closed terminal", () => {
       });
       try {
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the model list still waits.
+        // The terminal closes once fx asks for the model list, while that
+        // answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["models"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "models-fake-key" },
         });
@@ -1838,13 +1840,14 @@ describe("cli: closed terminal", () => {
       });
       try {
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the credits lookup still waits.
+        // The terminal closes once fx asks for the credits, while that answer
+        // is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["credits"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "credits-fake-key" },
         });
@@ -1897,13 +1900,14 @@ describe("cli: closed terminal", () => {
       try {
         writeSeededFxAuth(home, "team_old", base);
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the pick's check still waits.
+        // The terminal closes once fx sends the pick's own check, while that
+        // answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
         });
@@ -16042,6 +16046,246 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask JSON hides secrets under compound key names in arguments and secret fields split over lines in results, in both modes",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a"];
+      writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
+      // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
+      writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
+      // Closed multi-line quoted secrets with a line inside that reads like a field.
+      writeFileSync(join(workspace, "multi.yaml"), `client_secret: 'part-one\n  token: ${opaque[7]} ${opaque[8]}\n  tail'\nsession_token: "part-two\n  api_key: ${opaque[9]} ${opaque[10]}"\nowner: demo\n`, "utf8");
+      // A secret object whose child object holds strings, and an opaque sibling after it.
+      const nested = (value: string) => `{"secrets": {"child": {"a": "b"}, "other": "${value}"}, "owner": "demo"}`;
+      writeFileSync(join(workspace, "nested.json"), `${nested(opaque[12])}\n`, "utf8");
+      // A secret array whose comment holds an apostrophe, then an element holding a closing bracket.
+      const commented = (first: string, second: string) => `secrets: [  # the team's keys\n  'abc]${first}',\n  ${second}\n]\nowner: demo\n`;
+      writeFileSync(join(workspace, "comment.yaml"), commented(opaque[15], opaque[16]), "utf8");
+      // A TOML triple-quoted secret with a quote inside it before a \n escape.
+      // Two spaced TOML assignments with single quotes, the second value starting with a comma, read by a command.
+      writeFileSync(join(workspace, "creds.toml"), `api_key = '${opaque[18]}'\nclient_secret = ',${opaque[19]}'\nowner = 'demo'\n`, "utf8");
+      // Many nested secret collections that never close, in a result a repository's own limit lets grow: masking must stay linear.
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 512 * 1024 }), "utf8");
+      writeFileSync(join(workspace, "deep.yaml"), `${`${"a_token: [ ".repeat(180)}\n`.repeat(390)}${opaque[20]}\n`, "utf8");
+      writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        const turn = step % 10;
+        if (turn === 1) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "call_args",
+              toolName: "read_file",
+              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]) },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 2) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_json", toolName: "read_file", input: { path: "config.json" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 3) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_yaml", toolName: "read_file", input: { path: "config.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 4) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_multi", toolName: "read_file", input: { path: "multi.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 5) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_nested", toolName: "read_file", input: { path: "nested.json" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 6) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_comment", toolName: "read_file", input: { path: "comment.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 7) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_toml", toolName: "read_file", input: { path: "secret.toml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 8) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_shell", toolName: "shell", input: { command: "cat creds.toml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 9) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_deep", toolName: "read_file", input: { path: "deep.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_SECRET_FIELDS");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-secret-fields-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Read the configs"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          for (const value of opaque) expect(run.stdout).not.toContain(value);
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const calls = lines.at(-1).tool_calls;
+          const byId = (id: string) => calls.find((call: { call_id: string }) => call.call_id === id);
+          expect(byId("call_args").arguments.api_token).toBe("[redacted]");
+          expect(byId("call_args").arguments.env).toEqual({ AWS_SECRET_ACCESS_KEY: "[redacted]", REGION: "us-east-1" });
+          expect(byId("call_json").result.text).toContain('"name": "demo"');
+          expect(byId("call_yaml").result.text).toContain("region: us-east-1");
+          expect(byId("call_multi").result.text).toContain("owner: demo");
+          expect(byId("call_args").arguments.note).toContain('"owner": "demo"');
+          expect(byId("call_nested").result.text).toContain('"owner": "demo"');
+          expect(byId("call_args").arguments.script).toContain("owner: demo");
+          expect(byId("call_comment").result.text).toContain("owner: demo");
+          expect(byId("call_toml").result.text).toContain('owner = "demo"');
+          expect(byId("call_shell").status).toBe("success");
+          expect(byId("call_shell").result.text).toContain("owner = 'demo'");
+          expect(byId("call_deep").status).toBe("success");
+          if (mode === "--stream-events") {
+            const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
+            expect(start.arguments.api_token).toBe("[redacted]");
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask JSON keeps a secret masked when the tool-result budget cuts its key away, in both modes",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      // A key in the middle that a 4096-byte budget leaves out, with its
+      // block running on into the tail the model reads.
+      const head = Array.from({ length: 150 }, (_, index) => `name_${index}: value`).join("\n");
+      const block = Array.from({ length: 300 }, (_, index) => `  opaque-tail-${index}`).join("\n");
+      writeFileSync(join(workspace, "big.yaml"), `${head}\ndeploy_token:\n${block}\n`, "utf8");
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step % 2 === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_big", toolName: "read_file", input: { path: "big.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_BUDGET");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-budget-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(
+            ["ask", mode, "--no-save", "--full-access", "--config", "max_tool_result_bytes=4096", "--model", FAKE_GATEWAY_MODEL, "Read big.yaml"],
+            { cwd: workspace, env, timeoutMs: TIMEOUT },
+          );
+          expect(run.code, run.stderr).toBe(0);
+          // The model read the cut output: block lines, and not their key.
+          const modelRead = String(gateway.requests.at(-1)!.body);
+          expect(modelRead).toContain("opaque-tail-248");
+          expect(modelRead).not.toContain("deploy_token");
+          expect(run.stdout).not.toContain("opaque-tail");
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "call_big");
+          expect(call.result.text).toContain("name_0: value");
+          expect(call.result.text).toContain("deploy_token:[redacted]");
+          expect(call.result.bytes).toBeGreaterThan(4096);
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --stream-events tool_start shows null arguments for a non-object call, as its result entry does",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_array", toolName: "read_file", input: "[1]" },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_NON_OBJECT");
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-non-object-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        const run = await runFx(["ask", "--stream-events", "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Read"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        const events = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === "call_array");
+        const entry = events.at(-1).tool_calls.find((call: { call_id: string }) => call.call_id === "call_array");
+        expect(entry.arguments).toBeNull();
+        expect(start.arguments).toBeNull();
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask --stream-events keeps turn_start and tool_start on stdout and exits 143 on SIGTERM during a slow tool",
     async () => {
       const home = createIsolatedTestHome();
@@ -16409,9 +16653,7 @@ describe("cli: ask stream events", () => {
         // The case's end stops the head.done wait, so it does not poll a removed folder.
         const stopHeadWait = new AbortController();
         const gateway = startDynamicFakeGateway(async () => {
-          if (!(await waitForCondition(() => existsSync(headDonePath), 5000, 25, stopHeadWait.signal))) {
-            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}; its folder holds:\n${shownFileState(dirname(headDonePath))}`);
-          }
+          await waitForPath(headDonePath, 5000, 25, stopHeadWait.signal);
           return fakeGatewayFinalText("DONE_AFTER_HEAD");
         });
         try {

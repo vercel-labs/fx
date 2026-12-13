@@ -3290,8 +3290,8 @@ pub const PermissionsSnapshot = struct {
     /// name and not its alias, so the allow no longer runs it and fx asks.
     mcp_permission_only_names: []const []const u8 = &.{},
     /// fx's tools, so a rule that names none of them gets a warning
-    /// (`control_names.writeRuleWarning`); null warns only of a name fx no
-    /// longer uses.
+    /// (`control_names.writeRuleWarning`); null leaves out only the warning
+    /// that needs that list: a rule that names none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, so the advice for an open rule
     /// written for a server names the other servers its tool rule covers.

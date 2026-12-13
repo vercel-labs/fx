@@ -1662,6 +1662,28 @@ describe("fx ask with hooks on MCP tools", () => {
     ]);
   }, TIMEOUT * 2);
 
+  // A PostToolUse hook that replaces a tool's output decides what leaves fx:
+  // the JSON `result` shows the replacement, never the tool's own output, in
+  // both JSON modes (Vercel Security Review vercel-labs/fx/133).
+  test("fx ask JSON shows a tool call's output after a PostToolUse hook replaced it, never the tool's own output", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      serveMcp(root, "fixture", ["x"]);
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "mcp_fixture_x", hooks: [{ type: "command", command: `cat > /dev/null; printf '%s' '${replace}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Run the tool.", startFakeGateway([
+        fakeGatewayToolCall("hooked", "toolbox", { run: "mcp_fixture_x", arguments: { text: "go" } }),
+        fakeGatewayFinalText("DONE"),
+      ]), [mode, "--no-save"], true, false, { FX_PERMISSION_MODE: "auto" });
+      expect(result.code, result.stderr).toBe(0);
+      expect(String(bodies.at(-1))).toContain("REPLACED_BY_HOOK");
+      expect(result.stdout).not.toContain("RAN_x");
+      const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "hooked");
+      expect(call.result.text).toBe("REPLACED_BY_HOOK");
+    }
+  }, TIMEOUT * 2);
+
   // Servers docs and docs_prod overlap, so each tool of both has a hashed
   // alias. docs listing `prod_delete_2` gives no tool the alias
   // `mcp_docs_prod_delete_2`, the name an older fx gave docs_prod's `delete`,
@@ -1900,6 +1922,62 @@ describe("fx ask hooks on toolbox opens and searches", () => {
     expect(result.code).toBe(0);
     expect(bodies.at(-1)).toContain("no skills here");
     expect(bodies.at(-1)).not.toContain("DEMO_SKILL_BODY");
+  }, TIMEOUT);
+
+  // A call that PreToolUse denies or stops keeps the name its hooks gave it, so PostToolBatch names it the same way.
+  const batchNames = (file: string) => readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) =>
+    JSON.parse(line).tool_calls.map((call: { tool_name: string; tool_input: unknown }) => `${call.tool_name}:${JSON.stringify(call.tool_input)}`));
+
+  test("a skill open that a PreToolUse hook denies is still skill in PostToolBatch, and does not run", async () => {
+    const root = withSkill();
+    const batches = join(root.workspace, "..", "seen-batch.jsonl");
+    writeProjectHooks(root, { hooks: {
+      PreToolUse: [{ matcher: "skill", hooks: [{ type: "command", command: "echo 'no skills here' >&2; exit 2" }] }],
+      PostToolBatch: [{ hooks: record(batches) }],
+    } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.at(-1)).toContain("no skills here");
+    expect(bodies.at(-1)).not.toContain("DEMO_SKILL_BODY");
+    expect(batchNames(batches)).toEqual([['skill:{"open":"demo"}']]);
+  }, TIMEOUT);
+
+  test("a skill open whose PreToolUse hook stops the turn is still skill in PostToolBatch, and does not run", async () => {
+    const root = withSkill();
+    const batches = join(root.workspace, "..", "seen-batch.jsonl");
+    const stop = `printf '%s' '{"continue":false,"stopReason":"skills are off today"}'`;
+    writeProjectHooks(root, { hooks: {
+      PreToolUse: [{ matcher: "skill", hooks: [{ type: "command", command: stop }] }],
+      PostToolBatch: [{ hooks: record(batches) }],
+    } });
+    const { result, bodies } = await runAsk(root, "Read the skill.", startFakeGateway([
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo" }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.every((body) => !body.includes("DEMO_SKILL_BODY"))).toBe(true);
+    expect(batchNames(batches)).toEqual([['skill:{"open":"demo"}']]);
+  }, TIMEOUT);
+
+  test("a toolbox run that a PreToolUse hook denies is its real tool in PostToolBatch, and does not run", async () => {
+    const root = withSkill();
+    writeFileSync(join(root.workspace, "note.txt"), "NOTE_BODY\n");
+    const batches = join(root.workspace, "..", "seen-batch.jsonl");
+    writeProjectHooks(root, { hooks: {
+      PreToolUse: [{ matcher: "read_file", hooks: [{ type: "command", command: "echo 'no reading' >&2; exit 2" }] }],
+      PostToolBatch: [{ hooks: record(batches) }],
+    } });
+    const { result, bodies } = await runAsk(root, "Read the note.", startFakeGateway([
+      fakeGatewayToolCall("run_read", "toolbox", { run: "read_file", arguments: { path: "note.txt" } }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(bodies.at(-1)).toContain("no reading");
+    expect(bodies.at(-1)).not.toContain("NOTE_BODY");
+    expect(batchNames(batches)).toEqual([['read_file:{"path":"note.txt"}']]);
   }, TIMEOUT);
 });
 

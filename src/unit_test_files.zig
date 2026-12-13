@@ -592,6 +592,7 @@ test {
     _ = @import("core/shared/testing_pid.zig");
     _ = @import("core/shared/testing_signal_storm.zig");
     _ = @import("core/shared/testing_threads.zig");
+    _ = @import("core/shared/testing_timeout.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/theme_retint.zig");

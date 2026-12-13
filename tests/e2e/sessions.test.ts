@@ -3293,6 +3293,39 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
   }
 }, TIMEOUT * 4);
 
+const forkCueTest = "/fork keeps a pending Ctrl+C's quit cue on its narrow key row while a status note shows";
+test.skipIf(!tmuxAvailable())(forkCueTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-cue-");
+  const gateway = replyToLatest([["Fork cue one.", "CUE_ONE"]]);
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(40, 24);
+    await app.session.sendText("Fork cue one.");
+    await app.session.waitForPane((pane) => pane.includes("CUE_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForStableComposer();
+    // A copy target that does not exist: a warning note, which shows for 8 seconds.
+    await app.session.sendText("/copy nonexistent");
+    await app.session.waitForPane((pane) => pane.includes("Copy target not found"), TIMEOUT);
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork") || pane.includes("Copy target not found"), TIMEOUT);
+    // The first Ctrl+C keeps /fork open and arms the exit.
+    await app.session.sendKeys("C-c");
+    const armed = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("press c"), TIMEOUT);
+    // At 40 columns the note has no room beside the cue, so it waits.
+    expect(inlineMenu(armed.split("\n")).hint.trimEnd()).toBe("press ctrl+c again to exit");
+    // At 46 columns it fits beside the whole cue.
+    await app.session.resizeWindow(46, 24);
+    const wide = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("Copy target"), TIMEOUT);
+    expect(inlineMenu(wide.split("\n")).hint).toStartWith("press ctrl+c again to exit");
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("Fork 1"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 const forkShrinkTest = "after the terminal shrinks, Up moves the /fork highlight within the prompts it draws";
 test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
   const fixture = createFixture("fx-v2-app-fork-shrink-");
@@ -5302,7 +5335,7 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
     // failed wait, check before a count that is also wrong.
     const failed = holdChildAnswerInOrder(fixture.home, 50);
     failed.message();
-    expect((await failed.answer())?.status).toBe(500);
+    expect((await failed.answer())?.status).toBe(400);
     expect(() => failed.checkWait()).toThrow("no root session committed more than 1 turns");
     expect(() => failed.check(1)).toThrow("no root session committed more than 1 turns");
     expect(() => failed.check(3)).toThrow("no root session committed more than 1 turns");
@@ -5314,6 +5347,43 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
     rmSync(fixture.root, { recursive: true, force: true });
   }
 });
+
+// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
+// hold failed waited out runFx's whole bound before the test could name the
+// failed wait.
+test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
+  const fixture = createFixture("fx-v2-hold-failed-");
+  // A home where no turn is ever saved, so the hold's wait fails.
+  const hold = holdChildAnswerInOrder(join(fixture.root, "no-saved-turns"), 50);
+  let childRequests = 0;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body)) {
+      childRequests += 1;
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText("CHILD_ANSWER_4299");
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("delegate-run")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-run", "subagent", { request: { action: "message", agent: "marker", message: "Report the child marker." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the marker report."]);
+    // fx did not send the child's request again, and the run ended on its own.
+    expect(result.timedOut).toBe(false);
+    expect(result.code).toBe(0);
+    expect(childRequests).toBe(1);
+    // The kept error names the failed wait.
+    expect(() => hold.checkWait()).toThrow("no root session committed more than 0 turns");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test("fx ask runs a subagent as a v2 child with its own log, recorded in the parent's log", async () => {
   const fixture = createFixture("fx-v2-subagent-run-");
