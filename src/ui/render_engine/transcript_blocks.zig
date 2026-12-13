@@ -801,7 +801,7 @@ fn nextToolStatusSgr(text: []const u8, index: *usize) ?[]const u8 {
         }
         index.* = end;
         const sequence = text[escape..end];
-        if (sequence.len >= 3 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') return sequence;
+        if (isCompleteSgr(sequence)) return sequence;
     }
     return null;
 }
@@ -1667,7 +1667,7 @@ fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
         const end = display_width.ansiSequenceEnd(text, escape);
         const sequence = text[escape..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+        if (isCompleteSgr(sequence)) {
             styled = true;
             style.apply(sequence);
         }
@@ -1763,14 +1763,23 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
 fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
     const end = display_width.ansiSequenceEnd(text, index);
     const sequence = text[index..end];
-    if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+    if (isCompleteSgr(sequence)) {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
         return end;
     }
-    if (!std.mem.startsWith(u8, sequence, "\x1b]8;")) return null;
-    const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else return null;
+    if (link_rows.linkSequence(sequence) == null) return null;
+    const terminator: usize = if (sequence[sequence.len - 1] == 0x07) 1 else 2;
     if (!text_utils.isLinkAddressText(sequence[2 .. sequence.len - terminator])) return null;
     return end;
+}
+
+// From #5970's review (FXC-4269): it kept an OSC 8 with no second `;`, which
+// the terminal reads as no link.
+test "a table cell keeps an OSC 8 only when it opens or closes a link" {
+    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd("\x1b]8;https://example.com\x1b\\", 0));
+    for ([_][]const u8{ "\x1b]8;id=1;https://example.com\x07", "\x1b]8;;\x1b\\" }) |sequence| {
+        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
+    }
 }
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
@@ -1982,6 +1991,8 @@ fn appendCodePanelLine(
         if (firstCodeGlyph(prefix) == null) {
             const rune = firstCodeGlyph(remaining) orelse {
                 style.apply(remaining);
+                // Reading the escapes is work too.
+                try build_checkpoint.consume(checkpoint, remaining.len);
                 break;
             };
             if (rune.width > available_width) {
@@ -2054,6 +2065,8 @@ fn renderUnboxedCode(
             if (firstCodeGlyph(prefix) == null) {
                 const rune = firstCodeGlyph(remaining) orelse {
                     style.apply(remaining);
+                    // Reading the escapes is work too.
+                    try build_checkpoint.consume(checkpoint, remaining.len);
                     break;
                 };
                 if (rune.width > available_width) {
@@ -2406,7 +2419,9 @@ fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperl
             index += 1;
         } else if (text[index] == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, index);
-            _ = trackTableCellEscapes(text[index..end], style, hyperlink);
+            const sequence = text[index..end];
+            style.apply(sequence);
+            link_rows.updateLink(sequence, hyperlink);
             index = end;
         } else break;
     }
@@ -2421,7 +2436,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
         const end = display_width.ansiSequenceEnd(text, start);
         const sequence = text[start..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
+        if (isCompleteSgr(sequence)) styled = true;
         style.apply(sequence);
         if (hyperlink) |link| link_rows.updateLink(sequence, link);
         index = end;
@@ -4434,6 +4449,52 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
     }
 }
 
+// From #5949's review (FXC-4279): a code line that held only escapes was
+// read whole and counted as no work, so a key pressed meanwhile stopped
+// nothing (R2.1).
+test "a pending key stops a code block whose line holds only escapes" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    var escapes: std.ArrayList(u8) = .empty;
+    defer escapes.deinit(alloc);
+    // More bytes than the checkpoint's work between two polls.
+    for (0..2 * 4096) |_| try escapes.appendSlice(alloc, "\x1b[0m");
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = escapes.items } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
+    }
+}
+
 const BoundarySplit = struct {
     content_len: usize,
     blank_rows: u16,
@@ -5427,7 +5488,7 @@ test "a notice link opened after a row's last cell links nothing, and its close 
             errdefer std.debug.print("cell {d}:{d}\n", .{ row, col });
             try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
             if (cell.codepoint != 'o') {
-                try std.testing.expect(!cell.style.flags.underline or cell.codepoint == ' ');
+                try std.testing.expect(!cell.style.flags.underline);
                 continue;
             }
             try std.testing.expectEqual(letters < 2, cell.style.flags.underline);
@@ -9701,6 +9762,13 @@ fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assi
     return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
 }
 
+// From #5970's review (FXC-4269): it took any OSC 8 with a terminator for a
+// link, also one with no second `;`.
+test "expectOnlyTableEscapes refuses an OSC 8 that opens no link" {
+    try expectOnlyTableEscapes("a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x1b\\");
+    try std.testing.expectError(error.TestUnexpectedResult, expectOnlyTableEscapes("a\x1b]8;https://example.com\x1b\\b"));
+}
+
 /// `out` is UTF-8, every escape in it is a style with only parameter and
 /// intermediate bytes between `ESC [` and `m`, or a link with no control
 /// between its introducer and its end, as `styleEscapeEnd` keeps them, and
@@ -9714,10 +9782,10 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
         if (byte == 0x1b) {
             const end = display_width.ansiSequenceEnd(out, index);
             const sequence = out[index..end];
-            const sgr = sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm';
-            const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else 0;
-            const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
+            const sgr = isCompleteSgr(sequence);
+            const link = link_rows.linkSequence(sequence) != null;
             try std.testing.expect(sgr or link);
+            const terminator: usize = if (sgr) 0 else if (sequence[sequence.len - 1] == 0x07) 1 else 2;
             const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
             if (sgr) {
                 for (body) |body_byte| try std.testing.expect(body_byte >= 0x20 and body_byte <= 0x3f);

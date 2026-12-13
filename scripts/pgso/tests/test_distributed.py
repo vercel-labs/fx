@@ -15,6 +15,7 @@ import pathlib
 import dataclasses
 import re
 
+from scripts import child_process
 from scripts.pgso.corpus import CONTROL_FAILED, CONTROL_PASSED, ControlCheck, Corpus, CorpusResult, CorpusRunError, Scenario, ScenarioResult, run_behavior_corpus
 from scripts.pgso import linux, macos
 from scripts.pgso import distributed
@@ -45,6 +46,7 @@ from scripts.pgso.distributed import (
 from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
+from scripts.tests.sigterm import default_sigterm
 
 
 class RetriedArtifactTests(unittest.TestCase):
@@ -899,8 +901,11 @@ class ShardTimeLimitTests(unittest.TestCase):
                 intentional_exclusions=(),
             )
             started = time.monotonic()
+            # Under `trap '' TERM` the candidate ignored the stop's SIGTERM
+            # and ran on until the SIGKILL after the grace (FXC-4268).
             with unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FLOOR_SECONDS", 1), \
                     unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FACTOR", 1), \
+                    default_sigterm(), \
                     self.assertRaises(CorpusRunError) as caught:
                 run_shard_scenarios(
                     "behavior-03",
@@ -912,6 +917,8 @@ class ShardTimeLimitTests(unittest.TestCase):
 
             # It failed at its 1 s limit, not at its 1800 s corpus timeout.
             self.assertLess(elapsed, 60)
+            # And its stop did not wait out the grace before a SIGKILL.
+            self.assertLess(elapsed, child_process.STOP_GRACE_SECONDS)
             error = caught.exception
             self.assertEqual(
                 "behavior-03: behavior corpus scenario failed: hung-scenario: "

@@ -1009,6 +1009,17 @@ print('{}')""",
             unoptimized_bitcode_argv(test_output, bitcode),
         )
 
+    def test_unoptimized_bitcode_argv_reads_a_colored_compile_line(self) -> None:
+        # Under CLICOLOR_FORCE=1, Zig 0.17.1 colors `info` and `(verbose): `
+        # even into a pipe.
+        colored_prefix = "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m"
+        bitcode = pathlib.Path("/tmp/out/fx.bc")
+        output = colored_prefix + "/z/zig build-exe -Osafe -Mroot=src/main.zig -femit-llvm-bc --cache-dir /c --listen=-\n"
+        self.assertEqual(
+            ("/z/zig", "build-exe", "-Osafe", "-Mroot=src/main.zig", "--cache-dir", "/c", "-fno-emit-bin", f"--verbose-llvm-bc={bitcode}"),
+            unoptimized_bitcode_argv(output, bitcode),
+        )
+
     def test_unoptimized_bitcode_argv_rejects_output_it_cannot_trust(self) -> None:
         bitcode = pathlib.Path("/tmp/out/fx.bc")
         line = "info(verbose): /z/zig build-exe -femit-llvm-bc --listen=-"
@@ -1420,6 +1431,10 @@ print('{{}}')""",
             str(self.paths.global_cache),
             zig_build_env(self.paths)["ZIG_GLOBAL_CACHE_DIR"],
         )
+        # NO_COLOR wins over CLICOLOR_FORCE, so the commands `emit_bitcode`
+        # reads come without color.
+        with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}):
+            self.assertEqual("1", zig_build_env(self.paths)["NO_COLOR"])
 
     def test_benchmark_artifacts_use_their_existing_build_owners_and_names(self) -> None:
         cases = (

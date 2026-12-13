@@ -1325,8 +1325,8 @@ fn expectAppendLandsUnderLastRow(
     defer row_text.deinit(alloc);
     try shadow.rowTextTrimmed(anchor.cursor_row, &row_text);
     try std.testing.expectEqualStrings(last_row, row_text.items);
-    shadow.cursor_row = anchor.cursor_row;
-    shadow.cursor_col = anchor.cursor_col;
+    try std.testing.expectEqual(anchor.cursor_row, shadow.cursor_row);
+    try std.testing.expectEqual(anchor.cursor_col, shadow.cursor_col);
     try shadow.feed(append);
     row_text.clearRetainingCapacity();
     try shadow.rowTextTrimmed(anchor.cursor_row, &row_text);
@@ -6948,8 +6948,9 @@ test "clearTranscript frees entries and command output blocks" {
     runtime.flow_unwritten = true;
     runtime.clearTranscript(alloc);
 
-    // Every entry is gone, so no resumed row is owed any more.
-    try std.testing.expect(!runtime.flow_unwritten);
+    // Every entry is gone: the notebook holds a fresh flow, and the terminal
+    // holds none of its rows.
+    try std.testing.expect(runtime.flow_unwritten);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);

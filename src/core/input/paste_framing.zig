@@ -140,6 +140,9 @@ pub const State = struct {
     seen_bytes_at_last: usize = 0,
     /// Every byte the paste has seen, its end marker included.
     seen_bytes: usize = 0,
+    /// How many key fields had opened when the paste began, which its owner
+    /// gives (`input_paste_runtime.PasteCaptureTarget`) and reads at its end.
+    key_entries_opened: u32 = 0,
     buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *State, alloc: Allocator) void {

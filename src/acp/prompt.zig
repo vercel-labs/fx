@@ -81,6 +81,7 @@ const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
+const link_rows = @import("../core/shared/link_rows.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
@@ -1819,29 +1820,6 @@ const AcpElicitationResponderContext = struct {
     }
 };
 
-const Osc8Link = struct {
-    uri: []const u8,
-    end: usize,
-};
-
-/// Parses an OSC-8 hyperlink sequence (`ESC ]8;params;uri ST`) starting at
-/// `index`. An empty uri marks the end of a hyperlink span.
-fn parseOsc8Link(text: []const u8, index: usize) ?Osc8Link {
-    if (!std.mem.startsWith(u8, text[index..], "\x1b]8;")) return null;
-    const end = display_width.ansiSequenceEnd(text, index);
-    var body_end = end;
-    if (body_end > index and text[body_end - 1] == 0x07) {
-        body_end -= 1;
-    } else if (body_end >= index + 2 and text[body_end - 2] == 0x1b and text[body_end - 1] == '\\') {
-        body_end -= 2;
-    }
-    const body_start = index + "\x1b]8;".len;
-    if (body_end < body_start) return null;
-    const body = text[body_start..body_end];
-    const separator = std.mem.findScalar(u8, body, ';') orelse return null;
-    return .{ .uri = body[separator + 1 ..], .end = end };
-}
-
 /// Removes ANSI escape sequences so ACP clients receive Markdown-compatible
 /// text. OSC-8 hyperlinks become Markdown links so their targets survive the
 /// conversion. Returns the original slice when no escape byte is present;
@@ -1854,20 +1832,21 @@ fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
-            if (parseOsc8Link(text, index)) |link| {
-                if (link.uri.len > 0) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            // An OSC 8 is read as the terminal reads it (`link_rows`): one
+            // that never ends or has no second `;` links nothing.
+            if (link_rows.linkAddress(text[index..end])) |address| {
+                if (address.len > 0) {
                     if (open_link_uri == null) {
                         try out.append(alloc, '[');
-                        open_link_uri = link.uri;
+                        open_link_uri = address;
                     }
                 } else if (open_link_uri) |uri| {
                     try appendMarkdownLinkClose(alloc, &out, uri);
                     open_link_uri = null;
                 }
-                index = link.end;
-            } else {
-                index = display_width.ansiSequenceEnd(text, index);
             }
+            index = end;
         } else {
             try out.append(alloc, text[index]);
             index += 1;
@@ -2715,7 +2694,7 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the
-        // notice, or the whole turn when it asks an open question again (D116).
+        // notice, or the whole turn when it asks an open question again (D118).
         try session.sink.store(try session.sink.continueTurn(try session_codec.continuationBase(alloc, &entry.execution), found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
@@ -8555,6 +8534,19 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
     const unterminated = try stripAnsiAlloc(alloc, "\x1b]8;;https://example.com\x1b\\split chunk");
     defer alloc.free(unterminated);
     try std.testing.expectEqualStrings("[split chunk](https://example.com)", unterminated);
+}
+
+// From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
+// never ends for a link's opener, which no terminal does (`link_rows`).
+test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
+    const alloc = std.testing.allocator;
+    const cut = try stripAnsiAlloc(alloc, "see \x1b]8;;https://example.com");
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings("see ", cut);
+
+    const no_separator = try stripAnsiAlloc(alloc, "\x1b]8;https://example.com\x1b\\docs");
+    defer alloc.free(no_separator);
+    try std.testing.expectEqualStrings("docs", no_separator);
 }
 
 test "ACP pending tool_call updates keep provider ids stable and dedupe" {

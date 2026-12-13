@@ -11,6 +11,7 @@ from scripts.tests.workflow_text import (
     comment_out,
     has_line,
     read_workflow,
+    step_index,
     workflow_files,
     workflow_jobs,
     workflow_step,
@@ -175,6 +176,13 @@ class WorkflowStepTests(unittest.TestCase):
         workflow = "    steps:\n      - name: Note\n        run: |\n          - name: Build\n"
         with self.assertRaises(ValueError):
             workflow_step(workflow, self.STEP)
+
+    def test_step_index_finds_the_whole_line_or_raises(self) -> None:
+        workflow = "    steps:\n      - name: Note\n        run: |\n          - name: Build\n"
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            step_index(workflow, self.STEP)
+        real = workflow + self.STEP
+        self.assertEqual(len(workflow), step_index(real, self.STEP))
 
 
 class ReadWorkflowTests(unittest.TestCase):

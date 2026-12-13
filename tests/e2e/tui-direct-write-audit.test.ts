@@ -89,7 +89,10 @@ function failedFixtures(fixtures: Fixture[]): string[] {
   return failed;
 }
 
-function zigSources(root: string): Array<{ path: string; source: string }> {
+// The .zig files under `root` whose text holds one of `needles`, each with
+// its text. A search of the raw bytes skips the other files before any
+// decoding (FXC-4260); each needle is ASCII, so it finds the same files.
+function zigSourcesNaming(root: string, needles: readonly string[]): Array<{ path: string; source: string }> {
   const files: Array<{ path: string; source: string }> = [];
   const visit = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -97,9 +100,11 @@ function zigSources(root: string): Array<{ path: string; source: string }> {
       if (entry.isDirectory()) {
         visit(path);
       } else if (entry.isFile() && entry.name.endsWith(".zig")) {
+        const bytes = readFileSync(path);
+        if (!needles.some((needle) => bytes.indexOf(needle) >= 0)) continue;
         files.push({
           path: relative(repoRoot, path),
-          source: readFileSync(path, "utf8"),
+          source: bytes.toString("utf8"),
         });
       }
     }
@@ -1133,6 +1138,219 @@ describe("tui: direct-write audit", () => {
     expect(failedFixtures(fixtures)).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
+  test("keeps a container's stdio names in it, so a sibling's handle of the same name hides no later write", () => {
+    expect(failedFixtures([{
+      name: "a write through a handle that an acquirer below it makes, beside a sibling's handle of the same name",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives: ["stdio_write"],
+      source: [
+        `const std = @import("std");`,
+        `const A = struct {`,
+        `    const x = std.Io.File.stdout();`,
+        `};`,
+        `const B = struct {`,
+        `    fn rogue(io: std.Io) void {`,
+        `        z.writeStreamingAll(io, "leak") catch {};`,
+        `    }`,
+        `    const z = y();`,
+        `    const y = x;`,
+        `    const x = std.Io.File.stdout;`,
+        `};`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("keeps a container's stdio names out of a function beside it, so a file parameter of the same name is no stdio", () => {
+    expect(failedFixtures([{
+      name: "a write to a file parameter named as a struct's stdout handle",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: true,
+      source: [
+        `const std = @import("std");`,
+        `const A = struct {`,
+        `    const h = std.Io.File.stdout();`,
+        `};`,
+        `fn regularFile(h: std.Io.File, io: std.Io) !void {`,
+        `    try h.writeStreamingAll(io, "not stdout");`,
+        `}`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("opens a container whose header's parentheses span lines", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout through an alias below the method of a packed struct whose backing type is on its own line",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        primitives: ["stdio_acquisition_write"],
+        source: [
+          `const std = @import("std");`,
+          `const Packed = packed struct(`,
+          `    u32`,
+          `) {`,
+          `    bits: u32,`,
+          `    fn helper(io: std.Io) void {`,
+          `        out().writeStreamingAll(io, "leak") catch {};`,
+          `    }`,
+          `    const out = std.Io.File.stdout;`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout through an alias below the method of a union whose tag type spans lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        functionName: "helper",
+        primitives: ["stdio_acquisition_write"],
+        source: [
+          `const std = @import("std");`,
+          `const Tagged = union(enum(`,
+          `    u8`,
+          `)) {`,
+          `    a: u8,`,
+          `    b: u16,`,
+          `    fn helper(io: std.Io) void {`,
+          `        out().writeStreamingAll(io, "leak") catch {};`,
+          `    }`,
+          `    const out = std.Io.File.stdout;`,
+          `};`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("opens a container whose brace is on the line after its keyword", () => {
+    expect(failedFixtures([{
+      name: "stdout through an alias below the method of a struct whose brace is on its own line",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives: ["stdio_acquisition_write"],
+      source: [
+        `const std = @import("std");`,
+        `const S = struct`,
+        `{`,
+        `    fn rogue(io: std.Io) void {`,
+        `        out().writeStreamingAll(io, "leak") catch {};`,
+        `    }`,
+        `    const out = std.Io.File.stdout;`,
+        `};`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("checks every buffered writer on a line, not only the first", () => {
+    expect(failedFixtures([{
+      name: "a buffered stdout writer after a buffered file writer on one line",
+      path: "src/core/buffered_writers.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives: ["buffered_stdio_acquisition"],
+      source: [
+        `const std = @import("std");`,
+        `fn rogue(io: std.Io, file: std.Io.File) void {`,
+        `    const out = std.Io.File.stdout();`,
+        `    var b1: [64]u8 = undefined;`,
+        `    var b2: [64]u8 = undefined;`,
+        `    _ = std.Io.File.Writer.initStreaming(file, io, &b1); _ = std.Io.File.Writer.initStreaming(out, io, &b2);`,
+        `}`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("reads a switch in a return type as part of the type", () => {
+    expect(failedFixtures([{
+      name: "stdout in a function whose return type is a switch",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives: ["stdio_acquisition"],
+      source: [
+        `const std = @import("std");`,
+        `fn rogue(comptime T: type) switch (T) {`,
+        `    u8 => void,`,
+        `    else => u32,`,
+        `} {`,
+        `    const s = std.Io.File.stdout();`,
+        `    _ = s;`,
+        `}`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("reads a block with a label in quotes in a return type as part of the type", () => {
+    expect(failedFixtures([{
+      name: "stdout in a function whose return type is a block with a label in quotes",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives: ["stdio_acquisition"],
+      source: [
+        `const std = @import("std");`,
+        `fn rogue() @"blk": {`,
+        `    break :@"blk" void;`,
+        `} {`,
+        `    const s = std.Io.File.stdout();`,
+        `    _ = s;`,
+        `}`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("skips a test block whose name is in quotes after an @", () => {
+    expect(failedFixtures([{
+      name: "a debug print in a test of a declaration whose name is in quotes",
+      path: "src/core/quoted_test.zig",
+      accepted: true,
+      source: [
+        `const std = @import("std");`,
+        `fn @"my helper"() void {}`,
+        `test @"my helper" { std.debug.print("in test\\n", .{}); }`,
+      ].join("\n"),
+    }])).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  test("skips a test block in a struct in a parameter type or a return type", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "a debug print in a test of a struct that a function returns",
+        path: "src/core/signature_test.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `fn ok() struct {`,
+          `    test "inside return struct" {`,
+          `        std.debug.print("in test\\n", .{});`,
+          `    }`,
+          `} {`,
+          `    return .{};`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "a debug print in a test of a struct that a parameter's type declares",
+        path: "src/core/signature_test.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `fn takes(value: struct {`,
+          `    test "inside parameter struct" {`,
+          `        std.debug.print("in test\\n", .{});`,
+          `    }`,
+          `}) void {`,
+          `    _ = value;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
   test("requires exactly one normal interactive frame commit", () => {
     // Two writes on one line are two frame commits.
     for (const [writes, layout] of [[0, "a line each"], [2, "a line each"], [2, "one line"]] as const) {
@@ -1202,7 +1420,6 @@ fn rogue(bytes: []const u8) void {
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("keeps one render-request authority and no obsolete scheduler", () => {
-    const sources = zigSources(join(repoRoot, "src"));
     const obsoleteSymbols = [
       "force_footer_redraw",
       "pending_frame_invalidations",
@@ -1215,6 +1432,8 @@ fn rogue(bytes: []const u8) void {
       "takePendingFrameInvalidations",
       "drainFrameInvalidation",
     ];
+    // Every file that names an obsolete symbol or flushRequestedFrame.
+    const sources = zigSourcesNaming(join(repoRoot, "src"), [...obsoleteSymbols, "flushRequestedFrame("]);
 
     for (const symbol of obsoleteSymbols) {
       const hits = sources
@@ -1244,7 +1463,9 @@ fn rogue(bytes: []const u8) void {
     expect(
       productionCoordinator.match(/attemptRequestedFrame\(app, agent, snapshot\)/g) ?? [],
     ).toHaveLength(1);
-  });
+    // It searches every file under src/, which on a loaded runner can pass
+    // Bun's 5 s default (FXC-4260).
+  }, 30_000);
 
   test("reads the names a rule lists, with a shared prefix or suffix, each once", () => {
     expect(ruleNames("(?:enableBracketedPaste|disablePasteEvents)")).toEqual(["enableBracketedPaste", "disablePasteEvents"]);

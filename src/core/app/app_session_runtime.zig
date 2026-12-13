@@ -2081,7 +2081,7 @@ pub fn Runtime(comptime App: type) type {
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
             if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
-            if (comptime @hasField(AppAgent, "closing_cancel_notice")) agent.closing_cancel_notice = null;
+            if (comptime @hasField(AppAgent, "closing_cancel_notices")) agent.closing_cancel_notices = .{};
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -3613,7 +3613,7 @@ pub fn Runtime(comptime App: type) type {
             // partly run (D28), and a continuation that extends it would keep
             // that answer. An empty base writes the turn in full instead, the
             // copy format, which replaces the stopped turn on replay. So does
-            // one whose open question the turn asks again (D116).
+            // one whose open question the turn asks again (D118).
             const no_base: types.ExecutionMemory = .{};
             const base = if (resumed_answer != null) &no_base else stopped_base;
             if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
@@ -19033,7 +19033,7 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try initSwitchSaveNoticeTestApp(&app);
 
     // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
-    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
     // The closed session's close keeps its cancel; the new session's
     // transcript has no line to change (`tests/tla/recovery/Resume.tla`
@@ -19056,7 +19056,7 @@ test "a cancelled turn's end that the session saves keeps its cancel, and anothe
     defer app.deinit();
     try initSwitchSaveNoticeTestApp(&app);
 
-    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // An earlier turn's finish saves nothing about turn 41's cancel.
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });

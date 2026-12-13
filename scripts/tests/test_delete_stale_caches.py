@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from scripts import delete_stale_caches as stale
-from scripts.tests.workflow_text import WORKFLOWS, has_line, top_level_block, workflow_job, workflow_jobs
+from scripts.tests.workflow_text import WORKFLOWS, has_line, step_index, top_level_block, workflow_job, workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BINARY_SIZE = WORKFLOWS / "binary-size.yml"
@@ -441,7 +441,7 @@ class WorkflowTests(unittest.TestCase):
         # The step's own script, run as GitHub runs it (bash -e, pipefail),
         # with a python3 that fails for the first target and a fake gh that
         # lists one stale entry of each target.
-        start = self.job.index("        run: |\n", self.job.index("- name: Delete entries no job read for 12 hours")) + len("        run: |\n")
+        start = self.job.index("        run: |\n", step_index(self.job, "      - name: Delete entries no job read for 12 hours\n")) + len("        run: |\n")
         lines = []
         for line in self.job[start:].splitlines():
             if not line.startswith("          ") and line.strip():

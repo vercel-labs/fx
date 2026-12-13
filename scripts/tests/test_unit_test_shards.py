@@ -15,7 +15,7 @@ from unittest import mock
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
 from scripts.tests.test_ci_modules import LIST, runs_module
-from scripts.tests.workflow_text import step_start, workflow_files, workflow_job, workflow_job_span
+from scripts.tests.workflow_text import step_or_empty, step_start, workflow_files, workflow_job, workflow_job_span
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -204,6 +204,8 @@ MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
 MACOS_RUN_STEP = "      - name: Run unit tests\n"
+MACOS_SIGNING_STEP = "      - name: Test signing and release routing\n"
+MACOS_SIGNING_GATE = "        if: matrix.shard == 0\n"
 
 
 def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
@@ -241,8 +243,8 @@ def macos_unit_problems(workflow: str) -> list[str]:
     if shards.outside_problems(ci_yml_text=run):
         found.append("does not run `zig build test` on shard 0")
     signing = job.count(MACOS_SIGNING)
-    signing_step = re.search(r"      - name: Test signing and release routing\n        if: matrix\.shard == 0\n        run: ", job)
-    if signing != 1 or signing_step is None:
+    signing_step = step_or_empty(job, MACOS_SIGNING_STEP)
+    if signing != 1 or not signing_step.startswith(MACOS_SIGNING_GATE + "        run: "):
         found.append("does not run the signing tests once, on shard 0")
     return found
 
@@ -759,6 +761,18 @@ class UnitTestShardTests(unittest.TestCase):
                 broken = workflow[:start] + job + workflow[end:]
                 self.assertNotEqual(workflow, broken)
                 self.assertIn("does not write the imports file before the shard build", macos_unit_problems(broken))
+
+    def test_a_deeper_signing_step_line_does_not_stand_for_a_signing_step_on_every_shard(self) -> None:
+        # The deep review of #5976: the signing step's pattern was not anchored,
+        # so a deeper copy, as in a block scalar, hid a real signing step
+        # that runs on every shard.
+        workflow = MACOS_YML.read_text(encoding="utf-8")
+        start, end = workflow_job_span(workflow, "unit")
+        decoy = "  " + MACOS_SIGNING_STEP + MACOS_SIGNING_GATE + "        run: echo\n"
+        job = workflow[start:end].replace(MACOS_SIGNING_STEP + MACOS_SIGNING_GATE, decoy + MACOS_SIGNING_STEP, 1)
+        broken = workflow[:start] + job + workflow[end:]
+        self.assertNotEqual(workflow, broken)
+        self.assertIn("does not run the signing tests once, on shard 0", macos_unit_problems(broken))
 
     def test_the_macos_check_requires_every_unit_shard(self) -> None:
         # A matrix job's result is success only when every shard succeeds.
