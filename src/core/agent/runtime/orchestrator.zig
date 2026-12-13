@@ -1239,11 +1239,12 @@ const AskedAgain = enum { none, answered, cancelled };
 /// place of the one that says it may have partly run, in `within_turn_suffix`.
 /// The question goes through the host's own question path, as a live call
 /// does: the terminal's box, or the answer a host that asks no one gives.
-/// First the turn is written with the step's calls running, as a live step is
-/// before its tools run (D28), so the continuation's count of abrupt deaths
-/// is in the log before anything shows (`tests/tla/recovery/Resume.tla`
-/// `Rerun`). A cancel while one shows stops there, and that question keeps
-/// the answer its cancel gave.
+/// First the turn is written as it stands, so the continuation's count of
+/// abrupt deaths and every answer the step holds are in the log before
+/// anything shows (`tests/tla/recovery/Resume.tla` `Rerun`); the next save
+/// writes the new answer, as a fresh copy of the continuation. A turn
+/// cancelled before this asks nothing and writes nothing, and a cancel while
+/// one shows stops there, with the answer its cancel gave.
 fn askStoppedQuestionsAgain(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -1262,18 +1263,24 @@ fn askStoppedQuestionsAgain(
     for (step.tool_calls) |call| {
         if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
     } else return .none;
+    // A turn cancelled before it got here asks nothing and writes nothing:
+    // its first cancel check ends it (RULES.md R2.4).
+    if (config.cancel_flag.load(.seq_cst)) return .cancelled;
     const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
     };
-    try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items[0 .. issuing + 1], within_turn_suffix.items[issuing].tool_calls);
+    // The turn as it stands, with every answer it holds, such as one the
+    // control dir gave before the turn was queued, so none is lost when fx
+    // stops while a question shows again.
+    try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
     for (step.tool_calls) |call| {
-        const stopped = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
+        const question = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
         debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
         const execution = deps.executeToolCall(.{
             .call_allocator = arena,
             .result_allocator = arena,
-            .call = call,
+            .call = question,
             .authority = .ordinary,
             .credential = activeCredentialLease(job.api_key, job),
             .permission_mode = job.permission_mode,
@@ -1289,18 +1296,18 @@ fn askStoppedQuestionsAgain(
             if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
             // A cancel keeps the answer that the question may have partly run.
             if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) return .cancelled;
-            break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, call.name, err) };
+            break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, question.name, err) };
         };
         if (execution.result_commit) |commit| try commit.commit();
-        var answered = stopped;
-        answered.output = @constCast(execution.model_output);
-        answered.status = if (execution.status == .success) .success else .failure;
-        answered.output_bytes = execution.model_output.len;
-        answered.stored_output_bytes = execution.model_output.len;
+        // The answer's size limit, stored body, and the user's words, as a
+        // live call's result gets them.
+        var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, question, execution, null);
+        runtime_execution_memory.applyToolResultMemory(&prepared.memory, execution.tool_result_memory);
+        const status: types.PersistedToolStatus = if (execution.status == .success) .success else .failure;
         for (within_turn_suffix.items[issuing + 1 ..]) |*message| {
             if (message.role != .tool) continue;
             if (!std.mem.eql(u8, message.tool_call_id orelse continue, call.id)) continue;
-            message.* = try session_runtime.savedResultChatMessage(arena, step.tool_calls, answered);
+            message.* = try runtime_tool_batch.toolResultMessage(arena, question, prepared.model_output, prepared.memory, status);
             break;
         }
         if (execution.cancelled or config.cancel_flag.load(.seq_cst)) return .cancelled;
@@ -1308,22 +1315,29 @@ fn askStoppedQuestionsAgain(
     return .answered;
 }
 
-/// The result in `results` that answers `call` as a question a stop left open
-/// (`session_codec.isStoppedQuestion`), when `call` runs fx's own question
-/// tool, direct or through `toolbox`. A host's tool with that name may have
-/// effects outside fx, so it keeps its host's rule for running again.
+/// The question to ask again for `call`, when one of `results` answers it as
+/// a question a stop left open (`session_codec.isStoppedQuestion`) and it
+/// runs fx's own question tool: `call` itself, or the question a `toolbox`
+/// run carries, which runs as the live loop runs it (`toolboxRunSubject`).
+/// A host's tool with that name may have effects outside fx, so it keeps its
+/// host's rule for running again. Allocates in `arena`.
 fn stoppedBuiltinQuestion(
     arena: Allocator,
     registry: tool_dispatch.Registry,
     call: ToolCall,
     results: []const types.PersistedToolResult,
-) Allocator.Error!?types.PersistedToolResult {
-    const stopped = for (results) |result| {
-        if (try session_codec.isStoppedQuestion(arena, call, result)) break result;
+) Allocator.Error!?ToolCall {
+    for (results) |result| {
+        if (try session_codec.isStoppedQuestion(arena, call, result)) break;
     } else return null;
-    const carried = try toolbox.carriedCall(arena, call.name, call.arguments_json);
-    const tool = registry.lookup(if (carried) |run| run.name else call.name) orelse return null;
-    return if (tool.executor_kind == .ask_user_question) stopped else null;
+    var question = call;
+    if (try toolbox.carriedCall(arena, call.name, call.arguments_json)) |run| {
+        question.name = run.name;
+        question.arguments_json = run.arguments_json;
+        question.carried_by = call.name;
+    }
+    const tool = registry.lookup(question.name) orelse return null;
+    return if (tool.executor_kind == .ask_user_question) question else null;
 }
 
 test "only fx's own question tool is asked again, never a host's tool with its name" {
@@ -1355,6 +1369,79 @@ test "only fx's own question tool is asked again, never a host's tool with its n
     // A recorded answer is no open question.
     const answered = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })};
     try std.testing.expect(try stoppedBuiltinQuestion(arena, own, direct, &answered) == null);
+}
+
+test "a resumed turn asks its open question as the question tool itself, and a cancelled one asks and writes nothing" {
+    const support = @import("tests/support.zig");
+    const Sink = struct {
+        appends: usize = 0,
+        ran: std.ArrayList([]u8) = .empty,
+
+        fn append(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.appends += 1;
+        }
+
+        fn execute(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.ran.append(std.testing.allocator, try std.testing.allocator.dupe(u8, request.call.name));
+            return .{ .model_output = "[{\"question\":\"Which?\",\"answer\":\"A\"}]" };
+        }
+    };
+    const question_tool = tool_dispatch.Tool{
+        .name = "ask_user_question",
+        .description = "ask",
+        .model_schema = .{ .name = "ask_user_question", .description = "ask" },
+        .executor_kind = .ask_user_question,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var calls = [_]ToolCall{.{ .id = "q1", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" }};
+    var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+
+    for ([_]bool{ true, false }) |cancelled| {
+        var sink: Sink = .{};
+        defer {
+            for (sink.ran.items) |name| std.testing.allocator.free(name);
+            sink.ran.deinit(std.testing.allocator);
+        }
+        var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+        defer fake.deinit();
+        var deps = fake.deps();
+        deps.ctx = &sink;
+        deps.append_turn_piece = Sink.append;
+        deps.execute_tool_call = Sink.execute;
+        deps.tool_registry = .{ .tools = &.{question_tool} };
+        var fixture: support.PromptFixture = .{};
+        fixture.cancel_flag.store(cancelled, .seq_cst);
+        var job = fixture.job();
+        job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
+        defer finalization.deinit();
+        var suffix: std.ArrayList(ChatMessage) = .empty;
+        try session_runtime.appendExecutionMemoryChatMessages(arena, &suffix, job.resumed.checkpoint.?.execution);
+
+        const asked = try askStoppedQuestionsAgain(&deps, &finalization, arena, fixture.config(), job, 1, &suffix);
+        if (cancelled) {
+            try std.testing.expectEqual(AskedAgain.cancelled, asked);
+            try std.testing.expectEqual(@as(usize, 0), sink.appends);
+            try std.testing.expectEqual(@as(usize, 0), sink.ran.items.len);
+        } else {
+            try std.testing.expectEqual(AskedAgain.answered, asked);
+            try std.testing.expectEqual(@as(usize, 1), sink.appends);
+            try std.testing.expectEqual(@as(usize, 1), sink.ran.items.len);
+            try std.testing.expectEqualStrings("ask_user_question", sink.ran.items[0]);
+            const answer = suffix.items[suffix.items.len - 1];
+            try std.testing.expectEqualStrings("toolbox", answer.tool_name.?);
+            try std.testing.expect(answer.user_answer);
+        }
+    }
 }
 
 /// The index in `messages` of the assistant message that issued `calls`.
@@ -5934,21 +6021,28 @@ fn persistPromptAtStart(
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
+    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err|
+        debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(err)});
+}
+
+/// Hands the turn as `current_turn_messages` hold it to `append_turn_piece`:
+/// the user's message and every finished step.
+fn persistTurnSoFar(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+) !void {
     if (deps.append_turn_piece == null) return;
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(scratch);
     const arena = scratch.allocator();
-    const saved = saved: {
-        const execution = runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages) catch |err| break :saved err;
-        const projected = finalization.persistedExecution(arena, execution) catch |err| break :saved err;
-        appendTurnPiece(deps, finalization, .{
-            .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-            .execution = projected,
-            .saved_execution = finalization.savedExecution(execution),
-        }) catch |err| break :saved err;
-        return;
-    };
-    debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(saved)});
+    const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
+    try appendTurnPiece(deps, finalization, .{
+        .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .execution = try finalization.persistedExecution(arena, execution),
+        .saved_execution = finalization.savedExecution(execution),
+    });
 }
 
 /// Hands the model's tool calls to `append_turn_piece` before any of them

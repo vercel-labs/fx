@@ -8457,8 +8457,8 @@ describe("acp: model-independent", () => {
     TIMEOUT * 3,
   );
 
-  test.skipIf(!tmuxAvailable())(
-    "ACP continueRecovery of a turn stopped at a terminal question asks it again, as ACP asks it live, before the model reads it",
+  for (const form of ["direct", "toolbox"] as const) test.skipIf(!tmuxAvailable())(
+    `ACP continueRecovery of a turn stopped at a terminal question asks it again, as ACP asks it live, before the model reads it${form === "toolbox" ? " (a question toolbox ran)" : ""}`,
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-question-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
@@ -8475,9 +8475,10 @@ describe("acp: model-independent", () => {
         if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Stopped question");
         if (resultsFor(body).length > 0) return finalText("ACP_ASKED_FREEFORM_4410");
         if (body.includes(prompt)) {
-          return fakeGatewayToolCall("acp_stopped_question", "ask_user_question", {
-            questions: [{ question, options: [{ label: "Left" }, { label: "Right" }] }],
-          });
+          const questions = [{ question, options: [{ label: "Left" }, { label: "Right" }] }];
+          return form === "direct"
+            ? fakeGatewayToolCall("acp_stopped_question", "ask_user_question", { questions })
+            : fakeGatewayToolCall("acp_stopped_question", "toolbox", { run: "ask_user_question", arguments: { questions } });
         }
         return finalText("UNRELATED");
       });
