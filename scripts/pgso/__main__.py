@@ -30,7 +30,6 @@ from scripts.pgso.pipeline import (
 )
 from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
-    BENCHMARK_PLANS,
     EvidenceRecorder,
     REQUIRED_EVIDENCE,
     build_profile_linked_benchmarks,
