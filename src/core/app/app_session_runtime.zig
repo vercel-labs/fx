@@ -6306,7 +6306,8 @@ pub fn Runtime(comptime App: type) type {
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
             if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
-            const command = tool_args.optionalStringArg(args, "command") orelse return;
+            // The shell drops a null placeholder command before it runs.
+            const command = tool_args.nullablePlaceholderStringArg(args, "command") orelse return;
             const output = if (result.output.len > 0)
                 result.output
             else
