@@ -15910,6 +15910,82 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask JSON hides secrets under compound key names in arguments and secret fields split over lines in results, in both modes",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four"];
+      writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
+      writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nregion: us-east-1\n`, "utf8");
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        const turn = step % 4;
+        if (turn === 1) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "call_args",
+              toolName: "read_file",
+              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" } },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 2) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_json", toolName: "read_file", input: { path: "config.json" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 3) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_yaml", toolName: "read_file", input: { path: "config.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_SECRET_FIELDS");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-secret-fields-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Read the configs"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          for (const value of opaque) expect(run.stdout).not.toContain(value);
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const calls = lines.at(-1).tool_calls;
+          const byId = (id: string) => calls.find((call: { call_id: string }) => call.call_id === id);
+          expect(byId("call_args").arguments.api_token).toBe("[redacted]");
+          expect(byId("call_args").arguments.env).toEqual({ AWS_SECRET_ACCESS_KEY: "[redacted]", REGION: "us-east-1" });
+          expect(byId("call_json").result.text).toContain('"name": "demo"');
+          expect(byId("call_yaml").result.text).toContain("region: us-east-1");
+          if (mode === "--stream-events") {
+            const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
+            expect(start.arguments.api_token).toBe("[redacted]");
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask --stream-events keeps turn_start and tool_start on stdout and exits 143 on SIGTERM during a slow tool",
     async () => {
       const home = createIsolatedTestHome();

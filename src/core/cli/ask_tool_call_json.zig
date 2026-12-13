@@ -67,12 +67,31 @@ fn writeBoundValue(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Val
                 first = false;
                 try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                try writeBoundValue(alloc, writer, entry.value_ptr.*);
+                if (hidesMemberValue(entry.key_ptr.*, entry.value_ptr.*)) {
+                    try text_utils.writeJsonCompact(field_mask, writer);
+                } else {
+                    try writeBoundValue(alloc, writer, entry.value_ptr.*);
+                }
             }
             try writer.writeByte('}');
         },
         else => try text_utils.writeJsonCompact(value, writer),
     }
+}
+
+/// Whether a JSON member's value hides by its key: fx's one key rule
+/// (`text_utils.isSecretKey`) on the member's own name, so a compound name
+/// such as `api_token` or `AWS_SECRET_ACCESS_KEY` hides too, whatever the
+/// value nests. A flag or null holds no secret, a count stays (`isCountKey`),
+/// and a value already masked stays as it is.
+fn hidesMemberValue(key: []const u8, value: std.json.Value) bool {
+    if (!text_utils.isSecretKey(key)) return false;
+    return switch (value) {
+        .bool, .null => false,
+        .integer, .float, .number_string => !isCountKey(key),
+        .string => |text| !std.ascii.startsWithIgnoreCase(text, field_mask),
+        .array, .object => true,
+    };
 }
 
 fn writeBoundString(alloc: Allocator, writer: *std.Io.Writer, text: []const u8) !void {
@@ -96,11 +115,15 @@ const field_key_max_bytes = 64;
 /// (`text_utils.isSecretKey`, fx's one key rule) replaced by `[redacted]`:
 /// `key: value`, `key = value`, and `"key": "value"`, as YAML, TOML, .env,
 /// and JSON write them, also inside a JSON string as `\"key\":\"value\"`.
-/// The text mask catches secret-shaped values and `KEY=value`; a file or a
-/// command's output can also hold an opaque value under such a key, and
-/// this JSON leaves fx for scripts and CI logs. A count, digits under a key
-/// that ends in `tokens`, such as `max_tokens: 1200`, stays. The caller owns
-/// the returned text.
+/// Any JSON whitespace may sit around the separator, also a line break and
+/// the `12<tab>` line number `read_file` puts in front of a line, so a field
+/// split over lines hides too. A key that ends its line hides the block
+/// indented under it, as YAML nests a value and pretty JSON wraps one, and a
+/// YAML `|` or `>` block hides whole. The text mask catches secret-shaped
+/// values and `KEY=value`; a file or a command's output can also hold an
+/// opaque value under such a key, and this JSON leaves fx for scripts and CI
+/// logs. A count, digits under a key that ends in `tokens`, such as
+/// `max_tokens: 1200`, stays. The caller owns the returned text.
 pub fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -135,10 +158,123 @@ fn quoteLenAt(text: []const u8, at: usize) usize {
     return 0;
 }
 
+/// The length of the line break at `at`: `\n`, `\r\n`, or the `\n` and
+/// `\r\n` escapes a JSON string writes for them; zero for none.
+fn lineBreakLenAt(text: []const u8, at: usize) usize {
+    if (at >= text.len) return 0;
+    if (text[at] == '\n') return 1;
+    if (std.mem.startsWith(u8, text[at..], "\r\n")) return 2;
+    if (std.mem.startsWith(u8, text[at..], "\\n")) return 2;
+    if (std.mem.startsWith(u8, text[at..], "\\r\\n")) return 4;
+    return 0;
+}
+
+/// The length of the tab at `at`, raw or as the `\t` escape; zero for none.
+fn tabLenAt(text: []const u8, at: usize) usize {
+    if (at >= text.len) return 0;
+    if (text[at] == '\t') return 1;
+    if (std.mem.startsWith(u8, text[at..], "\\t")) return 2;
+    return 0;
+}
+
+/// The length of the line number `read_file` writes at a line's start, such
+/// as `12<tab>`; zero for none.
+fn lineNumberLenAt(text: []const u8, start: usize) usize {
+    var at = start;
+    while (at < text.len and text[at] == ' ') at += 1;
+    const digits_start = at;
+    while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
+    if (at == digits_start) return 0;
+    const tab_len = tabLenAt(text, at);
+    if (tab_len == 0) return 0;
+    return at + tab_len - start;
+}
+
+/// Past spaces and tabs on one line.
 fn skipLineSpace(text: []const u8, start: usize) usize {
     var at = start;
-    while (at < text.len and (text[at] == ' ' or text[at] == '\t')) at += 1;
+    while (at < text.len) {
+        if (text[at] == ' ') {
+            at += 1;
+        } else if (tabLenAt(text, at) > 0) {
+            at += tabLenAt(text, at);
+        } else break;
+    }
     return at;
+}
+
+/// Past any JSON whitespace, line breaks, and the line numbers after them.
+fn skipFieldSpace(text: []const u8, start: usize) usize {
+    var at = skipLineSpace(text, start);
+    while (lineBreakLenAt(text, at) > 0) {
+        at += lineBreakLenAt(text, at);
+        at += lineNumberLenAt(text, at);
+        at = skipLineSpace(text, at);
+    }
+    return at;
+}
+
+/// Where the line that holds `start` ends: its line break, or the text's end.
+fn lineEndAt(text: []const u8, start: usize) usize {
+    var at = start;
+    while (at < text.len) {
+        if (lineBreakLenAt(text, at) > 0) return at;
+        // A JSON escape is two bytes; stepping over it keeps `\\n` text apart from a break.
+        at += if (text[at] == '\\' and at + 1 < text.len) 2 else 1;
+    }
+    return text.len;
+}
+
+/// Where the line that holds `at` starts, past its line number.
+fn lineContentStart(text: []const u8, at: usize) usize {
+    var start = at;
+    while (start > 0) : (start -= 1) {
+        if (text[start - 1] == '\n') break;
+        if (start >= 2 and text[start - 2] == '\\' and text[start - 1] == 'n') break;
+    }
+    return start + lineNumberLenAt(text, start);
+}
+
+fn indentAt(text: []const u8, content_start: usize) usize {
+    var indent: usize = 0;
+    var at = content_start;
+    while (at < text.len) {
+        if (text[at] == ' ') {
+            at += 1;
+        } else if (tabLenAt(text, at) > 0) {
+            at += tabLenAt(text, at);
+        } else break;
+        indent += 1;
+    }
+    return indent;
+}
+
+/// The lines after the one that holds `from` that are indented deeper than
+/// the line of the key at `key_at`, as one span from `from`; null for none.
+fn indentedBlockAfter(text: []const u8, key_at: usize, from: usize) ?FieldValue {
+    const key_indent = indentAt(text, lineContentStart(text, key_at));
+    var line_end = lineEndAt(text, from);
+    var block_end: ?usize = null;
+    while (line_end < text.len) {
+        const line_start = line_end + lineBreakLenAt(text, line_end);
+        const content_start = line_start + lineNumberLenAt(text, line_start);
+        const after_indent = skipLineSpace(text, content_start);
+        line_end = lineEndAt(text, after_indent);
+        if (after_indent == line_end) continue;
+        if (indentAt(text, content_start) <= key_indent) break;
+        block_end = line_end;
+    }
+    return .{ .start = from, .end = block_end orelse return null };
+}
+
+/// Whether a YAML block scalar starts at `at`: `|` or `>`, maybe with its
+/// chomping and indent marks, alone on the rest of its line.
+fn isBlockScalarAt(text: []const u8, at: usize) bool {
+    if (at >= text.len or (text[at] != '|' and text[at] != '>')) return false;
+    var end = at + 1;
+    while (end < text.len and (text[end] == '-' or text[end] == '+' or std.ascii.isDigit(text[end]))) end += 1;
+    const rest = skipLineSpace(text, end);
+    return rest >= text.len or lineBreakLenAt(text, rest) > 0;
 }
 
 /// The value of the secret field whose key starts at `at`, or null.
@@ -155,33 +291,43 @@ fn secretFieldValueAt(text: []const u8, at: usize) ?FieldValue {
         if (!std.mem.eql(u8, text[at..key_start], text[key_end..@min(text.len, key_end + key_quote_len)])) return null;
         after_key += key_quote_len;
     }
-    const separator = skipLineSpace(text, after_key);
+    const separator = skipFieldSpace(text, after_key);
     if (separator >= text.len or (text[separator] != ':' and text[separator] != '=')) return null;
     if (!text_utils.isSecretKey(key)) return null;
-    const value_at = skipLineSpace(text, separator + 1);
-    const value = fieldValueAt(text, value_at) orelse return null;
+    const value = fieldValueAfter(text, at, skipLineSpace(text, separator + 1)) orelse return null;
     if (std.ascii.startsWithIgnoreCase(text[value.start..], field_mask)) return null;
-    if (isCount(key, text[value.start..value.end])) return null;
+    if (isCountKey(key) and isDigits(text[value.start..value.end])) return null;
     return value;
+}
+
+/// The value that starts at `value_at`, after the separator of the key at
+/// `key_at` and the spaces on its line.
+fn fieldValueAfter(text: []const u8, key_at: usize, value_at: usize) ?FieldValue {
+    if (value_at >= text.len) return null;
+    if (lineBreakLenAt(text, value_at) > 0) {
+        if (indentedBlockAfter(text, key_at, value_at)) |block| return block;
+        // A JSON value wrapped to a line of the same depth.
+        const next = skipFieldSpace(text, value_at);
+        if (quoteLenAt(text, next) == 0 and (next >= text.len or !std.ascii.isDigit(text[next]))) return null;
+        return fieldValueAt(text, next);
+    }
+    if (isBlockScalarAt(text, value_at)) {
+        return indentedBlockAfter(text, key_at, value_at) orelse fieldValueAt(text, value_at);
+    }
+    if (text[value_at] == '{' or text[value_at] == '[') return bracketedValueAt(text, value_at);
+    return fieldValueAt(text, value_at);
 }
 
 /// The quoted string or the one bare word at `at`. A bare word ends at
 /// space, a separator, or a quote or backslash, so a value inside a JSON
-/// string never takes the escape after it.
+/// string never takes the escape after it. A quoted string may run over
+/// lines, as YAML lets it; one that never closes runs to the text's end.
 fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
+    if (at >= text.len) return null;
     const quote_len = quoteLenAt(text, at);
     if (quote_len > 0) {
-        const quote = text[at .. at + quote_len];
         const start = at + quote_len;
-        var end = start;
-        while (end < text.len and text[end] != '\n') : (end += 1) {
-            if (quote_len == 1 and text[end] == '\\') {
-                end += 1;
-                continue;
-            }
-            if (std.mem.startsWith(u8, text[end..], quote)) break;
-        }
-        end = @min(end, text.len);
+        const end = quotedEnd(text, start, text[at..start]);
         if (end == start) return null;
         return .{ .start = start, .end = end };
     }
@@ -196,8 +342,47 @@ fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
     return .{ .start = at, .end = end };
 }
 
-fn isCount(key: []const u8, value: []const u8) bool {
-    if (!std.ascii.endsWithIgnoreCase(key, "tokens")) return false;
+/// Where the string that `quote` opened before `start` closes.
+fn quotedEnd(text: []const u8, start: usize, quote: []const u8) usize {
+    var end = start;
+    while (end < text.len) : (end += 1) {
+        if (std.mem.startsWith(u8, text[end..], quote)) return end;
+        if (quote.len == 1 and text[end] == '\\') end += 1;
+    }
+    return text.len;
+}
+
+/// The JSON object or array that starts at `at`, to its closing bracket;
+/// one that never closes runs to the text's end.
+fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
+    var depth: usize = 0;
+    var end = at;
+    while (end < text.len) {
+        const quote_len = quoteLenAt(text, end);
+        if (quote_len > 0) {
+            const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len]);
+            end = @min(text.len, close + quote_len);
+            continue;
+        }
+        switch (text[end]) {
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                depth -|= 1;
+                if (depth == 0) return .{ .start = at, .end = end + 1 };
+            },
+            else => {},
+        }
+        end += 1;
+    }
+    return .{ .start = at, .end = text.len };
+}
+
+fn isCountKey(key: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(key, "tokens");
+}
+
+fn isDigits(value: []const u8) bool {
+    if (value.len == 0) return false;
     for (value) |byte| {
         if (!std.ascii.isDigit(byte)) return false;
     }
@@ -416,6 +601,53 @@ test "previewResult and argument strings mask secret fields" {
     try std.testing.expectEqualStrings("{\"path\":\".env\",\"content\":\"access_token: [redacted]\\n\"}", shown);
 }
 
+test "boundArguments hides the value of every member whose key names a secret, nested too" {
+    const alloc = std.testing.allocator;
+    const shown = (try boundArguments(alloc,
+        \\{"api_token":"opaque-1","env":{"AWS_SECRET_ACCESS_KEY":"opaque-2","REGION":"us-east-1"},"list":[{"github_token":"opaque-3"}],"secrets":{"a":"opaque-4"},"db_password":7,"max_tokens":1200,"has_token":true,"path":"x"}
+    )).?;
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings(
+        \\{"api_token":"[redacted]","env":{"AWS_SECRET_ACCESS_KEY":"[redacted]","REGION":"us-east-1"},"list":[{"github_token":"[redacted]"}],"secrets":"[redacted]","db_password":"[redacted]","max_tokens":1200,"has_token":true,"path":"x"}
+    , shown);
+}
+
+test "maskSecretFields reads any JSON whitespace between a secret key and its value" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\n  \"api_key\":\n    \"opaque-1\",\n  \"client_secret\" :\r\n\t\"opaque-2\"\n}",
+        "<path>c.json</path>\n<content>\n1\t{\n2\t  \"api_key\":\n3\t    \"opaque-3\"\n4\t}\n</content>",
+        "{\"output_delta\":\"{\\n  \\\"api_key\\\":\\n    \\\"opaque-4\\\"\\n}\\n\"}",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    }
+    const escaped = try maskSecretFields(alloc, cases[2]);
+    defer alloc.free(escaped);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, escaped, .{});
+    defer parsed.deinit();
+    const numbered = try maskSecretFields(alloc, cases[1]);
+    defer alloc.free(numbered);
+    try std.testing.expect(std.mem.endsWith(u8, numbered, "\n4\t}\n</content>"));
+}
+
+test "maskSecretFields hides the indented block under a secret key" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "api_key: |\n  opaque-5\n  opaque-6\nname: demo\n",
+        "deploy_token:\n  value: opaque-7\n  more: opaque-8\nname: demo\n",
+        "1\tsecret: >-\n2\t  opaque-9\n3\tname: demo\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
+    }
+}
+
 /// The most bytes of a call's arguments or result the `ask_tool_call_json`
 /// fuzz target reads: past the cut, so a round reaches it.
 const fuzz_input_bytes = text_max_bytes + 512;
@@ -467,6 +699,9 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"a\":[1,{\"b\":\"\xc3\xa9\xff\"}]}",
             "<path>a.txt</path>\n<content>\n1\thello\n</content>",
             "1\tapi_key: opaque\n2\t\"client_secret\": \"x\\\"y\"\n3\tmax_tokens: 12\n",
+            "{\n  \"api_key\":\n    \"opaque\",\n  \"secrets\": {\"a\": [\"b\"]}\n}",
+            "1\tdeploy_token: |\n2\t  opaque\n3\tname: demo\n",
+            "{\"api_token\":\"x\",\"env\":{\"AWS_SECRET_ACCESS_KEY\":\"y\"},\"max_tokens\":5}",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
