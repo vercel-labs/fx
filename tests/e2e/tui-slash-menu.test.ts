@@ -1625,11 +1625,17 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await s.captureFullScrollback()).not.toContain('""quoted');
       expect(await s.paneTitle()).toBe("quoted title");
 
-      // Quotes with nothing inside are no title: Enter uses the /rename the
-      // open menu shows, which finds no message to name, and the title stays.
+      // Quotes with nothing inside are an empty title, not text to replace.
       await s.sendText('/rename ""');
-      await s.waitForText("nothing to name yet: send a message first", 5_000);
+      await s.waitForText("usage: /rename [title]", 5_000);
       expect(await s.paneTitle()).toBe("quoted title");
+
+      // Every word of this title matches /rename in the open menu; Enter
+      // still sends the title, not the bare command.
+      await s.sendText("/rename name");
+      await s.waitForText('renamed to "name"', 5_000);
+      expect(await s.paneTitle()).toBe("name");
+      expect(await s.capturePane()).not.toContain("nothing to name yet");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
       await s.waitForText("title is too long (at most 240 bytes)", 5_000);

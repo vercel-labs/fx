@@ -2388,10 +2388,6 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
         return;
     };
 
-    // The person's own title wins over one a bare `/rename` still waits for.
-    if (comptime agents.hasAgentField(@TypeOf(app.*), "session_persistence")) {
-        agent.session_persistence.title_generation.dropRename("person_named");
-    }
     app.shell.render_requests.request(.footer);
     const title = SessionRuntime.cachedSessionTitle(agent) orelse "";
     const unchanged = if (previous_title) |previous| std.mem.eql(u8, previous, title) else false;
