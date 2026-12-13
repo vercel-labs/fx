@@ -80,6 +80,22 @@ FAILED_ROUND = (
 )
 
 
+# What Zig 0.17.1 printed with --verbose for a build that compiled its test
+# binary, with the long argument lists cut ("..."). The build prints each
+# command before it runs it; the compiler's commands end in --listen=- too.
+COMPILED = (
+    "info(verbose): /opt/zig/zig build-exe --cache-dir .zig-cache ... --name configurer ... -M@build=build.zig --listen=-\n"
+    "info(verbose): git rev-parse --short=12 HEAD\n"
+    "info(verbose): /opt/zig/zig test -fllvm -Osafe ... -Mroot=src/fuzz_targets.zig ... --name fuzz --zig-lib-dir /opt/zig/lib/ --listen=-\n"
+)
+# The line it printed next, as it started the test binary, which then hung
+# on a saved input until the build's limit stopped it.
+STARTED_TEST = COMPILED + (
+    "info(verbose): TMUX_TMPDIR=.zig-cache ./.zig-cache/o/c7d613a6385ea2bc8f00fed55d8e6529/fuzz "
+    "--cache-dir=./.zig-cache --seed=0x7418ce78 --listen=-\n"
+)
+
+
 def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> None:
     header = INPUT_HEADER.pack(0x153F9EE4D2A0F02A, 0, 0, len(payload))
     path.write_bytes(header + payload + b"\x00" * padding)
@@ -405,6 +421,10 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertIn("--fuzz=1", runner.calls[0])
             self.assertIn(f"--fuzz={TARGET.iterations}", runner.calls[1])
             self.assertEqual([900, 600], runner.timeouts)
+            # The build prints its commands, so a build that runs out of time
+            # says whether its test started; a round needs no such line.
+            self.assertEqual("--verbose", runner.calls[0][-1])
+            self.assertNotIn("--verbose", runner.calls[1])
 
     def test_a_build_that_ran_but_lost_its_report_goes_on_to_fuzz(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -441,6 +461,56 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual("build-error", result["status"])
             self.assertEqual(0, result["rounds"])
             self.assertEqual(1, len(runner.calls))
+
+    def test_a_build_that_runs_out_of_time_while_it_compiles_is_a_build_error(self) -> None:
+        # The compiler's own commands end in --listen=- too, so they do not
+        # say that the test started.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome(COMPILED, None)])
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual(("build-error", 0), (result["status"], result["rounds"]))
+
+    def build_that_hangs(self, root: pathlib.Path) -> tuple[dict, list[list[str]], str]:
+        """`fuzz_target` with a build that starts its test, which then hangs
+        on an input it replays until the build's limit stops it. Returns the
+        result, the calls, and what it printed."""
+        calls: list[list[str]] = []
+
+        def runner(command, cwd, timeout):
+            calls.append(list(command))
+            return Outcome(STARTED_TEST, None)
+
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+        return result, calls, printed.getvalue()
+
+    def test_a_saved_input_that_hangs_at_replay_in_the_build_is_a_hang(self) -> None:
+        # FXC-4124: the build's test replays the target's saved inputs first.
+        # One that hung that replay made the run say build-error, which says
+        # the target did not build.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            corpus = root / "tests" / "fuzz" / "corpus" / TARGET.name
+            corpus.mkdir(parents=True)
+            # A reproducer kept under the name the issue gives it.
+            (corpus / "sse_framing-0123456789ab").write_bytes(b"\xa7hangs")
+
+            result, calls, printed = self.build_that_hangs(root)
+
+            self.assertEqual(("hang", 0), (result["status"], result["rounds"]))
+            self.assertEqual(result, json.loads((root / "out" / "result.json").read_text()))
+            self.assertIn("sse_framing: build: hang\n", printed)
+            # Only the build prints its commands, so only its output can say
+            # that the test started.
+            self.assertIn("--verbose", calls[0])
+            # A replay to confirm a reproducer would hang the same way before
+            # it tried one, so none runs.
+            self.assertEqual(1, len(calls))
+            self.assertIsNone(result["reproducer"])
 
     def test_failure_writes_the_confirmed_reproducer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -868,6 +938,22 @@ class StatusBodyTests(unittest.TestCase):
         body = issue_body({**self.RESULT, "status": "zero-coverage"}, "u", "c")
         self.assertIn("Nightly fuzzing of `url_policy` ran `url policy fuzz` with no coverage, so the fuzzer had nothing to guide its search.", body)
         self.assertNotIn("failed before it started fuzzing", body)
+
+    def test_a_build_hang_points_at_the_saved_inputs(self) -> None:
+        body = issue_body({**self.RESULT, "status": "hang"}, "u", "c")
+        self.assertIn(
+            "Nightly fuzzing of `url_policy` found that a saved input hangs `url policy fuzz`: "
+            "the build's replay of the saved inputs ran past its time limit.",
+            body,
+        )
+        self.assertIn("one of the files in `tests/fuzz/corpus/url_policy/` or one of the test's own seeds", body)
+        self.assertIn("zig build fuzz -Dfuzz-target=url_policy", body)
+        self.assertNotIn("a round ran past", body)
+        self.assertNotIn("none of the recovered inputs", body)
+
+    def test_a_hang_in_a_round_reads_as_a_round_hang(self) -> None:
+        body = issue_body({**self.RESULT, "status": "hang", "rounds": 3}, "u", "c")
+        self.assertIn("a round ran past 600 seconds", body)
 
     def test_a_run_that_passed_touches_no_issue(self) -> None:
         action, calls = opened_issue({**self.RESULT, "status": "ok"})

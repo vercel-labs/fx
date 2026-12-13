@@ -2474,6 +2474,7 @@ fn runNonInteractiveWithDeps(
             var acp_opts = parseAcpArgs(alloc, rest, &bad) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
+                    if (try acpRunsLogin(alloc, rest)) return runLoginCommand(alloc, cfg, deps, &.{});
                     if (bad) |value| {
                         try writeBadAgentValue(alloc, deps, "acp", value);
                     } else {
@@ -2525,88 +2526,7 @@ fn runNonInteractiveWithDeps(
         },
         .pr => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .pull_request),
         .issue => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .issue),
-        .login => |rest| {
-            const login_args = parseLoginArgs(rest) catch |err| {
-                switch (err) {
-                    error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
-                    error.InvalidLoginProviderArgs => {
-                        try writeFlagFailure(alloc, deps, .login, rest);
-                        try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
-                    },
-                }
-                return usage_failure;
-            };
-            if (cfg.auth_mode == .host_managed) {
-                try writeHostManagedAuthResult(deps);
-                return .handled_success;
-            }
-            const login_provider = try loginProvider(alloc, deps, login_args) orelse {
-                try writeStderr(deps, "fx login: no provider selected\n");
-                return .handled_failure;
-            };
-            if (login_args.api_key) {
-                const saved = if (login_provider == .google)
-                    try runGeminiPasteSetup(alloc, deps, "fx login google")
-                else
-                    try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
-                if (saved and login_provider != .google) try writeNoteLine(deps, gateway_endpoint.inUseNote());
-                return if (saved) .handled_success else .handled_failure;
-            }
-            // A hung-up terminal still ends the login before any request
-            // (`tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal
-            // exits 129 before it sends the sign-outs earlier logins kept").
-            // Then the sign-outs that earlier stopped logins or failed logouts kept are
-            // sent first, so logins stopped one after another do not fill the
-            // record past `pending_revocation.max_entries`, which drops the
-            // oldest unrevoked. The trace starts before them, so it keeps
-            // their failures.
-            try failIfLoginTerminalHungUp();
-            configureCommandTrace(alloc);
-            try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
-            if (login_provider == .google) {
-                return runGooglePlanLogin(alloc, cfg, deps);
-            }
-            // Preserve the original `fx login` behavior for scripts and users.
-            runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
-                if (isTerminalOrOutputGone(err)) return err;
-                try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
-                return .handled_failure;
-            };
-            var token_pass_notice: TokenPassLoginNotice = .{};
-            defer token_pass_notice.deinit(alloc);
-            var switch_notice: ProviderSwitchLoginNotice = .{};
-            defer switch_notice.deinit(alloc);
-            if (!try activateProviderSelection(
-                alloc,
-                cfg,
-                deps,
-                login_provider,
-                .provider_login,
-                if (login_provider == .gateway) .fx_login else null,
-                if (login_provider == .gateway) &token_pass_notice else null,
-                &switch_notice,
-            )) return .handled_failure;
-            try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
-            switch (login_provider) {
-                .gateway => {
-                    try writeStdout(deps, "Signed in to Vercel.\n");
-                    if (!token_pass_notice.active) {
-                        try writeStdout(deps, "AI Gateway access may still require billing or API setup for the selected account.\n");
-                    }
-                    if (token_pass_notice.line) |line| {
-                        try writeStdout(deps, line);
-                        try writeStdout(deps, "\n");
-                    }
-                    try writeNoteLine(deps, gateway_endpoint.inUseNote());
-                },
-                .codex => try writeStdout(deps, "Signed in with Codex.\n"),
-                .grok => try writeStdout(deps, "Signed in with Grok.\n"),
-                .google => unreachable,
-                .configured => try writeStdout(deps, configuredLoginNotice()),
-            }
-            try switch_notice.write(deps);
-            return .handled_success;
-        },
+        .login => |rest| return runLoginCommand(alloc, cfg, deps, rest),
         .logout => |rest| {
             const logout_args = parseLogoutArgs(rest) catch |err| {
                 switch (err) {
@@ -3706,6 +3626,118 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     const message = try alloc.print("{s}: {s}\n", .{ command, problem });
     defer alloc.free(message);
     try writeStderr(deps, message);
+}
+
+/// Whether `fx acp`'s args, which the server refused, are the login a
+/// client's terminal auth method starts: the client appends the method's
+/// args, `login`, to the command its editor starts fx with, flags and all,
+/// so the args before `login` must be flags the server takes. Called only
+/// after the server refused the args, so `--log-file login` still serves.
+fn acpRunsLogin(alloc: Allocator, rest: []const [:0]const u8) Allocator.Error!bool {
+    if (rest.len == 0 or !std.mem.eql(u8, rest[rest.len - 1], "login")) return false;
+    var bad: ?BadAgentValue = null;
+    var acp_opts = parseAcpArgs(alloc, rest[0 .. rest.len - 1], &bad) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    acp_opts.deinit(alloc);
+    return true;
+}
+
+test "fx acp runs the login a client's terminal auth method appends to the editor's command" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try acpRunsLogin(alloc, &.{"login"}));
+    try std.testing.expect(try acpRunsLogin(alloc, &.{ "--full-access", "login" }));
+    try std.testing.expect(try acpRunsLogin(alloc, &.{ "--model", "provider/astra", "--effort", "high", "login" }));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{}));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{ "login", "--model", "provider/astra" }));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{ "--bogus", "login" }));
+    try std.testing.expect(!try acpRunsLogin(alloc, &.{"--model"}));
+}
+
+/// `fx login`. A client's terminal auth method runs it as `fx acp login`
+/// when the client appends the method's args to the agent invocation.
+fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [:0]const u8) !RunResult {
+    const login_args = parseLoginArgs(rest) catch |err| {
+        switch (err) {
+            error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
+            error.InvalidLoginProviderArgs => {
+                try writeFlagFailure(alloc, deps, .login, rest);
+                try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
+            },
+        }
+        return usage_failure;
+    };
+    if (cfg.auth_mode == .host_managed) {
+        try writeHostManagedAuthResult(deps);
+        return .handled_success;
+    }
+    const login_provider = try loginProvider(alloc, deps, login_args) orelse {
+        try writeStderr(deps, "fx login: no provider selected\n");
+        return .handled_failure;
+    };
+    if (login_args.api_key) {
+        const saved = if (login_provider == .google)
+            try runGeminiPasteSetup(alloc, deps, "fx login google")
+        else
+            try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
+        if (saved and login_provider != .google) try writeNoteLine(deps, gateway_endpoint.inUseNote());
+        return if (saved) .handled_success else .handled_failure;
+    }
+    // A hung-up terminal still ends the login before any request
+    // (`tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal
+    // exits 129 before it sends the sign-outs earlier logins kept").
+    // Then the sign-outs that earlier stopped logins or failed logouts kept are
+    // sent first, so logins stopped one after another do not fill the
+    // record past `pending_revocation.max_entries`, which drops the
+    // oldest unrevoked. The trace starts before them, so it keeps
+    // their failures.
+    try failIfLoginTerminalHungUp();
+    configureCommandTrace(alloc);
+    try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
+    if (login_provider == .google) {
+        return runGooglePlanLogin(alloc, cfg, deps);
+    }
+    // Preserve the original `fx login` behavior for scripts and users.
+    runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
+        return .handled_failure;
+    };
+    var token_pass_notice: TokenPassLoginNotice = .{};
+    defer token_pass_notice.deinit(alloc);
+    var switch_notice: ProviderSwitchLoginNotice = .{};
+    defer switch_notice.deinit(alloc);
+    if (!try activateProviderSelection(
+        alloc,
+        cfg,
+        deps,
+        login_provider,
+        .provider_login,
+        if (login_provider == .gateway) .fx_login else null,
+        if (login_provider == .gateway) &token_pass_notice else null,
+        &switch_notice,
+    )) return .handled_failure;
+    try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
+    switch (login_provider) {
+        .gateway => {
+            try writeStdout(deps, "Signed in to Vercel.\n");
+            if (!token_pass_notice.active) {
+                try writeStdout(deps, "AI Gateway access may still require billing or API setup for the selected account.\n");
+            }
+            if (token_pass_notice.line) |line| {
+                try writeStdout(deps, line);
+                try writeStdout(deps, "\n");
+            }
+            try writeNoteLine(deps, gateway_endpoint.inUseNote());
+        },
+        .codex => try writeStdout(deps, "Signed in with Codex.\n"),
+        .grok => try writeStdout(deps, "Signed in with Grok.\n"),
+        .google => unreachable,
+        .configured => try writeStdout(deps, configuredLoginNotice()),
+    }
+    try switch_notice.write(deps);
+    return .handled_success;
 }
 
 /// `fx login google`, which starts the command trace first.

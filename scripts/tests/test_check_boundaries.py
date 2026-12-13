@@ -3254,5 +3254,58 @@ class FieldWalkMemoryTests(unittest.TestCase):
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
+class ResolveReuseTests(unittest.TestCase):
+    """Source.resolve clears the visited set and field list it reuses at each
+    name (#5680's review): a name read after a long chain, or after an early
+    `other`, gets its own value, and a file that names one chain many times
+    gets each of its facts."""
+
+    def test_a_chain_named_many_times_gives_each_process_start(self) -> None:
+        text = (
+            'const std = @import("std");\nconst p0 = std.process;\n'
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
+            + "fn f(io: std.Io) !void {\n"
+            + "    _ = try p1999.spawn(io, .{});\n" * 1000
+            + "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([("std", "process", "spawn")] * 1000, [start.path for start in facts.starts])
+
+    def test_a_short_field_chain_after_a_long_one_gets_its_own_fields(self) -> None:
+        fields = [f"a{i}" for i in range(200)]
+        text = (
+            'const std = @import("std");\n'
+            "fn f(n: []const u8) bool {\n"
+            f'    return std.mem.eql(u8, n, @import("x.zig").{".".join(fields)}) and\n'
+            '        std.mem.eql(u8, n, @import("x.zig").b);\n'
+            "}\n"
+        )
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([3, 4], [call.line for call in facts.eql])
+        long, short = facts.eql
+        imports = [value for value in long.values if value[0] == "import"]
+        self.assertEqual([("import", "x.zig", *fields[:count]) for count in range(201)], imports)
+        self.assertIn(("import", "x.zig", "b"), short.values)
+
+    def test_a_field_name_after_an_early_other_in_the_same_file_is_found(self) -> None:
+        # `ts.len` reads ts's string, then gives other for the field; the
+        # next name reads the same string again.
+        text = (
+            'const ts = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, ts.len);\n"
+            "    _ = @field(w, ts);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:4: ", result.stderr)
+        self.assertNotIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
