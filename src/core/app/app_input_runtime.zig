@@ -4031,7 +4031,7 @@ pub fn Runtime(comptime App: type) type {
         /// After an edit, the menu that holds the composer filters with its
         /// new text. With none open, a `$` word at the cursor opens or moves
         /// the skill list.
-        pub fn syncCatalogMenus(app: *App, agent: *AppAgent) void {
+        fn syncCatalogMenus(app: *App, agent: *AppAgent) void {
             const menu = composer_menus.active(app, agent) orelse return syncSkillsMenu(app);
             switch (menu) {
                 .agents => syncAgentsMenu(app),
