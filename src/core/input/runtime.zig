@@ -454,6 +454,84 @@ test "runtime owns product input state without terminal mechanics" {
     try std.testing.expect(!@hasField(Runtime, "terminal_cursor_probe"));
 }
 
+fn setDraftWithSeparatedImage(runtime: *Runtime, alloc: Allocator, before: []const u8, after: []const u8) !void {
+    const draft = try std.mem.concat(alloc, u8, &.{ before, "[Image #1] ", after });
+    defer alloc.free(draft);
+    try runtime.edit_state.setText(alloc, draft);
+    _ = runtime.edit_state.setCursor(before.len + "[Image #1] ".len);
+    runtime.entities.image_tokens.clearRetainingCapacity();
+    try runtime.entities.image_tokens.append(alloc, .{
+        .id = 1,
+        .span = .{ .raw_start = before.len, .raw_end = before.len + "[Image #1]".len },
+        .owns_trailing_separator = true,
+    });
+}
+
+test "the space after a pasted image counts as the first space typed after it, also after an undo" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try setDraftWithSeparatedImage(&runtime, alloc, "", "");
+
+    try runtime.insertionState().insertByte(alloc, 'a');
+    try std.testing.expectEqualStrings("[Image #1] a", runtime.edit_state.input.items);
+    try std.testing.expect(try runtime.undoState().undo(alloc));
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+
+    try runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+    try runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
+}
+
+test "an insert that fails to allocate leaves the image's separator its own" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try setDraftWithSeparatedImage(&runtime, std.testing.allocator, "", "");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), " x"));
+
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.image_tokens.items[0].owns_trailing_separator);
+}
+
+test "deleting a pasted image takes the space fx added after it, from either side and from after it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const Case = struct { kind: composer_deletion.Kind, cursor: usize };
+    for ([_]Case{
+        .{ .kind = .character_left, .cursor = "look [Image #1]".len },
+        .{ .kind = .word_left, .cursor = "look [Image #1]".len },
+        .{ .kind = .character_right, .cursor = "look ".len },
+        .{ .kind = .word_right, .cursor = "look ".len },
+    }) |case| {
+        try setDraftWithSeparatedImage(&runtime, alloc, "look ", "tail");
+        _ = runtime.edit_state.setCursor(case.cursor);
+        try std.testing.expect(runtime.deletionState(null).delete(alloc, case.kind));
+        try std.testing.expectEqualStrings("look tail", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "look ".len), runtime.edit_state.cursor);
+    }
+
+    try setDraftWithSeparatedImage(&runtime, alloc, "look:", "tail");
+    _ = runtime.edit_state.setCursor("look:[Image #1]".len);
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expectEqualStrings("look: tail", runtime.edit_state.input.items);
+
+    // Backspace right after the paste removes the image, as before fx added the space.
+    try setDraftWithSeparatedImage(&runtime, alloc, "look ", "tail");
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expectEqualStrings("look tail", runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), runtime.entities.image_tokens.items.len);
+
+    // A space the person claimed is theirs, and Backspace takes only it.
+    try setDraftWithSeparatedImage(&runtime, alloc, "", "");
+    try runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expectEqualStrings("[Image #1]", runtime.edit_state.input.items);
+}
+
 test "closing /usage gives back a draft that history browsing set aside behind the empty composer" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};

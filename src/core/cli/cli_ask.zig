@@ -91,6 +91,8 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_usage = @import("../subagent/usage_ledger.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const local_time = @import("../shared/local_time.zig");
+const ask_tool_call_json = @import("ask_tool_call_json.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -156,6 +158,12 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     var coordinator_mutex: std.Io.Mutex = .init;
     var coordinator_active = false;
     var cancel_requested = std.atomic.Value(bool).init(false);
+    /// The turns whose cancel this process's session logs keep. Ctrl+C asks
+    /// for the mark of the run's one turn, `ask_turn` (D108).
+    var turn_marks: session_adapter.TurnMarks = .{};
+    /// The host turn id of the run's prompt: each install of the handler
+    /// takes the next, so a cancel of one run never speaks for another.
+    var ask_turn = std.atomic.Value(u64).init(0);
     var test_after_reset_before_install: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
     var test_after_restore: if (std_builtin.is_test) ?*const fn () void else void =
@@ -171,8 +179,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
         // The session's cancel marker writes the turn's durable cancel
-        // mark; this handler only wakes it, one write(2) (D108).
-        session_adapter.wakeCancelMarker();
+        // mark; this handler only asks for it and wakes the marker: atomic
+        // stores and one write(2) (D108).
+        turn_marks.request(ask_turn.load(.seq_cst));
         // A wait of the presentation for a terminal that does not read ends
         // too, so the cancel ends fx ask at once (R2.5).
         ask_presentation.stopWaitingForTerminal();
@@ -217,6 +226,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             var scope = Scope{};
             cancel_requested.store(false, .seq_cst);
+            _ = ask_turn.fetchAdd(1, .seq_cst);
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
@@ -562,6 +572,11 @@ const AskOptions = struct {
 const ToolCallRecord = struct {
     name: []u8,
     status: []u8,
+    call_id: []u8 = &.{},
+    /// The JSON text of `arguments` (`ask_tool_call_json.maskArguments`).
+    arguments_json: ?[]u8 = null,
+    times: ?ask_tool_call_json.CallTimes = null,
+    result_preview: ?ask_tool_call_json.ResultPreview = null,
     action: ?ShellAction = null,
     error_category: ?workspace_diagnostics.ToolCallOutcome = null,
     error_code: ?[]u8 = null,
@@ -569,6 +584,14 @@ const ToolCallRecord = struct {
     ask_question_text: ?[]u8 = null,
     web_search_completion: ?types.WebSearchCompletion = null,
     web_fetch_completion: ?types.WebFetchCompletion = null,
+};
+
+/// When fx started one tool call of the running turn, and when it ended it,
+/// so its record and its `tool_end` event show the same times.
+const ToolCallClock = struct {
+    call_id: []u8,
+    started_ms: i64,
+    ended_ms: ?i64 = null,
 };
 
 const PendingToolProgress = struct {
@@ -623,6 +646,9 @@ fn postAskReport(
 fn freeToolCallRecord(alloc: Allocator, record: ToolCallRecord) void {
     alloc.free(record.name);
     alloc.free(record.status);
+    alloc.free(record.call_id);
+    if (record.arguments_json) |json| alloc.free(json);
+    if (record.result_preview) |preview| preview.deinit(alloc);
     if (record.error_code) |code| alloc.free(code);
     if (record.command_result_json) |json| alloc.free(json);
     if (record.ask_question_text) |text| alloc.free(text);
@@ -934,6 +960,13 @@ const AskContext = struct {
     notice_log: JsonNoticeLog = .{},
     tool_call_records: std.ArrayList(ToolCallRecord) = .empty,
     tool_call_records_mutex: std.Io.Mutex = .init,
+    /// The running turn's tool calls, in `--json` and `--stream-events`
+    /// modes. Parallel calls note their times from other tasks, so
+    /// `tool_call_clocks_mutex` guards it.
+    tool_call_clocks: std.ArrayList(ToolCallClock) = .empty,
+    tool_call_clocks_mutex: std.Io.Mutex = .init,
+    /// The clock the tool call times read; tests pass a fixed one.
+    read_clock_ms: *const fn () i64 = io_mod.milliTimestamp,
     stream_events_mutex: std.Io.Mutex = .init,
     web_search_progress_mutex: std.Io.Mutex = .init,
     step_count: usize = 0,
@@ -1062,6 +1095,8 @@ const AskContext = struct {
             freeToolCallRecord(self.alloc, record);
         }
         self.tool_call_records.deinit(self.alloc);
+        for (self.tool_call_clocks.items) |clock| self.alloc.free(clock.call_id);
+        self.tool_call_clocks.deinit(self.alloc);
         if (self.resolved_provider) |provider| self.alloc.free(provider);
         if (self.served_model) |model| self.alloc.free(model);
         self.loaded_skills.deinit(self.alloc);
@@ -1254,15 +1289,19 @@ const AskContext = struct {
         try self.startV2SubagentHost(v2);
         // Only now: on a failure above, the errdefer closes `v2`.
         self.v2 = v2;
-        if (self.cancelIntent()) |flag| v2.watchCancel(flag);
+        if (self.turnCancel()) |turn| v2.watchTurns(@constCast(turn.marks));
     }
 
-    /// The flag only the person's Ctrl+C sets, which the session's cancel
-    /// mark follows (D108). Null without the process's SIGINT handler: then
-    /// nothing in this run is the person's cancel.
-    fn cancelIntent(self: *const AskContext) ?*std.atomic.Value(bool) {
+    /// The run's turn in the record that the person's Ctrl+C asks for its
+    /// mark in, which the session's cancel mark follows (D108). Null without
+    /// the process's SIGINT handler: then nothing in this run is the
+    /// person's cancel.
+    fn turnCancel(self: *const AskContext) ?agent_runtime.AgentRuntimeDeps.TurnCancel {
         if (comptime supports_headless_interrupt) {
-            if (self.use_process_interrupt_flag) return &headless_interrupt.cancel_requested;
+            if (self.use_process_interrupt_flag) return .{
+                .marks = &headless_interrupt.turn_marks,
+                .turn = headless_interrupt.ask_turn.load(.seq_cst),
+            };
         }
         return null;
     }
@@ -2762,6 +2801,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .agent_settings = ctx.turn_settings,
     };
 
+    // The run's writes are its one turn's (`Session.turnBegins`).
+    if (ctx.v2) |v2| if (ctx.turnCancel()) |turn| v2.turnBegins(turn.turn);
     const deps = agentRuntimeDeps(&ctx);
     const semantic_presentation = if (ctx.presenter) |value| value.semanticSink() else null;
     try ctx.checkCancellation();
@@ -3180,7 +3221,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
         .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
-        .cancel_intent = if (ctx.v2 != null) ctx.cancelIntent() else null,
+        .turn_cancel = if (ctx.v2 != null) ctx.turnCancel() else null,
         .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
         .record_usage = if (ctx.v2 != null) SessionCallbacks.replyUsage else null,
@@ -3887,6 +3928,12 @@ fn executeToolCallAuthorized(
 ) !ToolExecutionResult {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     try markQuestionBreak(ctx, request.call_allocator, request.call);
+    if (ctx.output_mode.capturesJson()) {
+        _ = noteToolCallStarted(ctx, request.call.id) catch |err| {
+            // The record still shows the call, with its start at its end.
+            debug_trace.logf("cli_ask", "tool-call start time dropped name={s} err={s}", .{ request.call.name, @errorName(err) });
+        };
+    }
     var tool_ctx = ctx.toolContext();
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
     tool_ctx.root_user_messages = request.root_user_messages;
@@ -4093,10 +4140,27 @@ fn appendToolCallRecord(
     errdefer if (command_result_json) |json| ctx.alloc.free(json);
     const ask_question_text = try questionTextForAskCall(ctx.alloc, ran);
     errdefer if (ask_question_text) |text| ctx.alloc.free(text);
+    const call_id = try ctx.alloc.dupe(u8, call.id);
+    errdefer ctx.alloc.free(call_id);
+    const arguments_json = if (call.argument_integrity == .valid)
+        try ask_tool_call_json.maskArguments(ctx.alloc, ran.name, ran.arguments_json)
+    else
+        null;
+    errdefer if (arguments_json) |json| ctx.alloc.free(json);
+    const result_preview = if (result) |execution|
+        try ask_tool_call_json.previewResult(ctx.alloc, execution.model_output)
+    else
+        null;
+    errdefer if (result_preview) |preview| preview.deinit(ctx.alloc);
+    const times = try toolCallEnded(ctx, call.id);
 
     try ctx.tool_call_records.append(ctx.alloc, .{
         .name = name,
         .status = owned_status,
+        .call_id = call_id,
+        .arguments_json = arguments_json,
+        .times = times,
+        .result_preview = result_preview,
         .action = action,
         .error_category = if (is_shell) error_category else null,
         .error_code = error_code,
@@ -4105,6 +4169,61 @@ fn appendToolCallRecord(
         .web_search_completion = if (result) |execution| execution.web_search_completion else null,
         .web_fetch_completion = if (result) |execution| execution.web_fetch_completion else null,
     });
+}
+
+/// Notes that fx started the call `call_id`, at its visible start or, for a
+/// call with none such as a question, when it began to run, and returns when
+/// it started. A call that already started keeps its time; an entry that
+/// already ended belongs to an earlier call with the same id, so it starts over.
+fn noteToolCallStarted(ctx: *AskContext, call_id: []const u8) Allocator.Error!i64 {
+    const now_ms = ctx.read_clock_ms();
+    ctx.tool_call_clocks_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.tool_call_clocks_mutex.unlock(io_mod.getIo());
+    if (findToolCallClockLocked(ctx, call_id)) |clock| {
+        if (clock.ended_ms == null) return clock.started_ms;
+        clock.started_ms = now_ms;
+        clock.ended_ms = null;
+        return now_ms;
+    }
+    _ = try appendToolCallClockLocked(ctx, call_id, now_ms);
+    return now_ms;
+}
+
+/// When the call `call_id` started and ended. The first reader after the
+/// call ends sets its end, so its record and its `tool_end` event show the
+/// same times, in either order. A call that fx never saw start starts when
+/// it ends.
+fn toolCallEnded(ctx: *AskContext, call_id: []const u8) Allocator.Error!ask_tool_call_json.CallTimes {
+    const now_ms = ctx.read_clock_ms();
+    ctx.tool_call_clocks_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.tool_call_clocks_mutex.unlock(io_mod.getIo());
+    const clock = findToolCallClockLocked(ctx, call_id) orelse
+        try appendToolCallClockLocked(ctx, call_id, now_ms);
+    const ended_ms = clock.ended_ms orelse now_ms;
+    clock.ended_ms = ended_ms;
+    return .{ .started_ms = clock.started_ms, .ended_ms = ended_ms };
+}
+
+fn findToolCallClockLocked(ctx: *AskContext, call_id: []const u8) ?*ToolCallClock {
+    for (ctx.tool_call_clocks.items) |*clock| {
+        if (std.mem.eql(u8, clock.call_id, call_id)) return clock;
+    }
+    return null;
+}
+
+fn appendToolCallClockLocked(ctx: *AskContext, call_id: []const u8, started_ms: i64) Allocator.Error!*ToolCallClock {
+    try ctx.tool_call_clocks.ensureUnusedCapacity(ctx.alloc, 1);
+    const owned_id = try ctx.alloc.dupe(u8, call_id);
+    ctx.tool_call_clocks.appendAssumeCapacity(.{ .call_id = owned_id, .started_ms = started_ms });
+    return &ctx.tool_call_clocks.items[ctx.tool_call_clocks.items.len - 1];
+}
+
+/// A turn's calls have all ended when it finishes, so their clocks go.
+fn clearToolCallClocks(ctx: *AskContext) void {
+    ctx.tool_call_clocks_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.tool_call_clocks_mutex.unlock(io_mod.getIo());
+    for (ctx.tool_call_clocks.items) |clock| ctx.alloc.free(clock.call_id);
+    ctx.tool_call_clocks.clearRetainingCapacity();
 }
 
 fn shell_action_for_call(arena: Allocator, call: ToolCall) ?ShellAction {
@@ -4509,8 +4628,9 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             if (!ctx.output_mode.isTerminal()) {
                 try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name);
             }
-            if (ctx.output_mode.streamsEvents()) {
-                try emitToolStartStreamEvent(ctx, started);
+            if (ctx.output_mode.capturesJson()) {
+                const started_ms = try noteToolCallStarted(ctx, started.id.call_id);
+                if (ctx.output_mode.streamsEvents()) try emitToolStartStreamEvent(ctx, started, started_ms);
             }
             if (ctx.raw_has_output) ctx.raw_boundary_pending = true;
         },
@@ -4522,6 +4642,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
             }
             if (!ctx.output_mode.isTerminal()) clearPendingToolProgress(ctx);
+            if (ctx.output_mode.capturesJson()) clearToolCallClocks(ctx);
         },
         .terminal => |value| {
             if (ctx.output_mode.streamsEvents()) {
@@ -4639,10 +4760,15 @@ fn formatStreamStartTarget(
     });
 }
 
-fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype) !void {
+fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64) !void {
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
     defer target_arena.deinit();
+    // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`).
+    const arguments_json: ?[]const u8 = if (started.arguments_json) |masked|
+        try ask_tool_call_json.boundArguments(target_arena.allocator(), masked)
+    else
+        null;
     const target = try formatStreamStartTarget(
         target_arena.allocator(),
         ctx.toolRegistry(),
@@ -4655,12 +4781,13 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype) !void {
         },
         started.resolved_display_target,
     );
-    const line = try renderToolStartEventJson(
-        ctx.alloc,
-        started.id.call_id,
-        started.tool_name,
-        target,
-    );
+    const line = try renderToolStartEventJson(ctx.alloc, .{
+        .call_id = started.id.call_id,
+        .name = started.tool_name,
+        .target = target,
+        .arguments_json = arguments_json,
+        .started_ms = started_ms,
+    });
     defer ctx.alloc.free(line);
     try ctx.emitStreamEventLine(line);
 }
@@ -4673,21 +4800,23 @@ fn emitToolEndStreamEvent(ctx: *AskContext, value: anytype) !void {
         value.outcome.summary
     else
         null;
-    const end_line = try renderToolEndEventJson(
-        ctx.alloc,
-        value.id.call_id,
-        tool_name,
-        @tagName(value.outcome.kind),
-        err_text,
-    );
+    const times = try toolCallEnded(ctx, value.id.call_id);
+    const end_line = try renderToolEndEventJson(ctx.alloc, .{
+        .call_id = value.id.call_id,
+        .name = tool_name,
+        .status = @tagName(value.outcome.kind),
+        .err_text = err_text,
+        .times = times,
+    });
     defer ctx.alloc.free(end_line);
     if (claimed.needs_start) {
-        const start_line = try renderToolStartEventJson(
-            ctx.alloc,
-            value.id.call_id,
-            tool_name,
-            "",
-        );
+        const start_line = try renderToolStartEventJson(ctx.alloc, .{
+            .call_id = value.id.call_id,
+            .name = tool_name,
+            .target = "",
+            .arguments_json = null,
+            .started_ms = times.started_ms,
+        });
         defer ctx.alloc.free(start_line);
         const combined = try ctx.alloc.print("{s}{s}", .{ start_line, end_line });
         defer ctx.alloc.free(combined);
@@ -4754,13 +4883,13 @@ fn flushUnclosedStreamToolEnds(
         }
     }
     for (open_calls.items) |entry| {
-        const line = try renderToolEndEventJson(
-            ctx.alloc,
-            entry.call_id,
-            entry.tool_name,
-            @tagName(outcome_kind),
-            err_text,
-        );
+        const line = try renderToolEndEventJson(ctx.alloc, .{
+            .call_id = entry.call_id,
+            .name = entry.tool_name,
+            .status = @tagName(outcome_kind),
+            .err_text = err_text,
+            .times = try toolCallEnded(ctx, entry.call_id),
+        });
         defer ctx.alloc.free(line);
         try ctx.emitStreamEventLine(line);
     }
@@ -5764,43 +5893,54 @@ fn renderTurnStartEventJson(
     return try out.toOwnedSlice();
 }
 
-fn renderToolStartEventJson(
-    alloc: Allocator,
+const ToolStartEvent = struct {
     call_id: []const u8,
     name: []const u8,
     target: []const u8,
-) ![]u8 {
+    /// The JSON text of `arguments`, or null when fx has none for the call.
+    arguments_json: ?[]const u8,
+    started_ms: i64,
+};
+
+fn renderToolStartEventJson(alloc: Allocator, event: ToolStartEvent) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_start\",\"call_id\":");
-    try text_utils.writeJsonCompact(call_id, &out.writer);
+    try text_utils.writeJsonCompact(event.call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try text_utils.writeJsonCompact(name, &out.writer);
+    try text_utils.writeJsonCompact(event.name, &out.writer);
     try out.writer.writeAll(",\"target\":");
-    try text_utils.writeJsonCompact(target, &out.writer);
+    try text_utils.writeJsonCompact(event.target, &out.writer);
+    try out.writer.writeAll(",\"arguments\":");
+    try out.writer.writeAll(event.arguments_json orelse "null");
+    try ask_tool_call_json.writeTimeField(&out.writer, "started_at", event.started_ms);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
 
-fn renderToolEndEventJson(
-    alloc: Allocator,
+const ToolEndEvent = struct {
     call_id: []const u8,
     name: []const u8,
     status: []const u8,
     err_text: ?[]const u8,
-) ![]u8 {
+    times: ask_tool_call_json.CallTimes,
+};
+
+fn renderToolEndEventJson(alloc: Allocator, event: ToolEndEvent) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_end\",\"call_id\":");
-    try text_utils.writeJsonCompact(call_id, &out.writer);
+    try text_utils.writeJsonCompact(event.call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try text_utils.writeJsonCompact(name, &out.writer);
+    try text_utils.writeJsonCompact(event.name, &out.writer);
     try out.writer.writeAll(",\"status\":");
-    try text_utils.writeJsonCompact(status, &out.writer);
-    if (err_text) |text| {
+    try text_utils.writeJsonCompact(event.status, &out.writer);
+    if (event.err_text) |text| {
         try out.writer.writeAll(",\"error\":");
         try text_utils.writeJsonCompact(text, &out.writer);
     }
+    try ask_tool_call_json.writeTimeField(&out.writer, "ended_at", event.times.ended_ms);
+    try out.writer.print(",\"duration_ms\":{d}", .{event.times.durationMs()});
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5847,6 +5987,15 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         try text_utils.writeJsonCompact(tc.name, writer);
         try writer.writeAll(",\"status\":");
         try text_utils.writeJsonCompact(tc.status, writer);
+        try writer.writeAll(",\"call_id\":");
+        try text_utils.writeJsonCompact(tc.call_id, writer);
+        try writer.writeAll(",\"arguments\":");
+        try writer.writeAll(tc.arguments_json orelse "null");
+        if (tc.times) |times| try ask_tool_call_json.writeTimes(writer, times);
+        if (tc.result_preview) |preview| {
+            try writer.writeAll(",\"result\":");
+            try preview.writeJson(writer);
+        }
         if (tc.action) |action| {
             try writer.writeAll(",\"action\":");
             try text_utils.writeJsonCompact(@tagName(action), writer);
@@ -10455,6 +10604,10 @@ test "render final JSON preserves shape escaping order and newline" {
     tool_calls[0] = .{
         .name = try alloc.dupe(u8, "read_file"),
         .status = try alloc.dupe(u8, "success"),
+        .call_id = try alloc.dupe(u8, "call_1"),
+        .arguments_json = try alloc.dupe(u8, "{\"path\":\"a \\\"b\\\".txt\"}"),
+        .times = .{ .started_ms = 1_700_000_000_000, .ended_ms = 1_700_000_000_042 },
+        .result_preview = try ask_tool_call_json.previewResult(alloc, "line \"one\"\n"),
     };
     const result = PromptRunResult{
         .exit_code = 0,
@@ -10470,7 +10623,7 @@ test "render final JSON preserves shape escaping order and newline" {
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
-        "{\"output\":\"hello \\\"zig\\\"\\n\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model-x\",\"resolved_provider\":null,\"session_id\":\"123\",\"steps\":2,\"tool_calls\":[{\"name\":\"read_file\",\"status\":\"success\"}],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n",
+        "{\"output\":\"hello \\\"zig\\\"\\n\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model-x\",\"resolved_provider\":null,\"session_id\":\"123\",\"steps\":2,\"tool_calls\":[{\"name\":\"read_file\",\"status\":\"success\",\"call_id\":\"call_1\",\"arguments\":{\"path\":\"a \\\"b\\\".txt\"},\"started_at\":\"2023-11-14T22:13:20.000Z\",\"ended_at\":\"2023-11-14T22:13:20.042Z\",\"duration_ms\":42,\"result\":{\"text\":\"line \\\"one\\\"\\n\",\"bytes\":11,\"truncated\":false}}],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n",
         json,
     );
 }
@@ -11118,6 +11271,56 @@ fn checkAskJsonCaptureAllocationFailures(alloc: Allocator) !void {
         "Continue?",
         result.tool_calls[0].ask_question_text.?,
     );
+}
+
+test "fx ask json gives each tool call its call id, masked arguments, times, and result" {
+    const alloc = std.testing.allocator;
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const model_output = "built ok, API_KEY=FAKEVALUE88888 set";
+    try appendToolCallRecord(
+        &ctx,
+        .{
+            .id = "call_shell_1",
+            .name = "shell",
+            .arguments_json = "{\"command\":\"API_KEY=FAKEVALUE77777 make test\",\"token\":\"secret-value-123456\",\"timeout_ms\":5000}",
+        },
+        "success",
+        .{ .model_output = model_output },
+        null,
+        null,
+    );
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const rendered = try renderFinalJsonResult(alloc, result);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "FAKEVALUE") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "secret-value") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+    defer parsed.deinit();
+    const call = parsed.value.object.get("tool_calls").?.array.items[0].object;
+    try std.testing.expectEqualStrings("call_shell_1", (call.get("call_id") orelse return error.MissingCallId).string);
+    const arguments = (call.get("arguments") orelse return error.MissingArguments).object;
+    try std.testing.expectEqualStrings("API_KEY=[redacted] make test", arguments.get("command").?.string);
+    try std.testing.expectEqualStrings("[REDACTED]", arguments.get("token").?.string);
+    try std.testing.expectEqual(@as(i64, 5000), arguments.get("timeout_ms").?.integer);
+    const started_at = (call.get("started_at") orelse return error.MissingStartedAt).string;
+    const ended_at = (call.get("ended_at") orelse return error.MissingEndedAt).string;
+    try std.testing.expectEqual(local_time.utc_text_max_bytes, started_at.len);
+    try std.testing.expect(std.mem.endsWith(u8, started_at, "Z"));
+    try std.testing.expect(std.mem.order(u8, started_at, ended_at) != .gt);
+    try std.testing.expect((call.get("duration_ms") orelse return error.MissingDuration).integer >= 0);
+    const result_object = (call.get("result") orelse return error.MissingResult).object;
+    try std.testing.expectEqualStrings("built ok, API_KEY=[redacted] set", result_object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, model_output.len), result_object.get("bytes").?.integer);
+    try std.testing.expect(!result_object.get("truncated").?.bool);
 }
 
 test "fx ask JSON capture cleans up every allocation failure" {
@@ -13569,7 +13772,13 @@ test "stream event JSON lines encode turn_start, tool_start, tool_end, and resul
         turn_start,
     );
 
-    const tool_start = try renderToolStartEventJson(alloc, "call_1", "shell", "echo a\\x0ab\\x1b[31m");
+    const tool_start = try renderToolStartEventJson(alloc, .{
+        .call_id = "call_1",
+        .name = "shell",
+        .target = "echo a\\x0ab\\x1b[31m",
+        .arguments_json = "{\"command\":\"echo a\"}",
+        .started_ms = 1_700_000_000_123,
+    });
     defer alloc.free(tool_start);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, tool_start, "\n"));
     var parsed_start = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, tool_start, "\n"), .{});
@@ -13577,15 +13786,18 @@ test "stream event JSON lines encode turn_start, tool_start, tool_end, and resul
     try std.testing.expectEqualStrings("tool_start", parsed_start.value.object.get("type").?.string);
     try std.testing.expectEqualStrings("call_1", parsed_start.value.object.get("call_id").?.string);
     try std.testing.expectEqualStrings("shell", parsed_start.value.object.get("name").?.string);
+    try std.testing.expectEqualStrings("echo a", parsed_start.value.object.get("arguments").?.object.get("command").?.string);
+    try std.testing.expectEqualStrings("2023-11-14T22:13:20.123Z", parsed_start.value.object.get("started_at").?.string);
 
-    const tool_end_ok = try renderToolEndEventJson(alloc, "call_1", "shell", "completed", null);
+    const call_times: ask_tool_call_json.CallTimes = .{ .started_ms = 1_700_000_000_123, .ended_ms = 1_700_000_000_500 };
+    const tool_end_ok = try renderToolEndEventJson(alloc, .{ .call_id = "call_1", .name = "shell", .status = "completed", .err_text = null, .times = call_times });
     defer alloc.free(tool_end_ok);
     try std.testing.expectEqualStrings(
-        "{\"type\":\"tool_end\",\"call_id\":\"call_1\",\"name\":\"shell\",\"status\":\"completed\"}\n",
+        "{\"type\":\"tool_end\",\"call_id\":\"call_1\",\"name\":\"shell\",\"status\":\"completed\",\"ended_at\":\"2023-11-14T22:13:20.500Z\",\"duration_ms\":377}\n",
         tool_end_ok,
     );
 
-    const tool_end_err = try renderToolEndEventJson(alloc, "call_2", "shell", "failed", "line1\nline2\r\t\x1b[31m\"\\");
+    const tool_end_err = try renderToolEndEventJson(alloc, .{ .call_id = "call_2", .name = "shell", .status = "failed", .err_text = "line1\nline2\r\t\x1b[31m\"\\", .times = call_times });
     defer alloc.free(tool_end_err);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, tool_end_err, "\n"));
     var parsed_err = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trimEnd(u8, tool_end_err, "\n"), .{});
@@ -13657,6 +13869,128 @@ test "pushToolLifecycle emits tool_start and tool_end in stream_events mode with
     try std.testing.expectEqualStrings("read_file", p2.value.object.get("name").?.string);
     try std.testing.expectEqualStrings("completed", p2.value.object.get("status").?.string);
     try std.testing.expect(p2.value.object.get("error") == null);
+}
+
+const TestClock = struct {
+    var now_ms: i64 = 0;
+
+    fn read() i64 {
+        return now_ms;
+    }
+};
+
+fn expectToolCallTimes(call: std.json.ObjectMap, started_at: []const u8, ended_at: []const u8, duration_ms: i64) !void {
+    try std.testing.expectEqualStrings(started_at, call.get("started_at").?.string);
+    try std.testing.expectEqualStrings(ended_at, call.get("ended_at").?.string);
+    try std.testing.expectEqual(duration_ms, call.get("duration_ms").?.integer);
+}
+
+test "fx ask shows the same start and end times for a tool call in its stream events and its record" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .stream_events;
+    ctx.read_clock_ms = TestClock.read;
+
+    // A call that runs is recorded before it ends.
+    TestClock.now_ms = 1_700_000_000_000;
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "ran" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    TestClock.now_ms += 250;
+    try appendToolCallRecord(&ctx, .{ .id = "ran", .name = "shell", .arguments_json = "{\"command\":\"make\"}" }, "success", .{ .model_output = "ok" }, null, null);
+    TestClock.now_ms += 50;
+    try pushToolLifecycle(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "ran" },
+        .outcome = .{ .kind = .completed, .summary = "Ran make" },
+    } });
+
+    // A denied call ends before fx records it.
+    TestClock.now_ms = 1_700_000_001_000;
+    try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "denied" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    } });
+    TestClock.now_ms += 10;
+    try pushToolLifecycle(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "denied" },
+        .outcome = .{ .kind = .denied, .summary = "Denied a.txt" },
+    } });
+    TestClock.now_ms += 90;
+    try appendToolCallRecord(&ctx, .{ .id = "denied", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "error", .{ .status = .failure, .model_output = "denied" }, .rejected, "rejected");
+
+    try pushToolLifecycle(&ctx, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+    try std.testing.expectEqual(@as(usize, 0), ctx.tool_call_clocks.items.len);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n"), '\n');
+    var events: [4]std.json.Parsed(std.json.Value) = undefined;
+    for (&events) |*event| event.* = try std.json.parseFromSlice(std.json.Value, alloc, lines.next().?, .{});
+    defer for (events) |event| event.deinit();
+    try std.testing.expect(lines.next() == null);
+
+    const ran_start = events[0].value.object;
+    try std.testing.expectEqualStrings("tool_start", ran_start.get("type").?.string);
+    try std.testing.expectEqualStrings("make", ran_start.get("arguments").?.object.get("command").?.string);
+    try std.testing.expectEqualStrings("2023-11-14T22:13:20.000Z", ran_start.get("started_at").?.string);
+    const ran_end = events[1].value.object;
+    try std.testing.expectEqualStrings("2023-11-14T22:13:20.250Z", ran_end.get("ended_at").?.string);
+    try std.testing.expectEqual(@as(i64, 250), ran_end.get("duration_ms").?.integer);
+    try std.testing.expectEqualStrings("2023-11-14T22:13:21.000Z", events[2].value.object.get("started_at").?.string);
+    const denied_end = events[3].value.object;
+    try std.testing.expectEqualStrings("2023-11-14T22:13:21.010Z", denied_end.get("ended_at").?.string);
+    try std.testing.expectEqual(@as(i64, 10), denied_end.get("duration_ms").?.integer);
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const rendered = try renderFinalJsonResult(alloc, result);
+    defer alloc.free(rendered);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+    defer parsed.deinit();
+    const calls = parsed.value.object.get("tool_calls").?.array.items;
+    try std.testing.expectEqualStrings("ran", calls[0].object.get("call_id").?.string);
+    try expectToolCallTimes(calls[0].object, "2023-11-14T22:13:20.000Z", "2023-11-14T22:13:20.250Z", 250);
+    try std.testing.expectEqualStrings("denied", calls[1].object.get("call_id").?.string);
+    try expectToolCallTimes(calls[1].object, "2023-11-14T22:13:21.000Z", "2023-11-14T22:13:21.010Z", 10);
+    try std.testing.expectEqualStrings("denied", calls[1].object.get("result").?.object.get("text").?.string);
+}
+
+test "fx ask tool call clocks keep the first start and end, start over for a reused id, and start an unseen call at its end" {
+    const alloc = std.testing.allocator;
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    ctx.read_clock_ms = TestClock.read;
+
+    TestClock.now_ms = 1_000;
+    try std.testing.expectEqual(@as(i64, 1_000), try noteToolCallStarted(&ctx, "same"));
+    TestClock.now_ms = 1_500;
+    try std.testing.expectEqual(@as(i64, 1_000), try noteToolCallStarted(&ctx, "same"));
+    TestClock.now_ms = 2_000;
+    try std.testing.expectEqual(ask_tool_call_json.CallTimes{ .started_ms = 1_000, .ended_ms = 2_000 }, try toolCallEnded(&ctx, "same"));
+    TestClock.now_ms = 2_100;
+    try std.testing.expectEqual(ask_tool_call_json.CallTimes{ .started_ms = 1_000, .ended_ms = 2_000 }, try toolCallEnded(&ctx, "same"));
+
+    TestClock.now_ms = 3_000;
+    try std.testing.expectEqual(@as(i64, 3_000), try noteToolCallStarted(&ctx, "same"));
+    TestClock.now_ms = 3_400;
+    try std.testing.expectEqual(ask_tool_call_json.CallTimes{ .started_ms = 3_000, .ended_ms = 3_400 }, try toolCallEnded(&ctx, "same"));
+
+    TestClock.now_ms = 5_000;
+    try std.testing.expectEqual(ask_tool_call_json.CallTimes{ .started_ms = 5_000, .ended_ms = 5_000 }, try toolCallEnded(&ctx, "unseen"));
 }
 
 fn testFailStartupAccessDenied(

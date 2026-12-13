@@ -42,9 +42,9 @@
 \*   waiting      held: a project server waiting for approval
 \*   rejected     held: a project server the user rejected
 \*   idle         not needed yet
-\*   starting     its first connect attempt since the host loaded its config
-\*                (`connecting`, `Status.first_connect`), which the status
-\*                line counts
+\*   starting     connecting, in its first attempt since the host loaded its
+\*                config (`connecting`); it needs nothing from the person,
+\*                so the status line says nothing of it
 \*   ready, needs_login
 \*   failed       the engine gave up, or the server keeps failing: it backs
 \*                off and no attempt made it ready (`retrying` or a later
@@ -106,8 +106,10 @@ Held(d) == {s \in Servers : Initial(d, s) \in {"absent", "waiting", "rejected"}}
 Started(x) == IF x = "idle" THEN "starting" ELSE x
 
 \* menu.zig statusLine, without news, a sign-in, or config notes: it names
-\* the servers that need attention, else counts the servers in their first
-\* connect attempt ("MCP: connecting N"), and says nothing about MCP otherwise.
+\* the servers that need attention, and says nothing about MCP otherwise, a
+\* server that only connects included. "conn" stays in `Lines` so that a run
+\* whose status line counts connecting servers ("MCP: connecting N") is read
+\* and refused.
 Needy(h) == {s \in Servers : st[h][s] \in {"waiting", "needs_login", "failed"}}
 Connecting(h) == {s \in Servers : st[h][s] = "starting"}
 Why(x) == CASE x = "waiting" -> "waiting" [] x = "needs_login" -> "login" [] OTHER -> "failed"
@@ -117,8 +119,6 @@ Line(h) ==
          IN [k |-> "attn", who |-> s, why |-> Why(st[h][s]), r |-> 0, e |-> 0]
     ELSE IF Cardinality(Needy(h)) > 1
     THEN [k |-> "many", who |-> "", why |-> "", r |-> Cardinality(Needy(h)), e |-> 0]
-    ELSE IF Connecting(h) # {}
-    THEN [k |-> "conn", who |-> "", why |-> "", r |-> Cardinality(Connecting(h)), e |-> 0]
     ELSE NoLine
 
 Of(h) == {p \in procs : p[1] = h}
@@ -320,12 +320,11 @@ StartedAfterFirstFrame == (framed /\ ~quit) => \A s \in Servers : st[cur][s] # "
 \* A refreshed status line is the current host's statuses in words.
 RefreshedLineAgrees == refreshed => shown = Line(cur)
 
-\* While no server needs the user and some make their first connect attempt,
-\* the refreshed status line counts them: at launch fx is never silent about
-\* servers it still connects, and no activity row says it in its place.
-RefreshCountsConnecting ==
-    (refreshed /\ Needy(cur) = {} /\ Connecting(cur) # {})
-        => shown = [k |-> "conn", who |-> "", why |-> "", r |-> Cardinality(Connecting(cur)), e |-> 0]
+\* While no server needs the user, the refreshed status line says nothing about
+\* MCP, also while servers connect: a server that connects needs nothing from
+\* the person, at launch or on a send, and no activity row says it either.
+RefreshQuietWhileConnecting ==
+    (refreshed /\ Needy(cur) = {}) => shown = NoLine
 
 \* Quitting signals every live server of every host, and waits for none.
 QuitSignalsEveryServer == quit => Live \subseteq termed

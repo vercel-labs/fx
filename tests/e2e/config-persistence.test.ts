@@ -423,18 +423,18 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("Enter");
         await session.waitForText("* Switched to anthropic/claude-opus-4.7", TIMEOUT);
         await session.sendText("/fast");
-        await session.waitForText("* fast: on", TIMEOUT);
+        await session.waitForText("fast: on", TIMEOUT);
         await session.sendText("/fast off");
-        await session.waitForText("* fast: off", TIMEOUT);
+        await session.waitForText("fast: off", TIMEOUT);
         await session.sendText("/fast on");
         await session.sendText("/fast sometimes");
         await session.waitForText("usage: /fast [on|off]", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.sendText("/statusline session");
-        await session.waitForText("* statusline: session:", TIMEOUT);
+        await session.waitForText("statusline: session:", TIMEOUT);
         await session.sendText("/statusline workspace");
-        await session.waitForText("* statusline: workspace:", TIMEOUT);
+        await session.waitForText("statusline: workspace:", TIMEOUT);
         await disablePromptHistory(session, join(home, ".fx", "settings.json"));
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -709,7 +709,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("C-u");
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.waitForStableComposer(TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -1532,7 +1532,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context: on", TIMEOUT);
+        await session.waitForText("statusline: context: on", TIMEOUT);
         await session.sendLiteral("/model new-reasoning");
         await session.waitForText("provider/new-reasoning-model", TIMEOUT);
         await session.sendKeys("Enter");
@@ -1644,7 +1644,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("* statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -1921,8 +1921,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           secondSession.sendText("/statusline context"),
         ]);
         await Promise.all([
-          session.waitForText("* statusline: session:", TIMEOUT),
-          secondSession.waitForText("* statusline: context:", TIMEOUT),
+          session.waitForText("statusline: session:", TIMEOUT),
+          secondSession.waitForText("statusline: context:", TIMEOUT),
         ]);
         await Promise.all([
           session.sendText("/quit"),
