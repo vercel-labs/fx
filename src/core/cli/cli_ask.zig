@@ -11573,7 +11573,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     try std.testing.expectEqualStrings("call_shell_1", (call.get("call_id") orelse return error.MissingCallId).string);
     const arguments = (call.get("arguments") orelse return error.MissingArguments).object;
     try std.testing.expectEqualStrings("API_KEY=[redacted] make test", arguments.get("command").?.string);
-    try std.testing.expectEqualStrings("[REDACTED]", arguments.get("token").?.string);
+    try std.testing.expectEqualStrings("[redacted]", arguments.get("token").?.string);
     try std.testing.expectEqual(@as(i64, 5000), arguments.get("timeout_ms").?.integer);
     const started_at = (call.get("started_at") orelse return error.MissingStartedAt).string;
     const ended_at = (call.get("ended_at") orelse return error.MissingEndedAt).string;

@@ -145,6 +145,27 @@ test "a JSON document's password and cookie members are masked, though no string
     }
 }
 
+test "a quoted credential that a shell word joins to a URL ending in its key is masked, in free text and in a JSON document" {
+    // The URL ends at the quote, and the quoted value after it is the
+    // token's (finding #162).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const texts = [_][]const u8{
+        "curl https://api.example.com/v1?token='opaque-door-single' -o out",
+        "curl https://api.example.com/v1?token=\"opaque-door-double\" -o out",
+        "{\"command\":\"curl https://api.example.com/v1?token='opaque-door-json-single'\"}",
+        "{\"command\":\"curl https://api.example.com/v1?token=\\\"opaque-door-json-double\\\" -o out\"}",
+    };
+    for (texts) |text| {
+        const shown = try maskText(arena, text, text_utils.maskSecrets);
+        errdefer std.debug.print("shown: {s}\n", .{shown});
+        try std.testing.expect(std.mem.find(u8, shown, "opaque-door") == null);
+        try std.testing.expect(std.mem.find(u8, shown, "api.example.com/v1") != null);
+        if (text[0] == '{') try std.testing.expect(try std.json.validate(arena, shown));
+    }
+}
+
 test "text with nothing to mask is written as it is" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

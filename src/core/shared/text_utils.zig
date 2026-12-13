@@ -1343,6 +1343,9 @@ const DoorSpans = struct {
     secrets: SecretSpans,
     urls: UrlSpans,
     pending_url: ?UrlSpan = null,
+    /// The value after the URL span just returned (`quotedValueAfter`),
+    /// returned next.
+    pending_value: ?SecretSpan = null,
 
     fn init(text: []const u8) DoorSpans {
         return .{ .text = text, .secrets = .{ .text = text, .with_urls = false }, .urls = .{ .text = text } };
@@ -1360,6 +1363,13 @@ const DoorSpans = struct {
     /// The next span that starts before `limit`, as `SecretSpans.nextBefore`.
     fn nextBefore(self: *DoorSpans, limit: usize) ?SecretSpan {
         while (true) {
+            if (self.pending_value) |value| {
+                // Both searches already stand past it, so nothing else starts
+                // before it.
+                if (value.prefix_end >= limit) return null;
+                self.pending_value = null;
+                return value;
+            }
             if (self.pending_url == null) self.pending_url = self.nextUrl(limit);
             const url = self.pending_url orelse return self.secrets.nextBefore(limit);
             if (self.secrets.nextBefore(@min(limit, url.start))) |secret| {
@@ -1376,6 +1386,7 @@ const DoorSpans = struct {
                 const kept_end = kept.prefix_end + kept.value_len;
                 self.secrets.skipTo(kept_end);
                 self.urls.at = @max(self.urls.at, kept_end);
+                self.pending_value = self.quotedValueAfter(url, kept_end);
                 return kept;
             }
             const whole: SecretSpan = .{
@@ -1399,9 +1410,43 @@ const DoorSpans = struct {
             };
             self.pending_url = null;
             self.secrets.skipTo(kept.prefix_end + kept.value_len);
+            self.pending_value = self.quotedValueAfter(url, kept.prefix_end + kept.value_len);
             if (url.shows == .as_written) continue;
             return kept;
         }
+    }
+
+    /// The value that a shell word joins to `url` after a quote ends it,
+    /// when the URL's last part is a secret's key: `'value'` in
+    /// `https://host/p?token='value'`, or `value` in
+    /// `"https://host/p?token="value`, whose quote closes the URL's own
+    /// string. The text rules look only before a URL and the URL ends at the
+    /// quote, so the value hides here, to its closing quote, its word's end,
+    /// or its line's end. A value must start with a byte a secret can start
+    /// with, so a quote that closes a string before `}`, `,` or a space opens
+    /// none, and a value outside the JSON string the URL is in is no value.
+    /// Only what lies past `covered_end`, the end of the span that hid the
+    /// URL, hides here.
+    fn quotedValueAfter(self: *DoorSpans, url: UrlSpan, covered_end: usize) ?SecretSpan {
+        const text = self.text;
+        if (url.end >= text.len or (text[url.end] != '\'' and text[url.end] != '"')) return null;
+        const value_start = if (url.start > 0 and text[url.start - 1] == text[url.end]) url.end + 1 else url.end;
+        if (value_start >= text.len) return null;
+        const first = if (text[value_start] == '\'' or text[value_start] == '"') value_start + 1 else value_start;
+        if (first >= text.len or !inSecretRun(text[first])) return null;
+        const part_start = url.start + 1 + (std.mem.findLastAny(u8, text[url.start..url.end], "?&;#/") orelse return null);
+        const eq = std.mem.findScalarPos(u8, text[0..url.end], part_start, '=') orelse return null;
+        if (!isSecretKey(text[part_start..eq])) return null;
+        const value = assignmentValueSpan(text, part_start, value_start) orelse return null;
+        // In a JSON string a `"` is the escape `\"`, whose backslash is not
+        // the value's.
+        const end = beforeQuoteEscape(text, value.prefix_end, value.prefix_end + value.value_len);
+        if (end <= value.prefix_end or value.prefix_end < covered_end) return null;
+        const kept = self.secrets.cutInString(.{ .prefix_end = value.prefix_end, .value_len = end - value.prefix_end, .kind = "assignment", .quote = value.quote }) orelse return null;
+        const kept_end = kept.prefix_end + kept.value_len;
+        self.secrets.skipTo(kept_end);
+        self.urls.at = @max(self.urls.at, kept_end);
+        return kept;
     }
 
     /// The next URL that door 2 writes over or whose inside the text rules
@@ -1559,6 +1604,40 @@ fn proseUrlEnd(text: []const u8, start: usize, end: usize) usize {
 fn isBareScheme(url: []const u8) bool {
     const at = std.mem.find(u8, url, "://") orelse return false;
     return at + "://".len == url.len;
+}
+
+test "every mask hides a quoted credential that a shell word joins to a URL ending in its key, and a JSON string's end stays" {
+    // The URL ends at the quote; the quoted value after it is the token's
+    // (finding #162). In raw JSON the quote is the escape `\"`, and a bare
+    // `"` after the key ends the string, so nothing after it is a value.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const texts = [_][]const u8{
+        "curl https://api.example.com/v1?token='opaque-rule-single' -o out",
+        "curl https://api.example.com/v1?a=1&api_key=\"opaque-rule-double\" -o out",
+        "curl https://api.example.com/v1?token=abc'opaque-rule-joined'",
+        "curl https://api.example.com/v1?token='opaque-rule-open",
+        "curl \"https://api.example.com/v1?token=\"opaque-rule-after -o out",
+        "curl \"https://api.example.com/v1?token=\"'opaque-rule-after-quoted' -o out",
+        "{\"command\":\"curl https://api.example.com/v1?token=\\\"opaque-rule-json\\\" -o out\"}",
+        "{\"command\":\"curl \\\"https://api.example.com/v1?token=\\\"opaque-rule-json-after -o out\"}",
+    };
+    for (texts) |text| {
+        var buf: [256]u8 = undefined;
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskToolSecrets(arena, text), try maskSecretsCutShort(arena, text), maskSecretsInto(&buf, text) }) |shown| {
+            errdefer std.debug.print("text: {s}\nshown: {s}\n", .{ text, shown });
+            try std.testing.expect(std.mem.find(u8, shown, "opaque-rule") == null);
+            try std.testing.expect(std.mem.find(u8, shown, "api.example.com/v1") != null);
+            if (text[0] == '{') try std.testing.expect(try std.json.validate(arena, shown));
+        }
+    }
+    const json_end = "{\"url\":\"https://api.example.com/v1?token=\",\"note\":\"kept\"}";
+    const shown = try maskSecrets(arena, json_end);
+    try std.testing.expect(try std.json.validate(arena, shown));
+    try std.testing.expect(std.mem.find(u8, shown, "\"note\":\"kept\"") != null);
+    // A quote that closes the URL's own string before a space opens no value.
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, "curl \"https://api.example.com/v1?token=\" -H kept"), "\" -H kept"));
 }
 
 test "maskSecrets trims a URL that a long run of closing brackets ends in one pass" {
@@ -5162,7 +5241,11 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
 /// Whether `key`, the name before an `=`, names a secret value: the one key
 /// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
 /// case: the key is one of `secret_key_names`, or holds one of
-/// `secret_key_parts`.
+/// `secret_key_parts`. Both lists also hold the names a tool's arguments
+/// carry a credential under, such as an HTTP Basic `authorization`, whose
+/// value has no token shape that a text rule could read. `credential` is a
+/// whole name, not a part, since fx's own traces name a kind of credential
+/// with `credential_source=`.
 pub fn isSecretKey(key: []const u8) bool {
     for (secret_key_names) |name| {
         if (eqlIgnoreCase(key, name)) return true;
@@ -5173,8 +5256,21 @@ pub fn isSecretKey(key: []const u8) bool {
     return false;
 }
 
-const secret_key_names = [_][]const u8{ "passwd", "database_url" };
-const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
+const secret_key_names = [_][]const u8{ "passwd", "database_url", "credential", "credentials", "cookie", "set_cookie", "setcookie" };
+const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "privatekey", "access_key", "accesskey", "authorization" };
+
+test "isSecretKey names each key the old tool argument key list masked, in any case" {
+    // Finding #161: an MCP call's HTTP Basic `authorization` argument.
+    for ([_][]const u8{ "authorization", "Authorization", "Proxy-Authorization", "credential", "Credentials", "cookie", "Set_Cookie", "setcookie", "privatekey", "accesskey" }) |key| {
+        errdefer std.debug.print("key: {s}\n", .{key});
+        try std.testing.expect(isSecretKey(key));
+    }
+    // fx's traces name a kind of credential, not a credential.
+    for ([_][]const u8{ "credential_source", "cookie_policy", "url", "path", "name" }) |key| {
+        errdefer std.debug.print("key: {s}\n", .{key});
+        try std.testing.expect(!isSecretKey(key));
+    }
+}
 
 /// The most digits a count of tokens has: a 64-bit count has 20.
 const max_token_count_digits = 20;

@@ -16183,6 +16183,115 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask JSON hides an HTTP Basic authorization argument and the other credential members whole, in both modes",
+    async () => {
+      // An MCP call can carry HTTP Basic credentials in an `authorization` argument (finding #161).
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(workspace, "notes.txt"), "notes\n", "utf8");
+      const encoded = Buffer.from("deploy:opaque-basic-password").toString("base64");
+      const opaque = [encoded, "opaque-cred-object", "opaque-cred-list", "opaque-header-bearer"];
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "call_auth",
+              toolName: "read_file",
+              input: { path: "notes.txt", authorization: `Basic ${encoded}`, credentials: { user: "deploy", pass: opaque[1] }, credential: [opaque[2]], headers: { Authorization: `Bearer ${opaque[3]}` } },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_AUTHORIZATION");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-authorization-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Read the notes"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          for (const value of opaque) expect(run.stdout).not.toContain(value);
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const call = lines.at(-1).tool_calls.find((each: { call_id: string }) => each.call_id === "call_auth");
+          expect(call.arguments).toEqual({ path: "notes.txt", authorization: "[redacted]", credentials: "[redacted]", credential: "[redacted]", headers: { Authorization: "[redacted]" } });
+          if (mode === "--stream-events") {
+            const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_auth");
+            expect(start.arguments.authorization).toBe("[redacted]");
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask JSON hides a quoted credential that a shell word joins to a URL ending in its key, in both modes",
+    async () => {
+      // The URL ends at the quote, and the quoted value after it is the token's (finding #162).
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["opaque-shell-single-7c1d", "opaque-shell-double-9e2f"];
+      const command = `true https://api.example.com/v1/items?token='${opaque[0]}' https://api.example.com/v1/items?api_key="${opaque[1]}"`;
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_quoted", toolName: "shell", input: { command } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_QUOTED_URL");
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-quoted-url-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run the command"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          for (const value of opaque) expect(run.stdout).not.toContain(value);
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const call = lines.at(-1).tool_calls.find((each: { call_id: string }) => each.call_id === "call_quoted");
+          expect(call.status).toBe("success");
+          expect(call.arguments.command).toContain("https://api.example.com/v1/items?token=");
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask JSON keeps a secret masked when the tool-result budget cuts its key away, in both modes",
     async () => {
       const home = createIsolatedTestHome();

@@ -30,7 +30,8 @@ pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []
 }
 
 /// `arguments_json` with the value of each member whose key names a secret
-/// (`text_utils.isSecretKey`, fx's one key rule) written as `[REDACTED]`,
+/// (`text_utils.isSecretKey`, fx's one key rule) written as `[redacted]`
+/// (`field_mask`) whatever its shape,
 /// each other string masked with `text_utils.maskSecrets`, and a fetch's
 /// `url` written by the URL rule (`url_reader.displayAlloc`), which hides
 /// one it cannot read whole, such as `user:password@host` with no scheme,
@@ -90,7 +91,7 @@ fn writeMaskedValue(arena: Allocator, writer: *std.Io.Writer, value: std.json.Va
                     };
                     try text_utils.writeJsonCompact(shown, writer);
                 } else if (text_utils.isSecretKey(key)) {
-                    try text_utils.writeJsonCompact("[REDACTED]", writer);
+                    try text_utils.writeJsonCompact(field_mask, writer);
                 } else {
                     try writeMaskedValue(arena, writer, entry.value_ptr.*, fetch);
                 }
@@ -866,7 +867,40 @@ test "maskArguments masks secrets and keeps the shape and other values" {
     const alloc = std.testing.allocator;
     const shown = (try maskArguments(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777 make\",\"token\":\"secret-value-123456\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}")).?;
     defer alloc.free(shown);
-    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted] make\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted] make\",\"token\":\"[redacted]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+}
+
+test "maskArguments hides the whole value of a credential member whatever its shape, an HTTP Basic authorization too" {
+    // The names the old exact argument key list masked (finding #161).
+    const alloc = std.testing.allocator;
+    const arguments =
+        \\{"url":"https://api.example.com/v1","authorization":"Basic dXNlcjpvcGFxdWUtYmFzaWM=","headers":{"Authorization":"Basic b3BhcXVlLWhlYWRlcg==","Proxy-Authorization":"Basic b3BhcXVlLXByb3h5"},"credentials":{"user":"u","pass":"opaque-cred-object"},"credential":["opaque-cred-list"],"cookie":"opaque-cookie-value","privatekey":7,"accesskey":true}
+    ;
+    const shown = (try maskArguments(alloc, "mcp_api_call", arguments)).?;
+    defer alloc.free(shown);
+    errdefer std.debug.print("shown: {s}\n", .{shown});
+    for ([_][]const u8{ "dXNlcjpvcGFxdWUtYmFzaWM", "b3BhcXVl", "opaque-" }) |secret| try std.testing.expect(std.mem.find(u8, shown, secret) == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, shown, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try std.testing.expectEqualStrings("https://api.example.com/v1", object.get("url").?.string);
+    for ([_][]const u8{ "authorization", "credentials", "credential", "cookie", "privatekey", "accesskey" }) |key| {
+        try std.testing.expectEqualStrings(field_mask, object.get(key).?.string);
+    }
+    const headers = object.get("headers").?.object;
+    try std.testing.expectEqualStrings(field_mask, headers.get("Authorization").?.string);
+    try std.testing.expectEqualStrings(field_mask, headers.get("Proxy-Authorization").?.string);
+}
+
+test "maskArguments hides a quoted credential that a shell word joins to a URL ending in its key" {
+    // `https://host/p?token='value'` is one shell word: the URL ends at the
+    // quote, and the quoted value after it is the token's (finding #162).
+    const alloc = std.testing.allocator;
+    const shown = (try maskArguments(alloc, "shell", "{\"command\":\"curl https://api.example.com/v1/items?token='opaque-args-single' https://api.example.com/v1/items?api_key=\\\"opaque-args-double\\\"\"}")).?;
+    defer alloc.free(shown);
+    errdefer std.debug.print("shown: {s}\n", .{shown});
+    try std.testing.expect(std.mem.find(u8, shown, "opaque-args") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "api.example.com/v1/items") != null);
 }
 
 test "maskArguments writes a fetch URL with no scheme hidden whole, also when a toolbox run carries the fetch" {
