@@ -6016,6 +6016,111 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a paced quoted list keeps each item's marker and indent wherever a tick ends, also after a resize",
+    async () => {
+      // From #6019's deep review (FXC-4307): a pacer tick that ended inside a
+      // quote's rail made the next tick start with a reset and the restore
+      // log, whose closed dim spans from the lines before ended the wrap's
+      // skip of the restore early. The wrap then drew the item as a plain
+      // quote line: rows under the rail, a bullet alone on its row, and a
+      // mark on a tab's blanks. The transcript keeps the paced text, so a
+      // resize drew the same rows. Many items, sent two lines at a time, give
+      // the ticks many rails to end in.
+      const root = mkdtempSync(join(tmpdir(), "fx-paced-quoted-list-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const items = Array.from(
+        { length: 16 },
+        (_, index) => `> - item${String(index + 1).padStart(2, "0")} alpha beta gamma delta epsilon`,
+      );
+      const lines = [
+        "> 12. [ ] task alpha beta gamma delta",
+        ...items.slice(0, 8),
+        "> - superlongwordthatwr more words here",
+        ...items.slice(8),
+        "> - \t\u0301abc def ghi jkl mno pqr stu",
+      ];
+      // Each row of the quote is an item's first row, with its marker, or a
+      // row of its text under the item's text.
+      const badItemRows = (grid: string[]): string[] => {
+        const bad: string[] = [];
+        let indent = -1;
+        for (const row of grid) {
+          if (!row.startsWith("  │ ")) continue;
+          const body = row.slice("  │ ".length);
+          if (body.startsWith("• ")) indent = "• ".length;
+          else if (body.startsWith("12. ☐ ")) indent = "12. ☐ ".length;
+          else if (indent < 0 || !body.startsWith(" ".repeat(indent)) || body[indent] === " ") bad.push(row);
+        }
+        return bad;
+      };
+      const expectItemRows = (grid: string[]): void => {
+        expect(badItemRows(grid)).toEqual([]);
+        expect(grid.filter((row) => row.startsWith("  │ • ")).length).toBe(18);
+        expect(grid.filter((row) => row.startsWith("  │ 12. ☐ ")).length).toBe(1);
+        expect(grid.join("\n")).not.toContain(" \u0301");
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-paced-quoted-list-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "pacer,resize",
+        },
+        stderrPath,
+        width: 24,
+        height: 70,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Stream a long quoted list.");
+      held.send(lines.slice(0, 2).join("\n") + "\n");
+      await session.waitForText("task alpha", TIMEOUT);
+      // The pacer shows a backlog within about 100 ms, so each part gets ticks
+      // of its own.
+      for (let index = 2; index < lines.length; index += 2) {
+        await Bun.sleep(150);
+        held.send(lines.slice(index, index + 2).join("\n") + "\n");
+      }
+      held.send("\n");
+      await session.waitForText("stu", TIMEOUT);
+      held.release("PACED_LIST_DONE\n");
+      await session.waitForReplyAndTurnEnd("PACED_LIST_DONE", TIMEOUT);
+      expectItemRows(await session.capturePaneGrid());
+      // Later ticks opened with the restore log's replay, so ticks did end
+      // inside the quote's styles.
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+
+      await session.resizeWindow(30, 70, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 1);
+      await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
+      expectItemRows(await session.capturePaneGrid());
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "grow keeps the current composer at the wider terminal width",
     async () => {
       session = await launchAt(80, 30);
