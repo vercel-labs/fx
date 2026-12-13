@@ -3540,8 +3540,14 @@ test.skipIf(!tmuxAvailable())(
       await shell.session.waitForReplyAndTurnEnd("LOADED_DOCS", TIMEOUT);
       expect(String(profile.gateway.requests.at(-1)?.body ?? "")).toContain("mcp_docs_prod_delete_2");
 
-      // docs_prod joins between turns.
+      // docs_prod joins between turns. The write to mcp.json came from outside this session, so the next turn asks
+      // first; the person keeps it, and the servers load again before the turn after.
       serve({ docs: ["prod_delete_2"], docs_prod: ["delete"] });
+      profile.script("Take the new server.", [() => fakeGatewayFinalText("TOOK_SERVER")]);
+      await shell.session.sendText("Take the new server.");
+      await shell.session.waitForPane((pane) => pane.includes("Keep the change to the file ~/.fx/mcp.json?"), TIMEOUT);
+      await shell.session.sendLiteralText("1");
+      await shell.session.waitForReplyAndTurnEnd("TOOK_SERVER", TIMEOUT);
       const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
       const hash = createHash("sha256").update(`${Buffer.byteLength("docs_prod")}:docs_proddelete`).digest("hex").slice(0, 16);
       const deleteAlias = `${`mcp_${spell("docs_prod")}_${spell("delete")}`.slice(0, 47)}_${hash}`;

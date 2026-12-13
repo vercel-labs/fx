@@ -2548,7 +2548,7 @@ describe("mods change a running fx", () => {
     // /provider vercel oauth signs in to Vercel, which would change the credential under the prompt, so it waits
     // (`src/core/app/app_auth_runtime.zig` refuseCredentialChange). Once Ctrl+C withdrew the prompt, nothing holds
     // the credential, and the same command opens the sign-in (R4.8).
-    const f = fixture();
+    const f = fixture(answerKeepTurn(body => completion(body.model, "local reply")));
     const tracePath = join(f.home, "fx-trace.log");
     // A device-flow issuer whose code is never approved, so an opened sign-in waits for authorization.
     const deviceRequests: string[] = [];
@@ -2578,6 +2578,8 @@ describe("mods change a running fx", () => {
         env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}` },
       });
       const session = held.session;
+      // The keep turn of `launchWithHeldSkillRefresh` went out; no request after it may.
+      const chatBefore = f.requests.filter(request => request.path === "/v1/chat/completions").length;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
       expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
 
@@ -2586,7 +2588,7 @@ describe("mods change a running fx", () => {
       expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
       expect(signInOpened(await session.capturePane())).toBe(false);
       expect(deviceRequests).toHaveLength(0);
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatBefore);
 
       // Ctrl+C withdraws the waiting prompt, so nothing holds the credential now: the sign-in opens.
       await session.sendKeys("C-c");
@@ -2596,7 +2598,7 @@ describe("mods change a running fx", () => {
       expect(await waitForCondition(() => deviceRequests.length > 0, TIMEOUT_MS)).toBe(true);
       await session.sendKeys("Escape");
       expect(await waitForPane(session, p => !signInOpened(p))).not.toContain("Sign in with Vercel");
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatBefore);
       expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
     } finally {
       held?.locks.release();
@@ -2627,7 +2629,8 @@ describe("mods change a running fx", () => {
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
-    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply after the refused sign-out")]);
+    // The first reply is the keep turn's (`launchWithHeldSkillRefresh`).
+    const gateway = startFakeGateway([fakeGatewayFinalText(KEPT_REPLY), fakeGatewayFinalText("vercel reply after the refused sign-out")]);
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
@@ -2662,7 +2665,8 @@ describe("mods change a running fx", () => {
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
-    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply before the sign-out")]);
+    // The first reply is the keep turn's (`launchWithHeldSkillRefresh`).
+    const gateway = startFakeGateway([fakeGatewayFinalText(KEPT_REPLY), fakeGatewayFinalText("vercel reply before the sign-out")]);
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
@@ -2693,7 +2697,7 @@ describe("mods change a running fx", () => {
   test.skipIf(!tmuxAvailable())("a Vercel sign-in refused while a prompt waits for a skill refresh says in /trace why it waited, with no token", async () => {
     // The refusal writes one sign-in trace line with its reason (`src/core/app/app_auth_runtime.zig`
     // noteSignInRefused), which /trace keeps after the prompt went out.
-    const f = fixture(body => completion(body.model, "configured reply after the refused sign-in"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "configured reply after the refused sign-in")));
     const tracePath = join(f.home, "fx-trace.log");
     const reports = join(f.home, "tmp");
     mkdirSync(reports, { recursive: true });
