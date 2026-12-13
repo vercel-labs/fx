@@ -499,6 +499,12 @@ test "a config file fx can't read is refused with the reason in words, and the f
     try testing.expect(result == .invalid);
     defer alloc.free(result.invalid);
     try testing.expect(std.mem.endsWith(u8, result.invalid, "/sandbox/config.json: could not be read: the file is too large"));
+
+    // The file is past the limit `readConfig` reads, so the check reads it with room for one more byte.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const after = try tmp.dir.readFileAlloc(testing.io, "fxhome/sandbox/config.json", arena_state.allocator(), .limited(config.max_bytes + 2));
+    try testing.expectEqualSlices(u8, large, after);
 }
 
 test "a key other than remote that changed after load is E14, and the file is not overwritten" {

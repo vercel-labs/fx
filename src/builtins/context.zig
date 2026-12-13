@@ -1151,7 +1151,7 @@ fn appendProjectInstructionLimitMarker(
     defer notice.deinit();
     try notice.writer.writeAll("Project instructions in \"");
     try model_context_encoding.writeScalar(&notice.writer, source);
-    try notice.writer.print("\" were cut: the file is {d} bytes, over ", .{observed_bytes});
+    try notice.writer.print("\" were cut: the file is {f}, over ", .{context_limits.byteAmount(observed_bytes)});
     try context_limits.writeLimit(&notice.writer, .project_instruction_file_bytes, limit.effectiveBytes(), "bytes", limit.source);
     try context_limits.writeChangeHint(&notice.writer, .project_instruction_file_bytes);
     try scratch.addNotice(try notice.toOwnedSlice());
@@ -1251,8 +1251,8 @@ fn capProjectInstructionsTotal(
 
     var notice: std.Io.Writer.Allocating = .init(arena);
     try notice.writer.print(
-        "fx left out {d} project instruction file{s} ({s}): together the files are {d} bytes, over ",
-        .{ omitted_count, if (omitted_count == 1) "" else "s", omitted_names.written(), observed_bytes },
+        "fx left out {d} project instruction file{s} ({s}): together the files are {f}, over ",
+        .{ omitted_count, if (omitted_count == 1) "" else "s", omitted_names.written(), context_limits.byteAmount(observed_bytes) },
     );
     try context_limits.writeLimit(&notice.writer, .project_instructions_total_bytes, effective_limit, "bytes", limit.source);
     try context_limits.writeChangeHint(&notice.writer, .project_instructions_total_bytes);
@@ -3171,6 +3171,19 @@ test "project omission consequences stay bounded across many sources" {
             context.notices[context.notices.len - 1],
         );
     }
+}
+
+test "a project instruction file of one byte over its limit reads in the singular" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var scratch = SelectionScratch{ .arena = arena_state.allocator() };
+    var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    const limit: context_limits.Resolved = .{ .value = .{ .bytes = 0 }, .source = .command_line };
+    try appendProjectInstructionLimitMarker(&out, &scratch, "/work/AGENTS.md", "AGENTS.md", 1, limit);
+    try std.testing.expectEqualStrings(
+        "Project instructions in \"/work/AGENTS.md\" were cut: the file is 1 byte, over 0 bytes, the project_instruction_file_bytes limit set on the command line; change it with --context-limit project_instruction_file_bytes=BYTES|off",
+        scratch.notices.items[0],
+    );
 }
 
 test "one more project instruction file left out is named in the singular" {

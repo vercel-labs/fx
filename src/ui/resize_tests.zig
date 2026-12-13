@@ -7479,7 +7479,7 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
-test "the MCP status line that counts the servers fx connects goes from a full screen and leaves the composer on the bottom row" {
+test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
     defer h.deinit();
@@ -7496,11 +7496,11 @@ test "the MCP status line that counts the servers fx connects goes from a full s
     try h.flush();
     try expectFooterBottomRow(&h, 20);
 
-    // The launch's count, then a server that keeps failing, then nothing: the
-    // hint row says each, and the footer keeps its rows. Before, an activity
-    // row above the composer said the count, and its removal left the footer
-    // two rows up with blank rows under it.
-    for ([_][]const u8{ "MCP: connecting 1", "broken keeps failing · /mcp", "" }) |status| {
+    // A server that needs a login, then one that keeps failing, then nothing:
+    // the hint row says each, and the footer keeps its rows. Before, an
+    // activity row above the composer said the servers fx connected, and its
+    // removal left the footer two rows up with blank rows under it.
+    for ([_][]const u8{ "plain needs login · /mcp", "broken keeps failing · /mcp", "" }) |status| {
         var ctx = defaultFooterContext(&input);
         ctx.transcript_depth = h.shell.transcriptPresentationDepth();
         ctx.mcp_status = status;

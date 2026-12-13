@@ -390,14 +390,6 @@ pub const AgentRuntimeDeps = struct {
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
     /// null for any other call. A host with no MCP leaves it null.
     mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
-    /// Whether `name` is the current alias of a tool of server `server` on a
-    /// list the host's MCP catalog has loaded now
-    /// (`tool_runtime.mcpAliasOwnedBy`): one lookup, which reads no list and
-    /// starts no server. The hooks ask it, with the called tool's server, for
-    /// a name an older fx's alias reads like
-    /// (`user_hooks.TurnHooks.matchingEvent`). A host with no MCP leaves it
-    /// null, and then no name counts as a listed tool's.
-    mcp_alias_owned_by: ?*const fn (ctx: *anyopaque, arena: Allocator, name: []const u8, server: []const u8) bool = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,

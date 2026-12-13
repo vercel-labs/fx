@@ -348,17 +348,15 @@ pub const ActiveSessionState = struct {
             return;
         }
 
-        const name_copy = try alloc.dupe(u8, tool_name);
-        errdefer alloc.free(name_copy);
-        const target_copy = try alloc.dupe(u8, target_path);
-        errdefer alloc.free(target_copy);
+        const copy = try types.dupePermissionGrant(alloc, .{ .tool_name = @constCast(tool_name), .target_path = @constCast(target_path), .shell_epoch = shell_epoch });
+        errdefer types.freePermissionGrant(alloc, copy);
         const next = try alloc.alloc(types.PermissionGrant, self.session_grants.len + 1);
         errdefer alloc.free(next);
         if (self.session_grants.len > 0) {
             @memmove(next[0..self.session_grants.len], self.session_grants);
             alloc.free(self.session_grants);
         }
-        next[next.len - 1] = .{ .tool_name = name_copy, .target_path = target_copy, .shell_epoch = shell_epoch };
+        next[next.len - 1] = copy;
         self.session_grants = next;
     }
 };
@@ -1054,7 +1052,7 @@ fn publishRefreshedCredential(
         const state_team = state.gateway_team orelse return error.CredentialAuthorityChanged;
         if (!std.mem.eql(u8, state_team, refreshed_team)) return error.CredentialAuthorityChanged;
     }
-    if (state.active_session) |active| {
+    if (state.active_session) |*active| {
         if (active.credential_source != refreshed.source) {
             debug_trace.logf("auth", "ACP credential publication rejected stage=active_source", .{});
             return error.CredentialAuthorityChanged;
@@ -2488,6 +2486,49 @@ fn isModeConfigChange(alloc: Allocator, params: ?[]const u8) bool {
     return config_id == .string and std.mem.eql(u8, config_id.string, "mode");
 }
 
+/// The places in `source` that copy the active session: a capture of the
+/// optional by value, or an `orelse` on it.
+/// The prompt's thread, the reader, and subagent threads each write some of
+/// its fields, so code borrows it (`|*session|`) and reads the fields it needs.
+fn activeSessionCopies(source: []const u8) usize {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, source, at, by_value_capture)) |found| {
+        const after = found + by_value_capture.len;
+        if (after < source.len and source[after] != '*') count += 1;
+        at = after;
+    }
+    at = 0;
+    while (std.mem.findPos(u8, source, at, by_value_orelse)) |found| {
+        count += 1;
+        at = found + by_value_orelse.len;
+    }
+    return count;
+}
+
+// Split, so this file's own text does not match.
+const by_value_capture = "active_" ++ "session) |";
+const by_value_orelse = "active_" ++ "session orelse";
+
+test "ACP code borrows the active session and never copies it" {
+    const files = [_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "catalog_update.zig", .source = @embedFile("catalog_update.zig") },
+        .{ .name = "history_pages.zig", .source = @embedFile("history_pages.zig") },
+        .{ .name = "prompt.zig", .source = @embedFile("prompt.zig") },
+        .{ .name = "server.zig", .source = @embedFile("server.zig") },
+        .{ .name = "sessions.zig", .source = @embedFile("sessions.zig") },
+        .{ .name = "workspace_binding.zig", .source = @embedFile("workspace_binding.zig") },
+    };
+    for (files) |file| {
+        std.testing.expectEqual(@as(usize, 0), activeSessionCopies(file.source)) catch |err| {
+            std.debug.print("{s} copies the active session\n", .{file.name});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 2), activeSessionCopies("if (s." ++ by_value_capture ++ "a| {} const b = s." ++ by_value_orelse ++ " c;"));
+    try std.testing.expectEqual(@as(usize, 0), activeSessionCopies("if (s." ++ by_value_capture ++ "*a| {} const b = &s.active_session.?;"));
+}
+
 test "isModeConfigChange finds only the mode option" {
     const alloc = std.testing.allocator;
     try std.testing.expect(isModeConfigChange(alloc, "{\"sessionId\":\"s\",\"configId\":\"mode\",\"value\":\"ask\"}"));
@@ -3301,7 +3342,9 @@ fn startPromptWithInputId(
 }
 
 fn parsedSessionTargetDecision(state: *const ServerState, root: std.json.Value) SessionTargetDecision {
-    const active_id = if (state.active_session) |session| session.session_id else null;
+    // Only the id: a request answered while a turn runs must not copy the
+    // session, whose fields the turn's thread writes.
+    const active_id = if (state.active_session) |*session| session.session_id else null;
     const supplied = if (root == .object) root.object.get("sessionId") else null;
     return decideSessionTarget(active_id, supplied);
 }
@@ -5935,7 +5978,13 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     if (!during_turn) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
-    try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    {
+        // A turn's thread may adopt a catalog while this mode reply reads it
+        // (`tests/tla/acp_eof/CatalogUpdate.tla` ReplyNeverReadsAdoption).
+        state.capability_resolver.lockAdoption();
+        defer state.capability_resolver.unlockAdoption();
+        try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();

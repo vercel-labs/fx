@@ -7131,6 +7131,7 @@ fn pushWaitingHttpFailureReason(
             .body = notice.body,
             .detail = notice.codes,
             .detail_visibility = .full_only,
+            .gateway_no_active_token_pass = job.provider == .gateway and notice.denied == .no_active_pass,
         });
     } else {
         const message = try gateway_error_format.formatHttpErrorMessage(arena, failureStatus(failure), detail);

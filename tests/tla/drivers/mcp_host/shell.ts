@@ -17,6 +17,7 @@ export function parseStatus(pane: string): Line | null {
   // The model folds a server that keeps failing (it backs off, and no attempt made it ready) into failed.
   if ((m = /(\S+) (?:failed|keeps failing) · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "failed", r: 0, e: 0 };
   if ((m = /(\d+) MCP need attention · \/mcp/.exec(tail))) return { k: "many", who: "", why: "", r: Number(m[1]), e: 0 };
+  // fx no longer counts the servers it connects; a status line that does is read, and the model refuses it.
   if ((m = /MCP: connecting (\d+)/.exec(tail))) return { k: "conn", who: "", why: "", r: Number(m[1]), e: 0 };
   return null;
 }
