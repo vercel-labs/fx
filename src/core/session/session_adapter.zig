@@ -8702,7 +8702,15 @@ fn restoredTruncatedBody(
             defer alloc.free(rebuilt_preview);
             return try result_store.formatStoredResultOutput(alloc, handle, rebuilt_preview, bytes.len);
         }
+        return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
     }
+    debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_skipped session={s} cap_bytes={d} stored_bytes={d} preview_bytes={d} has_blob_hash={} fallback=saved_preview", .{
+        src.id,
+        restore_cap,
+        stored_output_bytes,
+        saved_preview.len,
+        artifact_digest.blobHash(handle) != null,
+    });
     return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
 }
 
@@ -24978,6 +24986,55 @@ test "a truncated v2 result with a missing blob falls back to its saved preview 
     const expected = try result_store.formatStoredResultOutput(alloc, prepared.memory.output_handle.?, prepared.memory.preview.?, body.len);
     defer alloc.free(expected);
     try testing.expectEqualStrings(expected, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+}
+
+test "restoring a recorded view cap with a non-blob handle traces the skip and falls back to the saved preview" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ t.home, "trace.log" });
+    defer alloc.free(trace_path);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+    defer debug_trace.resetForTest();
+
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+
+    var calls = [_]types.ToolCall{.{ .id = "call-edited", .name = "read_file", .arguments_json = "{\"path\":\"m.txt\"}" }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-edited"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("saved preview"),
+        .output_bytes = 24_000,
+        .output_handle = @constCast("../../../../etc/passwd"),
+        .preview = @constCast("saved preview"),
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("read m.txt") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } }, types.ConversationLanguage.default());
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    const expected = try result_store.formatStoredResultOutput(alloc, "../../../../etc/passwd", "saved preview", 24_000);
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace_bytes);
+    try testing.expect(std.mem.find(u8, trace_bytes, "event=sessions_v2_tool_result_view_cap_skipped") != null);
+    try testing.expect(std.mem.find(u8, trace_bytes, "fallback=saved_preview") != null);
 }
 
 test "malformed duplicate and unmatched tool_result_view_cap items are refused and fall back safely" {

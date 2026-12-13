@@ -6799,6 +6799,7 @@ describe("gateway stream lifecycle", () => {
         return `${rows.join("\n")}\n`;
       };
       writeFileSync(join(root.workspace, "big-210k.txt"), mkLines("HEAD_210", "MID_210", "TAIL_210", 220, 980));
+      writeFileSync(join(root.workspace, "big-210k-b.txt"), mkLines("HEAD_210B", "MID_210B", "TAIL_210B", 220, 980));
       writeFileSync(join(root.workspace, "inline-24k.txt"), mkLines("HEAD_24", "MID_24", "TAIL_24", 240, 88));
 
       const runReadAndResume = async (file: string, cap: number) => {
@@ -6857,6 +6858,63 @@ describe("gateway stream lifecycle", () => {
         expect(resultRec).toBeTruthy();
         expect(Buffer.byteLength(resultRec.data.preview)).toBeLessThanOrEqual(4096);
         if (cap === 8 * 1024) cap8Session = { sid: res.sid, logPath: res.logPath };
+      }
+
+      // Parallel read_file calls at an 8 KiB cap keep view_cap_bytes through dupeToolResultMemory and restore both exact live views.
+      writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 8 * 1024 }));
+      const parTrace = join(root.root, "trace-parallel.log");
+      let parPhase = 0;
+      let parLive1 = "";
+      let parLive2 = "";
+      let parResumed1 = "";
+      let parResumed2 = "";
+      let parGw: GatewayFixture;
+      parGw = startGateway(() => {
+        parPhase++;
+        if (parPhase === 1) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_par_1", toolName: "read_file", input: { path: "big-210k.txt" } },
+            { type: "tool-call", toolCallId: "call_par_2", toolName: "read_file", input: { path: "big-210k-b.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (parPhase === 2) {
+          parLive1 = toolResultOutput(parGw.requests[1]!.body, "call_par_1");
+          parLive2 = toolResultOutput(parGw.requests[1]!.body, "call_par_2");
+          return fakeGatewayFinalText("PAR_TURN_ONE_OK");
+        }
+        if (parPhase === 3) {
+          parResumed1 = toolResultOutput(parGw.requests[2]!.body, "call_par_1");
+          parResumed2 = toolResultOutput(parGw.requests[2]!.body, "call_par_2");
+          return fakeGatewayFinalText("PAR_RESUMED_OK");
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+      try {
+        const pr1 = await runFx(["ask", "--json", "--auto", "Read both big files in parallel."], {
+          cwd: root.workspace,
+          env: { ...fixtureEnv(root, parGw, parTrace), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+          timeoutMs: 30_000,
+        });
+        expect(pr1.code).toBe(0);
+        const parSid = parseAskJson(pr1.stdout).session_id as string;
+        const parLog = readFileSync(join(sessionDir(root.home, parSid), "log.jsonl"), "utf8");
+        const parCapLines = parLog.split("\n").filter((l) => l.includes('"type":"tool_result_view_cap"'));
+        expect(parCapLines.length).toBe(2);
+        const pr2 = await runFx(["ask", "--json", "--auto", "--resume", parSid, "Confirm parallel."], {
+          cwd: root.workspace,
+          env: { ...fixtureEnv(root, parGw, parTrace), FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" },
+          timeoutMs: 30_000,
+        });
+        expect(pr2.code).toBe(0);
+        expect(Buffer.byteLength(parLive1)).toBeGreaterThan(7 * 1024);
+        expect(Buffer.byteLength(parLive1)).toBeLessThanOrEqual(8 * 1024);
+        expect(Buffer.byteLength(parLive2)).toBeGreaterThan(7 * 1024);
+        expect(Buffer.byteLength(parLive2)).toBeLessThanOrEqual(8 * 1024);
+        expect(parResumed1).toBe(parLive1);
+        expect(parResumed2).toBe(parLive2);
+      } finally {
+        parGw.stop();
       }
 
       // Inline read_file (not cut by the store) writes zero tool_result_view_cap items and restores whole.
@@ -6934,6 +6992,37 @@ describe("gateway stream lifecycle", () => {
         } finally {
           mgw.stop();
         }
+      }
+
+      // An edited non-blob handle with a recorded view cap traces sessions_v2_tool_result_view_cap_skipped and falls back safely.
+      writeFileSync(cap8Session!.logPath, origLogText);
+      rebuildLog(root.home, cap8Session!.sid, (line) => {
+        if (line.type !== "tool_result") return line;
+        return { ...line, data: { ...line.data, artifact_ref: "../../../../etc/passwd" } };
+      });
+      const skipTracePath = join(root.root, "trace-edited-handle.log");
+      let skipOut = "";
+      let sgw: GatewayFixture;
+      sgw = startGateway(() => {
+        skipOut = toolResultOutput(sgw.requests[0]!.body, "call_restore");
+        return fakeGatewayFinalText("SKIP_OK");
+      });
+      try {
+        const sr = await runFx(["ask", "--json", "--auto", "--resume", cap8Session!.sid, "Check handle."], {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, sgw, skipTracePath),
+            FX_TRACE_SCOPES: "session,agent,core,gateway,stream",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+          },
+          timeoutMs: 30_000,
+        });
+        expect(sr.code).toBe(0);
+        expect(Buffer.byteLength(skipOut)).toBeLessThanOrEqual(4600);
+        expect(readFileSync(skipTracePath, "utf8")).toContain("sessions_v2_tool_result_view_cap_skipped");
+      } finally {
+        sgw.stop();
       }
     } finally {
       rmSync(root.root, { recursive: true, force: true });
