@@ -3307,5 +3307,66 @@ class ResolveReuseTests(unittest.TestCase):
         self.assertNotIn(b"src/core/session/speed.zig:3: ", result.stderr)
 
 
+class TargetPickBypassTests(unittest.TestCase):
+    """Forms that passed TargetPickScan and the check before it (#5889's
+    review, item 3): a store opened through a branch, a wrapping inside
+    @as, and an alias through `try` or `.?`."""
+
+    def found(self, files: dict[str, str]) -> dict[str, set[int]]:
+        return TargetPickScanTests.found(self, files)  # type: ignore[arg-type]
+
+    def test_a_store_opened_through_a_branch_is_a_store_call(self) -> None:
+        text = (
+            "fn byIf(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) session_adapter.Store else session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byOrelse(maybe: ?type) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (maybe orelse session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn byCatch() !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (pick() catch session_adapter.Store).open(undefined);\n"
+            "}\n"
+            "fn notAStore(c: bool) !void {\n"
+            "    if (comptime host_target.is_wasm) return;\n"
+            "    _ = try (if (c) other.Shelf else other.Box).open(undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/branches.zig": {1, 5, 9}}, self.found({"src/acp/branches.zig": text}))
+
+    def test_a_wrapping_inside_at_as_makes_a_wrapped_alias(self) -> None:
+        text = (
+            "const in_parens = @as(bool, (@intFromBool(host_target.is_wasm) > 0));\n"
+            "const in_comptime = @as(bool, comptime @intFromBool(host_target.is_wasm) > 0);\n"
+            "const a_type = @as(usize, comptime @sizeOf(@TypeOf(host_target.is_wasm)));\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (in_parens) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (in_comptime) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+            "fn size(sink: anytype) !void {\n"
+            "    if (a_type > 0) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/as.zig": {4, 7}}, self.found({"src/acp/as.zig": text}))
+
+    def test_an_alias_through_try_or_an_unwrapped_optional_is_an_alias(self) -> None:
+        text = (
+            "const by_try = try detect(host_target.is_wasm);\n"
+            "const maybe_wasm: ?bool = host_target.is_wasm;\n"
+            "const by_unwrap = maybe_wasm.?;\n"
+            "fn save(sink: anytype) !void {\n"
+            "    if (by_try) try sink.wholeSessionChanged(undefined, undefined);\n"
+            "}\n"
+            "fn load(sink: anytype) !void {\n"
+            "    if (by_unwrap) try sink.createSnapshot(undefined, undefined, undefined);\n"
+            "}\n"
+        )
+        self.assertEqual({"src/acp/unwrap.zig": {4, 7}}, self.found({"src/acp/unwrap.zig": text}))
+
+
 if __name__ == "__main__":
     unittest.main()

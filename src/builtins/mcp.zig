@@ -144,13 +144,21 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
 /// `loadNativeConfigs`, which also sets `stamp` to the stamp of what it read (`config_stamp.zig`): each input's bytes
 /// as it read them, so a change after a read, such as a server another session removes while the mod pins wait,
 /// reads as a change at the next check (`configStamp`). A load that fails stamps what it read, and the inputs it did
-/// not get to as they are then, so the next check loads again only after a change, and the failure is said once.
+/// not get to as they are then, so the next check loads again only after a change, and the failure is said once. A
+/// load that a cancel ends stamps nothing and reads nothing more: its caller keeps no stamp of a cancelled reload.
 pub fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
     var parts: config_stamp.Parts = .{};
     const home = io_mod.homeDir();
-    errdefer if (stamp) |out| {
-        out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
+    return loadStampedParts(alloc, workspace_root, home, stamp, &parts) catch |err| {
+        if (err != error.Canceled) if (stamp) |out| {
+            out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
+        };
+        return err;
     };
+}
+
+/// The body of `loadNativeConfigsStamped`, which notes in `parts` the stamp of each input it read.
+fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const u8, stamp: ?*?u64, parts: *config_stamp.Parts) !NativeConfigs {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);
     var mod_configs: std.ArrayList(McpServerConfig) = .empty;
@@ -179,7 +187,7 @@ pub fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, st
         var empty_workspace: project_config.WorkspaceParseResult = .{};
         try mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &empty_workspace);
         // Without the choices the project's file is not read; it stamps as it is now.
-        if (stamp) |out| out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
+        if (stamp) |out| out.* = partsOnDisk(alloc, home, workspace_root, parts.*).final();
         return loaded;
     };
     defer choice_load.deinit(alloc);
@@ -2386,15 +2394,27 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         const previous = io_mod.replaceIoForTest(testing_cancel.io(&plan));
         defer io_mod.restoreIoForTest(previous);
         const ends = (case.passes_up and answer == .canceled) or (case.denied_fails and answer == .denied);
+        // The reload job always asks for the stamp of what the load read (`app_mcp_reload_job.zig`).
+        var read_stamp: ?u64 = null;
         if (case.stamp) {
             _ = configStamp(alloc, home, workspace);
-        } else if (loadNativeConfigsStamped(alloc, workspace, null)) |loaded| {
+        } else if (loadNativeConfigsStamped(alloc, workspace, &read_stamp)) |loaded| {
             var done = loaded;
             done.deinit(alloc);
             try std.testing.expect(!ends);
+            try std.testing.expect(read_stamp != null);
         } else |err| {
             try std.testing.expect(ends);
-            if (answer == .canceled) try std.testing.expectEqual(error.Canceled, err) else try std.testing.expect(err != error.Canceled);
+            if (answer == .canceled) {
+                // A load that a cancel ends stamps nothing and touches the disk no more.
+                try std.testing.expectEqual(error.Canceled, err);
+                try std.testing.expectEqual(@as(?u64, null), read_stamp);
+                try std.testing.expectEqual(@as(u32, 0), plan.calls_after_cancel);
+            } else {
+                // A load that fails otherwise stamps what it read, and the inputs it did not get to as they are now.
+                try std.testing.expect(err != error.Canceled);
+                try std.testing.expect(read_stamp != null);
+            }
         }
         try std.testing.expect(plan.canceled);
         // A catch that goes on asks for the cancel again; one that passes it up leaves that to its caller.
