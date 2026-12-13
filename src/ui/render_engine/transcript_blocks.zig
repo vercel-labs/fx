@@ -2638,7 +2638,7 @@ fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8,
         if (end <= start or end > text.len) break;
         next = end;
         if (!std.mem.startsWith(u8, text[start..end], notice_osc8_prefix)) {
-            _ = trackToolStatusStyle(&style, text[start..end]);
+            style.apply(text[start..end]);
             if (held.* != null and sgrEndsUnderline(text[start..end])) {
                 try out.appendSlice(alloc, text[copied..end]);
                 try out.appendSlice(alloc, notice_link_underline);
@@ -2996,12 +2996,12 @@ fn trackNoticeTextStyle(style: *assistant_pacer.SgrState, text: []const u8, link
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
         const end = display_width.ansiSequenceEnd(text, escape);
         const sequence = text[escape..end];
-        if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+        if (isCompleteSgr(sequence)) {
             style.apply(sequence);
         } else if (link_rows.linkSequence(sequence) != null) {
             const was_open = held != null;
             link_rows.updateLink(sequence, &held);
-            if (was_open and held == null) style.underline = false;
+            if (was_open and held == null) style.apply(notice_link_underline_off);
         }
         index = @max(end, escape + 1);
     }
@@ -5280,6 +5280,9 @@ test "a notice's rows after a link's close take back no underline its text turne
         "oo" ++ a ++ "aa\x1b[4maa" ++ close ++ " oooo oooo oooo oooo oooo",
         a ++ "\x1b[4maaaa" ++ close ++ " oo oo oo oo oo oo oo oo oo",
         "oo " ++ a ++ "aaaa aa\x1b[1;4maaaa aaaa" ++ close ++ " oooo oooo oooo",
+        // From #5865's deep review (FXC-4190): the colon form of the
+        // underline, a curly one here.
+        "oo " ++ a ++ "aaaa aa\x1b[4:3maaaa aaaa" ++ close ++ " oooo oooo oooo",
         a ++ "\x1b[4maa" ++ close ++ " oooo " ++ b ++ "bb" ++ close ++ " oooo oooo oooo",
         // From #5865's gate: the row breaks at the space before the
         // underline, so the next row starts with it and the link's close,
@@ -5377,6 +5380,43 @@ test "a notice row of only zero-width characters inside a link opens no link" {
         link ++ "abc\n\x1b[1m\u{200b}\u{0301}\ndef" ++ close,
     }) |body| for (notice_link_test_styles) |styles| {
         alloc.free(try expectNoticeLinksAtoF(alloc, styles, body));
+    };
+}
+
+// From #5865's deep review (FXC-4190): a link opened after the row's last
+// cell, with only a zero-width character after it, writes no link, and its
+// close at the next row's start still ends the underline the text turned on
+// before the link.
+test "a notice link opened after a row's last cell links nothing, and its close ends the text's underline" {
+    const alloc = std.testing.allocator;
+    const body = "\x1b[4moo" ++ link_rows.test_link_a ++ "\u{200b}\n" ++ link_rows.link_close ++ "oooo oooo";
+    for (notice_link_test_styles) |styles| for ([_]u16{ 8, 12, 20, 40 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = body }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        try link_rows.expectRowsLinkTheirOwnText(notice);
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        // The first two letters, before the link, are underlined, and the
+        // eight after its close are not. No cell is linked.
+        var letters: usize = 0;
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            errdefer std.debug.print("cell {d}:{d}\n", .{ row, col });
+            try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            if (cell.codepoint != 'o') {
+                try std.testing.expect(!cell.style.flags.underline or cell.codepoint == ' ');
+                continue;
+            }
+            try std.testing.expectEqual(letters < 2, cell.style.flags.underline);
+            letters += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 10), letters);
     };
 }
 
