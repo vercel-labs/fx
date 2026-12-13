@@ -19038,6 +19038,60 @@ describe("acp: model-independent", () => {
   }
 
   test(
+    "a login saved after initialize and first used by a switch to AI Gateway checks the team's Token Pass, so the next new session starts on its default",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-late-login-provider-switch-");
+      let creditsRequests = 0;
+      const gateway = startFakeGateway([], {
+        models: tokenPassCatalog(true),
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          creditsRequests += 1;
+          return Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } });
+        },
+      });
+      try {
+        // A chat saved on a Gemini API key; AI Gateway, the launch provider, has no sign-in yet.
+        const [savedId] = copyV1Fixture(root.home, "plain", 1, root.workspace);
+        const metadata = join(root.home, ".fx", "sessions", savedId!, "session.json");
+        writeFileSync(metadata, JSON.stringify({ ...JSON.parse(readFileSync(metadata, "utf8")), provider: "google", model: "gemini-4-hydrogen" }));
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            AI_GATEWAY_API_KEY: undefined,
+            FX_MODEL: undefined,
+            GEMINI_API_KEY: "fake-gemini-key",
+            FX_DISABLE_KEYCHAIN: "1",
+            // Anything that leaves loopback goes to a closed port.
+            HTTPS_PROXY: "http://127.0.0.1:9",
+            HTTP_PROXY: "http://127.0.0.1:9",
+            NO_PROXY: "127.0.0.1,localhost,::1",
+          },
+        });
+        const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        const google = await client.request("session/load", { sessionId: savedId, cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(google.error).toBeUndefined();
+        // `fx acp login` ran in the client's terminal and saved the login.
+        writeSeededFxAuth(root.home, "team_123");
+        const switched = await client.request("session/set_config_option", { sessionId: savedId, configId: "provider", value: "gateway" }, 3) as any;
+        expect(switched.error).toBeUndefined();
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(created.error).toBeUndefined();
+        expect(created.result.configOptions.find((option: any) => option.id === "model").currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(creditsRequests).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a login saved after initialize and first used by session/new starts that session on the team's Token Pass default when nothing chose a model",
     async () => {
       const root = createIsolatedRoot("fx-acp-late-login-start-model-");

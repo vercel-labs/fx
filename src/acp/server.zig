@@ -4948,9 +4948,7 @@ fn adoptStartupCredential(state: *ServerState, credential: *credentials.Credenti
 /// the launch read. Returns false, and takes nothing, otherwise. Call it with
 /// no prompt running, since the active session takes the credential too.
 pub fn adoptFirstSignIn(state: *ServerState, provider: model_provider.ProviderId, credential: *credentials.Credential) bool {
-    const model_source = state.awaiting_first_sign_in orelse return false;
-    if (!provider.same_authority(state.provider)) return false;
-    state.awaiting_first_sign_in = null;
+    const model_source = takeAwaitedSignIn(state, provider) orelse return false;
     {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
@@ -4958,6 +4956,16 @@ pub fn adoptFirstSignIn(state: *ServerState, provider: model_provider.ProviderId
     }
     startSignInChecks(state, model_source);
     return true;
+}
+
+/// The model source `initialize` left for the first sign-in, taken once a
+/// sign-in for the server's own provider arrives; null when it left none or
+/// the sign-in is for another provider.
+fn takeAwaitedSignIn(state: *ServerState, provider: model_provider.ProviderId) ?config_runtime.ModelSource {
+    const model_source = state.awaiting_first_sign_in orelse return null;
+    if (!provider.same_authority(state.provider)) return null;
+    state.awaiting_first_sign_in = null;
+    return model_source;
 }
 
 /// What a sign-in opens: the team's Token Pass check and the catalog's first
@@ -6014,6 +6022,10 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             supersedeStartupCredential(state);
             if (staged_credential) |*credential| {
                 adoptServerCredential(state, credential);
+                // The switch loaded the catalog with this sign-in; when it is
+                // the first for the server's provider, the team's Token Pass
+                // check starts as well (`adoptFirstSignIn`).
+                if (takeAwaitedSignIn(state, target)) |model_source| startTokenPassCheck(state, state.alloc, model_source);
             } else {
                 state.credential_source = .host_managed;
                 session.credential_source = .host_managed;
