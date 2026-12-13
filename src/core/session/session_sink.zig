@@ -760,7 +760,8 @@ pub const SessionSink = union(enum) {
                 // Each change writes only its own field of what the log
                 // keeps, and a model only as the pair that runs: with the
                 // provider the session runs on, when that provider is the
-                // session's own and not the environment's.
+                // session's own and not the environment's. A speed writes
+                // both speeds, as one fact (`withSpeedChoice`).
                 var next = stored;
                 switch (change) {
                     .provider => |chosen| {
@@ -772,12 +773,12 @@ pub const SessionSink = union(enum) {
                         .model = .{ .value = model, .source = .flag },
                     })),
                     .effort => |effort| next.effort = effort,
-                    .fast_mode => |fast| next.fast_mode = fast,
-                    .ultrafast_mode => |ultrafast| next.ultrafast_mode = ultrafast,
+                    .fast_mode => |fast| next = stored.withSpeedChoice(.{ .fast_mode = fast }),
+                    .ultrafast_mode => |ultrafast| next = stored.withSpeedChoice(.{ .ultrafast_mode = ultrafast }),
                 }
                 try log.setPreferences(next);
             },
-            .snapshot_store => {
+            .snapshot_store => |handle| {
                 var next = live;
                 switch (change) {
                     .provider => return error.SessionPersistenceUnavailable,
@@ -786,7 +787,12 @@ pub const SessionSink = union(enum) {
                     .fast_mode => |fast| next.fast_mode = .{ .value = fast, .source = .flag },
                     .ultrafast_mode => |ultrafast| next.ultrafast_mode = .{ .value = ultrafast, .source = .flag },
                 }
-                try self.wholeSessionChanged(runtime, next);
+                const speed: ?session_codec.SpeedChoice = switch (change) {
+                    .fast_mode => |fast| .{ .fast_mode = fast },
+                    .ultrafast_mode => |ultrafast| .{ .ultrafast_mode = ultrafast },
+                    .provider, .model, .effort => null,
+                };
+                try saveWholeSession(handle.stored(), runtime, next, speed);
             },
         }
     }
@@ -1227,16 +1233,7 @@ pub const SessionSink = union(enum) {
             .none, .v2, .journal => return error.SessionPersistenceUnavailable,
             .snapshot_store => |handle| handle.stored(),
         };
-        const alloc = stored.alloc;
-        var next = try stored.state.dupe(alloc);
-        var next_owned = true;
-        defer if (next_owned) next.deinit(alloc);
-        const history = try runtime.snapshotHistory(alloc);
-        types.freeHistoryTurnSlice(alloc, next.history);
-        next.history = history;
-        try takeLive(alloc, &next, runtime, live);
-        try saveWhole(stored, next);
-        next_owned = false;
+        try saveWholeSession(stored, runtime, live, null);
     }
 
     /// The history was compacted to `history`, which `runtime` takes after
@@ -1422,6 +1419,24 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
     alloc.free(next.preferences.model);
     next.preferences = kept;
     next.preferences.model = model;
+}
+
+/// Saves the whole session with `runtime`'s history and `live`'s choices.
+/// For a speed the client chose (`speed`), the saved speeds are first the
+/// session's own pair with that choice (`withSpeedChoice`), so both change
+/// together, as the session log saves them.
+fn saveWholeSession(stored: *SnapshotStored, runtime: *session_runtime.SessionRuntime, live: LiveSession, speed: ?session_codec.SpeedChoice) !void {
+    const alloc = stored.alloc;
+    var next = try stored.state.dupe(alloc);
+    var next_owned = true;
+    defer if (next_owned) next.deinit(alloc);
+    const history = try runtime.snapshotHistory(alloc);
+    types.freeHistoryTurnSlice(alloc, next.history);
+    next.history = history;
+    if (speed) |choice| next.preferences = next.preferences.withSpeedChoice(choice);
+    try takeLive(alloc, &next, runtime, live);
+    try saveWhole(stored, next);
+    next_owned = false;
 }
 
 /// Saves `next` as the whole session in place of `stored`'s last save, naming
