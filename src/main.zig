@@ -22594,6 +22594,54 @@ test "a hidden later instance's worker model picker after the first instance clo
     try expectScreenNotice(app, "fx 1 switched to openai/gpt-5-mini (effort: default, speed: normal)");
 }
 
+test "an instance's wait is its own: a model pick for a later instance continues nothing, as one for the first instance does not" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const later = try addTestInstanceAgent(app, "later");
+    try giveTestPreferences(alloc, later, "openai/gpt-5");
+    // Both instances' requests were refused and wait for the person: the
+    // first instance's on the screen, the later one's behind it.
+    const refused = testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    app.shell.worker_status_state().set_route_recovery(refused);
+    testLiveWait(app, later, refused);
+
+    // Neither is a subagent's wait, which a pick made for it continues.
+    try std.testing.expectEqual(false, app.requestWaitsForUser(&app.main_agent));
+    try std.testing.expectEqual(false, app.requestWaitsForUser(&later.agent));
+
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &later.agent, "openai/gpt-5-mini", .auto, false, false);
+
+    // The pick is the later instance's next turn: its refused request is not
+    // sent again, on the old model or any other.
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", later.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqual(false, later.agent.worker.recoveryContinueRequested());
+    try std.testing.expect(later.agent.worker.takeContinueSelection() == null);
+}
+
+test "a subagent's wait still continues with the model a pick chose for it" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const helper = try addTestChildAgent(app, "helper");
+    try giveTestPreferences(alloc, helper, "openai/gpt-5");
+    testLiveWait(app, helper, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    try std.testing.expect(app.requestWaitsForUser(&helper.agent));
+
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
+
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", helper.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expect(helper.agent.worker.recoveryContinueRequested());
+    const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
+}
+
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
     const alloc = std.testing.allocator;
     var fixture: WorkerPickFixture = undefined;
