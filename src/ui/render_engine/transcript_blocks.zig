@@ -1982,6 +1982,8 @@ fn appendCodePanelLine(
     var style: CodeStyle = .{};
     if (remaining.len == 0) {
         try out.append(alloc, '\n');
+        // Its row is work too.
+        try build_checkpoint.consume(checkpoint, 1);
         return;
     }
     while (remaining.len > 0) {
@@ -2058,6 +2060,8 @@ fn renderUnboxedCode(
         var style: CodeStyle = .{};
         if (remaining.len == 0) {
             try out.append(alloc, '\n');
+            // Its row is work too.
+            try build_checkpoint.consume(checkpoint, 1);
         } else while (remaining.len > 0) {
             const continuation_indent = if (continuation and indent_width < cols) indent else "";
             const available_width = @as(usize, cols) - display_width.visibleWidth(continuation_indent);
@@ -4468,6 +4472,52 @@ test "a pending key stops a code block whose line holds only escapes" {
     for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
         const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = escapes.items } } };
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
+        if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
+            block.deinit(alloc);
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+
+        // The count changes no byte that the block draws.
+        const Idle = struct {
+            fn pending(_: *anyopaque) bool {
+                return false;
+            }
+        };
+        var idle_context: u8 = 0;
+        var idle = build_checkpoint.BuildCheckpoint.init(&idle_context, Idle.pending);
+        const counted = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &idle);
+        defer counted.deinit(alloc);
+        const plain = try renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.bytes, counted.bytes);
+    }
+}
+
+// From #6048's review (FXC-4317): an empty code line drew its row and
+// counted no work, so a key pressed while a block of blank lines drew
+// stopped nothing (R2.1).
+test "a pending key stops a code block of blank lines" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More lines than the checkpoint's work between two polls.
+    const blank = try alloc.alloc(u8, 2 * 4096);
+    defer alloc.free(blank);
+    @memset(blank, '\n');
+    const Case = struct { name: []const u8, cols: u16 };
+    for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const entry: TranscriptEntry = .{ .assistant_code_block = .{ .id = 1, .block = .{ .language = "", .code = blank } } };
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
         if (renderEntryToBlockForPresentationInterruptible(alloc, entry, case.cols, .{}, .compact, &checkpoint)) |block| {
