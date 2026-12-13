@@ -1069,7 +1069,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "printf '%s\\n' \"$RESULTS\"\njq -e 'length == 22 and all(.[]; . == \"success\")' <<<\"$RESULTS\""
+      "run": "printf '%s\\n' \"$RESULTS\"\njq -e 'length == 23 and all(.[]; . == \"success\")' <<<\"$RESULTS\""
     },
     {
       "job": "build",
