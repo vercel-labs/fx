@@ -270,9 +270,11 @@ pub const WorkerSignIn = struct {
 /// provider's or account's credential (R4.8). When the app's selection is on
 /// the same provider, it must also keep that selection's authority, so a team
 /// or account the person chose since then holds. When the selection is on
-/// another provider, the worker alone takes it, and only a credential that
-/// names no team and the request's exact account. With no selection, nothing
-/// is taken.
+/// another provider, or there is none, such as after a sign-out on the fork
+/// on screen, the worker alone takes it, and only a credential that names no
+/// team and the request's exact account: the request's own provider, source,
+/// and account, which the person signed in to. A worker never writes the
+/// selection.
 pub fn decideWorkerRefresh(
     job: WorkerSignIn,
     selected: ?CredentialAuthorityFacts,
@@ -280,10 +282,9 @@ pub fn decideWorkerRefresh(
 ) WorkerRefresh {
     if (refreshed.source != job.source) return .refuse;
     if (job.account_id) |account| if (!optionalBytesEqual(account, refreshed.account_id)) return .refuse;
-    const current = selected orelse return .refuse;
-    if (current.provider.same_authority(refreshed.provider)) {
+    if (selected) |current| if (current.provider.same_authority(refreshed.provider)) {
         return if (decideCredentialChange(current, refreshed, false) == .authority) .refuse else .share;
-    }
+    };
     if (refreshed.team != null) return .refuse;
     if (!optionalBytesEqual(job.account_id, refreshed.account_id)) return .refuse;
     return .worker_only;
@@ -326,8 +327,16 @@ test "a worker takes a refresh of its own sign-in, and the app's selection only 
     // On the same provider, another source is refused, as before.
     try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, gateway_key, fx_login));
 
-    // With no selection, nothing is taken.
-    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, codex));
+    // With no selection, such as after a sign-out on the fork on screen, the
+    // worker alone takes its own sign-in, by the same rule as past another
+    // provider's selection.
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(google_job, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .gemini_api_key, .account_id = null }, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, other_account));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .chatgpt_subscription, .account_id = null }, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, null, fx_login));
 }
 
 fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
