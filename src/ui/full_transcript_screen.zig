@@ -6923,6 +6923,201 @@ test "a paged command record steps over a run of tabs past the row's end at once
     };
 }
 
+// FXC-4304: the readers hand a paged record its text in runs, which can cut a
+// wide letter, a run of tabs, or a mark from the letter it goes with, and no
+// test cut them there.
+test "a paged command record draws the same rows from pieces as from the whole record" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // Past the exact limit, so the record walks its text, and the line ends
+    // before the pieces under test.
+    const lead = try alloc.alloc(u8, command_record_exact_bytes + 1);
+    defer alloc.free(lead);
+    @memset(lead, 'a');
+    lead[lead.len - 1] = '\n';
+    // At one column a wide letter draws as `?`, and its marks, also after
+    // its tabs, go with it.
+    const tails = [_][]const u8{
+        "\u{65e5}\t\t\t\u{301}x",
+        "x\u{65e5}\u{301}\u{302}\t\t\u{301}y z",
+        "ab \u{65e5}" ++ text_utils.repeat("\t", 40) ++ "\u{301}\u{301}",
+        "\u{65e5}\u{65e5} \t\u{301}\n\u{301}end",
+    };
+    for (tails) |tail| for ([_]u16{ 1, 2, 4, 80 }) |cols| {
+        const text = try std.mem.concat(alloc, u8, &.{ lead, tail });
+        defer alloc.free(text);
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, plain, text, cols);
+        defer alloc.free(expected);
+        // The tail in two pieces, cut at each of its bytes, and then one
+        // byte at a time.
+        var cut: usize = 0;
+        while (cut <= tail.len + 1) : (cut += 1) {
+            errdefer std.debug.print("tail {f}, {d} columns, cut {d}\n", .{ std.zig.fmtString(tail), cols, cut });
+            var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+            defer walker.deinit();
+            var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+            defer projector.deinit(alloc);
+            try projector.append(alloc, lead);
+            if (cut <= tail.len) {
+                try projector.append(alloc, tail[0..cut]);
+                try projector.append(alloc, tail[cut..]);
+            } else {
+                for (0..tail.len) |index| try projector.append(alloc, tail[index..][0..1]);
+            }
+            try projector.finish(alloc);
+            const actual = try walker.toOwnedSlice();
+            defer alloc.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    };
+}
+
+// FXC-4304: an empty record wraps to nothing, so its wrap ticks nothing, and a
+// block or a result of thousands of empty lines rendered them all with no poll
+// (R2.1).
+test "a pending key stops each Ctrl+O command record in memory in a run of empty lines" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More lines than the checkpoint's work between two polls.
+    const line_count = 2 * 4096;
+    var blocks = [_]command_output_runtime.CommandOutputBlock{.{ .entry_id = 1 }};
+    defer blocks[0].deinit(alloc);
+    for (0..line_count) |_| try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, ""), .terminated = true });
+    blocks[0].total_lines = line_count;
+    const line_breaks = try alloc.alloc(u8, line_count);
+    defer alloc.free(line_breaks);
+    @memset(line_breaks, '\n');
+    const result = try std.mem.concat(alloc, u8, &.{ "exit_code=0\n<stdout>\n", line_breaks, "</stdout>\n" });
+    defer alloc.free(result);
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = @constCast("│ compact\n"),
+        .class = .command_output,
+    } }};
+    const Site = enum { block_at_its_entry, marked_block, block, active_prefix, inline_result };
+    for (std.enums.values(Site)) |site| {
+        errdefer std.debug.print("site {t}\n", .{site});
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        var builder = ProjectionBuilder.init(alloc, plain, 80);
+        defer builder.deinit();
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const stopped: anyerror!void = switch (site) {
+            .block_at_its_entry => blk: {
+                var projection = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &blocks, plain, 80, null, null, &checkpoint) catch |err| break :blk err;
+                projection.deinit(alloc);
+                break :blk {};
+            },
+            .marked_block => if (appendCommandBlockMarked(&builder, 1, alloc, blocks[0], plain, 80, &checkpoint)) |_| {} else |err| err,
+            .block => if (appendCommandBlock(&out.writer, alloc, blocks[0], plain, 80, &checkpoint)) |_| {} else |err| err,
+            .active_prefix => appendStableActiveCommandPrefix(&builder, 1, alloc, blocks[0], plain, 80, &checkpoint),
+            .inline_result => if (appendInlineCommandResultRangeWithBuilder(&out.writer, null, 0, alloc, plain, result, 80, 0, std.math.maxInt(usize), &checkpoint)) |_| {} else |err| err,
+        };
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// FXC-4304: a stored result's fallbacks copied a block's raw entries, after a
+// scan of every transcript entry, and wrote a result that is not a command's
+// output, with no checkpoint, so a pending key waited for all of it (R2.1).
+test "a pending key stops a command fallback while it copies a block's entries or writes a result" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More units than the checkpoint's work between two polls.
+    const big = try alloc.alloc(u8, 4 * 4096);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    // The block lists an entry that it holds no line for, so its output
+    // comes from the transcript's raw entries.
+    var block: command_output_runtime.CommandOutputBlock = .{ .entry_id = 1 };
+    defer block.deinit(alloc);
+    try block.live_entry_ids.append(alloc, 1);
+    try std.testing.expect(!block.canReconstructEntries());
+    const Case = enum { many_entries, large_entry, result };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+        defer entries.deinit(alloc);
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const stopped: anyerror!void = switch (case) {
+            .many_entries, .large_entry => blk: {
+                // Entries of other blocks come first, more than the work
+                // between two polls.
+                if (case == .many_entries) for (0..2 * 4096) |index| try entries.append(alloc, .{ .raw_bytes = .{
+                    .id = @intCast(100 + index),
+                    .created_at_ms = 0,
+                    .bytes = @constCast("│ other\n"),
+                    .class = .command_output,
+                } });
+                try entries.append(alloc, .{ .raw_bytes = .{
+                    .id = 1,
+                    .created_at_ms = 0,
+                    .bytes = if (case == .large_entry) big else @constCast("│ owned\n"),
+                    .class = .command_output,
+                } });
+                const output = retainedCommandBlockOutput(alloc, entries.items, block, plain, 80, &checkpoint) catch |err| break :blk err;
+                if (output) |bytes| alloc.free(bytes);
+                break :blk {};
+            },
+            .result => blk: {
+                const detail: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("run_command"), .result = big };
+                const output = degradedInlineCommandFallback(alloc, &.{}, &detail, &.{}, null, plain, 80, &checkpoint) catch |err| break :blk err;
+                alloc.free(output);
+                break :blk {};
+            },
+        };
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// FXC-4304: a result that is not a command's output goes out under the detail
+// indent a piece at a time now, and the pieces can cut a letter, an escape,
+// or a line from the rest of it.
+test "a result written under the detail indent in pieces is the same as written whole" {
+    const alloc = std.testing.allocator;
+    const piece = indented_result_piece_bytes;
+    const text = try std.mem.concat(alloc, u8, &.{
+        text_utils.repeat("a", piece - 1), "\u{65e5}",
+        text_utils.repeat("b", piece - 3), "\x1b[31mred\x1b[0m\tc\n",
+        text_utils.repeat("d", piece - 1), "\n",
+        "\u{301}e\r\nf",
+    });
+    defer alloc.free(text);
+    var whole: std.Io.Writer.Allocating = .init(alloc);
+    defer whole.deinit();
+    var stream = TerminalSafeIndentedWriter{};
+    try stream.append(&whole.writer, text);
+    try stream.finish(&whole.writer);
+    if (!stream.line_start) try whole.writer.writeByte('\n');
+    var pieces: std.Io.Writer.Allocating = .init(alloc);
+    defer pieces.deinit();
+    try appendTerminalSafeIndented(&pieces.writer, text, null);
+    try std.testing.expectEqualStrings(whole.written(), pieces.written());
+}
+
 /// Bytes of one stream that a `CommandByteReader` holds, until it moves on.
 const TaggedCommandRun = struct {
     stream: command_output_content.Stream,
@@ -9244,18 +9439,24 @@ fn appendStableActiveCommandPrefix(
     );
 }
 
+/// Writes the raw entries that `block` owns. A transcript can hold thousands
+/// of entries and a block up to 1 MiB, so each entry it looks at and each byte
+/// it writes count as work (R2.1).
 fn appendRetainedCommandEntries(
     writer: *std.Io.Writer,
     entries: []const transcript_blocks.TranscriptEntry,
     block: command_output_runtime.CommandOutputBlock,
+    checkpoint: ?*BuildCheckpoint,
 ) !bool {
     var ends_with_newline = false;
     for (entries) |entry| {
+        try build_checkpoint.tick(checkpoint);
         const raw = switch (entry) {
             .raw_bytes => |value| value,
             else => continue,
         };
         if (!command_output_runtime.commandBlockOwnsEntry(block, raw.id)) continue;
+        try build_checkpoint.consume(checkpoint, raw.bytes.len);
         try writer.writeAll(raw.bytes);
         ends_with_newline = std.mem.endsWith(u8, raw.bytes, "\n");
     }
@@ -9858,7 +10059,7 @@ fn retainedCommandBlockOutput(
     _ = if (block.canReconstructEntries() or block.tail_trimmed)
         try appendCommandBlock(&output.writer, alloc, block, styles, cols, checkpoint)
     else
-        try appendRetainedCommandEntries(&output.writer, entries, block);
+        try appendRetainedCommandEntries(&output.writer, entries, block, checkpoint);
     if (output.written().len == 0) return null;
     return try output.toOwnedSlice();
 }
@@ -9900,15 +10101,15 @@ fn degradedInlineCommandFallback(
         _ = if (block.canReconstructEntries() or block.tail_trimmed)
             try appendCommandBlock(&fallback.writer, alloc, block, styles, cols, checkpoint)
         else
-            try appendRetainedCommandEntries(&fallback.writer, entries, block);
+            try appendRetainedCommandEntries(&fallback.writer, entries, block, checkpoint);
         if (fallback.written().len > 0) return fallback.toOwnedSlice();
     }
 
     if (detail.result) |result| {
         try appendTerminalSafeIndented(
             &fallback.writer,
-            alloc,
             tool_result_display.contentForDisplay(result),
+            checkpoint,
         );
     }
     return fallback.toOwnedSlice();
@@ -10034,10 +10235,22 @@ fn appendPermanentCommandUnavailableToWriter(
     try writeDetailLine(writer, styles, "… full output unavailable");
 }
 
-fn appendTerminalSafeIndented(writer: *std.Io.Writer, alloc: Allocator, raw: []const u8) !void {
-    _ = alloc;
+/// How much of a result `appendTerminalSafeIndented` writes between two
+/// counts of its work, in bytes: one checkpoint quota.
+const indented_result_piece_bytes: usize = 4096;
+
+/// Writes `raw` terminal-safe under the detail indent, a piece at a time, and
+/// counts each piece as work, so a pending key stops a long result (R2.1).
+/// The writer carries a letter or an escape that a piece cuts into the next.
+fn appendTerminalSafeIndented(writer: *std.Io.Writer, raw: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var stream = TerminalSafeIndentedWriter{};
-    try stream.append(writer, raw);
+    var start: usize = 0;
+    while (start < raw.len) {
+        const end = @min(raw.len, start + indented_result_piece_bytes);
+        try build_checkpoint.consume(checkpoint, end - start);
+        try stream.append(writer, raw[start..end]);
+        start = end;
+    }
     try stream.finish(writer);
     if (!stream.line_start) try writer.writeByte('\n');
 }

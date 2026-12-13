@@ -3537,7 +3537,7 @@ pub fn Runtime(comptime App: type) type {
         /// turn waits for a sign-in, and keeps that sign-in open: it is the
         /// profile's, the person goes on with it on the fork's screen, and its
         /// completion continues the turn in its own session
-        /// (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        /// (`forkAtSelection` in `app_session_runtime.zig`).
         pub fn showKeepingSignIn(app: *App, target: *ChildAgent) !void {
             return showWith(app, target, .keep);
         }

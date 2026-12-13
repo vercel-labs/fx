@@ -9415,6 +9415,8 @@ test.skipIf(!tmuxAvailable())(
       const sessionsBeforeFork = rootSessionIds(f.home).length;
       await active.sendText("/fork");
       await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
       expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
@@ -19116,6 +19118,8 @@ test.skipIf(!tmuxAvailable())("a forked prompt that ends in a $ word comes back 
     await terminal.waitForComposer(TIMEOUT);
     await terminal.sendText("/fork");
     await terminal.waitForPane((pane) => pane.includes("enter fork") && pane.includes("run $s1"), TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await terminal.sendKeys("Up");
     await terminal.sendKeys("Enter");
     await waitForDollarPromptList(terminal);
   });

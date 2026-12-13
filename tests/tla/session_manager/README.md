@@ -76,7 +76,7 @@ to report the matching invariant or action property as violated. The first
 | `Fork.tla` | Fork and blobs (L2) | Every referenced blob exists; a fork keeps its prefix after the source changes or is deleted; forks start at turn boundaries | `RefsExist`, `ForkKeepsPrefix`, `ForkAtBoundary`, `FirstLine` |
 | `ForkChildren.tla` | `/fork` taking copies of the source's subagents (D97) | Only children made by the fork point are offered; each copy is its child's log up to the fork point, a turn open there ended as cancelled; the fork names only copies on disk and has all of them or none; the source and its children are never written | `OnlyEligible`, `CopyAtPoint`, `CopyClosed`, `RegisteredExist`, `AllOrNone`, property `ForkLeavesSources` |
 | `Subagents.tla` | Children, persistent work, a start that fails, cancel, parent crash and repair (L2) | Every work item ends in a known state; one unfinished work item per child; `lost` only without a log; no orphan child logs | `OneOpenWork`, `FinishClosesOpenWork`, `NoOrphanChild`, `NoIndeterminate`, property `LostMeansNoLog` |
-| `Catalog.tla` | index.jsonl, list self-heal, delete, rebuild (L3) | list never returns a missing session; a deleted id never comes back; rebuild is exact | `ListedAreLive`, `NoResurrection`, `IndexNamesPublished`, property `RebuildIsExact` |
+| `Catalog.tla` | index.jsonl, list self-heal, delete, rebuild (L3) | list finds published sessions even without an index entry, skips missing folders, and never restores a deleted id; rebuild is exact | `AllLiveListed`, `ListedAreLive`, `NoResurrection`, `IndexNamesPublished`, property `RebuildIsExact` |
 
 Every spec also checks `TypeOK` where one is defined.
 
