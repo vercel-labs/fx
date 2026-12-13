@@ -1838,8 +1838,8 @@ pub const TranscriptArchiveRead = struct {
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancel_requested.load(.acquire)) return error.TranscriptArchiveReadCancelled;
                     try visitor.task.turns.ensureUnusedCapacity(alloc, 1);
-                    visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                     if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
+                    visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
             };
             var visitor = Visitor{ .task = self };
@@ -2757,8 +2757,8 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
 /// the test lets it go or `hold_ms` passed, as a read that waits on the disk.
 const ArchiveReadHold = struct {
     var armed: std.atomic.Value(bool) = .init(false);
-    /// Holds the read after the turn it appends next, as `armed` holds it
-    /// before it reads.
+    /// Holds the read inside its next append, before it writes the turn, as
+    /// `armed` holds it before it reads.
     var armed_in_append: std.atomic.Value(bool) = .init(false);
     /// 1 while a held read is inside.
     var inside: std.atomic.Value(u32) = .init(0);
@@ -2951,7 +2951,7 @@ test "cancelling a Ctrl+O archive read while it appends turns reads none of them
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
     defer alloc.free(trace_path);
     var home: ArchiveReadTestHome = undefined;
-    try home.init(200);
+    try home.init(3);
     defer home.deinit();
     var read: TranscriptArchiveRead = .{};
     defer read.deinit();
@@ -2960,15 +2960,18 @@ test "cancelling a Ctrl+O archive read while it appends turns reads none of them
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "full_transcript_cache");
     defer debug_trace.resetForTest();
 
-    // Held right after its first turn, then let go: the read appends the
-    // rest while the input loop cancels it.
+    // Held inside its first append, before it writes the turn. A task of its
+    // own lets it go, so nothing orders that write against the cancel below,
+    // which TSan sees as a race if the cancel reads the turns.
     ArchiveReadHold.armInAppend();
     try home.start(&read, 1);
     ArchiveReadHold.waitInside();
-    ArchiveReadHold.letGo();
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(ArchiveReadHold.letGo, .{});
     input_loop_guard.enter();
     read.cancel();
     input_loop_guard.leave();
+    letter.await(io);
 
     try ArchiveReadHold.waitEnded(ended_before + 1);
     read.reapRetired();

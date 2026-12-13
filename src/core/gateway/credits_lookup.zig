@@ -389,6 +389,7 @@ test "credits lookup frees several retired lookups that ended in one pass, with 
     defer lookup.deinit();
 
     try std.testing.expectEqual(Start.started, try lookup.start(first.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    // A failed yield only spins once more.
     while (first.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
     const first_task = lookup.task.?;
     lookup.cancel();
@@ -419,6 +420,7 @@ test "credits lookup at exit frees a retired lookup that ended and leaves the on
     var lookup: Lookup = .{};
 
     try std.testing.expectEqual(Start.started, try lookup.start(ended.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    // A failed yield only spins once more.
     while (ended.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
     const ended_task = lookup.task.?;
     lookup.cancel();
