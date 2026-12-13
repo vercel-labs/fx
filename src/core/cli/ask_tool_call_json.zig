@@ -415,12 +415,11 @@ fn isLineBreakByte(byte: u8) bool {
     return byte == '\n' or byte == '\r';
 }
 
-/// Whether a value can end at `at`: only space up to a line end, raw or
-/// escaped, a separator, a closing bracket, a comment, or the text's end.
+/// Whether a value can end at `at`: only space up to a line end, a
+/// separator, a closing bracket, a comment, or the text's end.
 fn endsValueAt(text: []const u8, at: usize) bool {
     const next = skipLineSpace(text, at);
     if (next >= text.len) return true;
-    if (lineBreakLenAt(text, next) > 0) return true;
     return switch (text[next]) {
         '\n', '\r', ',', '}', ']', '#' => true,
         else => false,
@@ -459,16 +458,19 @@ fn innerQuotedEnd(text: []const u8, start: usize) usize {
 /// starts at `at`, to its closing bracket. A `#` at a line's start or after
 /// space starts a comment to the line's end, as YAML and TOML read it, so a
 /// quote in a comment opens no string. The bracket that closes the
-/// collection counts only where a value can end (`endsValueAt`); one inside
-/// a string that a wrong quote pairing left open is read as text, so a
-/// mistake masks more, never less. One that never closes runs to the
-/// text's end.
+/// collection counts only where a value can end (`endsValueAt`), or, in
+/// JSON inside a JSON string, which writes its quotes as `\"`, before a
+/// `\n` escape. One inside a string that a wrong quote pairing left open
+/// is read as text, so a mistake masks more, never less. One that never
+/// closes runs to the text's end.
 fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
     var depth: usize = 0;
     var end = at;
+    var in_json_string = false;
     while (end < text.len) {
         const quote_len = quoteLenAt(text, end);
         if (quote_len > 0) {
+            if (quote_len == 2) in_json_string = true;
             const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len], .at_any_quote);
             end = if (close.closed) @min(text.len, close.end + quote_len) else @max(close.end, end + quote_len);
             continue;
@@ -480,7 +482,7 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
         switch (text[end]) {
             '{', '[' => depth += 1,
             '}', ']' => {
-                if (depth == 1 and !endsValueAt(text, end + 1)) {
+                if (depth == 1 and !endsCollectionAt(text, end + 1, in_json_string)) {
                     end += 1;
                     continue;
                 }
@@ -492,6 +494,11 @@ fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
         end += 1;
     }
     return .{ .start = at, .end = text.len };
+}
+
+fn endsCollectionAt(text: []const u8, at: usize, in_json_string: bool) bool {
+    if (endsValueAt(text, at)) return true;
+    return in_json_string and lineBreakLenAt(text, skipLineSpace(text, at)) > 0;
 }
 
 fn startsCommentAt(text: []const u8, at: usize) bool {
@@ -923,6 +930,23 @@ test "maskSecretFields ends a secret object at its bracket before an escaped lin
     try std.testing.expect(std.mem.find(u8, masked, "\\\"name\\\": \\\"demo\\\"") != null);
 }
 
+test "maskSecretFields hides a TOML triple-quoted secret whole when a quote inside it comes before a \\n escape" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "client_secret = \"\"\"part-one\"\\nopaque-x\"\"\"\nname = \"demo\"\n",
+        "secrets = ['a]\\nopaque-y', 'opaque-z']\nname = \"demo\"\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{masked});
+            return err;
+        };
+        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
+    }
+}
+
 test "maskSecretFields masks an unclosed quoted secret's first line and the lines indented under its key" {
     const alloc = std.testing.allocator;
     const masked = try maskSecretFields(alloc, "client_secret: \"opaque-g\n  opaque-h\nname: demo\n");
@@ -997,6 +1021,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "client_secret: 'a\n  token: b c\n  d'\nx: \"e\n  y: f\nname: g\n",
             "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
             "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
+            "client_secret = \"\"\"a\"\\nb\"\"\"\nn = 1\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
