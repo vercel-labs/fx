@@ -20370,7 +20370,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "session/prompt refreshes project context before each turn",
+    "session/prompt keeps the instructions and carries an edited rule file to the next turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-context-refresh-");
       const firstMarker = "ACP_CONTEXT_FIRST_SENTINEL";
@@ -20402,14 +20402,22 @@ describe("acp: model-independent", () => {
         const secondBody = gateway.requests[1]!.body;
         expect(firstBody).toContain(firstMarker);
         expect(firstBody).not.toContain(secondMarker);
-        expect(secondBody).toContain(secondMarker);
-        expect(secondBody).not.toContain(firstMarker);
         expect(firstBody.indexOf(firstMarker)).toBeLessThan(
           firstBody.indexOf(transientMarker),
         );
-        expect(secondBody.indexOf(secondMarker)).toBeLessThan(
-          secondBody.indexOf(transientMarker),
-        );
+        // The instructions keep the bytes the provider cached; the edit rides
+        // on the second turn's message.
+        type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+        const firstPrompt = (JSON.parse(firstBody) as Prompt).prompt;
+        const secondPrompt = (JSON.parse(secondBody) as Prompt).prompt;
+        const instructions = (prompt: Prompt["prompt"]) =>
+          JSON.stringify(prompt.filter((message) => message.role === "system"));
+        expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+        expect(secondBody.split(firstMarker)).toHaveLength(2);
+        expect(secondBody.split(secondMarker)).toHaveLength(2);
+        const secondTurn = JSON.stringify(secondPrompt.at(-1));
+        expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+        expect(secondTurn).toContain(secondMarker);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

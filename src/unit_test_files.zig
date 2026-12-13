@@ -74,6 +74,7 @@ test {
     _ = @import("core/agent/runtime/resend_strategy.zig");
     _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
+    _ = @import("core/agent/runtime/sent_rules.zig");
     _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");
@@ -460,6 +461,7 @@ test {
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
     _ = @import("core/rex_rule/rex_cli.zig");
+    _ = @import("core/rule_updates/rule_updates.zig");
     _ = @import("core/runner/config.zig");
     _ = @import("core/runner/config_write.zig");
     _ = @import("core/runner/consent.zig");
