@@ -17,6 +17,7 @@ const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const file_mutation = @import("../../core/tooling/file_mutation.zig");
@@ -2135,6 +2136,7 @@ fn waitRoster(phrase: []const u8) ?[]const u8 {
 /// call names no command, so the story counts it as another call.
 fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (record.activity_kind != .command) return false;
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record) != null;
     if (record.command_display != null) return true;
     if (std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command")) return true;
     return storyArgString(scratch, record, "command") != null or storyArgString(scratch, record, "session_id") != null;
@@ -2153,8 +2155,23 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 /// model's "null", is one the tool drops before it runs
 /// (src/tools/shell/shell.zig elideKnownNullFields).
 fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record);
     if (isSessionFollowUp(scratch, record)) return null;
     return storyArgString(scratch, record, "command");
+}
+
+/// The command a monitor call runs, read as the monitor tool reads it
+/// (`tool_args.monitorStartCommand`): only a start runs one, and a start
+/// whose command is a null placeholder such as "null", or only spaces, sets
+/// a reminder.
+fn monitorCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (storyArgString(scratch, record, "action")) |action| {
+        if (!std.mem.eql(u8, action, "start")) return null;
+    }
+    const command = storyArgString(scratch, record, "command") orelse return null;
+    if (tool_args.isNullPlaceholderText(command)) return null;
+    if (std.mem.trim(u8, command, &std.ascii.whitespace).len == 0) return null;
+    return command;
 }
 
 /// Core's labels for a shell check, an `interact` call that sends no input:
@@ -6523,6 +6540,39 @@ test "MCP rows name the server and tool core named for the call, in every state"
     try std.testing.expect(std.mem.find(u8, text, "└ Cancelled using Team notes to echo\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "▪ Cancelled using Team notes to echo" ++ cancellation_follow_up) != null);
     try std.testing.expect(std.mem.find(u8, text, "an MCP tool") == null);
+}
+
+test "a reminder sent with a null placeholder command groups as a reminder, not as a command" {
+    const alloc = std.testing.allocator;
+    const Monitor = struct {
+        fn text(a: std.mem.Allocator, command_field: []const u8, stop_field: []const u8) ![]u8 {
+            var first: [160]u8 = undefined;
+            var second: [160]u8 = undefined;
+            var stop: [96]u8 = undefined;
+            const entries = [_]TranscriptEntry{
+                .{ .raw_bytes = .{ .id = 1, .bytes = "● Started monitor reminder\n", .class = .tool_status } },
+                .{ .raw_bytes = .{ .id = 2, .bytes = "● Started monitor reminder\n", .class = .tool_status } },
+                .{ .raw_bytes = .{ .id = 3, .bytes = "● Stopped monitor m1\n", .class = .tool_status } },
+            };
+            const details = [_]ToolDetailRecord{
+                .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&first, "{{\"action\":\"start\",{s}\"every\":\"1h\",\"prompt\":\"First reminder\"}}", .{command_field}) },
+                .{ .entry_id = 2, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&second, "{{\"action\":\"start\",{s}\"every\":\"2h\",\"prompt\":\"Second reminder\"}}", .{command_field}) },
+                .{ .entry_id = 3, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&stop, "{{\"action\":\"stop\",{s}\"id\":\"m1\"}}", .{stop_field}) },
+            };
+            return groupTextForTest(a, &entries, &details);
+        }
+    };
+    // A reminder with no command is the story every placeholder must match.
+    const plain = try Monitor.text(alloc, "", "");
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "×2") == null);
+    const placeholders = [_][]const u8{ "\"command\":\"null\",", "\"command\":\" NULL \",", "\"command\":\"\\tnull\\n\",", "\"command\":\"  \",", "\"command\":null," };
+    for (placeholders) |field| {
+        const text = try Monitor.text(alloc, field, "\"command\":\"ls\",");
+        defer alloc.free(text);
+        errdefer std.debug.print("{s}\n=> {s}\nexpected {s}\n", .{ field, text, plain });
+        try std.testing.expectEqualStrings(plain, text);
+    }
 }
 
 /// A running subagent call's identity by the agent its status names, such
