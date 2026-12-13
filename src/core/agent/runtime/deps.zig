@@ -16,6 +16,8 @@ const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
+const turn_marks = @import("../../session/turn_marks.zig");
+
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -262,6 +264,18 @@ pub const CurrentSelection = struct {
 };
 
 pub const AgentRuntimeDeps = struct {
+    /// One turn in its host's record of cancels (`turn_cancel`).
+    pub const TurnCancel = struct {
+        marks: *const turn_marks.TurnMarks,
+        turn: u64,
+
+        /// Whether this turn's cancel mark was asked for: the person or a
+        /// parent cancelled this turn, and no other.
+        pub fn kept(self: TurnCancel) bool {
+            return self.marks.requested(self.turn);
+        }
+    };
+
     /// The steps of `start_workspace_capture`.
     pub const WorkspaceCaptureStep = enum { begin, capture, settle };
 
@@ -376,6 +390,14 @@ pub const AgentRuntimeDeps = struct {
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
     /// null for any other call. A host with no MCP leaves it null.
     mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
+    /// Whether `name` is the current alias of a tool of server `server` on a
+    /// list the host's MCP catalog has loaded now
+    /// (`tool_runtime.mcpAliasOwnedBy`): one lookup, which reads no list and
+    /// starts no server. The hooks ask it, with the called tool's server, for
+    /// a name an older fx's alias reads like
+    /// (`user_hooks.TurnHooks.matchingEvent`). A host with no MCP leaves it
+    /// null, and then no name counts as a listed tool's.
+    mcp_alias_owned_by: ?*const fn (ctx: *anyopaque, arena: Allocator, name: []const u8, server: []const u8) bool = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,
@@ -394,12 +416,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
-    /// The host's flag that says the person cancelled this turn, the one its
-    /// session's cancel mark follows (D108). A close writes no clean record
-    /// for such a turn's request: its mark decides the next launch
+    /// This turn, in the host's record of the turns whose cancel their log
+    /// keeps (D108). A close writes no clean record for the request of a
+    /// turn whose mark was asked for: its mark decides the next launch
     /// (`tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel). Null on
     /// hosts that keep no cancel mark.
-    cancel_intent: ?*const std.atomic.Value(bool) = null,
+    turn_cancel: ?TurnCancel = null,
     /// `append_turn_piece` writes to a session log, which keeps the turn
     /// open until its end is written: a failure that ends the turn with no
     /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`

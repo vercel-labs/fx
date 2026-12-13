@@ -876,7 +876,7 @@ pub const Store = struct {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
-        return .{ .bytes = try io_mod.readFileToEnd(alloc, &file, max_settings_bytes + 1) };
+        return .{ .bytes = try io_mod.readFileToEndPassingCancel(alloc, &file, max_settings_bytes + 1) };
     }
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {

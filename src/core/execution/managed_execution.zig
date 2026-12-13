@@ -45,6 +45,9 @@ var test_termination_grace_ms: ?i64 = null;
 /// which another call can drop its last hold on one of them.
 pub const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
+/// Test-only: set once a call of `joinEntry` holds the entry's join lock and
+/// joins its worker, so a test can start a second join while the first runs.
+var test_join_entered: ?*std.Io.Event = null;
 
 fn capturedWaitPollMs() i64 {
     if (builtin.is_test) {
@@ -2249,6 +2252,9 @@ pub const Runtime = struct {
         entry.join_mutex.lockUncancelable(zio);
         defer entry.join_mutex.unlock(zio);
         if (entry.thread) |thread| {
+            if (builtin.is_test) {
+                if (test_join_entered) |entered| entered.set(zio);
+            }
             thread.join();
             entry.thread = null;
         }
@@ -2689,7 +2695,7 @@ test "captured managed execution yields one handle and delivers ordered output o
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 2_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -2706,7 +2712,7 @@ test "captured managed execution yields one handle and delivers ordered output o
     command[0] = 'P';
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    var completed = try runtime.wait(alloc, input.execution_id, 2_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     try std.testing.expect(completed.snapshot.state != .running);
     const first_in_started = std.mem.find(u8, started.snapshot.output_delta, "first") != null;
@@ -2739,6 +2745,11 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
     defer debug_trace.resetForTest();
+    // Set when the cancelled foreground wait joins the worker. It goes only
+    // after the runtime and every thread that joins are gone.
+    var join_entered: std.Io.Event = .unset;
+    test_join_entered = &join_entered;
+    defer test_join_entered = null;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     // A cooperative stop grants the whole grace to a command that ignores
@@ -2803,7 +2814,10 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     // unserialized, glibc rejects the second pthread_join with EINVAL, and a
     // join that races the first one's completion reuses a released handle.
     cancel.store(true, .seq_cst);
-    io_mod.sleep(100 * std.time.ns_per_ms);
+    try join_entered.waitTimeout(io_mod.getIo(), .{ .duration = .{
+        .raw = .fromMilliseconds(first_output_wait_ms),
+        .clock = .awake,
+    } });
 
     runtime.terminateForProcessExit();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -3293,7 +3307,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         ) void {
             const zio = io_mod.getIo();
             const limit_ms = quietLimitMs();
-            const deadline_ms = io_mod.milliTimestamp() + 5_000;
+            const deadline_ms = io_mod.milliTimestamp() + state_wait_ms;
             while (!stop_helper.load(.seq_cst) and io_mod.milliTimestamp() < deadline_ms) {
                 if (rt.acquireEntry(execution_id)) |entry| {
                     defer rt.releaseEntry(entry);
@@ -3360,9 +3374,9 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * state_wait_ms,
         .command_artifact_dir = null,
-        .yield_time_ms = 5_000,
+        .yield_time_ms = state_wait_ms,
         .cancel_flag = &run_cancel,
     };
     run_input.authority = testAuthority(run_input);
@@ -3379,7 +3393,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3402,7 +3416,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer wait_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.Cancelled,
-            runtime.waitOrYield(alloc, wait_execution_id, 5_000, &wait_cancel, null),
+            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null),
         );
     }
     try std.testing.expect(!wait_timed_out.load(.seq_cst));
@@ -3414,7 +3428,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3436,7 +3450,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer preempt_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.WaitPreempted,
-            runtime.waitOrYield(alloc, preempt_execution_id, 5_000, null, null),
+            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null),
         );
     }
     try std.testing.expect(!preempt_timed_out.load(.seq_cst));
@@ -3467,6 +3481,11 @@ const wake_test_poll_ms: i64 = 60_000;
 /// How long a test waits for a command's first output. It only guards
 /// against a hang: a loaded runner can take seconds to start a shell.
 const first_output_wait_ms: i64 = 30_000;
+/// How long a test lets a short command run, or waits for a state that a
+/// loaded runner can delay, such as a command's end or a quiet notice coming
+/// due. Each wait ends as soon as the state comes, so the bound only guards
+/// against a hang.
+const state_wait_ms = 30_000;
 
 test "captured run returns when its command ends without waiting out the poll" {
     if (comptime builtin.target.os.tag == .wasi) return;
@@ -3723,22 +3742,24 @@ test "a close awaits background work to its end and process exit cancels it" {
     if (comptime builtin.single_threaded) return;
     const Work = struct {
         runtime: *Runtime,
-        wait_for_cancel: bool,
+        /// Set once the stop began and before it awaits the tasks
+        /// (`test_stop_window_hook`), so the work cannot end before it.
+        stop_began: std.Io.Event = .unset,
         saw_cancel: std.atomic.Value(bool) = .init(false),
         done: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
-            if (self.wait_for_cancel) {
-                // Runs until process exit sets the cancel flag, as a stop
-                // waiting on a stubborn command does.
-                while (!self.runtime.backgroundCancelled()) io_mod.sleep(std.time.ns_per_ms);
-                self.saw_cancel.store(true, .release);
-            } else {
-                // A stop that ends its command on its own, after its wait.
-                io_mod.sleep(100 * std.time.ns_per_ms);
-                self.saw_cancel.store(self.runtime.backgroundCancelled(), .release);
-            }
+            // A stop whose command ends only after the close began, as a stop
+            // waiting on a stubborn command does. It notes whether the close
+            // had cancelled it by then.
+            self.stop_began.waitUncancelable(io_mod.getIo());
+            self.saw_cancel.store(self.runtime.backgroundCancelled(), .release);
             self.done.store(true, .release);
+        }
+
+        fn stopBegan(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.stop_began.set(io_mod.getIo());
         }
     };
 
@@ -3746,8 +3767,11 @@ test "a close awaits background work to its end and process exit cancels it" {
     // close does not end tty commands.
     {
         var runtime = Runtime.init(std.testing.allocator);
+        var work: Work = .{ .runtime = &runtime };
+        test_stop_window_hook = .{ .context = &work, .run = Work.stopBegan };
+        defer test_stop_window_hook = null;
+        // Before the hook goes, so a failed check still lets the work end.
         defer runtime.deinit();
-        var work: Work = .{ .runtime = &runtime, .wait_for_cancel = false };
         runtime.startBackground(Work.run, .{&work}) catch |err| switch (err) {
             error.ConcurrencyUnavailable => return error.SkipZigTest,
             else => return err,
@@ -3759,11 +3783,13 @@ test "a close awaits background work to its end and process exit cancels it" {
         try std.testing.expect(!runtime.backgroundCancelled());
         try std.testing.expectError(error.RuntimeStopping, runtime.startBackground(Work.run, .{&work}));
     }
-    // Process exit cancels the work, which then ends at once.
+    // Process exit cancels the work before it awaits it.
     {
         var runtime = Runtime.init(std.testing.allocator);
+        var work: Work = .{ .runtime = &runtime };
+        test_stop_window_hook = .{ .context = &work, .run = Work.stopBegan };
+        defer test_stop_window_hook = null;
         defer runtime.deinit();
-        var work: Work = .{ .runtime = &runtime, .wait_for_cancel = true };
         runtime.startBackground(Work.run, .{&work}) catch |err| switch (err) {
             error.ConcurrencyUnavailable => return error.SkipZigTest,
             else => return err,
@@ -3806,7 +3832,7 @@ test "captured managed execution exposes full output only by opaque replay handl
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 64,
-        .timeout_ms = 2_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3814,7 +3840,7 @@ test "captured managed execution exposes full output only by opaque replay handl
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
-    var completed = try runtime.wait(alloc, input.execution_id, 2_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     try std.testing.expect(completed.snapshot.output_truncated);
     const handle = completed.snapshot.output_file orelse return error.TestExpectedEqual;
