@@ -1926,8 +1926,8 @@
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/transcript_window/check.sh --ci"
     },
     {
-      "job": "tla-subagent",
-      "step": "Model-check subagent messages, session writes, live sessions, and accepted input",
+      "job": "tla-subagent-deep",
+      "step": "Model-check the deep subagent configs",
       "job_if": "${{ !inputs.dev_gate }}",
       "if": "needs.ci-need.outputs.subagent == 'true'",
       "job_continue_on_error": "",
@@ -1937,7 +1937,21 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep\ntests/tla/turn_cancel/check.sh design-a design-b\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue-deep stop-message-deep quiet-relay-deep question-route-deep"
+    },
+    {
+      "job": "tla-subagent",
+      "step": "Model-check subagent messages, turn cancel, session writes, live sessions, and accepted input",
+      "job_if": "${{ !inputs.dev_gate }}",
+      "if": "needs.ci-need.outputs.subagent == 'true'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route\ntests/tla/turn_cancel/check.sh design-a design-b\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b"
     },
     {
       "job": "tla-subagent-drivers",

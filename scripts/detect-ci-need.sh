@@ -52,7 +52,8 @@
 # those drivers load: tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
 # and tests/evals/eval-helpers.ts.
 #
-# subagent: the TLA+ subagent and session-write models and drivers jobs
+# subagent: the TLA+ subagent deep models, subagent, turn cancel, and
+# session models, and subagent and session-write drivers jobs
 # model-check the design configs of tests/tla/subagent/ and
 # tests/tla/turn_cancel/ and the session-write, live sessions, and
 # accepted-input models in tests/tla/session/, and drive a
