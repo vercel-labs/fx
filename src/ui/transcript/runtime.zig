@@ -14270,7 +14270,16 @@ pub const TranscriptRuntime = struct {
             transition.retention_identity = .{};
 
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
-            if (self.flow_unwritten) {
+            const screen_in_flow_order = !transition.selection.split_active;
+            if (!screen_in_flow_order) {
+                // A split selection shows rows that do not follow each other
+                // in the flow, so the screen is not the flow's rows from an
+                // offset, in order, and is not a stable screen. None of the
+                // flow is on the terminal in order yet: the next frame paints
+                // its view in place and owes every row above it (FXC-4206).
+                self.transcript_commit_state.deinit(alloc);
+                self.flow_unwritten = true;
+            } else if (self.flow_unwritten) {
                 self.flow_unwritten = false;
                 if (comptime @import("builtin").is_test) {
                     if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
@@ -14316,8 +14325,9 @@ pub const TranscriptRuntime = struct {
             previous_cache.deinit(alloc);
             debug_trace.logf(
                 "scroll",
-                "transcript_transition_commit state=stable start={d} visual_offset={d} history_visual_offset={d} layout_id={x} cursor={d},{d}",
+                "transcript_transition_commit state={s} start={d} visual_offset={d} history_visual_offset={d} layout_id={x} cursor={d},{d}",
                 .{
+                    if (screen_in_flow_order) "stable" else "invalid_split",
                     transition.selection.start_line,
                     transition.visual_offset,
                     transition.history_visual_offset,
