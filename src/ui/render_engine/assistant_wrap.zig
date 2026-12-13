@@ -3183,15 +3183,50 @@ fn expectTabRunSkipKeepsProseWraps(alloc: Allocator, text: []const u8, cols: u16
     try std.testing.expectEqual(ends[1], ends[0]);
 }
 
+/// The markers that MarkdownProcessor writes at a line's start, as the wrap
+/// reads them (`assistantContinuation`): a bullet, a nested bullet, numbers,
+/// a task, a quote at depth 1 and 2, a footnote and its continuation, a
+/// definition, a bullet with the pacer's reassertions inside it, and a prose
+/// indent. Raw markdown such as `- ` is no marker by then.
+const rendered_line_markers = [_][]const u8{
+    "\x1b[2m\xe2\x80\xa2 \x1b[22m",
+    "  \x1b[2m\xe2\x80\xa2 \x1b[22m",
+    "\x1b[2m1.\x1b[22m ",
+    "\x1b[2m12)\x1b[22m ",
+    "\x1b[2m\xe2\x98\x90 \x1b[22m",
+    "\x1b[2m\xe2\x94\x82 \x1b[22m",
+    "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m\xe2\x94\x82 \x1b[22m",
+    "\x1b[2m[1] \x1b[22m",
+    "\x1b[2m    \x1b[22m",
+    "\x1b[2m  \x1b[22m",
+    "\x1b[2m\xe2\x80\xa2\x1b[0m\x1b[2m \x1b[0m\x1b[2m\x1b[22m",
+    "  ",
+};
+
 // From #5818's deep review (FXC-4178): the runs here start at each column near
-// the row's end and reach and pass it, after text, after list, quote, and
-// footnote markers, and among the blanks that start a line.
+// the row's end and reach and pass it, after text, after each rendered line
+// marker, and among the blanks that start a line.
 test "a prose wrap gives the same rows with the tab-run skip as one tab at a time" {
     const alloc = std.testing.allocator;
-    const starts = [_][]const u8{ "", "- ", "> ", "[^1]: ", "\u{301}", " \u{301}" };
-    const tails = [_][]const u8{ "", "xyz abc", "\u{301}x", " \u{301}x", "\n- \t\tq" };
+    const starts = [_][]const u8{ "", "\u{301}", " \u{301}" } ++ rendered_line_markers;
+    const tails = [_][]const u8{
+        "",
+        "xyz abc",
+        "\u{301}x",
+        " \u{301}x",
+        "\n\x1b[2m\xe2\x80\xa2 \x1b[22m\t\tq",
+        "\n\x1b[2m\xe2\x94\x82 \x1b[22m\t\tq",
+    };
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
+    // Each marker is one the wrap reads, so the runs after it are on a marker's line.
+    for (rendered_line_markers) |marker| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, marker);
+        try text.append(alloc, 'a');
+        errdefer std.debug.print("not a line marker: {f}\n", .{std.zig.fmtString(marker)});
+        try std.testing.expect(assistantContinuation(text.items, 0) != null);
+    }
     var widths: [16]u16 = undefined;
     for (widths[0..12], 1..) |*width, value| width.* = @intCast(value);
     widths[12..].* = .{ 18, 26, 34, 82 };
@@ -3215,7 +3250,13 @@ test "a prose wrap gives the same rows with the tab-run skip as one tab at a tim
 test "seeded prose with tab runs wraps the same with the tab-run skip as one tab at a time" {
     const alloc = std.testing.allocator;
     const long_run = @import("../../core/shared/text_utils.zig").repeat("\t", 12);
-    const pieces = [_][]const u8{ "a", "xyz", "abcdefghijk", " ", "\t", "\t\t\t", long_run, "\n", "\n- ", "\n> ", "\n1. ", "\n[^1]: ", "-", "\u{65e5}", "\u{301}", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://e.com\x1b\\", "\x1b]8;;\x1b\\" };
+    const marker_lines = comptime marker_lines: {
+        var lines: [rendered_line_markers.len][]const u8 = undefined;
+        for (rendered_line_markers, 0..) |marker, index| lines[index] = "\n" ++ marker;
+        break :marker_lines lines;
+    };
+    const pieces = [_][]const u8{ "a", "xyz", "abcdefghijk", " ", "\t", "\t\t\t", long_run, "\n", "-", "\u{65e5}", "\u{301}", "\x1b[31m", "\x1b[0m", "\x1b]8;;https://e.com\x1b\\", "\x1b]8;;\x1b\\" } ++
+        rendered_line_markers ++ marker_lines;
     var prng = std.Random.DefaultPrng.init(0x4178);
     const random = prng.random();
     var text: std.ArrayList(u8) = .empty;
