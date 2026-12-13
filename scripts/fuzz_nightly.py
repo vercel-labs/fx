@@ -43,7 +43,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 
-from scripts import child_process
+from scripts import child_process, zig_verbose
 from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -59,15 +59,8 @@ INPUT_HEADER = struct.Struct("<QIII")
 # one to n_runs for each run of the fuzz test (`lib/fuzzer.zig` `Fuzzer.run`).
 COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
-# The line `zig build --verbose` prints for the test binary it runs.
-TEST_START_LINE = re.compile(r"^info\(verbose\): .* --seed=0x[0-9a-f]+ --listen=-$")
-# The prefix of every command line `zig build --verbose` prints.
-VERBOSE_PREFIX = "info(verbose): "
-# A CSI, whole, or any other ECMA-35 escape, such as ESC 7 or ESC ( B. Under
-# CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even when its output is a
-# pipe (Zig 0.17 `std.Io.Terminal.detect`), so the lines are read with every
-# escape taken out, not only the color ones, and no escape hides a command.
-TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])")
+# The command `zig build --verbose` prints for the test binary it runs.
+TEST_START_COMMAND = re.compile(r"^.* --seed=0x[0-9a-f]+ --listen=-$")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
@@ -179,9 +172,8 @@ def fuzz_command(
 def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Outcome:
     """Runs `command` in its own process group, so a timeout, Ctrl-C, or
     SIGTERM also stops the fuzzer processes the build runner started."""
-    # NO_COLOR wins over CLICOLOR_FORCE in Zig, so the lines that
-    # `_test_started` reads come without color.
-    env = {**os.environ, "NO_COLOR": "1"}
+    # The commands that `_test_started` reads come without color.
+    env = zig_verbose.without_color(os.environ)
     try:
         done = child_process.run(
             list(command), timeout_s=timeout, cwd=cwd, stderr=subprocess.STDOUT, text=True, errors="replace", env=env
@@ -343,12 +335,8 @@ def _test_started(output: str) -> bool:
     `--fuzz`, the build runs the plain test binary first and only then
     compiles the instrumented one (`lib/compiler/Maker/Fuzz.zig`), so only
     the last command it printed says what was running."""
-    last = None
-    for line in output.splitlines():
-        line = TERMINAL_ESCAPE.sub("", line)
-        if line.startswith(VERBOSE_PREFIX):
-            last = line
-    return last is not None and TEST_START_LINE.match(last) is not None
+    commands = zig_verbose.commands(output)
+    return bool(commands) and TEST_START_COMMAND.match(commands[-1]) is not None
 
 
 def input_digest(data: bytes) -> str:

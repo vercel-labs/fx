@@ -110,6 +110,29 @@ class CompileAndLinkTests(unittest.TestCase):
             with self.subTest(output=output[:30]), self.assertRaises(PgsoError):
                 addon.addon_compile_argv(output)
 
+    def test_finds_the_addon_compile_on_a_colored_line(self) -> None:
+        # Under CLICOLOR_FORCE=1, Zig 0.17.1 colors `info` and `(verbose): `
+        # even into a pipe.
+        colored = BUILD_OUTPUT.replace("info(verbose): ", "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m")
+        self.assertEqual(addon.addon_compile_argv(BUILD_OUTPUT), addon.addon_compile_argv(colored))
+
+    def test_the_control_build_runs_without_color(self) -> None:
+        # NO_COLOR wins over CLICOLOR_FORCE, so the compile that
+        # `addon_compile_argv` reads comes without color.
+        class Stop(Exception):
+            pass
+
+        seen: dict[str, str] = {}
+
+        def run_checked(*_args: object, env: dict[str, str], **_kwargs: object) -> None:
+            seen.update(env)
+            raise Stop
+
+        paths = addon.AddonPaths(pathlib.Path("/tmp/pgso-addon-test"))
+        with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}), mock.patch.object(addon, "run_checked", run_checked), self.assertRaises(Stop):
+            addon.build_control(mock.Mock(), paths, (), "stable")
+        self.assertEqual(("1", "1"), (seen.get("NO_COLOR"), seen.get("CLICOLOR_FORCE")))
+
     def test_an_addon_compile_that_is_not_release_safe_fails(self) -> None:
         with self.assertRaises(PgsoError):
             addon.addon_compile_argv(BUILD_OUTPUT.replace("-Mroot", "-OReleaseSmall -Mroot"))
