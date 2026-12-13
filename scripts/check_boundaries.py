@@ -33,6 +33,7 @@ import bisect
 import enum
 import os
 import json
+import posixpath
 import re
 import stat
 import subprocess
@@ -1189,7 +1190,13 @@ class Tree:
 
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
-        a rule about a module that moved would check nothing."""
+        a rule about a module that moved would check nothing. Every path a
+        rule names is needed here, so each must be written plainly, as
+        `inside` and the rules' lists compare it: `src/core/recovery/` or
+        `./src/core/recovery` names a folder that is there, but no file is
+        inside it by that spelling, so the rule would guard nothing."""
+        if posixpath.normpath(path) != path:
+            raise CheckError(f"{path} is named in a boundary rule but no path matches it as written: write {posixpath.normpath(path)}")
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
             raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
