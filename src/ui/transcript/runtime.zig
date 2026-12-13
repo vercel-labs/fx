@@ -2925,7 +2925,7 @@ test "an installed resume flow serves frames from the cache until its entries ch
     );
     try installed.ensureLineIndex(alloc);
     runtime.adoptInstalledFlowSource(alloc, installed);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
 
     {
         var source = try runtime.cachedTranscriptSource(alloc);
@@ -2941,7 +2941,7 @@ test "an installed resume flow serves frames from the cache until its entries ch
     defer source.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, source.bytes, "installed flow") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "later row") != null);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
 }
 
 test "an installed resume flow prepared at another width still owes every row" {
@@ -2958,7 +2958,7 @@ test "an installed resume flow prepared at another width still owes every row" {
     );
     runtime.layout.cols = 40;
     runtime.adoptInstalledFlowSource(alloc, installed);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
 
     var source = try runtime.cachedTranscriptSource(alloc);
     defer source.deinit(alloc);
@@ -5994,7 +5994,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "publication_projection_invalid",
     "transcript_band_dirty",
     "has_painted_transcript",
-    "installed_flow_unwritten",
+    "flow_unwritten",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -6337,13 +6337,15 @@ pub const TranscriptRuntime = struct {
     /// shell rows before the renderer has had a chance to respect
     /// `viewport_top_row`.
     has_painted_transcript: bool = false,
-    /// A resumed flow is installed (startup, the picker, a session switch,
-    /// the relaunch after an update) and none of it is on this terminal yet:
-    /// startup has written nothing, and a switch's reset cleared the screen
-    /// and its scrollback. Its first frame paints the live view and owes
-    /// every row above it; later frames write those rows a slice at a time
-    /// (`tests/tla/flow_ledger/FlowLedger.tla` SessionSwitch).
-    installed_flow_unwritten: bool = false,
+    /// No row of the flow is on this terminal yet: the viewport just started
+    /// on it (`initViewportWithReservedRows`, at launch), or a resumed flow
+    /// was installed (startup, the picker, a session switch, the relaunch
+    /// after an update), since a switch's reset cleared the screen and its
+    /// scrollback. The flow's first frame paints the live view and owes every
+    /// row above it; later frames write those rows a slice at a time
+    /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
+    /// SessionSwitch).
+    flow_unwritten: bool = false,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
@@ -6655,14 +6657,14 @@ pub const TranscriptRuntime = struct {
         self.staged_assistant_tails.clearRetainingCapacity();
     }
 
-    /// None of the installed flow is on this terminal yet: fx just started,
-    /// a reset clears the terminal, or the terminal took only part of the
-    /// flow's first frame, which writes no history row. Its rows reach the
-    /// terminal with the first stable commit, which ends the fact; a stable
-    /// anchor without a reset means they are there, so nothing is owed for
-    /// them.
-    fn installedFlowStartsUnwritten(self: *const TranscriptRuntime) bool {
-        if (!self.installed_flow_unwritten) return false;
+    /// None of the flow is on this terminal yet: fx just started, a resumed
+    /// flow was installed, a reset clears the terminal, or the terminal took
+    /// only part of the flow's first frame, which writes no history row. Its
+    /// rows reach the terminal with the first stable commit, which ends the
+    /// fact; a stable anchor without a reset means they are there, so nothing
+    /// is owed for them.
+    fn flowStartsUnwritten(self: *const TranscriptRuntime) bool {
+        if (!self.flow_unwritten) return false;
         return self.terminal_reset_pending or self.transcript_commit_state != .stable;
     }
 
@@ -9340,7 +9342,7 @@ pub const TranscriptRuntime = struct {
     pub fn transcriptWindowScreenCleared(self: *TranscriptRuntime, alloc: Allocator) !void {
         const window = if (self.transcript_window) |*value| value else return;
         if (window.pending_drops.items.len == 0) return;
-        if (self.installed_flow_unwritten) {
+        if (self.flow_unwritten) {
             debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=resumed_flow_unwritten", .{window.pending_drops.items.len});
             return;
         }
@@ -9376,7 +9378,7 @@ pub const TranscriptRuntime = struct {
         // A resumed flow with none of its rows written yet owes all of them;
         // after its first frame the history offset says which rows are
         // written.
-        if (self.installed_flow_unwritten) return .all;
+        if (self.flow_unwritten) return .all;
         const history = switch (self.transcript_commit_state) {
             .invalid => return .none,
             .stable => |anchor| anchor.history_visual_offset,
@@ -10259,6 +10261,8 @@ pub const TranscriptRuntime = struct {
         if (self.history_slice_bytes == null) {
             self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
         }
+        // A viewport that starts on this terminal has written none of the flow.
+        self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
     }
 
@@ -10288,7 +10292,9 @@ pub const TranscriptRuntime = struct {
         self.render_requests.clearPendingInvalidations();
         self.footer_viewport.has_frame = false;
         self.footer_viewport.clearExternalInvalidation();
-        try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
+        // A reset replays the whole flow itself, so it does not start the
+        // viewport afresh (`flow_unwritten`).
+        try transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, 1, min_body_rows);
     }
 
     fn footerCloseStrandsTranscript(
@@ -12467,7 +12473,7 @@ pub const TranscriptRuntime = struct {
                 );
             },
         };
-        if (self.installedFlowStartsUnwritten()) {
+        if (self.flowStartsUnwritten()) {
             target.history_visual_offset = 0;
             target.history_catchup_pending = target.visual_offset > 0;
             target.normal_buffer_recovery_pending = false;
@@ -13728,7 +13734,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        if (plan.reset_terminal and !self.installedFlowStartsUnwritten()) {
+        if (plan.reset_terminal and !self.flowStartsUnwritten()) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
             // it does not say how far the replay moves down (FXC-3766).
@@ -14141,8 +14147,8 @@ pub const TranscriptRuntime = struct {
             transition.retention_identity = .{};
 
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
-            if (self.installed_flow_unwritten) {
-                self.installed_flow_unwritten = false;
+            if (self.flow_unwritten) {
+                self.flow_unwritten = false;
                 debug_trace.logf(
                     "session",
                     "resumed history owed rows={d} viewport={d}",
@@ -15036,13 +15042,13 @@ pub const TranscriptRuntime = struct {
     /// Takes ownership of the source a resume projection prepared for the
     /// entries it installed, so the first frames paint from it instead of
     /// preparing the whole history again, and records that none of that flow
-    /// is on this terminal yet (`installed_flow_unwritten`).
+    /// is on this terminal yet (`flow_unwritten`).
     pub fn adoptInstalledFlowSource(
         self: *TranscriptRuntime,
         alloc: Allocator,
         installed: TranscriptPreparationSource,
     ) void {
-        self.installed_flow_unwritten = true;
+        self.flow_unwritten = true;
         if (installed.cols != self.layout.cols) {
             var source = installed;
             source.deinit(alloc);
@@ -17279,7 +17285,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
     defer runtime.deinit(alloc);
     runtime.bindDetachedCommitAllocator(alloc);
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     var transition = TranscriptTransition{
         .history_settle_pending = false,
         .resize_reflow_rows = 0,
@@ -17323,7 +17329,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
         testFrameCommitResult(0, .committed),
     );
     debug_trace.shutdown();
-    try std.testing.expect(!runtime.installed_flow_unwritten);
+    try std.testing.expect(!runtime.flow_unwritten);
 
     var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer trace_file.close(std.testing.io);

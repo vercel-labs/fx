@@ -11072,28 +11072,28 @@ test "a transcript's owed resumed rows stay with it through a visit and while an
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     // Main's resume installed its flow, and no frame has written it yet.
-    app.shell.installed_flow_unwritten = true;
+    app.shell.flow_unwritten = true;
 
     // A hidden agent's work swaps main's transcript out only until it
     // returns; the fact belongs to main's transcript, not the child's.
     const Body = struct {
         fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
-            try std.testing.expect(!a.shell.installed_flow_unwritten);
+            try std.testing.expect(!a.shell.flow_unwritten);
         }
     };
     try App.AgentsAppRuntime.visit(&app, child, {}, Body.run);
-    try std.testing.expect(app.shell.installed_flow_unwritten);
+    try std.testing.expect(app.shell.flow_unwritten);
 
     // Showing the subagent takes main's rows off the screen; they are still
     // owed when main comes back. Main comes back before the checks, so a
     // failed check never leaves the subagent on screen for the cleanup.
     try App.AgentsAppRuntime.show(&app, child);
     const shown = app.agent_on_screen;
-    const owed_off_screen = app.main_screen.transcript.installed_flow_unwritten;
+    const owed_off_screen = app.main_screen.transcript.flow_unwritten;
     try App.AgentsAppRuntime.show(&app, null);
     try std.testing.expect(shown == child);
     try std.testing.expect(owed_off_screen);
-    try std.testing.expect(app.shell.installed_flow_unwritten);
+    try std.testing.expect(app.shell.flow_unwritten);
 }
 
 test "a picker list Esc hid stays with its own agent's draft, and another agent's list shows at the same count of edits" {
@@ -16864,7 +16864,7 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     };
     try std.testing.expect(saw_task);
     try std.testing.expect(saw_answer);
-    try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
+    try std.testing.expect(child.screen.transcript.flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
 }
@@ -16946,7 +16946,7 @@ test "a subagent's first run builds its view and owes its rows until its first p
             else => {},
         };
         try std.testing.expect(saw_task);
-        try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
+        try std.testing.expect(child.screen.transcript.flow_unwritten);
         try std.testing.expect(child.view_built);
         try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     }
