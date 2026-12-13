@@ -219,10 +219,6 @@ const RowStarts = struct {
 threadlocal var test_wrap_steps: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
-/// How many steps `lineTextStart`'s loop has taken in tests.
-threadlocal var test_line_text_steps: usize = 0;
-/// How many steps `tabAndMarkRunEnd`'s loop has taken in tests.
-threadlocal var test_tab_mark_run_steps: usize = 0;
 /// How many digits `footnotePrefix` has read in tests.
 threadlocal var test_footnote_digit_steps: usize = 0;
 
@@ -232,6 +228,11 @@ threadlocal var test_footnote_digit_steps: usize = 0;
 /// of blanks and a rest of a line's blanks one at a time (FXC-4277), so a
 /// test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
+
+/// How many steps `lineTextStart`'s loop has taken in tests.
+threadlocal var test_line_text_steps: usize = 0;
+/// How many steps `tabAndMarkRunEnd`'s loop has taken in tests.
+threadlocal var test_tab_mark_run_steps: usize = 0;
 
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
