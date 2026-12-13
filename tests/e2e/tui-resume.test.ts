@@ -3881,7 +3881,13 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-o");
       await active.waitForText(questionMarker, TIMEOUT);
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      // fx records a write after the terminal takes it, so the screen can
+      // show the question before the tape holds it (FXC-4202).
+      let tape: Buffer = Buffer.alloc(0);
+      await waitForCondition(
+        async () => (tape = await writtenBytes(tapePath, TIMEOUT)).includes(questionMarker),
+        "the tape to record the question",
+      );
       const questionOffset = tape.lastIndexOf(Buffer.from(questionMarker));
       expect(questionOffset).toBeGreaterThanOrEqual(0);
       expect(tape.lastIndexOf(Buffer.from("\x1b[?1049l"), questionOffset)).toBeGreaterThanOrEqual(0);
