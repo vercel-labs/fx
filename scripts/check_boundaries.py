@@ -1127,6 +1127,27 @@ class Import:
         return (self.path,) if self.real in (None, self.path) else (self.path, self.real)
 
 
+def plain_rule_path(path: str) -> bool:
+    """Whether a rule may name `path`: each part between its slashes is a
+    name other than `.` and `..`. So it is relative to the repository and is
+    its own normal form, the spelling git, `import_path`, and `real_path`
+    give each file, which `inside` and the rules' lists compare as written.
+    `src/core/recovery/`, `./src`, `..`, `/src`, and `//src` each name a
+    folder that can be there, but no file of the tree by that spelling."""
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def need_plain(path: str) -> None:
+    """Fails the check unless a rule may name `path` (`plain_rule_path`). It
+    names the plain spelling only when there is one a rule may name."""
+    if plain_rule_path(path):
+        return
+    plain = posixpath.normpath(path)
+    hint = f": write {plain}" if plain_rule_path(plain) else ""
+    shown = path or '""'
+    raise CheckError(f"{shown} is named in a boundary rule but no path matches it as written{hint}")
+
+
 def inside(path: str, place: str) -> bool:
     """Whether `path` is the file `place` or lies in the folder `place`."""
     return path == place or path.startswith(place + "/")
@@ -1191,12 +1212,9 @@ class Tree:
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
         a rule about a module that moved would check nothing. Every path a
-        rule names is needed here, so each must be written plainly, as
-        `inside` and the rules' lists compare it: `src/core/recovery/` or
-        `./src/core/recovery` names a folder that is there, but no file is
-        inside it by that spelling, so the rule would guard nothing."""
-        if posixpath.normpath(path) != path:
-            raise CheckError(f"{path} is named in a boundary rule but no path matches it as written: write {posixpath.normpath(path)}")
+        rule names is needed here, so each must be one a rule may name
+        (`need_plain`): otherwise the rule would guard nothing."""
+        need_plain(path)
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
             raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
@@ -1210,6 +1228,10 @@ class Tree:
     def sources(self, sources: str | tuple[str, ...]) -> list[str]:
         """The files of a folder, or the files a rule lists by name, each of
         which must be there."""
+        # A path no file matches fails before git reads it, which could
+        # refuse it as outside the repository or list nothing for it.
+        for name in (sources,) if isinstance(sources, str) else sources:
+            need_plain(name)
         if isinstance(sources, str):
             # git is asked first, so outside a repository its error is the one shown.
             files = self.files(sources)
@@ -1301,6 +1323,9 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
+    # Before git reads them as pathspecs (Tree.sources).
+    need_plain(rule.folder)
+    need_plain(door)
     sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
@@ -1631,6 +1656,8 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
+    # Before git reads it as a pathspec (Tree.sources).
+    need_plain(rule.module)
     sources = tree.files(".", f":(exclude){rule.module}")
     tree.need(rule.module)
     tree.load([*sources, rule.module])
