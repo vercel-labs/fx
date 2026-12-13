@@ -23882,6 +23882,85 @@ test "app_input_runtime an image path one byte longer than the room after an ima
     try std.testing.expectEqualStrings("input", app.notice_topic.items);
 }
 
+/// A routing app whose draft is `draft` with `[Image #1]` and the space fx
+/// added after it, and the cursor right after that space.
+fn stageRoutingImageWithItsSeparator(app: *RoutingFakeApp, draft: []const u8) !void {
+    try stageRoutingImageDraft(app, draft);
+    app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator = true;
+    _ = app.input_runtime.edit_state.setCursor(app.input_runtime.entities.image_tokens.items[0].span.raw_end + 1);
+}
+
+fn pasteIntoRouting(app: *RoutingFakeApp, text: []const u8) !void {
+    const bracketed = try std.mem.concat(app.alloc, u8, &.{ "\x1b[200~", text, "\x1b[201~" });
+    defer app.alloc.free(bracketed);
+    try feedRoutingBytes(app, bracketed);
+}
+
+const routing_review_skill = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_shared }};
+
+test "app_input_runtime a paste of two spaces after an image keeps the second space and opens no skill menu" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "[Image #1] ", "[Image #1] $review" }) |draft| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        app.skills.items = @constCast(&routing_review_skill);
+        try stageRoutingImageWithItsSeparator(&app, draft);
+
+        try pasteIntoRouting(&app, "  ");
+
+        const after = try std.mem.concat(alloc, u8, &.{ "[Image #1]  ", draft["[Image #1] ".len..] });
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings(after, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(!app.skills.menu.active);
+    }
+}
+
+test "app_input_runtime a pasted space after an image is the person's first space, once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageWithItsSeparator(&app, "[Image #1] ");
+
+    try pasteIntoRouting(&app, " ");
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
+
+    try pasteIntoRouting(&app, " ");
+    try std.testing.expectEqualStrings("[Image #1]  ", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime Backspace after a pasted space removes only the space, not the image" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageWithItsSeparator(&app, "[Image #1] ");
+
+    try pasteIntoRouting(&app, " ");
+    try std.testing.expect(app.input_runtime.deletionState(&app.agent().pending_images).delete(alloc, .character_left));
+
+    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime a pasted space after a file completion lands as a space and opens no skill menu" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&routing_review_skill);
+    try app.input_runtime.textReplacementState().replace(alloc, "@target.txt $review");
+    _ = app.input_runtime.edit_state.setCursor("@target.txt ".len);
+    app.input_runtime.entities.markFileCompletionSeparator(app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor, "@target.txt".len);
+
+    try pasteIntoRouting(&app, " ");
+
+    try std.testing.expectEqualStrings("@target.txt  $review", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.skills.menu.active);
+}
+
 test "app_input_runtime a bracketed paste that starts with a space after an image fits at the exact limit, and one byte past it does not" {
     const alloc = std.testing.allocator;
     const limit = "[Image #1] hello".len;

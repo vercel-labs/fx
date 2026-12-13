@@ -77,14 +77,25 @@ pub const State = struct {
         return self.insertSliceBounded(alloc, &.{byte}, max_len);
     }
 
+    /// Inserts typed `bytes`: a typed space that an auto separator already
+    /// stands for at the cursor is absorbed instead of added.
     pub fn insertSlice(
         self: State,
         alloc: Allocator,
         bytes: []const u8,
     ) Allocator.Error!void {
-        if (bytes.len == 0) return;
-        if (bytes.len == 1 and self.claimAutoSeparator(bytes[0])) return;
+        if (isTypedSpace(bytes) and self.claimAutoSeparator(' ')) return;
+        try self.insertLiteralSlice(alloc, bytes);
+    }
 
+    /// Inserts `bytes` exactly as they are, for a paste: a paste never
+    /// counts as a typed space.
+    pub fn insertLiteralSlice(
+        self: State,
+        alloc: Allocator,
+        bytes: []const u8,
+    ) Allocator.Error!void {
+        if (bytes.len == 0) return;
         const insert_start = self.edit.cursor;
         var prepared = if (self.entities.entityContaining(
             self.edit.input.items,
@@ -117,9 +128,9 @@ pub const State = struct {
         max_len: usize,
     ) Allocator.Error!InsertResult {
         if (!self.canInsert(bytes.len, max_len)) {
-            if (bytes.len == 1) {
+            if (isTypedSpace(bytes)) {
                 const pending_auto_separator = self.entities.pending_auto_separator;
-                if (self.claimAutoSeparator(bytes[0])) {
+                if (self.claimAutoSeparator(' ')) {
                     self.input_limit_rejection.* = input_limit_rejection.clear();
                     return .inserted;
                 }
@@ -129,6 +140,19 @@ pub const State = struct {
         }
 
         try self.insertSlice(alloc, bytes);
+        self.input_limit_rejection.* = input_limit_rejection.clear();
+        return .inserted;
+    }
+
+    /// `insertLiteralSlice` within `max_len`, for a paste.
+    pub fn insertLiteralSliceBounded(
+        self: State,
+        alloc: Allocator,
+        bytes: []const u8,
+        max_len: usize,
+    ) Allocator.Error!InsertResult {
+        if (!self.canInsert(bytes.len, max_len)) return .limit_exceeded;
+        try self.insertLiteralSlice(alloc, bytes);
         self.input_limit_rejection.* = input_limit_rejection.clear();
         return .inserted;
     }
@@ -146,6 +170,10 @@ pub const State = struct {
         self.edit.insertSliceAssumeCapacity(bytes);
         self.entities.shiftForInsert(alloc, insert_start, bytes.len);
         self.reconcilePickerAfterEdit();
+    }
+
+    fn isTypedSpace(bytes: []const u8) bool {
+        return bytes.len == 1 and bytes[0] == ' ';
     }
 
     fn claimAutoSeparator(

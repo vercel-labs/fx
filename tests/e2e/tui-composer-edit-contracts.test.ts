@@ -1740,6 +1740,47 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a paste of two spaces after an image keeps the second space",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, "  ");
+    for (const key of Array.from("end")) await active.sendLiteralText(key);
+    await active.waitForPane((pane) => composerContains(pane, "end"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1]  end");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Backspace after a pasted space removes only the space and keeps the image",
+  async () => {
+    const active = await startFx(true);
+
+    await pasteExact(active, fixtureImagePath!);
+    await active.waitForText("[Image 1]", TIMEOUT);
+    await pasteExact(active, " ");
+    await active.sendKeys("BSpace");
+    await active.sendLiteralText("x");
+    await active.waitForPane((pane) => composerContains(pane, "x"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1]x");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);
