@@ -2396,6 +2396,60 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
+test("ACP shell's completed and replayed updates hold no escape byte and no link whose address could hide part of it", async () => {
+  // FXC-4351: the completed update carries the command's whole output, and a
+  // client often shows it in place of what streamed. The command prints a
+  // color, a link whose address holds a control byte, and one whose address
+  // turns text around; each keeps only its text.
+  const command = "printf '\\033[31mred\\033[0m \\033]8;;https://a.example/\\001x\\033\\\\docs\\033]8;;\\033\\\\ \\033]8;;https://b.example/\\342\\200\\256gpj.exe\\007more\\033]8;;\\007 done\\n'";
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "shell", { request: { action: "run", command } }, "call_shell_escapes"));
+  const updatesFor = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_shell_escapes")
+    .map((message: any) => message.params.update);
+  const completedText = (updates: any[]) => updates
+    .filter((update: any) => update.status === "completed")
+    .map((update: any) => update.content?.[0]?.content?.text);
+  const expectNoHiddenText = (updates: any[]) => {
+    for (const update of updates.filter((update: any) => update.sessionUpdate === "tool_call_update")) {
+      const shown = JSON.stringify({ content: update.content, command_result: update.command_result });
+      expect(shown).not.toContain("\\u001b");
+      expect(shown).not.toContain("\\u0001");
+      expect(shown).not.toContain("\u202e");
+    }
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Run the command.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    const live = updatesFor(prompt.messages);
+    expect(completedText(live)).toEqual(["red docs more done\n"]);
+    expectNoHiddenText(live);
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    const replayed = updatesFor(client.rawLines.map(line => JSON.parse(line)));
+    expect(completedText(replayed)).toEqual(["red docs more done\n"]);
+    expectNoHiddenText(replayed);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
@@ -3394,6 +3448,80 @@ describe("acp: model-independent", () => {
         expect(gateway.requests).toHaveLength(1);
         expect(client.stderr).toBe("");
       } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP /rename runs when the turn checks would refuse a prompt, and cannot steer a running turn",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-rename-checks-");
+      const firstArrived = deferred<void>();
+      const releaseFirst = deferred<void>();
+      let mainRequests = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        mainRequests += 1;
+        if (mainRequests === 1) {
+          firstArrived.resolve();
+          await releaseFirst.promise;
+        }
+        return finalText("ACP_MAIN_ANSWER_OK");
+      }, {
+        models: [FAKE_GATEWAY_MODEL, "google/gemini-4-neon"].map((id) => ({
+          id,
+          type: "language",
+          tags: ["tool-use"],
+          ...(id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+          fast_options: [{ type: "toggle" }],
+          pricing: { fast: { input: "0.1", output: "0.2" }, service_tiers: { ultrafast: { input: "0.1", output: "0.2" } } },
+        })),
+        titleResponses: [finalText("ACP Generated Title")],
+      } as any);
+      const titleUpdates = (messages: any[]) => messages
+        .filter((message) => message.params?.update?.sessionUpdate === "session_info_update" && "title" in message.params.update)
+        .map((message) => message.params.update.title);
+      try {
+        // The launch workspace's model takes Ultrafast, so `--ultrafast` starts;
+        // a session in another workspace starts on a model that does not.
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, workspaces: { [root.workspace]: { models: { gateway: FAKE_GATEWAY_MODEL } } } }));
+        client = await AcpClient.create({ cwd: root.workspace, args: ["acp", "--ultrafast"], env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined } });
+        expect((await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any).error).toBeUndefined();
+        const external = await client.request("session/new", { cwd: root.external, mcpServers: [] }) as any;
+        await client.readLine();
+        const refused = await runPrompt(client, "a prompt the turn checks refuse", TIMEOUT);
+        expect(refused.promptResult.error?.message).toBe("Ultrafast mode requires a verified compatible Gateway model");
+        const typed = await runPrompt(client, "/rename Release checklist", TIMEOUT);
+        expect(typed.promptResult.result?.stopReason).toBe("end_turn");
+        expect(titleUpdates(typed.messages)).toEqual(["Release checklist"]);
+        expect(mainRequests).toBe(0);
+
+        // A running turn in a session that keeps its title: /rename never
+        // reaches the model as steering text.
+        const sessionId = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any).result.sessionId as string;
+        expect(external.result.sessionId).not.toBe(sessionId);
+        await client.readLine();
+        client.send({ jsonrpc: "2.0", id: 40, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "Hold this turn." }] } });
+        await firstArrived.promise;
+        client.send({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text: "/rename Steered Title" }], _meta: { fx: { steer: true } } },
+        });
+        const steer = await readUntilResponses(client, [41], TIMEOUT);
+        expect(steer.responses.get(41)?.error?.code).toBe(-32600);
+        expect(steer.responses.get(41)?.error?.message).toBe("Rename cannot steer a running turn");
+        releaseFirst.resolve();
+        const done = await readUntilResponses(client, [40], TIMEOUT);
+        expect(done.responses.get(40)?.result?.stopReason).toBe("end_turn");
+        expect(gateway.requests.map((request) => request.body).join("\n")).not.toContain("Steered Title");
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseFirst.resolve();
         await client?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
@@ -6518,6 +6646,7 @@ describe("acp: model-independent", () => {
         expect(compact.promptResult.error).toBeUndefined();
         expect(compact.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(4);
+        expect(compact.promptResult.result.usage?.totalTokens).toBe(155);
         expect(compact.promptResult.result.usage?.inputTokens).toBe(120);
         expect(compact.promptResult.result.usage?.outputTokens).toBe(35);
 
@@ -10191,7 +10320,7 @@ describe("acp: model-independent", () => {
         expect(notice?.severity).toBe("warning");
         // The blocked turn answers as a refused prompt, not as a JSON-RPC error.
         expect(prompt.promptResult.error).toBeUndefined();
-        expect(prompt.promptResult.result).toEqual({ stopReason: "refusal", usage: {} });
+        expect(prompt.promptResult.result).toEqual({ stopReason: "refusal" });
       } finally {
         await client?.close();
         gateway.stop();
@@ -25425,7 +25554,7 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         // The turn that sends work (2 requests), the child, and the report turn.
         expect(gateway.requests).toHaveLength(4);
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 700, outputTokens: 7, cacheReadTokens: 70 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 707, inputTokens: 700, outputTokens: 7, cachedReadTokens: 70 });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -25470,7 +25599,7 @@ describe("acp: model-independent", () => {
         // Two requests of the first turn, the first child, two of the second turn, the second child, and the third turn.
         expect(gateway.requests).toHaveLength(7);
         expect(JSON.stringify(result.messages)).toContain("ACP_USAGE_ALL_DONE");
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 3100, outputTokens: 31, cacheReadTokens: 310 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 3131, inputTokens: 3100, outputTokens: 31, cachedReadTokens: 310 });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -25513,7 +25642,7 @@ describe("acp: model-independent", () => {
         client.send({ jsonrpc: "2.0", id: 6821, method: "session/cancel", params: {} });
         const response = await readResponse(client, promptId);
         expect(response.result.stopReason).toBe("cancelled");
-        expect(response.result.usage).toEqual({ inputTokens: 300, outputTokens: 3, cacheReadTokens: 30 });
+        expect(response.result.usage).toEqual({ totalTokens: 303, inputTokens: 300, outputTokens: 3, cachedReadTokens: 30 });
         expect(client.stderr).toBe("");
       } finally {
         held.release("ACP_USAGE_CANCEL_LATE");
@@ -25553,7 +25682,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const result = await runPrompt(client, "Delegate the failing task.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 300, outputTokens: 3, cacheReadTokens: 30 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 303, inputTokens: 300, outputTokens: 3, cachedReadTokens: 30 });
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -25577,7 +25706,59 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const result = await runPrompt(client, "Answer once.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
-        expect(result.promptResult.result.usage).toEqual({ inputTokens: 123, outputTokens: 45, cacheReadTokens: 6 });
+        expect(result.promptResult.result.usage).toEqual({ totalTokens: 168, inputTokens: 123, outputTokens: 45, cachedReadTokens: 6 });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP's prompt usage reports cachedWriteTokens and thoughtTokens, and omits usage when unmeasured",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-usage-acp-fields-");
+      let turn = 0;
+      const gateway = startDynamicFakeGateway(() => {
+        turn += 1;
+        if (turn === 1) {
+          return fakeGatewaySse([
+            { type: "text-delta", id: "acp_usage_full", delta: "ACP_USAGE_FULL" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: { total: 200, cacheRead: 80, cacheWrite: 20 },
+                outputTokens: { total: 50, reasoning: 15 },
+              },
+            },
+          ]);
+        }
+        return fakeGatewaySse([
+          { type: "text-delta", id: "acp_usage_none", delta: "ACP_USAGE_NONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const full = await runPrompt(client, "First turn with full usage.", TIMEOUT);
+        expect(full.promptResult.result.stopReason).toBe("end_turn");
+        expect(full.promptResult.result.usage).toEqual({
+          totalTokens: 250,
+          inputTokens: 200,
+          outputTokens: 50,
+          cachedReadTokens: 80,
+          cachedWriteTokens: 20,
+          thoughtTokens: 15,
+        });
+
+        const none = await runPrompt(client, "Second turn without usage.", TIMEOUT);
+        expect(none.promptResult.result.stopReason).toBe("end_turn");
+        expect(none.promptResult.result.usage).toBeUndefined();
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

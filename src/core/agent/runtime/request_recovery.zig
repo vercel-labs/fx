@@ -120,6 +120,10 @@ pub const RequestRecovery = struct {
     /// Set by the same host when the sign-in it opened for this request
     /// closes without a new login (`recovery.Event.sign_in_closed`).
     sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person switches provider while the
+    /// request waits for their answer: the wait ends with no send
+    /// (`endedForSwitch`).
+    end_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
@@ -132,6 +136,9 @@ pub const RequestRecovery = struct {
     /// Sends that failed with an OS error Zig has no name for. Touched only
     /// by the request's own thread.
     unnamed_os_errors: u8 = 0,
+    /// `waitForSend` ended the wait for the person because they switched
+    /// provider. Touched only by the request's own thread.
+    ended_for_switch: bool = false,
     /// Links the request into `registry` while it is registered. Guarded by
     /// `registry_mutex`, not `mutex`.
     registry_node: std.DoublyLinkedList.Node = .{},
@@ -240,6 +247,9 @@ pub const RequestRecovery = struct {
         };
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=start reason=nothing_waits_for_it", .{});
+        };
+        if (self.end_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=start reason=nothing_waits_for_it", .{});
         };
         const from = resumed orelse Resume{};
         return self.event(.{ .start = .{
@@ -577,6 +587,27 @@ pub const RequestRecovery = struct {
         return recovery.waitsForUser(&self.state);
     }
 
+    /// Takes a provider switch the person made while the request waits for
+    /// them: true when it ends the wait (`endedForSwitch`). A request that
+    /// waits only for time drops it, with a trace.
+    pub fn takeEndForSwitch(self: *RequestRecovery) bool {
+        const flag = self.end_flag orelse return false;
+        if (!flag.swap(false, .seq_cst)) return false;
+        if (self.waitsForUser()) {
+            debug_trace.eventf("recovery", "wait_ended", self.trace_ctx, "reason=provider_switch", .{});
+            self.ended_for_switch = true;
+            return true;
+        }
+        debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=wait reason=not_waiting_for_person", .{});
+        return false;
+    }
+
+    /// Whether `waitForSend` ended the wait for the person because they
+    /// switched provider.
+    pub fn endedForSwitch(self: *const RequestRecovery) bool {
+        return self.ended_for_switch;
+    }
+
     /// Whether the request ended because its `retry_budget_ms` passed.
     pub fn budgetExhausted(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
@@ -588,15 +619,17 @@ pub const RequestRecovery = struct {
     /// Waits for the module's next send, delivering `tick` every
     /// `wait_tick_ms`, `user_continue` when the continue flag is set or
     /// `sign_in_renewed` finds a new login, and `sign_in_closed` when the
-    /// sign-in closed flag is set. Returns null when the cancel flag is set
-    /// or the retry budget already ended the request; the caller checks
-    /// `budgetExhausted` before running its cancel path.
+    /// sign-in closed flag is set. Returns null when the cancel flag is set,
+    /// the retry budget already ended the request, or the person switched
+    /// provider while it waited for them; the caller checks
+    /// `budgetExhausted` and `endedForSwitch` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
             if (self.cancel_flag.load(.seq_cst)) return null;
             if (self.budgetExhausted()) return null;
+            if (self.takeEndForSwitch()) return null;
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };
@@ -1308,6 +1341,39 @@ test "a host that can ask resends a blocked reply at once, then shows the questi
     continue_flag.store(true, .seq_cst);
     try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
     try std.testing.expectEqual(@as(u16, 5), request.attempt());
+}
+
+test "a provider switch ends a wait for the person with no send, and nothing else" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var end_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    request.end_flag = &end_flag;
+    defer request.deinit();
+
+    // A switch from before the request answers none of its waits.
+    end_flag.store(true, .seq_cst);
+    _ = try request.start(false, null);
+    try std.testing.expect(!end_flag.load(.seq_cst));
+
+    // A wait to resend after a server error is not the person's to end.
+    try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .server }));
+    end_flag.store(true, .seq_cst);
+    try std.testing.expect((try request.waitForSend()) != null);
+    try std.testing.expect(!request.endedForSwitch());
+    try std.testing.expect(!end_flag.load(.seq_cst));
+
+    try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .rejected }));
+    const attempts = request.attempt();
+    end_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(@as(?Send, null), try request.waitForSend());
+    try std.testing.expect(request.endedForSwitch());
+    try std.testing.expect(!cancel_flag.load(.seq_cst));
+    try std.testing.expectEqual(attempts, request.attempt());
 }
 
 test "a healthy request shows nothing and reports no recovery" {

@@ -7253,7 +7253,12 @@ test "natural completion keeps its exit when the deadline passes during the outp
             const pids = if (absoluteFileExists(self.pid_path)) try readPidsForTest(run_alloc, self.pid_path) else try run_alloc.alloc(std.posix.pid_t, 0);
             defer run_alloc.free(pids);
             defer stopProcessesForTest(pids);
-            if (!absoluteFileExists(self.on_time_path)) return false;
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
 
             const result = try outcome;
             try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7578,7 +7583,12 @@ test "natural completion marks output incomplete when the deadline cuts leftover
                 .on_output_chunk = SlowOutputConsumer.onChunk,
             }, run_alloc, command, self.workspace);
             defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
-            if (!absoluteFileExists(self.on_time_path)) return false;
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
 
             const command_result = (try outcome).command_result.?;
             try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
@@ -7875,27 +7885,28 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
                 .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
             );
             defer thread.join();
-            var result: ?CommandExecutionResult = null;
-            var cancelled = false;
-            if (executeCommand(.{
+            const outcome = executeCommand(.{
                 .max_command_output_bytes = 4096,
                 .cancel_flag = &cancel,
                 .timeout_ms = timeout_ms,
                 .timeout_started_ms = started_ms,
-            }, std.testing.allocator, self.command, self.workspace)) |value| {
-                result = value;
-                cancelled = value.cancelled;
-            } else |err| switch (err) {
-                error.Cancelled => cancelled = true,
-                else => {
-                    try std.testing.expectEqual(error.Cancelled, err);
-                    cancelled = true;
-                },
+            }, std.testing.allocator, self.command, self.workspace);
+            defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
+            // A slow start ends before the trap: the cancel comes before the
+            // shell runs, or late, after the deadline. Any other error is real.
+            if (!absoluteFileExists(self.ready_path)) {
+                if (outcome) |_| {} else |err| switch (err) {
+                    error.Cancelled, error.CancelledBeforeExecution, error.TimeoutExpired => {},
+                    else => return err,
+                }
+                return false;
             }
-            defer if (result) |value| std.testing.allocator.free(value.output);
-            if (!absoluteFileExists(self.ready_path)) return false;
 
-            try std.testing.expect(cancelled);
+            if (outcome) |value| {
+                try std.testing.expect(value.cancelled);
+            } else |err| {
+                try std.testing.expectEqual(error.Cancelled, err);
+            }
             try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
             try std.testing.expect(absoluteFileExists(self.term_path));
             const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);

@@ -1253,6 +1253,7 @@ pub fn Runtime(comptime App: type) type {
             agent.total_input_tokens = 0;
             agent.total_output_tokens = 0;
             agent.total_web_search_requests = 0;
+            forgetRoutedModel(agent);
             if (comptime runtime_profile.allows(App, .js_host_sessions)) {
                 try beginFreshJsHostSession(app, agent, carried);
             }
@@ -3725,6 +3726,13 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
             agents.storeTotal(&agent.total_web_search_requests, 0);
+            forgetRoutedModel(agent);
+        }
+
+        /// The routed model belongs to the session that ran the turn, so a
+        /// session the agent starts or resumes shows none until its own reply.
+        fn forgetRoutedModel(agent: *AppAgent) void {
+            if (comptime agents.hasAgentField(App, "routed_model")) agent.routed_model = .{};
         }
 
         /// The agent's conversation, preferences, and totals from a resumed
@@ -3766,6 +3774,7 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
             agents.storeTotal(&agent.total_web_search_requests, 0);
+            forgetRoutedModel(agent);
         }
 
         fn hydrateResumedSession(
@@ -5315,14 +5324,14 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(excerpt);
             const session_id = activeSessionId(agent) orelse return .no_session;
             const title_model = titleModelFor(app, agent, app.sessionTitleModel(agent)) orelse
-                return .{ .unavailable = "this provider has no title model" };
+                return .{ .unavailable = session_title_generation.no_title_model_text };
             return switch (spawnTitleTask(app, agent, session_id, title_model, excerpt, .recent_messages)) {
                 .spawned => |task| started: {
                     agent.session_persistence.title_generation.startRename(task);
                     debug_trace.logf("session", "event=title_rename_started session={s}", .{session_id});
                     break :started .started;
                 },
-                .no_sign_in => .{ .unavailable = "the title model needs a sign-in that this provider takes" },
+                .no_sign_in => .{ .unavailable = session_title_generation.needs_sign_in_text },
                 .failed => |err| .{ .failed = err },
             };
         }
@@ -5355,17 +5364,19 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_title")) return false;
             const task = agent.session_persistence.title_generation.takeCompletedRename() orelse return false;
             defer task.destroy();
+            // An answer for another session, title or failure, says nothing
+            // about the one on screen now.
+            const active_id = activeSessionId(agent) orelse "";
+            if (!std.mem.eql(u8, active_id, task.session_id)) {
+                debug_trace.logf("session", "event=title_rename_apply result=dropped reason=session_changed session={s}", .{task.session_id});
+                return false;
+            }
             const title = task.takeTitle() orelse {
                 debug_trace.logf("session", "event=title_rename_apply result=unavailable session={s}", .{task.session_id});
                 try writeTitleRenameKept(app, agent, task.failure_reason orelse .spawn_failed, task.failure_detail);
                 return false;
             };
             defer std.heap.c_allocator.free(title);
-            const active_id = activeSessionId(agent) orelse "";
-            if (!std.mem.eql(u8, active_id, task.session_id)) {
-                debug_trace.logf("session", "event=title_rename_apply result=dropped reason=session_changed session={s}", .{task.session_id});
-                return false;
-            }
             renameActiveSession(app, agent, title) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => {
@@ -5416,7 +5427,7 @@ pub fn Runtime(comptime App: type) type {
             switch (start) {
                 .started => try writeTitleRenameNotice(app, agent, .neutral, "naming the session from its recent messages…"),
                 .already_running => try writeTitleRenameNotice(app, agent, .neutral, "already naming the session"),
-                .nothing_to_name => try writeTitleRenameNotice(app, agent, .neutral, "nothing to name yet: send a message first"),
+                .nothing_to_name => try writeTitleRenameNotice(app, agent, .neutral, session_title_generation.nothing_to_name_text),
                 .no_session => try writeTitleRenameNotice(app, agent, .@"error", "no active session to rename"),
                 .unavailable => |why| try writeTitleRenameKeptText(app, agent, why, ""),
                 .failed => |err| try writeTitleRenameKept(app, agent, .spawn_failed, @errorName(err)),
@@ -5505,6 +5516,9 @@ pub fn Runtime(comptime App: type) type {
             const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
 
             try setCachedSessionTitle(app, agent, title);
+            // The person's title wins over one a bare `/rename` still waits
+            // for, also when the save below fails.
+            agent.session_persistence.title_generation.dropRename("person_named");
 
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
@@ -7894,6 +7908,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn closeWritableSessionWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
+            // A bare `/rename` belongs to the session it names: it ends with
+            // it, so the next session can ask for its own.
+            agent.session_persistence.title_generation.dropRename("session_closed");
             // Clear worker hooks before taking write_mutex to keep lock order worker_mutex -> write_mutex.
             clearAcceptedInputHooks(agent);
             const handoff_intent = agent.session_persistence.resume_handoff_intent;
@@ -9045,6 +9062,7 @@ const TestApp = struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
+        routed_model: agents.RoutedModel = .{},
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: Persistence = .{},
         stream: types.StreamState = .{},
@@ -9613,9 +9631,12 @@ test "js-host resume restores transcript context preferences and revision" {
     );
     app.agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .last;
+    // A routed model from the session open before the resume.
+    app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "restored/model", .routed_model = "openai/gpt-5" });
 
     try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
 
+    try std.testing.expect(app.agent().routed_model.routedFor("restored/model") == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
     try std.testing.expectEqualStrings("remember this prompt", app.cards.items[0].text);
@@ -10543,6 +10564,9 @@ test "a fresh session clears usage counters without a durable store" {
     app.agent().total_input_tokens = 43_000;
     app.agent().total_output_tokens = 1_200;
     app.agent().total_web_search_requests = 3;
+    // The model the previous session's last turn was routed to, which the footer shows.
+    app.agent().routed_model.note(.{ .at_ms = 1, .provider = "gateway", .model = "router/coding", .routed_model = "openai/gpt-5" });
+    try std.testing.expectEqualStrings("openai/gpt-5", app.agent().routed_model.routedFor("router/coding").?);
 
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
 
@@ -10550,6 +10574,7 @@ test "a fresh session clears usage counters without a durable store" {
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_input_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_output_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_web_search_requests);
+    try std.testing.expect(app.agent().routed_model.routedFor("router/coding") == null);
 }
 
 test "v2 ultrafast resume applies process overrides without persisting them" {
@@ -15966,6 +15991,32 @@ test "a bare /rename names the session again from its recent messages and keeps 
     try std.testing.expectEqualStrings("Release checklist", saved.title.?);
 }
 
+test "a bare /rename ends with the session it names" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const R = Runtime(TitleGenerationFakeApp);
+    try initTitleTestSession(&app, alloc, paths.workspace);
+    const first: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("slack thread") },
+        .assistant = @constCast("ok"),
+        .execution = .{},
+    } };
+    try app.agent().session.appendHistoryEntry(alloc, first);
+    try std.testing.expectEqual(R.TitleRenameStart.started, try R.startTitleRename(&app, app.agent()));
+    R.closeWritableSession(&app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.title_generation.rename_task == null);
+}
+
 test "a bare /rename that gets no title keeps the old one" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15999,7 +16050,6 @@ test "a bare /rename that gets no title keeps the old one" {
     app.stream_content = "Late model title";
     try std.testing.expectEqual(R.TitleRenameStart.started, try R.startTitleRename(&app, app.agent()));
     try R.renameActiveSession(&app, app.agent(), "Typed title");
-    app.agent().session_persistence.title_generation.dropRename("person_named");
     try std.testing.expect(app.agent().session_persistence.title_generation.rename_task == null);
     _ = try R.pollSessionTitleGeneration(&app, app.agent());
     try std.testing.expectEqualStrings("Typed title", R.cachedSessionTitle(app.agent()).?);

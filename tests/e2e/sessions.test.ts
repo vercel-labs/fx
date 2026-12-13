@@ -3307,15 +3307,18 @@ test.skipIf(!tmuxAvailable())(forkCueTest, async () => {
     await app.session.sendText("/copy nonexistent");
     await app.session.waitForPane((pane) => pane.includes("Copy target not found"), TIMEOUT);
     await app.session.sendText("/fork");
-    await app.session.waitForPane((pane) => pane.includes("enter fork") || pane.includes("Copy target not found"), TIMEOUT);
+    // The note can hold the key row, so wait for the menu's own header.
+    await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).rows[0]?.startsWith("Fork 1") ?? false, TIMEOUT);
     // The first Ctrl+C keeps /fork open and arms the exit.
     await app.session.sendKeys("C-c");
     const armed = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("press c"), TIMEOUT);
     // At 40 columns the note has no room beside the cue, so it waits.
+    expect(inlineMenu(armed.split("\n")).rows[0]).toStartWith("Fork 1");
     expect(inlineMenu(armed.split("\n")).hint.trimEnd()).toBe("press ctrl+c again to exit");
     // At 46 columns it fits beside the whole cue.
     await app.session.resizeWindow(46, 24);
     const wide = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("Copy target"), TIMEOUT);
+    expect(inlineMenu(wide.split("\n")).rows[0]).toStartWith("Fork 1");
     expect(inlineMenu(wide.split("\n")).hint).toStartWith("press ctrl+c again to exit");
     await app.session.sendKeys("Escape");
     await app.session.waitForPane((pane) => !pane.includes("Fork 1"), TIMEOUT);

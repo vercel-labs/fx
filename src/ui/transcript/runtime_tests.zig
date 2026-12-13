@@ -662,7 +662,7 @@ fn commitPreparedPartiallyForTest(
         .committed_cursor_row = cursor_row,
         .committed_cursor_col = cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(cursor_row, 0),
+        .cut = scrollCutForTest(cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 }
@@ -971,7 +971,7 @@ fn enterRendererDerivedSemanticRecovery(
         .committed_cursor_row = attempt_prepared.cursor.cursor_row,
         .committed_cursor_col = attempt_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row, accepted_semantic_rows),
+        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -1088,14 +1088,13 @@ fn testSelectionInArea(
 }
 
 /// The cut fx names for a frame the terminal took up to the scroll after
-/// its document append (`terminal_diff.FrameCut`): `scrolled_rows` rows
-/// moved up whole, and no row was written in part. Every partial write
-/// fx commits names a cut; only a shadow that failed to feed names none.
-fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_diff.FrameCut {
+/// its document append (`terminal_diff.FrameCut`): the rows it scrolled
+/// moved up whole, and no row was written in part. Every partial write fx
+/// commits names a cut; only a shadow that failed to feed names none.
+fn scrollCutForTest(cursor_row: u16) render_engine.terminal_diff.FrameCut {
     return .{
         .cursor_row = cursor_row,
         .phase = .after_document_append,
-        .scrolled_rows = scrolled_rows,
     };
 }
 
@@ -1181,7 +1180,7 @@ fn enterResizeReflowRecoveryWithAcceptedRows(
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = shadow_state,
-        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2, accepted_rows) else null,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     if (shadow_state == .committed) {
@@ -1274,7 +1273,7 @@ fn consumeRendererRecoveryAttempt(
         .committed_cursor_row = transition.cursor_row,
         .committed_cursor_col = transition.cursor_col,
         .shadow_state = shadow_state,
-        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row, committed_inline_rows) else null,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     if (shadow_state == .committed) {
@@ -2308,7 +2307,7 @@ test "uncommitted stable-origin append retries from the materialized source endp
         .committed_cursor_row = stable_prepared.cursor.cursor_row,
         .committed_cursor_col = stable_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row, 0),
+        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -2514,7 +2513,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(first_transition.cursor_row, 0),
+        .cut = scrollCutForTest(first_transition.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -2565,7 +2564,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
+        .cut = scrollCutForTest(repeated_transition.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -2718,7 +2717,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
+        .cut = scrollCutForTest(repeated_transition.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4249,7 +4248,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(first_transition.cursor_row, 0),
+        .cut = scrollCutForTest(first_transition.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4304,7 +4303,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
+        .cut = scrollCutForTest(repeated_transition.cursor_row),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -8740,13 +8739,13 @@ test "writeTranscriptClassified records raw entry class" {
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
 }
 
-test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, or is followed by it (D108)" {
+test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, wherever later lines put it (D108)" {
     const alloc = std.testing.allocator;
     var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancelling(alloc, &metrics, .ask);
+    const line = try runtime.writeTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -8755,7 +8754,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
     }
-    try runtime.finishTurnCancelling(alloc, &metrics, .ask);
+    try runtime.finishTurnCancelling(alloc, &metrics, line, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -8763,21 +8762,36 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "Cancelled"));
     }
 
-    // A line that came after "Cancelling" stays, and "Cancelled" follows it.
+    // A line that came after "Cancelling" stays below it, and "Cancelled"
+    // takes the Cancelling line's own place.
     var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer later.deinit(alloc);
     var later_metrics = Metrics{};
-    try later.writeTurnCancelling(alloc, &later_metrics, .ask);
+    const later_line = try later.writeTurnCancelling(alloc, &later_metrics, .ask);
     try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
-    try later.finishTurnCancelling(alloc, &later_metrics, .ask);
+    try later.finishTurnCancelling(alloc, &later_metrics, later_line, .ask);
     var source = try later.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
     const cancelled_at = std.mem.find(u8, source.bytes, "Cancelled").?;
-    try std.testing.expect(later_at < cancelled_at);
-    // One cancel asks what fx can do differently once, on its first line.
+    try std.testing.expect(cancelled_at < later_at);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "Cancelled"));
+    // One cancel asks what fx can do differently once, on its own line.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "What can fx do differently?"));
     try std.testing.expect(std.mem.find(u8, source.bytes, "What can fx do differently?").? < later_at);
+
+    // When the line is gone, as after a clear, "Cancelled" goes below.
+    var cleared: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer cleared.deinit(alloc);
+    var cleared_metrics = Metrics{};
+    const cleared_line = try cleared.writeTurnCancelling(alloc, &cleared_metrics, .ask);
+    cleared.clearTranscript(alloc);
+    try cleared.finishTurnCancelling(alloc, &cleared_metrics, cleared_line, .ask);
+    var cleared_source = try cleared.prepareTranscriptSource(alloc, null);
+    defer cleared_source.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cleared_source.bytes, "Cancelled"));
+    try std.testing.expect(std.mem.find(u8, cleared_source.bytes, "Cancelling") == null);
 }
 
 test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {

@@ -3851,14 +3851,6 @@ pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8,
     return marked orelse written;
 }
 
-/// Writes `bytes` with the color parameters of each SGR sequence left out.
-/// Raw transcript bytes reach the terminal without passing a grid when a frame
-/// appends or replays the document, so with `colors_enabled` off they go
-/// through here and carry no color either.
-pub fn writeWithoutColors(out: *std.Io.Writer, bytes: []const u8) !void {
-    _ = try writeRawStyles(out, .no_colors, bytes, bytes.len);
-}
-
 const RawStyleSequence = struct {
     kind: enum { sgr, hyperlink },
     /// One past the sequence's last byte.
@@ -3964,7 +3956,7 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
     for (cases) |case| {
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
-        try writeWithoutColors(&out.writer, case.in);
+        _ = try writeRawStyles(&out.writer, .no_colors, case.in, case.in.len);
         try testing.expectEqualStrings(case.out, out.written());
     }
 }
