@@ -18,9 +18,10 @@ const repoRoot = join(import.meta.dir, "..", "..");
 const auditScript = join(import.meta.dir, "render-lab", "audit-direct-writes.ts");
 
 // The audit reads every Zig file under src/, about 1.4 million lines in
-// December 2026, and grows with the tree. It took 2 to 3.5 s idle and up to
-// 8 s with twice as many busy processes as CPUs, as a loaded CI runner has,
-// past Bun's 5 s default. 30 s leaves room for a busier runner, a larger
+// December 2026, and grows with the tree. It walks the third of them that
+// name a primitive and took about 2 s idle, 4.5 s with twice as many busy
+// processes as CPUs, as a loaded CI runner has, and 10 s with four times as
+// many, past Bun's 5 s default. 30 s leaves room for a busier runner, a larger
 // tree, and the stale-name test's two runs.
 const REPOSITORY_AUDIT_TIMEOUT_MS = 30_000;
 // Each fixture is an audit of its own, a Bun process. Thirty of them took
@@ -1149,6 +1150,56 @@ describe("tui: direct-write audit", () => {
       }
     }
   });
+
+  test("skips only code that matches no primitive of its table, so a primitive added there is reported in any file", () => {
+    // A copy of the audit with one more primitive, a libc write through an
+    // alias of `std.c`, in a file that names no other primitive and no stdio:
+    // a skip by any list but the audit's table would skip the whole file.
+    const temp = mkdtempSync(join(tmpdir(), "fx-direct-write-new-primitive-"));
+    try {
+      const lab = join(temp, "lab");
+      const root = join(temp, "root");
+      mkdirSync(lab, { recursive: true });
+      writeFileSync(join(lab, "direct-write-rules.ts"), readFileSync(join(import.meta.dir, "render-lab", "direct-write-rules.ts")));
+      writeFrameCommit(root);
+      writeSource(root, "src/core/libc_alias.zig", `
+const c = @import("std").c;
+
+fn rogue(bytes: []const u8) void {
+    _ = c.write(1, bytes.ptr, bytes.len);
+}`);
+      const audit = readFileSync(auditScript, "utf8");
+      const replaceOnce = (text: string, from: string, to: string): string => {
+        expect(text.split(from).length).toBe(2);
+        return text.replace(from, () => to);
+      };
+      const withPrimitive = (pattern: string): string => replaceOnce(
+        replaceOnce(audit, "const primitiveText = {\n", `const primitiveText = {\n  aliasedLibcWrite: ${pattern},\n`),
+        '  if (primitiveText.debugPrint.test(code)) primitives.push("debug_print");\n',
+        '  if (primitiveText.debugPrint.test(code)) primitives.push("debug_print");\n' +
+          '  if (primitiveText.aliasedLibcWrite.test(code)) primitives.push("aliased_libc_write");\n',
+      );
+      const run = (script: string) => {
+        writeFileSync(join(lab, "audit-direct-writes.ts"), script);
+        return spawnSync("bun", [join(lab, "audit-direct-writes.ts"), "--repo-root", root], { cwd: repoRoot, encoding: "utf8" });
+      };
+
+      const unchanged = run(audit);
+      expect(unchanged.stderr).toBe("");
+      expect(unchanged.status).toBe(0);
+
+      const added = run(withPrimitive(String.raw`/\bc\.write\(/`));
+      expect(added.status).toBe(1);
+      expect(added.stderr).toContain("unclassified_direct_write src/core/libc_alias.zig:4 function=rogue primitive=aliased_libc_write: ");
+
+      // A pattern that can match in a part of a line but not in the line's code is refused.
+      const anchored = run(withPrimitive(String.raw`/^c\.write\(/`));
+      expect(anchored.status).toBe(1);
+      expect(anchored.stderr).toContain("primitiveText.aliasedLibcWrite must match in a line's code wherever it matches in a part of it");
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("keeps one render-request authority and no obsolete scheduler", () => {
     const sources = zigSources(join(repoRoot, "src"));

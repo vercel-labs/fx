@@ -17,7 +17,8 @@ import {
 } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -1574,12 +1575,11 @@ async function waitForOnlyChildPid(
 }
 
 async function waitForPath(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
+  try {
+    await waitForCondition(() => existsSync(path), `artifact ${path}`, timeoutMs);
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`timed out waiting for artifact ${path}`);
 }
 
 async function waitForPaneOrDone(

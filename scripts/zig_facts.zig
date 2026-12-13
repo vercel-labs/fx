@@ -1076,11 +1076,7 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
         if (n > 0) try out.writeByte(',');
         const decl = tree.fullVarDecl(entry[1]).?;
         const as_written = decl.ast.init_node.unwrap().?;
-        const value = bindingValue(tree, as_written);
-        const wrapped = switch (tree.nodeTag(as_written)) {
-            .grouped_expression, .@"comptime" => true,
-            else => false,
-        };
+        const value, const wrapped = bindingValue(tree, as_written);
         try out.writeByte('[');
         try writeHex(out, try source.name(decl.ast.mut_token + 1));
         try out.print(",{d},{d},", .{ tree.tokenStart(tree.firstToken(value)), tokenEnd(tree, tree.lastToken(value)) });
@@ -1092,31 +1088,61 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
 }
 
 /// Each name `node`, the object of a field, ends in: a plain name, a
-/// field's name, or an @field call's names, through parentheses and
-/// `comptime`; none for anything else.
+/// field's name, or an @field call's names, through parentheses,
+/// `comptime`, and each side of an `if`, `orelse`, or `catch`, as
+/// `operandNames` reads them; none for anything else.
 fn objectNames(source: *const Source, field_names: *const std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8), node: Ast.Node.Index) Allocator.Error![]const []const u8 {
     const tree = &source.tree;
-    const inner = withoutComptime(tree, node);
-    const token: Ast.TokenIndex = switch (tree.nodeTag(inner)) {
-        .identifier => tree.nodeMainToken(inner),
-        .field_access => tree.nodeData(inner).node_and_token[1],
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return field_names.get(inner) orelse &.{},
-        else => return &.{},
-    };
-    return source.gpa.dupe([]const u8, &.{try source.name(token)});
+    const gpa = source.gpa;
+    var names: std.ArrayList([]const u8) = .empty;
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    defer pending.deinit(gpa);
+    var next: ?Ast.Node.Index = node;
+    while (next) |at| : (next = pending.pop()) {
+        const inner = withoutComptime(tree, at);
+        switch (tree.nodeTag(inner)) {
+            .identifier => try appendNewName(gpa, &names, try source.name(tree.nodeMainToken(inner))),
+            .field_access => try appendNewName(gpa, &names, try source.name(tree.nodeData(inner).node_and_token[1])),
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                for (field_names.get(inner) orelse &.{}) |name| try appendNewName(gpa, &names, name);
+            },
+            .@"orelse", .@"catch" => {
+                const left, const right = tree.nodeData(inner).node_and_node;
+                try pending.appendSlice(gpa, &.{ right, left });
+            },
+            .@"if", .if_simple => {
+                const branches = tree.fullIf(inner).?.ast;
+                if (branches.else_expr.unwrap()) |other| try pending.append(gpa, other);
+                try pending.append(gpa, branches.then_expr);
+            },
+            else => {},
+        }
+    }
+    return names.toOwnedSlice(gpa);
+}
+
+/// Appends `name` to `names` unless it is there.
+fn appendNewName(gpa: Allocator, names: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+    for (names.items) |have| {
+        if (std.mem.eql(u8, have, name)) return;
+    }
+    try names.append(gpa, name);
 }
 
 /// A binding's value as `bindings` reads it: through parentheses,
-/// `comptime`, and `@as(T, x)`, which gives `x`.
-fn bindingValue(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+/// `comptime`, and `@as(T, x)`, which gives `x`; and whether parentheses
+/// or `comptime` wrap it anywhere on the way, such as inside the `@as`.
+fn bindingValue(tree: *const Ast, node: Ast.Node.Index) struct { Ast.Node.Index, bool } {
     var inner = withoutComptime(tree, node);
+    var wrapped = inner != node;
     while (isBuiltinCall(tree.nodeTag(inner)) and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(inner)), "@as")) {
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, inner) orelse break;
         if (params.len != 2) break;
         inner = withoutComptime(tree, params[1]);
+        if (inner != params[1]) wrapped = true;
     }
-    return inner;
+    return .{ inner, wrapped };
 }
 
 /// The byte after `token`.
