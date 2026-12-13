@@ -2188,11 +2188,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
             slow: {
               command: process.execPath,
               args: [join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs")],
-              env: { FX_MCP_DISCOVER_DELAY_MS: "3000" },
+              env: { FX_MCP_DISCOVER_DELAY_MS: "3000", FX_MCP_WIRE_LOG: join(root, "wire.jsonl") },
             },
           },
         }),
       );
+      const listed = () => existsSync(join(root, "wire.jsonl")) && readFileSync(join(root, "wire.jsonl"), "utf8").includes('"method":"tools/list"');
       session = await createResizeSession({
         cmd: `${shellQuote(FX_BIN)} --continue`,
         cwd: workspace,
@@ -2204,18 +2205,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
       await session.waitForPane((text) => text.includes(markers.at(-1)!) && lastRow(text).trim() !== "", 15_000);
-      // Every screen while `slow` connects, and a while after: no MCP words, the footer once, on the last row.
-      const until = Date.now() + 4_500;
-      while (Date.now() < until) {
-        const rows = (await session.capturePane()).replace(/\n$/, "").split("\n");
-        const text = rows.join("\n");
-        expect(text).not.toMatch(/MCP: connecting|Connecting \d+ MCP server/);
-        expect(rows).toHaveLength(30);
-        expect(rows.at(-1)!.trim()).not.toBe("");
-        expect(findFooterBlocks(rows)).toHaveLength(1);
-        expect(text).toContain(markers.at(-1)!);
-        await Bun.sleep(100);
-      }
+      // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
+      let wrong = "";
+      await session.waitForPane((pane) => {
+        const rows = pane.replace(/\n$/, "").split("\n");
+        const fine = !/MCP: connecting|Connecting \d+ MCP server/.test(pane) && rows.length === 30 &&
+          rows.at(-1)!.trim() !== "" && findFooterBlocks(rows).length === 1 && pane.includes(markers.at(-1)!);
+        if (!fine && wrong === "") wrong = pane;
+        return listed();
+      }, 15_000);
+      expect(wrong).toBe("");
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },

@@ -1188,9 +1188,13 @@ describe("/mcp in the shell", () => {
 
   test.skipIf(!tmuxAvailable())("the status line says nothing while healthy MCP servers connect at launch, and no activity row says it", async () => {
     // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
+    const wireDir = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-slow-wire-")));
+    cleanupRoots.push(wireDir);
+    const wireLog = join(wireDir, "wire.jsonl");
+    const listed = () => existsSync(wireLog) && readFileSync(wireLog, "utf8").includes('"method":"tools/list"');
     const root = createRoot({
       mcpServers: {
-        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000" } }),
+        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000", FX_MCP_WIRE_LOG: wireLog } }),
         quick: fixtureServer(),
       },
     });
@@ -1204,13 +1208,14 @@ describe("/mcp in the shell", () => {
     });
     try {
       await tui.waitForComposer(15_000);
-      // While `slow` connects, and a while after, no screen says anything about MCP: a server that connects needs
-      // nothing from the person.
-      const until = Date.now() + 5_000;
-      while (Date.now() < until) {
-        expect(await tui.capturePane()).not.toMatch(/MCP|Connecting \d+ MCP server/);
-        await Bun.sleep(100);
-      }
+      // Until `slow` answers and fx asks for its tools, no screen says anything about MCP: a server that connects
+      // needs nothing from the person.
+      let said = "";
+      await tui.waitForPane((pane) => {
+        if (/MCP|Connecting \d+ MCP server/.test(pane)) said = pane;
+        return listed();
+      }, 15_000);
+      expect(said).toBe("");
       await tui.sendText("/mcp");
       await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
     } finally {
