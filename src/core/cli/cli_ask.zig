@@ -29,6 +29,7 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -5443,22 +5444,57 @@ fn readAskStdinLine(read: ReadStdinLineFn, stdin_ctx: ?*anyopaque, alloc: Alloca
 }
 
 fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
-    dropInputBeforeAnswer();
+    try waitForFreshAnswer();
     return readOwnedLine(alloc, std.Io.File.stdin());
 }
 
-/// Drops what the terminal sent before a prompt showed, so the prompt reads
-/// only an answer given after it: a paste, keys typed ahead, or the rest of
-/// a late probe answer can never answer it (vercel-labs/fx/141). Every
-/// prompt that reads a person's decision from stdin calls it once it
-/// showed, right before it reads: the approval prompt (`readApprovalLine`)
-/// and each MCP question and its review (`readOwnedStdinLine`). Answers
-/// that a pipe feeds stay.
-fn dropInputBeforeAnswer() void {
+/// How long a terminal's input must stay quiet before a prompt reads, after
+/// input was dropped: a paste arrives within a few milliseconds, so its rest
+/// comes inside it. `FX_TEST_PROMPT_QUIET_MS` sets it for tests.
+const fresh_answer_quiet_ms: i64 = 150;
+/// The longest one poll of that wait, so a cancel ends it soon.
+const fresh_answer_poll_ms: i64 = 25;
+
+/// Makes a prompt read only an answer given after it showed: a paste, keys
+/// typed ahead, or the rest of a late probe answer never answers it
+/// (vercel-labs/fx/141). It drops what the terminal holds unread. When it
+/// dropped some, or the late-answer read dropped some before this prompt
+/// (`ask_presentation.takeInputCut`), the rest of a paste may still be
+/// coming, so it goes on dropping until the input is quiet for
+/// `fresh_answer_quiet_ms`. Every prompt that reads a person's decision from
+/// stdin calls it once it showed, right before it reads: the approval prompt
+/// (`readApprovalLine`) and each MCP question and its review
+/// (`readOwnedStdinLine`). Answers that a pipe feeds stay, unwaited.
+fn waitForFreshAnswer() std.Io.Cancelable!void {
     if (comptime host_target.is_wasm) return;
-    const dropped = io_mod.dropUnreadTerminalInput(std.posix.STDIN_FILENO);
+    const fd = std.posix.STDIN_FILENO;
+    if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return;
+    var dropped = io_mod.dropUnreadTerminalInput(fd);
+    const cut = ask_presentation.takeInputCut();
+    if (dropped > 0 or cut) {
+        const quiet_ms = freshAnswerQuietMs();
+        var quiet_since = io_mod.milliTimestamp();
+        while (true) {
+            try io_mod.getIo().checkCancel();
+            const left = quiet_ms - (io_mod.milliTimestamp() - quiet_since);
+            if (left <= 0) break;
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const polled = poll_once.pollOnce(&fds, @min(left, fresh_answer_poll_ms)) catch break;
+            if (polled != .ready) continue;
+            // The read that follows reports a terminal that hung up.
+            if (fds[0].revents & std.posix.POLL.IN == 0) break;
+            dropped += io_mod.dropUnreadTerminalInput(fd);
+            quiet_since = io_mod.milliTimestamp();
+        }
+    }
     // Never the bytes: they may be a secret someone pasted.
-    if (dropped > 0) debug_trace.logf("cli_ask", "prompt dropped input from before it showed bytes={d}", .{dropped});
+    if (dropped > 0 or cut) debug_trace.logf("cli_ask", "prompt reads its answer once the input was quiet: dropped bytes={d} cut_before={}", .{ dropped, cut });
+}
+
+fn freshAnswerQuietMs() i64 {
+    const value = io_mod.getenv("FX_TEST_PROMPT_QUIET_MS") orelse return fresh_answer_quiet_ms;
+    const ms = std.fmt.parseInt(i64, value, 10) catch return fresh_answer_quiet_ms;
+    return std.math.clamp(ms, fresh_answer_quiet_ms, 10_000);
 }
 
 fn readOwnedLine(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
@@ -6194,7 +6230,7 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
-    dropInputBeforeAnswer();
+    try waitForFreshAnswer();
     var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;

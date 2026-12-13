@@ -109,6 +109,9 @@ pub const LateAnswers = struct {
         read_bytes: *usize,
         answer_bytes: *usize,
     ) Outcome {
+        // Once a delivery was dropped, the deliveries after it in this read
+        // may be the rest of the same paste, so none of them counts either.
+        var tainted = false;
         while (self.owed.plain_answer) {
             if (stop.load(.acquire)) return .stopped;
             // Past the deadline, bytes that already wait are still read.
@@ -125,7 +128,14 @@ pub const LateAnswers = struct {
             const n = std.posix.read(fd, &delivery) catch return .hung_up;
             if (n == 0) return .hung_up;
             read_bytes.* += n;
-            answer_bytes.* += self.takeDelivery(delivery[0..n]);
+            if (tainted) {
+                // Never its bytes: they may be a secret someone pasted.
+                debug_trace.logf("ask", "late probe answers: delivery dropped bytes={d} reason=after a dropped delivery", .{n});
+                continue;
+            }
+            const taken = self.takeDelivery(delivery[0..n]);
+            answer_bytes.* += taken;
+            if (taken == 0) tainted = true;
         }
         return .taken;
     }
@@ -274,7 +284,10 @@ test "an answer split across two deliveries is not taken, and the read gives up 
         // The rest comes only once the read took the first part, so the two
         // parts are two deliveries.
         fn rest(read_fd: std.posix.fd_t, write_fd: std.posix.fd_t) void {
+            // A failed yield only spins once more.
             while (unreadBytes(read_fd) > 0) std.Thread.yield() catch {};
+            // A failed write leaves the answer cut, which the test's checks
+            // still hold for: no answer is taken.
             writeAll(write_fd, cursor_answer[4..]) catch {};
         }
     };
@@ -286,6 +299,32 @@ test "an answer split across two deliveries is not taken, and the read gives up 
     try testing.expectEqual(Outcome.timed_out, result.outcome);
     try testing.expectEqual(@as(usize, 0), result.answer_bytes);
     try testing.expectEqual(cursor_answer.len, result.dropped_bytes);
+    try testing.expect(answers.owed.plain_answer);
+}
+
+test "after a dropped delivery, owed replies in a later delivery of the same read are not taken either" {
+    const fds = try testPipe();
+    defer closePipe(fds);
+    var answers: LateAnswers = .{};
+    noteOwed(&answers, false);
+    const Later = struct {
+        // The answer comes only once the read took the key, so it is a
+        // delivery of its own.
+        fn answer(read_fd: std.posix.fd_t, write_fd: std.posix.fd_t) void {
+            // A failed yield only spins once more.
+            while (unreadBytes(read_fd) > 0) std.Thread.yield() catch {};
+            // A failed write leaves no answer, which the checks still hold for.
+            writeAll(write_fd, cursor_answer) catch {};
+        }
+    };
+    try writeAll(fds[1], "k");
+    var later = try std.Io.concurrent(io_mod.getIo(), Later.answer, .{ fds[0], fds[1] });
+    defer later.await(io_mod.getIo());
+    var stop = std.atomic.Value(bool).init(false);
+    const result = answers.read(fds[0], io_mod.milliTimestamp() + 300, &stop);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expectEqual(@as(usize, 0), result.answer_bytes);
+    try testing.expectEqual(1 + cursor_answer.len, result.dropped_bytes);
     try testing.expect(answers.owed.plain_answer);
 }
 

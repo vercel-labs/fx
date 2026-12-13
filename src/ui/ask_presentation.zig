@@ -1161,7 +1161,20 @@ fn settleLateAnswers(at: []const u8) void {
     else
         probe_answers.answers.read(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting);
     late_answers.trace(at, result);
+    // A dropped delivery may have been the start of a paste whose rest is
+    // still coming: the next prompt waits until the input is quiet before it
+    // reads (`cli_ask.zig` `waitForFreshAnswer`).
+    if (result.dropped_bytes > 0) input_cut.store(true, .release);
     releaseLateAnswers();
+}
+
+/// Set when the late-answer read dropped input before a prompt.
+var input_cut = std.atomic.Value(bool).init(false);
+
+/// Whether input was dropped since the last call, so a paste may be coming in
+/// part: a prompt asks it once before it reads (vercel-labs/fx/141).
+pub fn takeInputCut() bool {
+    return input_cut.swap(false, .acq_rel);
 }
 
 /// Puts the terminal's own mode back with no read, for a teardown, which

@@ -4280,8 +4280,9 @@ describe("fx ask's prompts read only answers given after they show", () => {
   });
 
   /// The environment of fx ask on a test terminal: only these names reach it.
-  function ptyAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>, trace: string): Record<string, string> {
+  function ptyAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>, trace: string, quietMs?: number): Record<string, string> {
     const env: Record<string, string> = {
+      ...(quietMs === undefined ? {} : { FX_TEST_PROMPT_QUIET_MS: String(quietMs) }),
       PATH: "/usr/bin:/bin",
       TERM: "xterm-256color",
       FX_SOUND: "0",
@@ -4299,7 +4300,7 @@ describe("fx ask's prompts read only answers given after they show", () => {
   /// Starts fx ask on a test terminal. Its first model reply waits until the
   /// test calls `release`, so the test can put bytes in the terminal's input
   /// before fx asks anything.
-  async function startOnTestTerminal(options: { mcp?: boolean; replyOnly?: boolean } = {}) {
+  async function startOnTestTerminal(options: { mcp?: boolean; replyOnly?: boolean; quietMs?: number } = {}) {
     const { root, home, workspace } = createShortRoot();
     const files = { trace: join(root, "trace.log"), approved: join(root, "approved"), mcpLog: join(root, "elicit.log") };
     mkdirSync(join(home, ".fx"), { recursive: true });
@@ -4355,7 +4356,7 @@ describe("fx ask's prompts read only answers given after they show", () => {
     const pty = await PtySession.launch({
       bin: shellScript === null ? FX_BIN : "/bin/sh",
       args: shellScript === null ? ["ask", "--no-save", "do the task"] : ["-c", shellScript, FX_BIN],
-      env: ptyAskEnv(home, gateway, files.trace),
+      env: ptyAskEnv(home, gateway, files.trace, options.quietMs),
       cwd: workspace,
       dir,
     });
@@ -4393,6 +4394,13 @@ describe("fx ask's prompts read only answers given after they show", () => {
     pty.write(`${answer}\x1b[1;1R`);
   }
 
+  /// Waits until the `nth` prompt that found input cut before it read: it
+  /// reads only once the input was quiet, so an answer typed earlier is dropped.
+  async function readsOnceQuiet(trace: () => string, nth = 1) {
+    const needle = "[cli_ask] prompt reads its answer once the input was quiet";
+    expect(await waitForCondition(() => trace().split(needle).length - 1 >= nth, TIMEOUT)).toBe(true);
+  }
+
   async function exitsZero(pty: PtySession) {
     const exit = await pty.waitForExit(TIMEOUT);
     expect(exit).toEqual({ code: 0, signal: null });
@@ -4408,6 +4416,7 @@ describe("fx ask's prompts read only answers given after they show", () => {
       ask.pty.write(paste);
       ask.release();
       expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+      await readsOnceQuiet(ask.trace);
       ask.pty.write("n\r");
       await exitsZero(ask.pty);
       // The prompt read only the "n" typed after it showed.
@@ -4428,10 +4437,36 @@ describe("fx ask's prompts read only answers given after they show", () => {
     ask.pty.write("y\r");
     ask.release();
     expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    await readsOnceQuiet(ask.trace);
     ask.pty.write("n\r");
     await exitsZero(ask.pty);
     expect(existsSync(ask.files.approved)).toBe(false);
-    expect(ask.trace()).toContain("[cli_ask] prompt dropped input from before it showed bytes=2");
+    expect(ask.trace()).toContain("[cli_ask] prompt reads its answer once the input was quiet: dropped bytes=2 cut_before=false");
+  }, TIMEOUT * 3);
+
+  test("the rest of a paste that comes after the approval prompt showed does not approve", async () => {
+    // A long quiet wait, so the rest surely comes inside it however slow
+    // the test machine is.
+    const ask = await startOnTestTerminal({ quietMs: 3000 });
+    await answerProbe(ask.pty);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    expect(ask.trace()).not.toContain("late probe answers owed");
+    // The paste's first line came before the prompt; its last line, "y",
+    // comes once the prompt shows.
+    ask.pty.write("no thanks\r");
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    ask.pty.write("y\r");
+    // Either the prompt read the "y", and the command runs, or it dropped it
+    // and reads once the input is quiet.
+    const quiet = "[cli_ask] prompt reads its answer once the input was quiet";
+    await waitForCondition(() => existsSync(ask.files.approved) || ask.trace().includes(quiet), TIMEOUT);
+    expect(existsSync(ask.files.approved)).toBe(false);
+    await readsOnceQuiet(ask.trace);
+    ask.pty.write("n\r");
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(false);
+    expect(ask.trace()).toMatch(/\[cli_ask\] prompt reads its answer once the input was quiet: dropped bytes=\d+ cut_before=false/);
   }, TIMEOUT * 3);
 
   test("keys sent after fx ask took its late probe answers reach the shell", async () => {
@@ -4469,6 +4504,7 @@ describe("fx ask's prompts read only answers given after they show", () => {
     // paste answered it.
     expect(await ask.pty.waitForQuietOutput(500, TIMEOUT)).toBe(true);
     expect(ask.pty.output()).not.toContain("mallory");
+    await readsOnceQuiet(ask.trace);
     for (const [answer, nth] of [["alice", 1], ["bob", 2]] as const) {
       if (nth > 1) expect(await ask.pty.waitForOutput(() => count("Enter a value:") >= nth, MCP_TIMEOUT)).toBe(true);
       ask.pty.write(`${answer}\r`);
