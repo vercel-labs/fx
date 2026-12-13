@@ -1138,6 +1138,17 @@ pub const SessionSink = union(enum) {
         self.* = .{ .journal = JournalHandle.of(journaled) };
     }
 
+    /// Puts a journal case's turn progress on record, as the turn's first
+    /// progress does, for the host connection's tests of the cancel mark,
+    /// which goes only while a progress stands (`turnCancelling`).
+    pub fn openProgressForTest(self: SessionSink) void {
+        if (comptime !builtin.is_test) @compileError("openProgressForTest is for tests only");
+        switch (self) {
+            .journal => |journaled| journaled.log().progress_open = true,
+            .none, .v2, .snapshot_store => unreachable,
+        }
+    }
+
     /// The journal of a journal case, untyped, for a test host in `src/core`
     /// that checks the journal's own state: only a file that imports
     /// `libfx_journal.zig` can use it, and only a test build can call it.

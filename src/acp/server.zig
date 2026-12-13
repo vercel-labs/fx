@@ -8037,7 +8037,6 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
 // AbortFirst.
 test "a host's cancel aborts its open request only after fx marks the turn cancelling and sets its cancel flags" {
     const alloc = std.testing.allocator;
-    const libfx_journal = @import("../core/session/libfx_journal.zig");
     const Discard = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
@@ -8095,8 +8094,7 @@ test "a host's cancel aborts its open request only after fx marks the turn cance
     try session.sink.openJournalForTest(alloc, "session", .{ .context = &host, .append_fn = Host.append, .flush_fn = Host.flush }, false);
     defer session.sink.close();
     // The turn's progress is on record, so its mark goes.
-    const journal: *libfx_journal.Journal = @ptrCast(@alignCast(session.sink.journalForTest()));
-    journal.progress_open = true;
+    session.sink.openProgressForTest();
     host.session = session;
     // Only its presence is read.
     var prompt: ActivePrompt = undefined;
