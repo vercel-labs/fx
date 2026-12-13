@@ -887,6 +887,7 @@ test {
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/shell_runtime.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
+    _ = @import("ui/terminal/cooked_typeahead.zig");
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");

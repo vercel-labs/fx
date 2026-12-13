@@ -1918,7 +1918,7 @@ const App = struct {
         self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
         while (true) {
             const exit_cause = try event_loop.run(
-                self.terminal,
+                &self.terminal,
                 &self.should_exit,
                 loop_timeout.active_ms,
                 callbacks,
