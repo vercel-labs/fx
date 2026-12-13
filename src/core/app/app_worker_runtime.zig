@@ -7453,6 +7453,34 @@ test "a waiting cancel notice releases its line's pin only while its own agent i
     try std.testing.expectEqual(@as(u32, 0), agent.closing_cancel_notices.slice()[0].line);
 }
 
+test "a cancel notice whose turn is final while another agent is on the screen changes no line of that screen (D108)" {
+    // #6215's test review: the settle paths ask whose transcript the screen
+    // holds, as the release does, and no test showed it. A hidden agent's
+    // ticks run inside `visitScreen`, which puts its own transcript on the
+    // screen, so here the check only keeps a settle off another agent's.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    // Turn 41's notice waits below turn 42, whose own notice has the slot.
+    try app.cancelRunningTurn(41);
+    const waiting_line = agent.cancel_notice.?.line;
+    try app.endTurn(41);
+    try app.cancelRunningTurn(42);
+    const slot_line = agent.cancel_notice.?.line;
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+
+    app.screen_owner = &app.other_agent;
+    agent.worker.turn_marks.noteFinal(41);
+    agent.worker.turn_marks.noteFinal(42);
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(app.entryLine(waiting_line).?.lifecycle_pinned);
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+    try std.testing.expectEqual(@as(usize, 2), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
+    try std.testing.expectEqual(@as(usize, 0), app.count("Cancelled"));
+    agent.worker.finishProcessing();
+}
+
 test "a waiting cancel notice whose release fails keeps its line, and the next tick releases it (D108)" {
     // #6146's deep review: the notice forgot its line before the release,
     // so a release that failed was never tried again and the pin held every
