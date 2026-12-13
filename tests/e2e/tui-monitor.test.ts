@@ -308,6 +308,13 @@ function recordPath(profile: Profile, id: string): string {
   return join(profile.home, ".fx", "monitors", `${id}.json`);
 }
 
+// Whether the shell's `echo $$` wrote its whole line to `path`. The shell
+// creates the file before it writes the pid, so a test waits for the line,
+// not for the file.
+function pidLineWritten(path: string): boolean {
+  return existsSync(path) && readFileSync(path, "utf8").endsWith("\n");
+}
+
 function pidOf(profile: Profile): number {
   return Number(readFileSync(join(profile.workspace, "pid.txt"), "utf8").trim());
 }
@@ -1162,7 +1169,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.session.sendText("Start both monitors.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
   await shell.session.waitForText("2 monitors", 30_000);
-  await waitFor(() => existsSync(pidFile), "mon-1 pid file", 30_000);
+  await waitFor(() => pidLineWritten(pidFile), "mon-1 pid file", 30_000);
   const pid = Number(readFileSync(pidFile, "utf8").trim());
   expect(processAlive(pid)).toBe(true);
 
@@ -1615,7 +1622,7 @@ scenario("two monitors with the same label get slug and -2 ids and stop cleanly 
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Start two monitors with the same label.");
   await shell.session.waitForReplyAndTurnEnd("THREE_STARTED", 30_000);
-  await waitFor(() => existsSync(pid1File) && existsSync(pid2File), "both pid files");
+  await waitFor(() => pidLineWritten(pid1File) && pidLineWritten(pid2File), "both pid files");
   const pid1 = Number(readFileSync(pid1File, "utf8").trim());
   const pid2 = Number(readFileSync(pid2File, "utf8").trim());
   expect(toolResult(profile, "s1")).toContain("Monitor fx-main-ci (fx main CI) started");
