@@ -4885,14 +4885,36 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
+/// The query and the address are the model's words, so they lose their
+/// escapes (`stripAnsiAlloc`) before the label clips them and adds fx's
+/// "...", which a link or an escape left open would otherwise take.
 fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
-    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, progress);
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
+    };
+    const plain_query = try stripAnsiAlloc(alloc, query);
+    defer if (plain_query.ptr != query.ptr) alloc.free(plain_query);
+    const plain: types.WebSearchProgress = switch (progress) {
+        .query_started => .{ .query_started = plain_query },
+        .results_received => |entry| .{ .results_received = .{ .query = plain_query, .result_count = entry.result_count } },
+    };
+    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, plain);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
 
 fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebFetchProgress) !void {
-    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, progress);
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    const plain_url = try stripAnsiAlloc(alloc, url);
+    defer if (plain_url.ptr != url.ptr) alloc.free(plain_url);
+    const plain: types.WebFetchProgress = switch (progress) {
+        .fetching => .{ .fetching = plain_url },
+        .converting => .{ .converting = plain_url },
+    };
+    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, plain);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
@@ -7437,6 +7459,80 @@ test "ACP command progress joins characters split per call and stream and escape
     const second_text = try capture.progressText(second.call_id);
     defer alloc.free(second_text);
     try std.testing.expectEqualStrings("go \xe2\x82\xac\\xf0\\x90", second_text);
+}
+
+/// The text of a parsed `tool_call_update`'s first content, or null when it
+/// has none. Borrows from `update`.
+fn contentText(update: std.json.Value) ?[]const u8 {
+    const content = update.object.get("content") orelse return null;
+    return content.array.items[0].object.get("content").?.object.get("text").?.string;
+}
+
+// From #6151's review (FXC-4417): a web search's query and a fetch's address
+// are the model's words, and their progress updates sent them with their
+// escapes. They lose them before the label clips them, so fx's "..." is never
+// read into a link that the clip left open.
+test "ACP web progress updates show the query and the address without escapes, with fx's ellipsis outside any link" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const Case = struct { progress: union(enum) { search: types.WebSearchProgress, fetch: types.WebFetchProgress }, shown: []const u8 };
+    for ([_]Case{
+        .{ .progress = .{ .search = .{ .query_started = "\x1b[31mred\x1b[0m query" } }, .shown = "Searching red query" },
+        .{ .progress = .{ .search = .{ .results_received = .{ .query = link ++ "docs\x1b]8;;\x1b\\", .result_count = 2 } } }, .shown = "Found 2 results for [docs](https://a.example)" },
+        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 116) ++ "..." },
+        .{ .progress = .{ .fetch = .{ .fetching = "https://a.example/\x1b[31mpage" } }, .shown = "Fetching https://a.example/page" },
+        .{ .progress = .{ .fetch = .{ .converting = "https://a.example/\x1b[1mpage\x1b[0m" } }, .shown = "Converting https://a.example/page" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.shown});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        switch (case.progress) {
+            .search => |progress| try writeWebSearchProgressUpdate(alloc, &out.writer, "call_web", progress),
+            .fetch => |progress| try writeWebFetchProgressUpdate(alloc, &out.writer, "call_web", progress),
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.shown, contentText(parsed.value).?);
+    }
+}
+
+// #6151's review (FXC-4417): its final updates had tests only for completed
+// shell output.
+test "ACP final tool updates lose their escapes when they fail, hold only escapes, or hold no text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    try ctx.sendToolCallErrorWithCommandResult("call_failed", "\x1b[31mfailed\x1b[0m \x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07", null);
+    try ctx.sendToolCallCompletedWithCommandResult("call_escapes", "\x1b[31m\x1b[0m", null);
+    try ctx.sendToolCallCompletedWithCommandResult("call_none", null, null);
+
+    const Want = struct { id: []const u8, status: []const u8, text: ?[]const u8 };
+    const wants = [_]Want{
+        .{ .id = "call_failed", .status = "failed", .text = "failed docs" },
+        .{ .id = "call_escapes", .status = "completed", .text = "" },
+        .{ .id = "call_none", .status = "completed", .text = null },
+    };
+    var frames = std.mem.splitScalar(u8, capture.out.items, '\n');
+    var seen: usize = 0;
+    while (frames.next()) |frame| {
+        if (frame.len == 0) continue;
+        try std.testing.expect(std.mem.find(u8, frame, "\\u001b") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?;
+        const want = wants[seen];
+        try std.testing.expectEqualStrings(want.id, update.object.get("toolCallId").?.string);
+        try std.testing.expectEqualStrings(want.status, update.object.get("status").?.string);
+        if (want.text) |expected| try std.testing.expectEqualStrings(expected, contentText(update).?) else try std.testing.expect(contentText(update) == null);
+        seen += 1;
+    }
+    try std.testing.expectEqual(wants.len, seen);
 }
 
 test "ACP command output from a worker thread keeps its own lock beside the turn's cards" {

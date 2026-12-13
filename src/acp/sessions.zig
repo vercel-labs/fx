@@ -2400,8 +2400,12 @@ fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_i
     return sendAgentHistoryChunkTo(.{ .state = state }, alloc, session_id, text);
 }
 
+/// An agent message on replay loses its escapes, as the live one does
+/// (`AcpContext.sendAgentTextPart`).
 fn sendAgentHistoryChunkTo(out: HistoryOut, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
-    const chunk = acp_types.ChunkText.of(text) orelse return;
+    const plain = try prompt_handler.stripAnsiAlloc(alloc, text);
+    defer if (plain.ptr != text.ptr) alloc.free(plain);
+    const chunk = acp_types.ChunkText.of(plain) orelse return;
     var message_id: acp_types.MessageIdBuffer = undefined;
     var buffer: std.Io.Writer.Allocating = .init(alloc);
     defer buffer.deinit();
@@ -2422,9 +2426,14 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
     errdefer out.deinit();
     try session_adapter.writeUndeliveredPromptPrefix(&out.writer, texts.len);
     try out.writer.writeAll(":");
+    // Each prompt loses its escapes before fx's line breaks follow it, so a
+    // link or an escape that one leaves open never takes them or the next
+    // prompt when the notice is sent (`sendAgentHistoryChunkTo`).
     for (texts) |text| {
+        const plain = try prompt_handler.stripAnsiAlloc(alloc, text);
+        defer if (plain.ptr != text.ptr) alloc.free(plain);
         try out.writer.writeAll("\n\n");
-        try out.writer.writeAll(text);
+        try out.writer.writeAll(plain);
     }
     return out.toOwnedSlice();
 }
@@ -4982,6 +4991,55 @@ test "eb03: formatPendingInputsNotice formats singular and plural notices with p
         "2 prompts you sent before fx stopped were not delivered:\n\nfirst steer\n\nsecond steer",
         multiple,
     );
+}
+
+// From #6151's review (FXC-4417): the replay sends the notice as an agent
+// message, which loses its escapes as the live one does; the prompts lose
+// theirs first, so a link one of them opens never takes fx's line breaks or
+// the prompt after it.
+test "the not-delivered notice keeps each prompt's escapes to that prompt" {
+    const alloc = std.testing.allocator;
+    const notice = try formatPendingInputsNotice(alloc, &.{ "\x1b]8;;https://a.example\x1b\\first", "second \x1b[31m" });
+    defer alloc.free(notice);
+    const shown = try prompt_handler.stripAnsiAlloc(alloc, notice);
+    defer if (shown.ptr != notice.ptr) alloc.free(shown);
+    try std.testing.expectEqualStrings(
+        "2 prompts you sent before fx stopped were not delivered:\n\n[first](https://a.example)\n\nsecond ",
+        shown,
+    );
+}
+
+// #6151's review (FXC-4417): replayed results that lose their escapes had no
+// test of `planToolCallFrame` itself.
+test "a replayed tool result loses its escapes, a failure's and a shell's too" {
+    const alloc = std.testing.allocator;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(alloc);
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    const replay_sources: ReplaySources = .{ .alloc = alloc, .workspace_root = "/tmp/workspace", .sources = &sources };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { name: []const u8, status: types.PersistedToolStatus, output: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .name = "glob_files", .status = .success, .output = "\x1b[31mred\x1b[0m \x1b]8;;https://a.example\x07docs\x1b]8;;\x07", .shown = "red [docs](https://a.example)" },
+        .{ .name = "glob_files", .status = .failure, .output = "\x1b[1mfailed\x1b[0m", .shown = "failed" },
+        .{ .name = "shell", .status = .success, .output = "{\"state\":\"completed\",\"output_delta\":\"\\u001b[32mok\\u001b[0m\\n\"}", .shown = "ok\n" },
+    }) |case| {
+        errdefer std.debug.print("{s} {t}\n", .{ case.name, case.status });
+        const call: types.ToolCall = .{ .id = "call_1", .name = case.name, .arguments_json = "{}" };
+        const result: types.PersistedToolResult = .{
+            .tool_call_id = try arena.dupe(u8, "call_1"),
+            .tool_name = try arena.dupe(u8, case.name),
+            .status = case.status,
+            .output = try arena.dupe(u8, case.output),
+            .output_bytes = case.output.len,
+            .stored_output_bytes = case.output.len,
+        };
+        const frame = try planToolCallFrame(arena, builtin_tools.registry, null, &identities, replay_sources, call, result);
+        try std.testing.expectEqualStrings(case.shown, frame.content_text.?);
+    }
 }
 
 test "eb03: ACP session/load and session/resume report pending accepted inputs once without altering history" {
