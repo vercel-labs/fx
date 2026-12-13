@@ -22,9 +22,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { shownFileState } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -2946,12 +2947,11 @@ function createPromptPermissionBoundary(root: string) {
 }
 
 async function waitForPath(path: string, timeoutMs = 3_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(20);
+  try {
+    await waitForCondition(path, () => existsSync(path), timeoutMs);
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`timed out waiting for ${path}`);
 }
 
 async function waitForCondition(
@@ -19036,6 +19036,102 @@ describe("acp: model-independent", () => {
       TIMEOUT,
     );
   }
+
+  test(
+    "a login saved after initialize and first used by session/new starts that session on the team's Token Pass default when nothing chose a model",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-late-login-start-model-");
+      const gateway = startFakeGateway([], {
+        models: tokenPassCatalog(true),
+        usage: tokenPassCreditsReply(true),
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), AI_GATEWAY_API_KEY: undefined, FX_MODEL: undefined, FX_DISABLE_KEYCHAIN: "1" },
+        });
+        const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        // `fx acp login` ran in the client's terminal and saved the login.
+        writeSeededFxAuth(root.home, "team_123");
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const model = created.result.configOptions.find((option: any) => option.id === "model");
+        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a damaged Google login still gets the terminal login on initialize, and session/new names it with auth_required",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-google-damaged-");
+      try {
+        writeFileSync(join(root.home, ".fx", "google-auth.json"), "{\"schema_version\":1,\"accounts\":", { mode: 0o600 });
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "",
+            GEMINI_API_KEY: "",
+            FX_PROVIDER: "google",
+            FX_MODEL: "gemini-4-hydrogen",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            // Anything that leaves loopback goes to a closed port.
+            FX_TEST_GOOGLE_TOKEN_URL: "http://127.0.0.1:9/token",
+            HTTPS_PROXY: "http://127.0.0.1:9",
+            HTTP_PROXY: "http://127.0.0.1:9",
+          },
+        });
+        const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+        expect(initialized.error).toBeUndefined();
+        expect(initialized.result.authMethods.map((method: any) => method.id)).toEqual(["terminal-login"]);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toEqual({ code: -32000, message: "Your saved Google sign-in is damaged. Run fx login google to sign in again." });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a signed-out initialize with --fast or a non-default --effort on a team model still offers the terminal login",
+    async () => {
+      for (const flags of [["--fast"], ["--effort", "high"]]) {
+        const root = createIsolatedRoot("fx-acp-missing-auth-speed-flags-");
+        // The catalog an unsigned request gets lists no team model.
+        const gateway = startFakeGateway([], { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            args: ["acp", "--model", "private/blue-hornbill", ...flags],
+            env: { ...fakeGatewayEnv(root, gateway), AI_GATEWAY_API_KEY: "", FX_MODEL: undefined, FX_DISABLE_KEYCHAIN: "1" },
+          });
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } }, 1) as any;
+          expect([flags, initialized.error]).toEqual([flags, undefined]);
+          expect([flags, initialized.result.authMethods.map((method: any) => method.id)]).toEqual([flags, ["terminal-login"]]);
+          expect([flags, gateway.modelRequests.length]).toEqual([flags, 0]);
+          expect([flags, client.stderr]).toEqual([flags, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "session/load, session/resume, and a provider switch with no sign-in for it answer auth_required with the login hint",

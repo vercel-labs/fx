@@ -1482,18 +1482,69 @@ test("the normal viewport check waits for a running fx's half-written last frame
     const exit = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l" };
     const clearsFirstRow = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" };
     for (const [last, clears] of [[exit, false], [clearsFirstRow, true]] as const) {
-      const whole = tapeBytes([viewer, last]);
       // Each cut leaves the last frame's header or its payload short.
-      for (let cut = tapeBytes([viewer]).length + 1; cut < whole.length; cut += 1) {
-        const tapePath = join(dir, `cut-${cut}.fxtape`);
-        writeFileSync(tapePath, whole.subarray(0, cut));
-        // An async check reads the tape once before its first wait, so this
-        // read finds the frame cut; the timer then writes the rest, as fx does.
+      await checkEachCutBeforeTheRestArrives(dir, tapeBytes([viewer, last]), tapeBytes([viewer]).length + 1, async (tapePath) => {
         const check = expectAltExitToPreserveNormalViewport(tapePath);
-        setTimeout(() => writeFileSync(tapePath, whole), 1);
         if (clears) await expect(check).rejects.toThrow("expect(received).toBe(expected)");
         else await check;
-      }
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Writes each cut of `whole` from `from` on, then runs `check` on it while a
+// 1 ms timer writes the rest, as a running fx does. An async check reads the
+// tape once before its first wait, so that read finds the frame cut. The
+// timer is set before the check starts, since Bun's `expect(...).rejects`
+// waits for its promise in place. Each timer is cleared once its check
+// settles, so a check that settles early leaves no write behind for the
+// caller to find after it removes the dir.
+async function checkEachCutBeforeTheRestArrives(
+  dir: string,
+  whole: Buffer,
+  from: number,
+  check: (tapePath: string) => Promise<void>,
+): Promise<void> {
+  let late: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (let cut = from; cut < whole.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, whole.subarray(0, cut));
+      late = setTimeout(() => writeFileSync(tapePath, whole), 1);
+      await check(tapePath);
+      clearTimeout(late);
+    }
+  } finally {
+    clearTimeout(late);
+  }
+}
+
+// FXC-4225: a check that settled before its 1 ms timer fired left the timer
+// to write into a dir that the test had already removed, and the ENOENT
+// failed whichever test ran next.
+test("the half-written frame check leaves no late write once a check settles early", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-settled-early-"));
+  try {
+    const whole = tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026hrows\x1b[?2026l" }]);
+    const from = whole.length - 3;
+    const gaveUp = join(dir, "gave-up");
+    const passed = join(dir, "passed");
+    mkdirSync(gaveUp);
+    mkdirSync(passed);
+    const giveUp = async () => {
+      throw new Error("gave up early");
+    };
+    await expect(checkEachCutBeforeTheRestArrives(gaveUp, whole, from, giveUp)).rejects.toThrow("gave up early");
+    await checkEachCutBeforeTheRestArrives(passed, whole, from, async () => {});
+    // Timers fire in the order they are due, so this one fires after every
+    // 1 ms timer that the helper set and left.
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    // No rest arrived after its check settled, so each cut is still short.
+    expect(readdirSync(gaveUp).map((name) => [name, readFileSync(join(gaveUp, name)).length])).toEqual([[`cut-${from}.fxtape`, from]]);
+    for (let cut = from; cut < whole.length; cut += 1) {
+      expect(readFileSync(join(passed, `cut-${cut}.fxtape`)).length).toBe(cut);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -8621,7 +8672,7 @@ test.skipIf(!tmuxAvailable())(
       // screen, so nothing reads the project instructions before the first
       // paint (RULES.md R2.2).
       const trace = readFileSync(tracePath, "utf8");
-      const painted = trace.indexOf("resumed history owed rows=");
+      const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
       expect(painted).toBeGreaterThanOrEqual(0);
       expect(started).toBeGreaterThan(painted);
@@ -15762,7 +15813,7 @@ test.skipIf(!tmuxAvailable())(
       // screen, so nothing reads the project instructions before the first
       // paint (RULES.md R2.2).
       const trace = readFileSync(tracePath, "utf8");
-      const painted = trace.indexOf("resumed history owed rows=");
+      const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
       expect(painted).toBeGreaterThanOrEqual(0);
       expect(started).toBeGreaterThan(painted);
@@ -16913,7 +16964,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A question the stop left open is asked again before the turn goes on, and
-// its answer continues that turn once (D116 in
+// its answer continues that turn once (D118 in
 // `tests/tla/session_manager/system-design.md`).
 
 const STOPPED_TOOL_NOTE = "fx stopped while this tool was running";
@@ -17115,6 +17166,68 @@ test.skipIf(!tmuxAvailable())(
         [{ question, answer: "West" }],
       ]);
       expect(requestMessages(sent[0]!.body).filter((text) => text === RESUME_NOTE)).toHaveLength(1);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer to the first of two questions shown again survives a kill while the second one shows",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-pair-");
+    const prompt = "Ask the two questions apart.";
+    const first = "PAIR_FIRST_4471: which color?";
+    const second = "PAIR_SECOND_4471: how many?";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (toolResultsFor(body, "pair_q1").length > 0 && toolResultsFor(body, "pair_q2").length > 0) {
+        return fakeGatewayFinalText("PAIR_ANSWERED_4471");
+      }
+      if (body.includes(prompt)) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "pair_q1", toolName: "ask_user_question", input: { questions: [{ question: first, options: [{ label: "Red" }, { label: "Green" }] }] } },
+          { type: "tool-call", toolCallId: "pair_q2", toolName: "ask_user_question", input: { questions: [{ question: second, options: [{ label: "One" }, { label: "Seven" }] }] } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("UNRELATED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(first, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      active = (await launchFxToQuestion(fixture, gateway, "-c", "second", {}, "2) Green")).session;
+      await active.sendLiteralText("2");
+      await active.waitForText("2) Seven", TIMEOUT);
+      await endFx(active, "SIGKILL");
+      expect(gateway.requests.length).toBe(asked);
+
+      // The answer to the first question was written before the second one
+      // showed, so this launch asks only the second.
+      const third = await launchFxToQuestion(fixture, gateway, "-c", "third");
+      active = third.session;
+      expect(third.box).toContain("2) Seven");
+      expect(third.box).not.toContain("2) Green");
+      await active.sendLiteralText("2");
+      await active.waitForReplyAndTurnEnd("PAIR_ANSWERED_4471", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      expect(toolResultsFor(sent[0]!.body, "pair_q1").map((output) => JSON.parse(output))).toEqual([
+        [{ question: first, answer: "Green" }],
+      ]);
+      expect(toolResultsFor(sent[0]!.body, "pair_q2").map((output) => JSON.parse(output))).toEqual([
+        [{ question: second, answer: "Seven" }],
+      ]);
+      expect(sent[0]!.body).not.toContain(STOPPED_TOOL_NOTE);
+      expect(requestMessages(sent[0]!.body).filter((text) => text.includes(prompt))).toHaveLength(1);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

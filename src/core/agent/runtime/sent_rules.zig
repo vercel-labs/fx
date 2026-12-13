@@ -15,6 +15,9 @@ const Copy = struct {
     stamp: u64,
     /// Null when fx knows only the file's stamp.
     text: ?[]u8,
+    /// The copy came from the gather that the instructions hold, and no turn
+    /// has checked it yet.
+    seeded: bool = false,
 
     fn deinit(self: Copy, alloc: Allocator) void {
         alloc.free(self.path);
@@ -43,11 +46,19 @@ pub const SentRules = struct {
         self.clear(alloc);
         errdefer self.clear(alloc);
         self.instructions = try alloc.dupe(u8, text);
-        for (stamps) |entry| try self.put(alloc, entry.path, entry.stamp, entry.text);
+        for (stamps) |entry| {
+            try self.put(alloc, entry.path, entry.stamp, entry.text);
+            self.copies.items[self.index(entry.path).?].seeded = true;
+        }
     }
 
     pub fn holds(self: *const SentRules, path: []const u8) bool {
         return self.index(path) != null;
+    }
+
+    pub fn isSeed(self: *const SentRules, path: []const u8) bool {
+        const at = self.index(path) orelse return false;
+        return self.copies.items[at].seeded;
     }
 
     /// Sets the copy of `path`, replacing any earlier one. Copies its inputs.
@@ -59,6 +70,7 @@ pub const SentRules = struct {
             if (copy.text) |old| alloc.free(old);
             copy.stamp = stamp;
             copy.text = owned_text;
+            copy.seeded = false;
             return;
         }
         const owned_path = try alloc.dupe(u8, path);
@@ -99,7 +111,9 @@ test "take starts copies from stamps, put replaces a copy, and remove drops it" 
     try std.testing.expect(rules.holds("/w/AGENTS.md"));
     try std.testing.expectEqual(@as(?[]u8, null), rules.copies.items[0].text);
 
+    try std.testing.expect(rules.isSeed("/w/AGENTS.md"));
     try rules.put(alloc, "/w/AGENTS.md", 9, "new text");
+    try std.testing.expect(!rules.isSeed("/w/AGENTS.md"));
     try std.testing.expectEqual(@as(usize, 1), rules.copies.items.len);
     try std.testing.expectEqual(@as(u64, 9), rules.copies.items[0].stamp);
     try std.testing.expectEqualStrings("new text", rules.copies.items[0].text.?);

@@ -94,6 +94,20 @@ pub const State = struct {
         return self.replaceSelectionBounded(alloc, bytes, max_len);
     }
 
+    /// `replaceSelectionOrInsertSliceBounded` for a paste, whose text lands
+    /// exactly as it is (`composer_insertion.State.insertLiteralSlice`).
+    pub fn replaceSelectionOrInsertPastedSliceBounded(
+        self: State,
+        alloc: Allocator,
+        bytes: []const u8,
+        max_len: usize,
+    ) Allocator.Error!InsertResult {
+        if (self.insertion.edit.selectionRange() == null) {
+            return self.insertion.insertLiteralSliceBounded(alloc, bytes, max_len);
+        }
+        return self.replaceSelectionBounded(alloc, bytes, max_len);
+    }
+
     pub fn replaceRangeBounded(
         self: State,
         alloc: Allocator,

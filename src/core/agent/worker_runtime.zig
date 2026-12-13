@@ -1689,8 +1689,10 @@ pub const WorkerRuntime = struct {
     /// Whether a turn other than `turn_id` began after it: its rows and
     /// lines follow `turn_id`'s on the screen, so a notice of `turn_id` says
     /// "Cancelled" below them, never on them
-    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows). False
+    /// for 0, no turn, which no turn begins after.
     pub fn laterTurnBegan(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
@@ -7779,14 +7781,22 @@ test "worker dupeToolResultMemory preserves view_cap_bytes" {
 
 /// A prompt the user typed. A test of another author's prompt sets `author`.
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
+    const prompt_text = try alloc.dupe(u8, text);
+    errdefer alloc.free(prompt_text);
+    const model_copy = try alloc.dupe(u8, model);
+    errdefer alloc.free(model_copy);
+    const api_key = try alloc.dupe(u8, "key");
+    errdefer alloc.free(api_key);
+    const history = try alloc.alloc(types.HistoryTurn, 0);
+    errdefer alloc.free(history);
     return .{
         .author = .user,
-        .prompt = try alloc.dupe(u8, text),
+        .prompt = prompt_text,
         .images = &.{},
-        .model = try alloc.dupe(u8, model),
-        .api_key = try alloc.dupe(u8, "key"),
+        .model = model_copy,
+        .api_key = api_key,
         .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .history = history,
         .grants = try alloc.alloc(types.PermissionGrant, 0),
     };
 }
@@ -10612,8 +10622,11 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     try std.testing.expectEqual(types.PermissionMode.auto, job.permission_mode);
 
     const grant_source = try alloc.alloc(types.PermissionGrant, 1);
+    grant_source[0] = makeGrant(alloc, "read_file", "/tmp/a", 0) catch |err| {
+        alloc.free(grant_source);
+        return err;
+    };
     defer types.freePermissionGrantSlice(alloc, grant_source);
-    grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a", 0);
     try runtime.syncQueuedPromptPermissionState(alloc, grant_source, .{
         .mode = .auto,
     });
@@ -13548,12 +13561,32 @@ test "a plain give-back carries no segment scan or continuation" {
 
 fn makePromptWithHistory(alloc: std.mem.Allocator, text: []const u8, earlier: []const u8) !QueuedPrompt {
     var prompt = try makePrompt(alloc, text, "model");
-    alloc.free(prompt.history);
+    errdefer freeQueuedPrompt(alloc, prompt);
     const history = try alloc.alloc(types.HistoryTurn, 1);
     errdefer alloc.free(history);
     history[0] = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{ .user = .{ .text = @constCast(earlier) } } });
+    alloc.free(prompt.history);
     prompt.history = history;
     return prompt;
+}
+
+test "the test prompt helpers free what they made when an allocation fails" {
+    // From #5973's deep review: makePrompt and makePromptWithHistory left
+    // their earlier copies when a later allocation failed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const plain = try makePrompt(alloc, "hello", "model");
+            defer freeQueuedPrompt(alloc, plain);
+            const with_history = try makePromptWithHistory(alloc, "hello", "earlier");
+            defer freeQueuedPrompt(alloc, with_history);
+            const with_grant = try makePromptWithGrant(alloc, "hello", "model", "read_file", "/tmp/a");
+            defer freeQueuedPrompt(alloc, with_grant);
+            try std.testing.expectEqualStrings("hello", plain.prompt);
+            try std.testing.expectEqualStrings("model", plain.model);
+            try std.testing.expectEqual(@as(usize, 1), with_history.history.len);
+            try std.testing.expectEqualStrings("/tmp/a", with_grant.grants[0].target_path);
+        }
+    }.run, .{});
 }
 
 test "a subagent's worker hands back feedback its cancelled turn left and starts the next run with that run's history" {
@@ -15508,4 +15541,20 @@ test "the pending user prompts count each typed prompt that has not started, kep
     const not_durable = WorkerRuntime.pendingUserPromptsIn(&queued, false);
     try std.testing.expectEqual(@as(usize, 0), not_durable.recorded);
     try std.testing.expectEqual(@as(usize, 3), not_durable.unrecorded);
+}
+
+test "a later turn began after an earlier turn, and after no turn never" {
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    try std.testing.expect(!worker.laterTurnBegan(0));
+    try std.testing.expect(worker.beginDirectProcessing(41));
+    try std.testing.expect(!worker.laterTurnBegan(41));
+    worker.finishProcessing();
+    try std.testing.expect(worker.beginDirectProcessing(42));
+    try std.testing.expect(worker.laterTurnBegan(41));
+    try std.testing.expect(!worker.laterTurnBegan(42));
+    // 0 is no turn: no turn begins after it
+    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
+    try std.testing.expect(!worker.laterTurnBegan(0));
+    worker.finishProcessing();
 }

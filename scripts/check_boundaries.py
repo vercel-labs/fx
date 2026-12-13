@@ -1531,8 +1531,8 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.sources)
-    allowed = dict(rule.picks_allowed_in)
-    for place in allowed:
+    allowed = set(rule.picks_allowed_in)
+    for place, _function in allowed:
         tree.need(place)
     tree.load(sources, names=True)
     for source in sources:
@@ -1562,7 +1562,7 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
                     added = True
         hits = set()
         for span in facts.fn_spans:
-            if span.in_test or allowed.get(source) == span.name:
+            if span.in_test or (source, span.name) in allowed:
                 continue
             inside = names_between(facts.names, starts, span.start, span.end)
             picked = any(name.name in picks for name in inside)

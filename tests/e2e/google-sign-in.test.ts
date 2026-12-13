@@ -1559,6 +1559,154 @@ tmuxTest(
   60_000,
 );
 
+const KEY_FIELD_TYPING_NOTE = "typing not added while the key field is open";
+const KEY_FIELD_PASTE_NOTE = "paste not added while the key field is open; paste again";
+
+// The full transcript hides a key field whose line holds the composer, so
+// fx drops what is typed or pasted there and says so on the transcript's
+// footer (R3.8), never with the key's text (R4.8).
+tmuxTest(
+  "TUI: keys and pastes a subagent's Gemini key field drops under the full transcript show their note on its footer",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-transcript-key-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    const tapePath = join(home, "transcript-key.fxtape");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([]);
+    cleanups.push(() => gateway.stop());
+    const google = startFakeGoogleOAuth({ email: "tui-transcript-key@example.com", sub: "sub-tui-transcript-key-1" });
+    cleanups.push(() => google.stop());
+    const typedKey = "AIzaTRANSCRIPTTYPEDKEY";
+    const pastedKey = "AIzaTRANSCRIPTPASTEDKEY";
+
+    // Main starts the subagent, then main's next request waits for the test,
+    // so the subagent asks for its key under main's running turn.
+    let releaseMain!: () => void;
+    const mainWaits = new Promise<void>((resolve) => (releaseMain = resolve));
+    cleanups.push(() => releaseMain());
+    let mainHeld!: () => void;
+    const mainIsHeld = new Promise<void>((resolve) => (mainHeld = resolve));
+    const geminiServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        if (request.method !== "POST") return Response.json({ models: [] });
+        const body = await request.json();
+        const instruction = typeof body.system_instruction === "string" ? body.system_instruction : "";
+        if (instruction.includes("Generate a short title")) return textReply(body.model, "int_tk_title", "Key");
+        const sent = JSON.stringify(body);
+        if (sent.includes("TRANSCRIPT_KEY_TASK")) {
+          if (sent.includes("call_transcript_key")) {
+            mainHeld();
+            await mainWaits;
+            return textReply(body.model, "int_tk_main_done", "TRANSCRIPT_KEY_MAIN_DONE");
+          }
+          return functionCallReply({
+            model: body.model,
+            id: "int_tk_main",
+            callId: "call_transcript_key",
+            name: "subagent",
+            args: { request: { action: "message", agent: "payer", message: "TRANSCRIPT_KEY_CHILD" } },
+          });
+        }
+        await mainIsHeld;
+        return Response.json(monthlyAllowanceBody, { status: 429, headers: { "retry-after": "30" } });
+      },
+    });
+    cleanups.push(() => geminiServer.stop(true));
+
+    const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "test-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+        FX_AUTO_UPGRADE: "0",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "auth,input,ui",
+        FX_RECORD: tapePath,
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 34,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TRANSCRIPT_KEY_TASK start payer");
+    await mainIsHeld;
+    const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
+    const choice = card.match(/(\d)\) Use a Gemini API key/)?.[1] ?? "1";
+
+    // A shown key field takes every key, Ctrl+O too. The field opens once
+    // the child's worker reads the answer, so Ctrl+O right behind the
+    // answer opens the full transcript first, and the field opens under it.
+    await session.sendHexBytes([Buffer.from(choice).toString("hex"), "0f"]);
+    await session.waitForPane((value) => value.includes(FULL_TRANSCRIPT_FOOTER), TIMEOUT);
+    const footerRow = (pane: string) => pane.trimEnd().split("\n").at(-1) ?? "";
+    const footerSays = (note: string) =>
+      session.waitForPane((value) => {
+        const row = footerRow(value);
+        return row.includes(FULL_TRANSCRIPT_FOOTER) && row.includes(note);
+      }, TIMEOUT);
+
+    // Each typed key, edit, and paste that the hidden field drops says so on
+    // the transcript's footer; a newer note takes the older one's place.
+    await session.sendLiteralText(typedKey);
+    await fileHolds(tracePath, "composer key dropped kind=byte reason=key_field_takes_keys");
+    expect(await session.capturePane()).not.toContain("enter save");
+    await footerSays(KEY_FIELD_TYPING_NOTE);
+    await session.sendHexBytes(["16"]);
+    await footerSays(KEY_FIELD_PASTE_NOTE);
+    await session.sendHexBytes(["1b", "7f"]);
+    await footerSays(KEY_FIELD_TYPING_NOTE);
+    await session.pasteText(pastedKey);
+    const pasted = await footerSays(KEY_FIELD_PASTE_NOTE);
+    expect(pasted).not.toContain(typedKey);
+    expect(pasted).not.toContain(pastedKey);
+
+    // Ctrl+O closes the transcript, and the field shows again, empty.
+    await session.sendHexBytes(["0f"]);
+    const shownAgain = await session.waitForPane(
+      (value) => !value.includes(FULL_TRANSCRIPT_FOOTER) && value.includes("enter save") && value.includes("Paste or type a key"),
+      TIMEOUT,
+    );
+    expect(shownAgain).toMatch(/^┃ \/provider google api-key\s*$/m);
+    expect(shownAgain).not.toContain("\u2022\u2022");
+
+    await session.sendKeys("Escape");
+    await session.waitForPane((value) => !value.includes("enter save"), TIMEOUT);
+    releaseMain();
+    await session.waitForText("TRANSCRIPT_KEY_MAIN_DONE", TIMEOUT);
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("composer key dropped kind=byte reason=key_field_takes_keys");
+    expect(trace).toContain("composer paste dropped");
+    for (const secret of [typedKey, pastedKey]) {
+      expect(trace).not.toContain(secret);
+      expect(tapeHoldsText(tapePath, secret)).toBe(false);
+    }
+    expect(existsSync(join(home, ".fx", "gemini-api-key"))).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 // A turn that does not wait for the sign-in hides the sign-in picker
 // (`composer_menu.SignInPicker.place`), so a key typed under it goes to the
 // composer, never to the hidden code entry, and the entry shows again with

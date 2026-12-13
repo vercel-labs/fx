@@ -59,6 +59,8 @@ const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
+const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
@@ -1425,19 +1427,37 @@ pub fn Runtime(comptime App: type) type {
                     keepRejected(dirs, name, reason);
                     return null;
                 };
-                const taken = dupeResumedAnswer(app.alloc, name, cmd.id) catch {
-                    app.alloc.free(output);
+                defer app.alloc.free(output);
+                const answered = answeredResult(app, agent, arena, open, output) catch |err| {
+                    debug_trace.logf("control", "resumed_answer_kept id={s} err={s}", .{ cmd.id, @errorName(err) });
                     return null;
                 };
-                app.alloc.free(open.result.output);
-                open.result.output = output;
-                open.result.status = .success;
-                open.result.output_bytes = output.len;
-                open.result.stored_output_bytes = output.len;
+                const taken = dupeResumedAnswer(app.alloc, name, cmd.id) catch {
+                    types.freePersistedToolResult(app.alloc, answered);
+                    return null;
+                };
+                types.freePersistedToolResult(app.alloc, open.result.*);
+                open.result.* = answered;
                 debug_trace.logf("control", "resumed_answer_taken id={s} answers={d}", .{ cmd.id, q.answers.len });
                 return taken;
             }
             return null;
+        }
+
+        /// The result `output`, the answer that waited for `open`, gives, as
+        /// a live answer's result is made: within the turn's
+        /// `max_tool_result_bytes`, its whole body in the session behind a
+        /// preview's handle when it is larger (RULES.md R3.7). Owned by
+        /// `app.alloc`.
+        fn answeredResult(app: *App, agent: *AppAgent, arena: Allocator, open: OpenAskCall, output: []const u8) !types.PersistedToolResult {
+            const settings = try agent.worker.turnSettingsCopy(arena);
+            const call: types.ToolCall = .{
+                .id = open.result.tool_call_id,
+                .name = types.user_question_tool_name,
+                .arguments_json = open.arguments_json,
+            };
+            const prepared = try runtime_execution_memory.prepareHostAnswer(arena, SessionRt.childCapability(agent), settings.max_tool_result_bytes, call, output);
+            return execution_memory.makePersistedToolResult(app.alloc, open.result.tool_call_id, open.result.tool_name, .success, prepared.model_output, prepared.memory);
         }
 
         /// Acks the answer `takeResumedAnswer` took and removes its file once

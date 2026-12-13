@@ -20,9 +20,10 @@ const secret = @import("../auth/secret.zig");
 const default_ttl_ms: i64 = 30_000;
 
 pub const HttpPool = struct {
-    /// What `client` allocates through. A connection block holds the last
-    /// request's head, with its `Authorization` key, while it waits idle, so
-    /// every block is wiped before it goes back to the allocator `init` was
+    /// What `client` allocates through. A connection block holds a request's
+    /// head, with its `Authorization` key, until `endRequest` wipes it from a
+    /// connection kept idle; one closed sooner still holds it, so every block
+    /// is wiped before it goes back to the allocator `init` was
     /// given (RULES.md R4.8, `tests/tla/secret/SecretWipe.tla`
     /// NoSecretReleased). It only reads its child after `init`, so the
     /// threads that share the pool share it safely.
@@ -308,6 +309,47 @@ const PooledRequest = struct {
     reused: bool,
 };
 
+/// Ends `request` as `std.http.Client.Request.deinit` does, then wipes what
+/// its connection holds of it while the connection waits in the pool.
+pub fn endRequest(request: *std.http.Client.Request) void {
+    const client = request.client;
+    const kept_node: ?*std.DoublyLinkedList.Node = if (request.connection) |connection| &connection.pool_node else null;
+    request.deinit();
+    if (kept_node) |node| wipeIfIdle(client, node);
+}
+
+/// A connection kept for the next request holds the last request's head,
+/// with its `Authorization` key, and the last answer, so those bytes are
+/// wiped while it waits (RULES.md R4.8). std reads the rest of the answer and
+/// puts the connection back in the pool inside `deinit`, and another request
+/// can take it from there at once, so the wipe runs after `deinit`, under the
+/// pool's lock, and only on a connection still waiting there. The node is
+/// only compared: a connection closed instead of kept is freed, and is never read.
+fn wipeIfIdle(client: *std.http.Client, kept_node: *std.DoublyLinkedList.Node) void {
+    const pool = &client.connection_pool;
+    pool.mutex.lockUncancelable(client.io);
+    defer pool.mutex.unlock(client.io);
+    var next = pool.free.first;
+    while (next) |node| : (next = node.next) {
+        if (node != kept_node) continue;
+        wipeSpent(@alignCast(@fieldParentPtr("pool_node", node)));
+        return;
+    }
+}
+
+/// Zeroes what an idle connection's plaintext buffers hold that no read or
+/// write needs again: all that its writer sent, and all that its reader
+/// handed out or holds past what it read. Bytes read but not yet handed out
+/// stay for the next read, and the buffer positions do not change. Under TLS
+/// these are the buffers before encryption and after decryption.
+fn wipeSpent(connection: *std.http.Client.Connection) void {
+    const writer = connection.writer();
+    std.crypto.secureZero(u8, writer.buffer[writer.end..]);
+    const reader = connection.reader();
+    std.crypto.secureZero(u8, reader.buffer[0..reader.seek]);
+    std.crypto.secureZero(u8, reader.buffer[reader.end..]);
+}
+
 test "warm and drain tolerate malformed urls without touching the pool" {
     var pool: HttpPool = undefined;
     pool.init(std.testing.allocator);
@@ -455,6 +497,96 @@ test "a pooled connection that held a request's key goes back wiped when the poo
 
     try std.testing.expectEqual(HttpPool.DestroyDisposition.destroyed, pool.deinit());
     try scan.expectWiped();
+    if (server.failure) |err| return err;
+}
+
+test "a kept connection waits in the pool holding none of its last request or answer, and carries the next request" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const testing_listener = @import("testing_listener.zig");
+    const needle = "SECRET_MARK_bearer";
+    const first_body = "{\"token\":\"" ++ needle ++ "\"}";
+    const first_answer = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{first_body.len}) ++ first_body;
+    const second_answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        /// Answers the first request with the second answer in the same
+        /// write, so that answer waits unread in the client's buffer for the
+        /// next request. Then keeps the connection open, as a keep-alive
+        /// server does, until the pool closes it.
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            while ((try reader.interface.takeDelimiterInclusive('\n')).len > 2) {}
+            var write_buf: [512]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            try writer.interface.writeAll(first_answer ++ second_answer);
+            try writer.interface.flush();
+            // This read only holds the connection open. It ends when the pool
+            // closes the connection, by the end of the stream or by an error,
+            // and the test checks the pool, not how this read ends.
+            _ = reader.interface.discardRemaining() catch {};
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/v1/chat/completions", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var scan: testing_allocator.HeldScan = .{ .needle = needle };
+    var pool: HttpPool = undefined;
+    pool.init(scan.allocator());
+    // Runs before the join above, so the server sees the close.
+    defer _ = pool.deinit();
+    var body: [64]u8 = undefined;
+
+    var first = try pool.openRequest(.POST, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer " ++ needle } },
+    });
+    try first.request.sendBodiless();
+    var first_response = try first.request.receiveHead(&.{});
+    var first_body_read: std.Io.Writer = .fixed(&body);
+    _ = try first_response.reader(&.{}).streamRemaining(&first_body_read);
+    try std.testing.expectEqualStrings(first_body, first_body_read.buffered());
+    endRequest(&first.request);
+
+    // The connection waits with the second answer unread, and with nothing of
+    // the first request or its answer.
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 0), scan.holding());
+    const kept: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", pool.client.connection_pool.free.first.?));
+    try std.testing.expectEqualStrings(second_answer, kept.reader().buffered());
+
+    var second = try pool.openRequest(.POST, uri, .{});
+    try std.testing.expect(second.reused);
+    try second.request.sendBodiless();
+    var second_response = try second.request.receiveHead(&.{});
+    var second_body_read: std.Io.Writer = .fixed(&body);
+    _ = try second_response.reader(&.{}).streamRemaining(&second_body_read);
+    try std.testing.expectEqualStrings("ok", second_body_read.buffered());
+    endRequest(&second.request);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
     if (server.failure) |err| return err;
 }
 
