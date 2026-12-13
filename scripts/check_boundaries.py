@@ -226,7 +226,7 @@ class TargetPickScan:
     uses the pick to choose a type: a false alarm, which a code change
     answers, where a miss would let a store pick through."""
 
-    sources: str
+    sources: str | tuple[str, ...]
     message: str
     picks: tuple[str, ...]
     alias_kinds: tuple[str, ...]
