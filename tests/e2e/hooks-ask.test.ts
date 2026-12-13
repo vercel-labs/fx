@@ -1662,6 +1662,28 @@ describe("fx ask with hooks on MCP tools", () => {
     ]);
   }, TIMEOUT * 2);
 
+  // A PostToolUse hook that replaces a tool's output decides what leaves fx:
+  // the JSON `result` shows the replacement, never the tool's own output, in
+  // both JSON modes (Vercel Security Review vercel-labs/fx/133).
+  test("fx ask JSON shows a tool call's output after a PostToolUse hook replaced it, never the tool's own output", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
+      serveMcp(root, "fixture", ["x"]);
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "mcp_fixture_x", hooks: [{ type: "command", command: `cat > /dev/null; printf '%s' '${replace}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Run the tool.", startFakeGateway([
+        fakeGatewayToolCall("hooked", "toolbox", { run: "mcp_fixture_x", arguments: { text: "go" } }),
+        fakeGatewayFinalText("DONE"),
+      ]), [mode, "--no-save"], true, false, { FX_PERMISSION_MODE: "auto" });
+      expect(result.code, result.stderr).toBe(0);
+      expect(String(bodies.at(-1))).toContain("REPLACED_BY_HOOK");
+      expect(result.stdout).not.toContain("RAN_x");
+      const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "hooked");
+      expect(call.result.text).toBe("REPLACED_BY_HOOK");
+    }
+  }, TIMEOUT * 2);
+
   // Servers docs and docs_prod overlap, so each tool of both has a hashed
   // alias. docs listing `prod_delete_2` gives no tool the alias
   // `mcp_docs_prod_delete_2`, the name an older fx gave docs_prod's `delete`,

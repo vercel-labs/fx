@@ -23,13 +23,18 @@ from scripts.pgso.toolchain import Toolchain
 
 
 def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
-    """Locate LLVM 22 `opt`, `llvm-as`, `llvm-profdata`, and `libLLVM` if installed."""
+    """Locate LLVM 22 `opt`, `llvm-as`, `llvm-profdata`, and `libLLVM` if installed.
+
+    It looks only in the folder `FX_PGSO_TEST_LLVM_BIN` names, the Homebrew
+    installs, and `PATH`, and runs `opt --version` on what it finds there.
+    A shared temp folder such as /tmp is never searched, since another
+    account on the host could put an `opt` there (vercel-labs/fx/156).
+    """
     candidates: list[pathlib.Path] = []
     if env_bin := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
         candidates.append(pathlib.Path(env_bin))
     candidates.extend(
         [
-            pathlib.Path("/tmp/llvm/bin"),
             pathlib.Path("/opt/homebrew/opt/llvm@22/bin"),
             pathlib.Path("/usr/local/opt/llvm@22/bin"),
         ]
@@ -51,6 +56,39 @@ def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathli
             if lib.exists():
                 return opt, llvm_as, profdata, lib
     return None
+
+
+class LlvmToolDiscoveryTests(unittest.TestCase):
+    """Discovery runs `opt --version` on what it finds, so it must look only
+    where the developer chose or a trusted install put LLVM, never in a
+    folder that another account on the host can write (vercel-labs/fx/156)."""
+
+    def _programs_discovery_runs(self, environ: dict[str, str]) -> list[str]:
+        ran: list[str] = []
+
+        def fake_run(argv, **_kwargs):
+            ran.append(str(argv[0]))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        with (
+            mock.patch.dict(os.environ, environ, clear=True),
+            mock.patch.object(pathlib.Path, "is_file", return_value=True),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+        ):
+            self.assertIsNone(_find_llvm_tools())
+        return ran
+
+    def test_discovery_never_runs_a_tool_from_a_shared_temp_folder(self) -> None:
+        ran = self._programs_discovery_runs({})
+        shared = {pathlib.Path("/tmp"), pathlib.Path("/var/tmp"), pathlib.Path(tempfile.gettempdir())}
+        for program in ran:
+            parents = set(pathlib.Path(program).parents)
+            self.assertFalse(parents & shared, f"discovery ran {program} from a shared temp folder")
+
+    def test_discovery_tries_the_configured_folder_first(self) -> None:
+        ran = self._programs_discovery_runs({"FX_PGSO_TEST_LLVM_BIN": "/opt/example-llvm/bin"})
+        self.assertEqual("/opt/example-llvm/bin/opt", ran[0])
 
 
 class ColdPreMinsizeUnitTests(unittest.TestCase):

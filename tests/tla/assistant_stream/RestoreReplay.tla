@@ -240,6 +240,11 @@ Retint(text, from, to) == Rewrite(text, from, to, TRUE, <<>>, <<>>)
 \* only kept the spans still open would be wrong: fx's text does not nest
 \* strictly, as a heading draws its color again after inline code and ends
 \* its bold with a plain ESC[22m, so a span can end without its own close.
+\* The code also forgets the log at a line end with no style on
+\* (RestoreLog.noteLineEnd), where the retint's stack drops every span and
+\* the terminal has nothing to draw again, so a restore in a marker holds
+\* only its own line's SGRs, which the reply wrap reads back (FXC-4335).
+\* Each reply here is one line, so the model has no line ends.
 
 Logged(lg, tok) ==
     CASE tok.k \in {"open", "sgr", "plain", "attr"} -> Append(lg, tok)
