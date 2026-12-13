@@ -595,7 +595,11 @@ pub const Monitor = struct {
                     // the guess waits for that read: the loop does it once it
                     // sends the request, also when it sent it before this
                     // deadline (`tests/tla/theme/ThemeReads.tla` GuessLast).
+                    // The mark owes the read also when a later switch took
+                    // over the held one's read and could not write its query
+                    // (`ThemeReads.tla` Deadline).
                     debug_trace.logf("theme", "theme_guess_held reason={s}", .{if (self.scheme_request_held) "scheme_request_held" else "read_held"});
+                    self.theme_dirty = true;
                     self.unanswered_light = guess;
                     return;
                 }

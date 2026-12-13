@@ -3514,6 +3514,9 @@ const ThemeQueryTerminal = struct {
     notification_enables: u8 = 0,
     scheme_queries: u8 = 0,
     background_queries: u8 = 0,
+    /// Whether writing the background query fails, as on a terminal that
+    /// went away.
+    background_query_fails: bool = false,
 
     pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
         self.notification_enables += 1;
@@ -3525,6 +3528,7 @@ const ThemeQueryTerminal = struct {
 
     pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
         self.background_queries += 1;
+        if (self.background_query_fails) return error.BrokenPipe;
     }
 };
 
@@ -3662,6 +3666,61 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
         for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
         try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
+    // From #5860's deep review: a switch during a paste held its scheme
+    // request, and after the paste a second switch's background query failed
+    // to write before that switch sent the held request. The failed read kept
+    // COLORFGBG's guess for the request's report but cleared the mark, so the
+    // loop never read the terminal again and nothing settled the guess
+    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+
+        app.input_runtime.paste.on = true;
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        app.input_runtime.paste.on = false;
+        // Before the loop's next pass, the theme is pinned and left again,
+        // and that switch cannot write its query.
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "off");
+        app.terminal.background_query_fails = true;
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist");
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+        // No report comes, so the loop reads the terminal for the guess.
+        app.terminal.background_query_fails = false;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?theme_monitor.QueryRequest, .response_fence), monitor.takeQueryRequest(now));
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, COLORFGBG's light guess settles at the read's
+            // deadline.
+            for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            monitor.poll(now + 10_000);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        }
     }
 }
 
