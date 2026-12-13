@@ -583,7 +583,7 @@ fn clipSummary(
     // The row leaves out a close that closes nothing and an opener after its
     // last cell (`link_rows.appendRowText`, #5352's deep review).
     var held: ?[]const u8 = null;
-    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) {
+    if (display_width.fitsWidthIgnoringAnsi(text, cols)) {
         try link_rows.appendRowText(alloc, &out, text, &held);
         return out.toOwnedSlice(alloc);
     }
@@ -622,6 +622,52 @@ test "a clipped tool group summary closes only a link it holds, at every width" 
             errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
             try link_rows.expectRowsLinkTheirOwnText(row);
         }
+    }
+}
+
+// FXC-4044: the clip measured the whole summary only to see that it fits, so
+// a long one cost each clip its whole length (R2.1).
+test "a clipped tool group summary reads a long text only up to the columns it has" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    var rows: [2][]u8 = undefined;
+    for ([_]usize{ 60, 600 }, &reads, &rows) |words, *read, *row| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "\x1b[32mword\x1b[39m ");
+        const before = display_width.unitReadsForTest();
+        row.* = try clipSummary(alloc, text.items, 20);
+        read.* = display_width.unitReadsForTest() - before;
+    }
+    defer for (rows) |row| alloc.free(row);
+    try std.testing.expectEqualStrings(rows[0], rows[1]);
+    try std.testing.expect(std.mem.endsWith(u8, rows[0], "…\x1b[0m"));
+    try std.testing.expectEqual(reads[0], reads[1]);
+}
+
+test "the tool row clips that keep a tail read a long text only up to the columns they have" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const Clip = enum { diff_stats, tail, word_end };
+    for (std.enums.values(Clip)) |clip| {
+        errdefer std.debug.print("clip {t}\n", .{clip});
+        var reads: [2]usize = undefined;
+        var rows: [2][]const u8 = undefined;
+        for ([_]usize{ 60, 600 }, &reads, &rows) |words, *read, *row| {
+            var body: std.ArrayList(u8) = .empty;
+            for (0..words) |_| try body.appendSlice(scratch, "word ");
+            const before = display_width.unitReadsForTest();
+            row.* = switch (clip) {
+                .diff_stats => try clipKeepingDiffStats(scratch, try std.mem.concat(scratch, u8, &.{ body.items, "+12 -3" }), 40),
+                .tail => try clipKeepingTail(scratch, body.items, " ✓", 40, ""),
+                .word_end => try clipAtWordEnd(scratch, "Ran ", body.items, 0, " ✓", 40, ""),
+            };
+            read.* = display_width.unitReadsForTest() - before;
+        }
+        try std.testing.expectEqualStrings(rows[0], rows[1]);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows[0]) <= 40);
+        try std.testing.expectEqual(reads[0], reads[1]);
     }
 }
 
@@ -892,7 +938,7 @@ fn clipKeepingDiffStats(
     text: []const u8,
     cols: u16,
 ) ![]u8 {
-    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
+    if (display_width.fitsWidthIgnoringAnsi(text, cols)) return try alloc.dupe(u8, text);
     const suffix_start = diffStatsSuffixStart(text) orelse return clipSummary(alloc, text, cols);
     const suffix = text[suffix_start..];
     const suffix_width = display_width.visibleWidthIgnoringAnsi(suffix);
@@ -2872,7 +2918,7 @@ fn isCutEndWord(word: []const u8) bool {
 /// the row ends. The tail stays whole, as `clipKeepingTail` keeps it.
 fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8, words_start: usize, tail: []const u8, cols: u16, restyle: []const u8) ![]const u8 {
     const whole = try std.mem.concat(scratch, u8, &.{ lead, body, tail });
-    if (display_width.visibleWidthIgnoringAnsi(whole) <= cols) return whole;
+    if (display_width.fitsWidthIgnoringAnsi(whole, cols)) return whole;
     const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
     const lead_width = display_width.visibleWidthIgnoringAnsi(lead);
     const column_cut = clipKeepingTail(scratch, try std.mem.concat(scratch, u8, &.{ lead, body }), tail, cols, restyle);
@@ -3014,7 +3060,7 @@ fn clipStoryHeader(scratch: std.mem.Allocator, header: StoryHeader, cols: u16) !
             if (mark_shows) header.mark else "",
             if (mark_shows) header.states else header.states_without_mark,
         });
-        if (display_width.visibleWidthIgnoringAnsi(line) <= cols) return line;
+        if (display_width.fitsWidthIgnoringAnsi(line, cols)) return line;
         if (kept == 0) break;
         kept -= 1;
     }
@@ -3033,7 +3079,7 @@ fn clipStoryHeader(scratch: std.mem.Allocator, header: StoryHeader, cols: u16) !
 /// style, comes back before the tail. The text lives in `scratch`.
 fn clipKeepingTail(scratch: std.mem.Allocator, body: []const u8, tail: []const u8, cols: u16, restyle: []const u8) ![]const u8 {
     const whole = try std.mem.concat(scratch, u8, &.{ body, tail });
-    if (display_width.visibleWidthIgnoringAnsi(whole) <= cols) return whole;
+    if (display_width.fitsWidthIgnoringAnsi(whole, cols)) return whole;
     const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
     if (tail_width * 2 > cols) return try clipSummary(scratch, whole, cols);
     const clipped = try clipSummary(scratch, body, cols - @as(u16, @intCast(tail_width)));

@@ -563,6 +563,9 @@ pub const Monitor = struct {
                     return;
                 }
                 self.theme_dirty = false;
+                // The reply reads the terminal's own background, so it also
+                // ends a read a switch during a hold left to the loop.
+                self.read_held = false;
                 self.notification_light = null;
                 self.unanswered_light = null;
                 self.settled_update = update;
@@ -586,12 +589,13 @@ pub const Monitor = struct {
         self.unanswered_light = null;
         const light = self.notification_light orelse {
             if (unanswered) |guess| {
-                if (self.scheme_request_held) {
+                if (self.scheme_request_held or self.read_held) {
                     // The report the held request asks for can still answer,
-                    // so the guess waits for the read the loop does once it
-                    // sends that request (`tests/tla/theme/ThemeReads.tla`
-                    // GuessLast).
-                    debug_trace.logf("theme", "theme_guess_held reason=scheme_request_held", .{});
+                    // and so can the read a held switch left to the loop, so
+                    // the guess waits for that read: the loop does it once it
+                    // sends the request, also when it sent it before this
+                    // deadline (`tests/tla/theme/ThemeReads.tla` GuessLast).
+                    debug_trace.logf("theme", "theme_guess_held reason={s}", .{if (self.scheme_request_held) "scheme_request_held" else "read_held"});
                     self.unanswered_light = guess;
                     return;
                 }
@@ -857,6 +861,25 @@ test "a report of the reply's mode that comes before the reply leaves one query 
     try std.testing.expect(!monitor.theme_dirty);
 }
 
+test "a reply that a report of its mode came before also ends the read a paste left to the loop" {
+    // From #5740's deep review (follow-up 2): a read was out when a switch
+    // during a paste left its read to the loop, and a report of the reply's
+    // mode came first. The reply settled and cleared the mark, but the
+    // switch's read stayed owed, with nothing left to start it.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1));
+    for (light_response ++ "\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb != null);
+    try std.testing.expect(monitor.takeQueryRequest(3) == null);
+    try std.testing.expect(monitor.query_state == .idle);
+    try std.testing.expect(!monitor.theme_dirty);
+    try std.testing.expect(!monitor.read_held);
+}
+
 test "a report of the other mode that comes while a read waits wins over the read's reply" {
     // From #5329's deep review: a second switch out of a pin, while the
     // first read waited, cleared the report's mark, so the read's stale
@@ -946,6 +969,39 @@ test "a read's deadline after the loop sent a held switch's request still leaves
     try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(2));
     monitor.poll(background_response_timeout_ms);
     try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(background_response_timeout_ms + 1));
+}
+
+test "a read's deadline after the loop sent a held switch's request keeps the switch's guess until that read ends" {
+    // From #5740's deep review (B1): the earlier read's deadline came after
+    // the loop sent the held request, while the switch's read was still owed
+    // to the loop, and settled COLORFGBG's dark guess before that read could
+    // find a light terminal.
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+        try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(false, false, 1));
+        monitor.holdSchemeRequest();
+        try std.testing.expect(monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(2));
+        monitor.poll(background_response_timeout_ms);
+        try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+        // The loop reads for the held switch.
+        const read_ms = background_response_timeout_ms + 1;
+        try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(read_ms));
+        for (response_fence) |byte| _ = monitor.feed(byte, read_ms);
+        try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(read_ms).?);
+        try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, read_ms);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, the guess settles at that read's own deadline.
+            monitor.poll(read_ms + background_response_timeout_ms);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        }
+    }
 }
 
 test "a monitor that is not started asks nothing when fx gives its background back" {

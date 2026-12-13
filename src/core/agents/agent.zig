@@ -44,10 +44,6 @@ pub const CancelNotice = struct {
     /// The line asks what fx can do differently. A cancel that stopped a
     /// request fx was retrying asks nothing.
     asks: bool = true,
-    /// What the main loop did with the turn's finish: saved its end in the
-    /// session's log, or did not, as after a failed write or a finish it
-    /// dropped. Only a saved end keeps the cancel without its mark.
-    end: enum { waiting, saved, not_saved } = .waiting,
 };
 
 /// Who is told the turn of the next prompt built for an agent's worker
@@ -73,6 +69,10 @@ pub const Agent = struct {
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
+    /// An earlier turn's cancel that still says "Cancelling…" once a later
+    /// turn began: the later turn's first write closes that turn's log turn,
+    /// and then it says "Cancelled" (`turn_marks.closed_by_another_turn_is_final`).
+    closing_cancel_notice: ?CancelNotice = null,
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
     /// The card a view shows for a wait only the person can continue, while

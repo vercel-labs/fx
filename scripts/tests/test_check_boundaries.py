@@ -2358,6 +2358,15 @@ class NameFrontDoorTests(unittest.TestCase):
             # level, and the rule took it.
             'pub const tool_name = comptime "toolbox";\n',
             'const name = comptime "toolbox";\npub const tool_name = name;\n',
+            # The #5746 deep review: names that name each other, and
+            # `comptime` in or around parentheses, give no text.
+            'const a = b;\nconst b = a;\npub const tool_name = a;\n',
+            'pub const tool_name = (comptime "toolbox");\n',
+            'pub const tool_name = comptime ("toolbox");\n',
+            # The #5722 gate: Zig rejects a constant that names a
+            # container-level var, and the rule took it.
+            'var name: []const u8 = "toolbox";\npub const tool_name = name;\n',
+            'var name: []const u8 = "toolbox";\nconst alias = name;\npub const tool_name = alias;\n',
         ):
             with self.subTest(text=text):
                 repo = Repo(self)
@@ -2705,12 +2714,22 @@ class ResolveWalkTests(unittest.TestCase):
         self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "the address-space limit is read on Linux")
 class ConstStringsChainTests(unittest.TestCase):
     """zig_facts reads each constant of a chain once for the whole file
     (#5722's deep review): reading the chain again for every constant took
     16.6 s and 2.3 GB for 16,000 constants, in every check."""
 
+    def test_every_constant_of_a_chain_written_last_first_gets_its_text(self) -> None:
+        # The gate of #5746: the first constant reads the whole chain in one
+        # walk, so a text written back only to the walk's first node left
+        # every other constant of the chain with none.
+        count = 50
+        text = f"pub const tool_name = c{count - 1};\n" + "".join(f"const c{i} = c{i - 1};\n" for i in range(count - 1, 0, -1)) + 'const c0 = "toolbox";\n'
+        found = {name: (public, value) for _line, public, name, value in zig_facts.read_text(text).const_strings}
+        expected = {f"c{i}": (False, "toolbox") for i in range(count)} | {"tool_name": (True, "toolbox")}
+        self.assertEqual(expected, found)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the address-space limit is read on Linux")
     def test_a_long_chain_of_constants_is_read_within_a_memory_bound(self) -> None:
         count = 20_000
         text = 'const c0 = "toolbox";\n' + "".join(f"const c{i} = c{i - 1};\n" for i in range(1, count)) + f"pub const tool_name = c{count - 1};\n"
@@ -2733,6 +2752,47 @@ class ConstStringsChainTests(unittest.TestCase):
         found = {zig_facts.text(name): (bool(public), zig_facts.text(value)) for _line, public, name, value in entry["const_strings"]}
         self.assertEqual((True, "toolbox"), found["tool_name"])
         self.assertEqual(count + 1, len(found))
+
+
+class NameChainLookupTests(unittest.TestCase):
+    """zig_facts follows each name's chain of constants once for the whole
+    file, whichever fact reads it first (#5746's deep review): eql, starts,
+    and fields followed the chain again for every call that named it, so N
+    calls through a chain of N constants took N times N lookups."""
+
+    def test_calls_through_long_chains_look_each_name_up_at_most_twice(self) -> None:
+        count = 1_000
+        end = count - 1
+        call = f"    _ = std.mem.eql(u8, n, s{end});\n    _ = @field(w, s{end});\n    _ = try p{end}.spawn(io, .{{}});\n"
+        text = (
+            'const std = @import("std");\n'
+            'const s0 = "agent_turn_settings";\n'
+            + "".join(f"const s{i} = s{i - 1};\n" for i in range(1, count))
+            + "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, count))
+            + "fn f(w: anytype, n: []const u8, io: std.Io) !void {\n"
+            + call * count
+            + "}\n"
+        )
+        program = zig_facts.tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "chain.zig").write_text(text)
+            listing = root / "paths"
+            listing.write_bytes(b"chain.zig\0")
+            output = root / "facts"
+            result = subprocess.run([str(program), str(root), str(listing), str(output), "--lookups"], capture_output=True, timeout=300)
+            self.assertEqual(0, result.returncode, result.stderr[-500:])
+            entry = json.loads(output.read_bytes().splitlines()[0])
+        # A name is looked up once to follow its chain and once more for
+        # const_strings. Every word counts as a name here, so the bound is
+        # generous; reading each chain again took about 4 times N times N.
+        names = len(re.findall(r"[A-Za-z_]\w*", text))
+        self.assertLessEqual(entry["lookups"], 2 * names)
+        facts = zig_facts.read_text(text)
+        self.assertEqual([("str", "agent_turn_settings")] * count, [eql.values[-1] for eql in facts.eql])
+        self.assertEqual([("agent_turn_settings",)] * count, [names for _line, _in_test, names in facts.fields])
+        self.assertEqual([("std", "process", "spawn")] * count, [start.path for start in facts.starts])
 
 
 class QuotedNameTests(unittest.TestCase):

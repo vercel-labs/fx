@@ -3349,6 +3349,68 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP /rename names the session again from its recent messages, or takes the title given",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-session-rename-");
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_MAIN_ANSWER_OK"), {
+        titleResponses: [
+          finalText("ACP Generated Title"),
+          finalText("ACP Renamed Title"),
+          new Response("forbidden", { status: 403 }),
+        ],
+      });
+      const titleUpdates = (messages: any[]) => messages
+        .filter((message) => message.params?.update?.sessionUpdate === "session_info_update" && "title" in message.params.update)
+        .map((message) => message.params.update.title);
+      const savedTitle = () => savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)
+        .filter((line: any) => line.kind === "set" && line.key === "title")
+        .map((line: any) => line.value)).at(-1);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine();
+        expect((await runPrompt(client, "https://example.slack.com/archives/C0123/p1796941198307639", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(savedTitle()).toBe("ACP Generated Title");
+
+        const renamed = await runPrompt(client, "/rename", TIMEOUT);
+        expect(renamed.promptResult.result.stopReason).toBe("end_turn");
+        expect(titleUpdates(renamed.messages)).toEqual(["ACP Renamed Title"]);
+        expect(JSON.stringify(renamed.messages)).toContain("Renamed to \\\"ACP Renamed Title\\\".");
+        expect(gateway.titleRequests).toHaveLength(2);
+        expect(gateway.titleRequests[1]!.body).toContain("from its most recent messages");
+        expect(gateway.titleRequests[1]!.body).toContain("ACP_MAIN_ANSWER_OK");
+        expect(savedTitle()).toBe("ACP Renamed Title");
+
+        const typed = await runPrompt(client, "/rename  Release checklist ", TIMEOUT);
+        expect(typed.promptResult.result.stopReason).toBe("end_turn");
+        expect(titleUpdates(typed.messages)).toEqual(["Release checklist"]);
+        expect(gateway.titleRequests).toHaveLength(2);
+        expect(savedTitle()).toBe("Release checklist");
+
+        // A refused title request keeps the title and says why.
+        const refused = await runPrompt(client, "/rename", TIMEOUT);
+        expect(refused.promptResult.result.stopReason).toBe("end_turn");
+        expect(titleUpdates(refused.messages)).toEqual([]);
+        expect(JSON.stringify(refused.messages)).toContain("Kept \\\"Release checklist\\\": the title model refused the request (forbidden).");
+        expect(savedTitle()).toBe("Release checklist");
+
+        // None of the commands reached the agent's model.
+        expect(gateway.requests).toHaveLength(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP titles a Token Pass session with a Token Pass model",
     async () => {
       const root = createIsolatedRoot("fx-acp-token-pass-title-");
@@ -5661,7 +5723,7 @@ describe("acp: model-independent", () => {
         const notification = await client.readLine() as any;
         expect(notification.method).toBe("session/update");
         expect(notification.params.update.sessionUpdate).toBe("available_commands_update");
-        expect(notification.params.update.availableCommands.map((command: any) => command.name)).toEqual(["compact"]);
+        expect(notification.params.update.availableCommands.map((command: any) => command.name)).toEqual(["compact", "rename"]);
 
         expect((await runPrompt(client, "Save one turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         await client.close();
@@ -5691,7 +5753,7 @@ describe("acp: model-independent", () => {
           }
           const commandsUpdate = updates.find((update) => update.sessionUpdate === "available_commands_update");
           expect(commandsUpdate, method).toBeDefined();
-          expect(commandsUpdate.availableCommands.map((command: any) => command.name), method).toEqual(["compact"]);
+          expect(commandsUpdate.availableCommands.map((command: any) => command.name), method).toEqual(["compact", "rename"]);
           expect(client.stderr).toBe("");
           await client.close();
         }
@@ -8332,6 +8394,73 @@ describe("acp: model-independent", () => {
         expect(resumed.result.stopReason).toBe("end_turn");
         expect(promptRequests).toBe(3);
         expect(occurrenceCount(gateway.requests.at(-1)!.body, prompt)).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await tmux?.kill();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "ACP continueRecovery of a turn stopped at a terminal question asks it again, as ACP asks it live, before the model reads it",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-question-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+      const prompt = "ACP_QUESTION_PROMPT: ask which side";
+      const question = "ACP_STOPPED_QUESTION_4410: which side?";
+      const stoppedNote = "fx stopped while this tool was running";
+      const liveAcpAnswer = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
+      const resultsFor = (body: string) =>
+        ((JSON.parse(body).prompt ?? []) as Array<{ content: unknown }>)
+          .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+          .filter((part: any) => part.type === "tool-result" && part.toolCallId === "acp_stopped_question")
+          .map((part: any) => part.output?.value);
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Stopped question");
+        if (resultsFor(body).length > 0) return finalText("ACP_ASKED_FREEFORM_4410");
+        if (body.includes(prompt)) {
+          return fakeGatewayToolCall("acp_stopped_question", "ask_user_question", {
+            questions: [{ question, options: [{ label: "Left" }, { label: "Right" }] }],
+          });
+        }
+        return finalText("UNRELATED");
+      });
+      let tmux: TmuxSession | null = null;
+      let client: AcpClient | null = null;
+      try {
+        tmux = await TmuxSession.create({
+          cmd: FX_BIN,
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" },
+          isolated: true,
+        });
+        await tmux.waitForComposer(TIMEOUT);
+        await tmux.sendText(prompt);
+        await tmux.waitForText(question, TIMEOUT);
+        process.kill(tmux.processPid(), "SIGKILL");
+        await tmux.kill();
+        tmux = null;
+        const sessionId = savedSessionIds(root.home)[0]!;
+        const asked = gateway.requests.length;
+
+        client = await loadAcpSession(root, gateway, sessionId);
+        const resumed = await continueRecovery(client, 12);
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        const sent = gateway.requests.slice(asked).filter((request) => !request.body.includes(TITLE_GENERATION_MARKER));
+        expect(sent).toHaveLength(1);
+        // ACP shows no question, so the call gets the answer a live call in
+        // ACP gets, never the note that it may have partly run.
+        // The runtime context's change since the terminal joins after it.
+        const results = resultsFor(sent[0]!.body);
+        expect(results).toHaveLength(1);
+        expect(results[0]!.startsWith(liveAcpAnswer)).toBe(true);
+        expect(sent[0]!.body).not.toContain(stoppedNote);
+        expect(occurrenceCount(sent[0]!.body, prompt)).toBe(1);
         expect(client.stderr).toBe("");
       } finally {
         await tmux?.kill();
@@ -25561,6 +25690,142 @@ describe("acp: model-independent", () => {
         expect(afterOther.result.configOptions.find((option: any) => option.id === "mode").currentValue).toBe("ask");
         expect(client.stderr).toBe("");
       } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The client changes the mode while the model is still answering. The tool
+  // call in that answer is the turn's next tool step, so it runs under the new
+  // mode, and the PreToolUse hook reports the mode the step runs under.
+  for (const row of [
+    { saved: "ask", method: "session/set_mode", to: "full-access", reported: "full-access", asked: false, ran: true },
+    { saved: "yolo", method: "session/set_config_option", to: "ask", reported: "ask", asked: true, ran: false },
+  ] as const) {
+    test(
+      `a ${row.method} change to ${row.to} during a turn applies at its next tool step`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
+        const marker = join(root.workspace, "mid-turn-ran.txt");
+        const hookPayload = join(root.root, "pre-tool-use.json");
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true }, permission_mode: row.saved }));
+        mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+        writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+          hooks: { PreToolUse: [{ hooks: [{ type: "command", command: `cat > '${hookPayload}.part' && mv '${hookPayload}.part' '${hookPayload}'` }] }] },
+        }));
+        await trustProjectHooks(root);
+        let modelAsked!: () => void;
+        const asked = new Promise<void>((resolve) => (modelAsked = resolve));
+        let releaseReply!: () => void;
+        const released = new Promise<void>((resolve) => (releaseReply = resolve));
+        const gateway = startFakeGateway([
+          async () => {
+            modelAsked();
+            await released;
+            return fakeShellRun("mid_turn_command", `printf ran > ${JSON.stringify(marker)}`);
+          },
+          finalText("mid-turn done"),
+        ]);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          await client.request("session/new", { mcpServers: [] }, 2);
+          await client.readLine();
+          const promptId = 4;
+          client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "Write the marker." }] } });
+          await asked;
+
+          const params = row.method === "session/set_mode" ? { modeId: row.to } : { configId: "mode", value: row.to };
+          const changed = await client.request(row.method, params, 3) as any;
+          expect(changed.error).toBeUndefined();
+          if (row.method === "session/set_config_option") {
+            expect(changed.result.configOptions.find((option: any) => option.id === "mode").currentValue).toBe(row.to);
+          }
+          releaseReply();
+
+          const messages: any[] = [];
+          let promptResult: any;
+          while (!promptResult) {
+            const message = await client.readLine(TIMEOUT) as any;
+            if (message.id === promptId) promptResult = message;
+            else messages.push(message);
+          }
+          expect(promptResult.result.stopReason).toBe("end_turn");
+          expect({
+            asked: messages.some((message) => message.method === "session/request_permission"),
+            ran: existsSync(marker),
+            reported: JSON.parse(readFileSync(hookPayload, "utf8")).permission_mode,
+          }).toEqual({ asked: row.asked, ran: row.ran, reported: row.reported });
+          expect(gateway.classifierRequests).toHaveLength(0);
+          expect(gateway.evaluationRequests).toHaveLength(0);
+        } finally {
+          releaseReply();
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  // A subagent follows its session's mode at each tool call, as in the
+  // terminal: the work was sent under full access, the client lowers the
+  // session to ask while the child's model answers, and the child's write asks.
+  test(
+    "a subagent's next tool call asks after the client lowers the session to ask during the turn",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-mid-turn-child-mode-");
+      const marker = join(root.workspace, "child-ran.txt");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "yolo" }));
+      const createId = "acp_mode_child";
+      let childAsked!: () => void;
+      const asked = new Promise<void>((resolve) => (childAsked = resolve));
+      let releaseChild!: () => void;
+      const released = new Promise<void>((resolve) => (releaseChild = resolve));
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          if (body.includes("child_write")) return finalText("child done");
+          childAsked();
+          await released;
+          return fakeShellRun("child_write", `printf ran > ${JSON.stringify(marker)}`);
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_CHILD_MODE_REPORT_DONE");
+        if (body.includes(createId)) return finalText("ACP_CHILD_MODE_TURN_DONE");
+        return fakeGatewayToolCall(createId, "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the marker." },
+        });
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine();
+        const promptId = 4;
+        client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "Delegate the marker." }] } });
+        await asked;
+        const changed = await client.request("session/set_mode", { modeId: "ask" }, 3) as any;
+        expect(changed.error).toBeUndefined();
+        releaseChild();
+
+        const messages: any[] = [];
+        let promptResult: any;
+        while (!promptResult) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === promptId) promptResult = message;
+          else messages.push(message);
+        }
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect({
+          asked: messages.some((message) => message.method === "session/request_permission"),
+          ran: existsSync(marker),
+        }).toEqual({ asked: true, ran: false });
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseChild();
         await client?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
