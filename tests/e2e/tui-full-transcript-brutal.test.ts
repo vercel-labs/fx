@@ -413,19 +413,21 @@ done
   return { paths, gateway, totalTools };
 }
 
+/// The first capture of the pane's scrollback that holds every marker.
 async function waitForScrollback(
   session: TmuxSession,
-  marker: string,
+  marker: string | string[],
   timeout = TIMEOUT,
 ): Promise<string> {
+  const markers = typeof marker === "string" ? [marker] : marker;
   const deadline = Date.now() + timeout;
   let latest = "";
   while (Date.now() < deadline) {
     latest = await session.captureFullScrollback();
-    if (latest.includes(marker)) return latest;
+    if (markers.every((needle) => latest.includes(needle))) return latest;
     await Bun.sleep(100);
   }
-  throw new Error(`Timed out waiting for ${marker}.\nScrollback:\n${latest}`);
+  throw new Error(`Timed out waiting for ${markers.join(" and ")}.\nScrollback:\n${latest}`);
 }
 
 async function waitForMode(
@@ -459,6 +461,24 @@ async function waitForTraceAfter(
   throw new Error(
     `Timed out waiting for trace markers ${JSON.stringify(needles)}.\nTrace:\n${appended}`,
   );
+}
+
+/// Waits for the resumed fill to write its last owed row after `startByte`:
+/// a stable commit whose history offset reached its viewport offset. Each
+/// frame that writes rows asks for the next, so the fill ends with no key.
+async function waitForResumedFillDone(tracePath: string, startByte: number): Promise<void> {
+  const commit = /transcript_transition_commit state=stable [^\n]* visual_offset=(\d+) history_visual_offset=(\d+)/g;
+  const deadline = Date.now() + TIMEOUT * 2;
+  let last = "none";
+  while (Date.now() < deadline) {
+    const appended = readFileSync(tracePath).subarray(startByte).toString("utf8");
+    for (const match of appended.matchAll(commit)) {
+      if (match[1] === match[2]) return;
+      last = match[0];
+    }
+    await sleep(25);
+  }
+  throw new Error(`Timed out waiting for the resumed fill to write every owed row; last commit: ${last}`);
 }
 
 /// The resumed fill frames fx committed between its read of Ctrl+O and the
@@ -1660,10 +1680,16 @@ test.skipIf(!tmuxAvailable())(
         ]);
         expect(fillCommitsAfterKeyRead(trace), `slice bytes ${sliceBytes ?? "default"}`).toBeLessThanOrEqual(1);
         await session.waitForPane((pane) => pane.includes(FULL_FOOTER), TIMEOUT);
-        // Closing the screen lets the fill write the rest, the oldest row too.
+        // Closing the screen lets the fill write the rest, the oldest row too,
+        // with no key. A fill frame writes its rows over the screen before it
+        // draws the live view again, so one capture can land inside a frame:
+        // wait for the commit of the last owed row, then for a capture that
+        // holds both ends of the history.
         await session.sendKeys("Escape");
         await session.waitForComposer(TIMEOUT);
-        expect(await waitForScrollback(session, firstChatMarker(config), TIMEOUT * 2)).toContain(HISTORY_DONE);
+        await waitForResumedFillDone(paths.resumedTracePath, traceStart);
+        const history = await waitForScrollback(session, [firstChatMarker(config), HISTORY_DONE], TIMEOUT * 2);
+        expect(countOccurrences(history, HISTORY_DONE)).toBe(1);
         expect(readFileSync(paths.resumedStderrPath, "utf8")).toBe("");
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
