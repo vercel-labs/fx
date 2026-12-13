@@ -2760,7 +2760,11 @@ pub const Session = struct {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const due = try self.host.recordsDue(a);
+        // A session the full disk failed takes the open turn's cancel mark
+        // alone, into its log's reserve (D117): the compaction records, whose
+        // blob it cannot store, wait for a session that can write.
+        const lone_mark = events.len == 1 and events[0] == .turn_cancelling;
+        const due = if (lone_mark and self.handle.failedCause() != null) null else try self.host.recordsDue(a);
         if (due) |records| write_test_controls.holdDueRecords(records.added.len);
         const with_records = if (due) |records| try std.mem.concat(a, sm.Event, &.{ try self.recordLines(a, records), events }) else events;
         const pending = try self.host.pendingCopy(a);
@@ -2962,13 +2966,35 @@ pub const Session = struct {
         defer arena.deinit();
         var batch: std.ArrayList(sm.Event) = .empty;
         defer batch.deinit(self.alloc);
-        try batch.append(self.alloc, .turn_started);
-        if (self.markedContinuation()) |continuation| try batch.append(self.alloc, try continuedItem(arena.allocator(), continuation.extends(), continuation.crashes));
-        try self.appendHeldStarts(self.alloc, &batch, opener);
-        const marked = self.openingMark();
-        if (marked) try batch.append(self.alloc, .turn_cancelling);
+        const marked = try self.openingLinesLocked(self.alloc, arena.allocator(), &batch, opener);
         _ = try self.write(batch.items);
         self.startedTurn(opener, marked);
+    }
+
+    /// The lines that open a log turn for `writing_for`, appended to
+    /// `batch`, and whether they carry that host turn's cancel mark. This is
+    /// the one step where the turn stops being final, before the batch is
+    /// written: a cancel that comes while it is written finds the turn not
+    /// final, or its mark in the batch, so the screen never says "Cancelled"
+    /// for a log turn a launch can resume. A marked batch keeps a final turn
+    /// final, since neither its landing nor its loss lets a launch resume
+    /// the turn (`tests/tla/turn_cancel/TurnCancel.tla` RewriteBegin,
+    /// ShownCancelKept). `a` holds the continued item.
+    fn openingLinesLocked(self: *Session, list_alloc: Allocator, a: Allocator, batch: *std.ArrayList(sm.Event), opener: u64) !bool {
+        try batch.append(list_alloc, .turn_started);
+        if (self.markedContinuation()) |continuation| try batch.append(list_alloc, try continuedItem(a, continuation.extends(), continuation.crashes));
+        // Held start captures go with the line that starts the turn (D98).
+        try self.appendHeldStarts(list_alloc, batch, opener);
+        const marks = if (self.writing_for != 0) self.turn_marks.load(.acquire) else null;
+        const was_final = if (marks) |m| m.isFinal(self.writing_for) else false;
+        if (marks) |m| m.clearFinal(self.writing_for);
+        // Read after the clear, so a cancel that came before it is in the batch.
+        const marked = self.openingMark();
+        if (marked) {
+            try batch.append(list_alloc, .turn_cancelling);
+            if (was_final) self.noteFinal(self.writing_for);
+        }
+        return marked;
     }
 
     /// Whether the write that opens a log turn for `writing_for` carries
@@ -3487,9 +3513,9 @@ pub const Session = struct {
     pub fn saveRecovery(self: *Session, record: types.RecoveryRecordWrite) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        // A failed turn left open is not the turn the record belongs to: the
-        // fresh turn's first write takes it (D98).
-        if (!self.turn_open or self.turn_stale) return false;
+        // A log turn another turn owns, or a failed turn left open, is not
+        // the turn the record belongs to: its own first write takes it.
+        if (!self.openTurnTakesLocked()) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3594,7 +3620,7 @@ pub const Session = struct {
         // Only the turn this token opened takes it now: a failed turn left
         // open waits for the fresh turn that replaces it, and a turn opened
         // for an earlier commit never takes it.
-        const now = place == .start and self.turn_open and !self.turn_stale and self.turn_token == token;
+        const now = place == .start and self.openTurnTakesLocked() and self.turn_token == token;
         if (now) _ = try self.write(&.{.{ .item = capturePiece(data) }});
         self.captures.appendAssumeCapacity(.{ .data = data, .place = place, .turn = token, .written = now });
         return now;
@@ -3681,7 +3707,7 @@ pub const Session = struct {
     pub fn saveBridgeCall(self: *Session, record: types.BridgeCallRecord) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open) return error.NoOpenTurn;
+        if (!self.openTurnTakesLocked()) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3696,7 +3722,7 @@ pub const Session = struct {
     pub fn markYielded(self: *Session) !bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open or self.turn_stale) return false;
+        if (!self.openTurnTakesLocked()) return false;
         _ = try self.write(&.{.{ .item = .{ .type = yielded_type, .data = "{}" } }});
         return true;
     }
@@ -3806,9 +3832,12 @@ pub const Session = struct {
     /// session's lock and `host.write_lock`. A failed write is traced and
     /// leaves the turn unmarked, so the marker's next scan writes it once
     /// writes work again (`tests/tla/turn_cancel/TurnCancel.tla`
-    /// MarkSync(FALSE)); a store a disk fault poisoned takes no later write
+    /// MarkSync(FALSE)). A store a disk fault poisoned takes no later write
     /// (D40), and then the turn's end, or the next launch's repair of an
-    /// open turn, decides.
+    /// open turn, decides, but for one case: when the full disk refused a
+    /// write before it touched the log, the mark still lands in the log's
+    /// reserve (D117, `tests/tla/turn_cancel/TurnCancel.tla`
+    /// FullDiskCancelKept).
     fn writeCancelMarkHeld(self: *Session) void {
         const written = if (builtin.is_test and test_cancel_mark_write_fails) error.OutOfMemory else self.writeLocked(&.{.turn_cancelling});
         _ = written catch |err| {
@@ -3994,7 +4023,7 @@ pub const Session = struct {
     pub fn saveModelRecovery(self: *Session, status: types.RouteRecoveryStatus) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open) return error.NoOpenTurn;
+        if (!self.openTurnTakesLocked()) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -4557,12 +4586,7 @@ pub const Session = struct {
         const opens = !self.turn_open;
         var marked = false;
         if (opens) {
-            try batch.append(a, .turn_started);
-            if (self.markedContinuation()) |continuation| try batch.append(a, try continuedItem(a, continuation.extends(), continuation.crashes));
-            // Held start captures go with the line that starts the turn (D98).
-            try self.appendHeldStarts(a, &batch, opener);
-            marked = self.openingMark();
-            if (marked) try batch.append(a, .turn_cancelling);
+            marked = try self.openingLinesLocked(a, a, &batch, opener);
             const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
                 if (bytes.len > max_inline_piece_bytes) break true;
                 if (review) |data| if (data.len > max_inline_piece_bytes) break true;
@@ -4602,6 +4626,9 @@ pub const Session = struct {
             }
             if (display) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, tool_display_output_type, data) });
+            }
+            if (try encodeToolResultViewCap(a, event)) |data| {
+                try batch.append(a, .{ .item = try self.itemAs(a, tool_result_view_cap_type, data) });
             }
             if (event == .user and author != .user) {
                 try batch.append(a, .{ .item = try self.itemAs(a, author_type, try encodeAuthor(a, author)) });
@@ -4645,13 +4672,11 @@ pub const Session = struct {
         self.open_owner = self.writing_for;
         self.open_mark_asked = cancel_marked or self.markAskedFor(self.open_owner);
         registerOpenTurn(self);
+        // A turn whose last log turn another's write closed stopped being
+        // final before this batch was written (`openingLinesLocked`).
         if (cancel_marked) {
             debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d} host_turn={d} with=turn_start", .{ self.id(), self.last_turn, self.open_owner });
             self.noteFinal(self.open_owner);
-        } else if (self.turn_marks.load(.acquire)) |marks| {
-            // A turn whose last log turn another's write closed can resume
-            // again from this one, until its end or its mark is synced.
-            marks.clearFinal(self.open_owner);
         }
         // A cancel that came while the turn's first write ran found no open
         // turn to mark, and the marker went back to its wait: wake it now.
@@ -4861,6 +4886,23 @@ pub const Session = struct {
         _ = self.ownerMarkAskedLocked();
         self.writing_for = if (host_turn != 0) host_turn else self.writer_turn.load(.seq_cst);
         try self.leaveOthersTurnLocked();
+    }
+
+    /// Whether an item of the turn whose writes come now (`turnBegins`) may go
+    /// into the open log turn without a write that opens its own: one is
+    /// open, no failed turn left it open (D98), and no other host turn owns
+    /// it. The one gate for every writer that adds to the open log turn as it
+    /// is, such as the request's record, the yield marker, a model recovery
+    /// status, a bridge call, and a workspace capture, so one log turn never
+    /// holds two turns' content (F5 in `tests/tla/turn_cancel/design/DESIGN.md`,
+    /// `tests/tla/turn_cancel/TurnCancel.tla` SideWrite, MarkOnlyCancelled). A
+    /// log turn no host turn of this launch owns, and a writer that names no
+    /// host turn, keep today's rule, as `leaveOthersTurnLocked` does.
+    /// Caller holds `mutex`.
+    fn openTurnTakesLocked(self: *const Session) bool {
+        if (!self.turn_open or self.turn_stale) return false;
+        const writer = self.writer_turn.load(.seq_cst);
+        return self.open_owner == 0 or writer == 0 or self.open_owner == writer;
     }
 
     /// Closes the open log turn as superseded when another host turn owns it
@@ -8571,6 +8613,10 @@ noinline fn replay(
                         try noteToolDisplayOutput(src, pa, &builder, piece);
                         continue;
                     }
+                    if (std.mem.eql(u8, piece.type, tool_result_view_cap_type)) {
+                        try noteToolResultViewCap(src, pa, &builder, piece);
+                        continue;
+                    }
                     if (std.mem.eql(u8, piece.type, author_type)) {
                         try builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
                         continue;
@@ -8772,7 +8818,7 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
         const handle = result.output_handle orelse continue;
         if (!result.truncated and result.output.len == result.stored_output_bytes) continue;
         const body = if (result.truncated)
-            try result_store.formatStoredResultOutput(alloc, handle, result.preview orelse "", result.stored_output_bytes)
+            try restoredTruncatedBody(src, alloc, handle, result.preview orelse "", result.stored_output_bytes, result.view_cap_bytes)
         else
             (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -8786,6 +8832,51 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
         result.output = body;
     };
     return shown;
+}
+
+/// Rebuilds the exact head+tail model view from the full stored copy when a
+/// store-truncated v2 result recorded a `tool_result_view_cap` above the 4 KiB
+/// saved preview. Falls back to the saved preview when no cap was recorded,
+/// when the saved preview already covers the full body, or when the blob is
+/// missing or unreadable. Caller owns the returned slice.
+fn restoredTruncatedBody(
+    src: Source,
+    alloc: Allocator,
+    handle: []const u8,
+    saved_preview: []const u8,
+    stored_output_bytes: usize,
+    view_cap_bytes: ?usize,
+) ![]u8 {
+    const restore_cap = view_cap_bytes orelse return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
+    if (restore_cap > result_store.summary_preview_bytes and
+        restore_cap <= result_store.stored_text_max_bytes and
+        stored_output_bytes > saved_preview.len and
+        stored_output_bytes <= result_store.stored_text_max_bytes and
+        artifact_digest.blobHash(handle) != null)
+    {
+        if (storedBody(src, alloc, handle, stored_output_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_blob_unavailable session={s} handle={s} err={s} fallback=saved_preview", .{ src.id, handle, @errorName(err) });
+                break :blk null;
+            },
+        }) |bytes| {
+            defer alloc.free(bytes);
+            const preview_budget = result_store.storedPreviewBudget(handle, bytes.len, restore_cap);
+            const rebuilt_preview = try result_store.previewHeadTailText(alloc, bytes, preview_budget);
+            defer alloc.free(rebuilt_preview);
+            return try result_store.formatStoredResultOutput(alloc, handle, rebuilt_preview, bytes.len);
+        }
+        return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
+    }
+    debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_skipped session={s} cap_bytes={d} stored_bytes={d} preview_bytes={d} has_blob_hash={} fallback=saved_preview", .{
+        src.id,
+        restore_cap,
+        stored_output_bytes,
+        saved_preview.len,
+        artifact_digest.blobHash(handle) != null,
+    });
+    return try result_store.formatStoredResultOutput(alloc, handle, saved_preview, stored_output_bytes);
 }
 
 /// A stored result's whole body, from the blob its handle names, or the
@@ -9913,6 +10004,87 @@ fn decodeToolDisplayOutput(a: Allocator, data: []const u8) error{OutOfMemory}!?T
     return value;
 }
 
+/// The inline view cap used when `result_store` cut a tool result above its
+/// 4 KiB saved preview, saved right after `tool_result` so older fx versions
+/// keep reading the unchanged `tool_result` piece (RULES R3.5).
+const tool_result_view_cap_type = "tool_result_view_cap";
+
+const ToolResultViewCapData = struct { call_id: []const u8, cap_bytes: usize };
+
+fn encodeToolResultViewCapData(a: Allocator, data: ToolResultViewCapData) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    try std.json.Stringify.value(data, .{}, &out.writer);
+    return try out.toOwnedSlice();
+}
+
+fn encodeToolResultViewCap(a: Allocator, event: Event) !?[]u8 {
+    const result = switch (event) {
+        .tool_result => |value| value,
+        else => return null,
+    };
+    if (result.completeness == .complete) return null;
+    const cap_bytes = result.view_cap_bytes orelse return null;
+    if (cap_bytes <= result_store.summary_preview_bytes or cap_bytes > result_store.stored_text_max_bytes) return null;
+    if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
+    return try encodeToolResultViewCapData(a, .{ .call_id = result.call_id, .cap_bytes = cap_bytes });
+}
+
+fn noteToolResultViewCap(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
+    const data = src.pieceData(a, piece) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_unreadable session={s} err={s} dropped=tool_result_view_cap", .{ src.id, @errorName(err) });
+            return;
+        },
+    };
+    const value = try decodeToolResultViewCap(a, data) orelse {
+        debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_invalid session={s} dropped=tool_result_view_cap", .{src.id});
+        return;
+    };
+    if (!builder.attachViewCap(value.call_id, value.cap_bytes)) {
+        debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_unmatched session={s} dropped=tool_result_view_cap", .{src.id});
+    }
+}
+
+/// Strictly decodes a `tool_result_view_cap` item payload. `cap_bytes` must be
+/// a JSON integer in `(summary_preview_bytes, stored_text_max_bytes]`; strings,
+/// floats, booleans, zero, negative values, duplicate keys, and missing or
+/// invalid `call_id` strings return null. Strings are allocated in `a`.
+fn decodeToolResultViewCap(a: Allocator, data: []const u8) error{OutOfMemory}!?ToolResultViewCapData {
+    // Parse into `std.json.Value` rather than a typed struct so stringified
+    // numbers such as `"8192"` and non-integers such as `8192.5` are refused.
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, data, .{
+        .allocate = .alloc_always,
+        .duplicate_field_behavior = .@"error",
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const obj = switch (root) {
+        .object => |map| map,
+        else => return null,
+    };
+    const call_id_val = obj.get("call_id") orelse return null;
+    const call_id = switch (call_id_val) {
+        .string => |s| s,
+        else => return null,
+    };
+    if (call_id.len == 0 or call_id.len > session_event.max_conversation_identity_bytes) return null;
+    if (!std.unicode.utf8ValidateSlice(call_id)) return null;
+    const cap_val = obj.get("cap_bytes") orelse return null;
+    const cap_int = switch (cap_val) {
+        .integer => |n| n,
+        else => return null,
+    };
+    if (cap_int <= @as(i64, @intCast(result_store.summary_preview_bytes))) return null;
+    if (cap_int > @as(i64, @intCast(result_store.stored_text_max_bytes))) return null;
+    return .{
+        .call_id = call_id,
+        .cap_bytes = @intCast(cap_int),
+    };
+}
+
 /// An edit's full-diff rows, saved right after its `tool_result` item rather
 /// than inside it. Older fx versions reject unknown fields in a piece but
 /// skip unknown item types, so they still read the result and show the
@@ -10345,6 +10517,48 @@ fn fuzzContinuedCrashes(_: void, smith: *std.testing.Smith) !void {
 
 test "every saved input of the session_conversation_piece fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_conversation_piece, session_conversation_piece_buffer_bytes);
+}
+
+test "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzToolResultViewCap, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"call_id\":\"call-1\",\"cap_bytes\":8192}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":131072,\"future\":true}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":\"8192\"}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":8192.5}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":0}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":-1}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":4096}",
+            "{\"call_id\":\"call-1\",\"cap_bytes\":8388609}",
+            "{\"cap_bytes\":8192}",
+            "{\"call_id\":\"\",\"cap_bytes\":8192}",
+            "[]",
+        }) ++ @import("fuzz_corpus").tool_result_view_cap.*),
+    });
+}
+
+test "every saved input of the tool_result_view_cap fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_result_view_cap, tool_result_view_cap_buffer_bytes);
+}
+
+const tool_result_view_cap_buffer_bytes = 2048;
+
+fn fuzzToolResultViewCap(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [tool_result_view_cap_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    if (try decodeToolResultViewCap(a, buffer[0..len])) |decoded| {
+        try std.testing.expect(decoded.call_id.len > 0 and decoded.call_id.len <= session_event.max_conversation_identity_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(decoded.call_id));
+        try std.testing.expect(decoded.cap_bytes > result_store.summary_preview_bytes);
+        try std.testing.expect(decoded.cap_bytes <= result_store.stored_text_max_bytes);
+        const encoded = try encodeToolResultViewCapData(a, decoded);
+        const reparsed = (try decodeToolResultViewCap(a, encoded)) orelse return error.RoundTripRejected;
+        try std.testing.expectEqualStrings(decoded.call_id, reparsed.call_id);
+        try std.testing.expectEqual(decoded.cap_bytes, reparsed.cap_bytes);
+    }
 }
 
 /// The most bytes of an input that `fuzzConversationPiece` reads. A saved input past it
@@ -13181,6 +13395,44 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     try testing.expect(s.turn_open);
 }
 
+test "on a full disk, the cancel's mark goes alone into the log's reserve, and compaction records that wait stay out of it (D117)" {
+    if (!sm.reserve_supported) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    defer sm.testDiskFull(false);
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
+    s.turnBegins(1);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // A compaction record waits for the next write's batch.
+    try BlobHost.putRecord(s.host, "compactor/record", "{}");
+
+    // The disk fills: a piece larger than the reserve is refused before it
+    // touches the log, and the session takes no more writes (D40).
+    sm.testDiskFull(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const large = try a.alloc(u8, 100 * 1024);
+    @memset(large, 'x');
+    const steps = try a.dupe(types.ToolExecutionStep, &.{.{ .assistant = large }});
+    try testing.expectError(error.NoSpaceLeft, s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, .{}));
+    try testing.expect(s.handle.failedCause() != null);
+    try testing.expect(s.turn_open);
+
+    // The cancel's mark lands all the same, without the record, whose blob
+    // the failed session cannot store, and the turn can never resume.
+    marks.request(1);
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(1));
+}
+
 test "a cancel that came before its turn's first write goes into that write, and the turn is final with it (D108)" {
     var t: TestHome = undefined;
     try t.init();
@@ -13238,7 +13490,8 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     // a marker of its own.
     old.close();
     const next = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    defer next.close();
+    var next_open = true;
+    defer if (next_open) next.close();
     var next_marks: TurnMarks = .{};
     next.watchTurns(&next_marks);
     next.turnBegins(1);
@@ -13251,8 +13504,11 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, next.id(), .turn_cancelling));
     // The old session left the registry before its end stopped the marker, so no scan reached it, also once every
-    // marker task ended.
+    // marker task ended: the host's end awaits them once the next session ended too.
+    next_open = false;
+    next.close();
     stopCancelMarker();
+    try testing.expect(!cancel_marker.runningForTest());
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, old_id, .turn_cancelling));
 }
 
@@ -13580,6 +13836,95 @@ test "a late commit of a turn that names it closes the next turn's log turn, nev
     try testing.expect(s.turn_open and s.open_owner == 2);
     try testing.expect(!marks.isFinal(2));
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+}
+
+/// Test only: cancels `turn` in the middle of the write whose batch opens a
+/// log turn, after the batch read whether it carries the mark and before it
+/// lands, and keeps what the screen would read then.
+const CancelInOpeningWrite = struct {
+    var marks: ?*TurnMarks = null;
+    var turn: u64 = 0;
+    var final_seen: ?bool = null;
+
+    fn onWrite(events_ptr: ?*const anyopaque, len: usize) void {
+        if (len == 0 or final_seen != null) return;
+        const events: [*]const sm.Event = @ptrCast(@alignCast(events_ptr.?));
+        for (events[0..len]) |event| if (event == .turn_started) {
+            marks.?.request(turn);
+            final_seen = marks.?.isFinal(turn);
+            return;
+        };
+    }
+};
+
+test "a cancel that comes while a turn's reopening write runs finds the turn not final, so the screen never says Cancelled for its unmarked log turn (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` RewriteBegin, ShownCancelKept.
+    if (!turn_marks.closed_by_another_turn_is_final) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    const first: types.UserTurn = .{ .text = @constCast("first") };
+    s.turnBegins(1);
+    try s.appendProgress(first, .{}, .{});
+    s.turnBegins(2);
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    // Turn 1's late commit closes turn 2's log turn, so turn 2 is final.
+    try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
+    try testing.expect(marks.isFinal(2));
+
+    // Turn 2 writes again, and the person cancels it while that write runs.
+    CancelInOpeningWrite.marks = &marks;
+    CancelInOpeningWrite.turn = 2;
+    CancelInOpeningWrite.final_seen = null;
+    write_test_controls.test_write_sink = CancelInOpeningWrite.onWrite;
+    defer write_test_controls.test_write_sink = null;
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    // The batch did not carry the mark, so a launch may resume its log
+    // turn until the marker writes it: nothing said the turn was final.
+    try testing.expectEqual(@as(?bool, false), CancelInOpeningWrite.final_seen);
+    try testing.expect(s.turn_open and s.open_owner == 2 and !s.turn_cancel_marked);
+    try testing.expect(!marks.isFinal(2));
+}
+
+test "a side write of a turn never lands in another turn's open log turn (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` SideWrite, MarkOnlyCancelled:
+    // the request's record, the yield marker, a model recovery status, a
+    // bridge call, and a start capture each go into the writer's own log
+    // turn or nowhere.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    s.turnBegins(1);
+    try s.appendProgress(.{ .text = @constCast("first") }, .{}, .{});
+    // Turn 1's log turn stays open, and turn 2 begins before it wrote.
+    s.turnBegins(2);
+    try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(0x22) } }));
+    try testing.expect(!try s.markYielded());
+    try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited }));
+    try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
+    // Turn 1's log turn opened before any capture token, so turn 2's token
+    // names it, yet turn 2's start capture still waits for its own turn.
+    const token = s.beginCaptureTurn();
+    try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
+    for ([_][]const u8{ recovery_type, yielded_type, model_recovery_type, bridge_call_type, workspace_capture_type }) |item_type| {
+        try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), item_type));
+    }
+    // Turn 1's own writes still land in its log turn.
+    s.turnBegins(1);
+    try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x11) } }));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), recovery_type));
 }
 
 test "a write that names no host turn keeps the content rule: a matching write continues the open log turn (D108)" {
@@ -24962,6 +25307,265 @@ test "a stored result that kept only its preview replays as v1 shows it: wrapped
     const shown = try result_store.formatStoredResultOutput(alloc, "result-shell-0.txt", "the first part", 9000);
     defer alloc.free(shown);
     try testing.expectEqualStrings(shown, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+}
+
+test "a truncated v2 result rebuilds its exact live view on restore across 8 KiB, 16 KiB, 64 KiB, and 128 KiB caps" {
+    const alloc = testing.allocator;
+    const body = "HEAD_RESTORE_CAP\n" ++ @import("../shared/text_utils.zig").repeat("w", 210 * 1024) ++ "\nTAIL_RESTORE_CAP";
+    for ([_]usize{ 8 * 1024, 16 * 1024, 64 * 1024, 128 * 1024 }) |cap| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var model = "m".*;
+        const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try s.beginTurn();
+
+        const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-1", "read_file", body.len, body, cap);
+        defer alloc.free(prepared.model_output);
+        defer alloc.free(@constCast(prepared.memory.output_handle.?));
+        defer alloc.free(@constCast(prepared.memory.preview.?));
+
+        try testing.expect(prepared.model_output.len <= cap and prepared.model_output.len > cap - 1024);
+        try testing.expect(prepared.memory.preview.?.len <= result_store.summary_preview_bytes);
+
+        var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "read_file", .arguments_json = "{\"path\":\"big.txt\"}" }};
+        var results = [_]types.PersistedToolResult{.{
+            .tool_call_id = @constCast("call-1"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast(prepared.model_output),
+            .output_bytes = body.len,
+            .output_handle = @constCast(prepared.memory.output_handle.?),
+            .preview = @constCast(prepared.memory.preview.?),
+            .stored_output_bytes = body.len,
+            .truncated = true,
+            .view_cap_bytes = prepared.memory.view_cap_bytes,
+        }};
+        var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+        try s.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("read big.txt") },
+            .assistant = @constCast("done"),
+            .execution = .{ .tool_steps = &steps },
+        } }, types.ConversationLanguage.default());
+
+        try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), tool_result_view_cap_type));
+
+        var restored = try s.restore(alloc);
+        defer restored.deinit(alloc);
+        const out = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
+        try testing.expectEqualStrings(prepared.model_output, out);
+    }
+}
+
+test "an inline stored result writes no tool_result_view_cap item and restores whole" {
+    const alloc = testing.allocator;
+    const body = "INLINE_HEAD\n" ++ @import("../shared/text_utils.zig").repeat("a", 24 * 1024) ++ "\nINLINE_TAIL";
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.beginTurn();
+
+    const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-inline", "read_file", body.len, body, 64 * 1024);
+    defer alloc.free(prepared.model_output);
+    defer alloc.free(@constCast(prepared.memory.output_handle.?));
+    defer alloc.free(@constCast(prepared.memory.preview.?));
+
+    try testing.expect(!prepared.memory.truncated);
+    try testing.expectEqual(@as(?usize, null), prepared.memory.view_cap_bytes);
+
+    var calls = [_]types.ToolCall{.{ .id = "call-inline", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-inline"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast(prepared.model_output),
+        .output_bytes = body.len,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .stored_output_bytes = body.len,
+        .truncated = false,
+        .view_cap_bytes = prepared.memory.view_cap_bytes,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("read a.txt") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } }, types.ConversationLanguage.default());
+
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), tool_result_view_cap_type));
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    try testing.expectEqualStrings(body, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+}
+
+test "a truncated v2 result with a missing blob falls back to its saved preview on restore" {
+    const alloc = testing.allocator;
+    const body = "HEAD_MISSING_BLOB\n" ++ @import("../shared/text_utils.zig").repeat("m", 24 * 1024) ++ "\nTAIL_MISSING_BLOB";
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.beginTurn();
+
+    const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-miss", "read_file", body.len, body, 8 * 1024);
+    defer alloc.free(prepared.model_output);
+    defer alloc.free(@constCast(prepared.memory.output_handle.?));
+    defer alloc.free(@constCast(prepared.memory.preview.?));
+
+    var calls = [_]types.ToolCall{.{ .id = "call-miss", .name = "read_file", .arguments_json = "{\"path\":\"m.txt\"}" }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-miss"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast(prepared.model_output),
+        .output_bytes = body.len,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .stored_output_bytes = body.len,
+        .truncated = true,
+        .view_cap_bytes = prepared.memory.view_cap_bytes,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("read m.txt") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } }, types.ConversationLanguage.default());
+
+    const hash = artifact_digest.blobHash(prepared.memory.output_handle.?).?;
+    const blob_path = try t.store.manager.blobPath(alloc, s.id(), hash);
+    defer alloc.free(blob_path);
+    try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), blob_path);
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    const expected = try result_store.formatStoredResultOutput(alloc, prepared.memory.output_handle.?, prepared.memory.preview.?, body.len);
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+}
+
+test "restoring a recorded view cap with a non-blob handle traces the skip and falls back to the saved preview" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ t.home, "trace.log" });
+    defer alloc.free(trace_path);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+    defer debug_trace.resetForTest();
+
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+
+    var calls = [_]types.ToolCall{.{ .id = "call-edited", .name = "read_file", .arguments_json = "{\"path\":\"m.txt\"}" }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-edited"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("saved preview"),
+        .output_bytes = 24_000,
+        .output_handle = @constCast("../../../../etc/passwd"),
+        .preview = @constCast("saved preview"),
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("read m.txt") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } }, types.ConversationLanguage.default());
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    const expected = try result_store.formatStoredResultOutput(alloc, "../../../../etc/passwd", "saved preview", 24_000);
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace_bytes);
+    try testing.expect(std.mem.find(u8, trace_bytes, "event=sessions_v2_tool_result_view_cap_skipped") != null);
+    try testing.expect(std.mem.find(u8, trace_bytes, "fallback=saved_preview") != null);
+}
+
+test "malformed duplicate and unmatched tool_result_view_cap items are refused and fall back safely" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const rejected = [_][]const u8{
+        "{\"call_id\":\"c1\",\"cap_bytes\":\"8192\"}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":8192.5}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":0}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":-1}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":4096}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":8388609}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":true}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":null}",
+        "{\"cap_bytes\":8192}",
+        "{\"call_id\":\"\",\"cap_bytes\":8192}",
+        "{\"call_id\":123,\"cap_bytes\":8192}",
+        "{\"call_id\":\"c1\",\"cap_bytes\":8192,\"cap_bytes\":16384}",
+        "[]",
+        "not json",
+    };
+    for (rejected) |raw| {
+        try testing.expectEqual(@as(?ToolResultViewCapData, null), try decodeToolResultViewCap(a, raw));
+    }
+
+    const ok = (try decodeToolResultViewCap(a, "{\"call_id\":\"c1\",\"cap_bytes\":131072,\"future\":1}")).?;
+    try testing.expectEqualStrings("c1", ok.call_id);
+    try testing.expectEqual(@as(usize, 131072), ok.cap_bytes);
+
+    var builder = session_log.ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "hi" });
+    try builder.appendToolCall(.{ .call_id = "c1", .tool_name = "read_file", .arguments_json = "{}" });
+    try builder.appendToolCall(.{ .call_id = "c2", .tool_name = "read_file", .arguments_json = "{}" });
+    try builder.appendToolResult(.{
+        .call_id = "c1",
+        .tool_name = "read_file",
+        .status = .success,
+        .artifact_ref = "h1",
+        .completeness = .partial,
+        .preview = "prev",
+        .output_bytes = 24000,
+        .stored_bytes = 24000,
+    });
+    try builder.appendToolResult(.{
+        .call_id = "c2",
+        .tool_name = "read_file",
+        .status = .success,
+        .artifact_ref = "h2",
+        .completeness = .complete,
+        .preview = "whole",
+        .output_bytes = 5,
+        .stored_bytes = 5,
+    });
+    try testing.expect(builder.attachViewCap("c1", 8192));
+    try testing.expect(!builder.attachViewCap("c1", 16384));
+    try testing.expect(!builder.attachViewCap("c2", 8192));
+    try testing.expect(!builder.attachViewCap("no-such-call", 8192));
+    try builder.finishStep();
+    try builder.appendAssistant(.{ .text = "done" });
+    const turn = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, turn);
+    try testing.expectEqual(@as(?usize, 8192), turn.assistant.execution.tool_steps[0].tool_results[0].view_cap_bytes);
+    try testing.expectEqual(@as(?usize, null), turn.assistant.execution.tool_steps[0].tool_results[1].view_cap_bytes);
 }
 
 test "an older format's inline result converts as v1's migration stores it: under v1's handle, truncated (D61)" {

@@ -264,7 +264,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 };
             };
             defer ctx.allocator.free(mon_id);
-            debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ mon_id, input.command.len });
+            debug_trace.logf("monitor", "event=start id={f} command_bytes={d}", .{ monitor.traceId(mon_id), input.command.len });
             return .{ .success = try fmt_rt.allocPrint(
                 ctx.allocator,
                 "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
@@ -291,7 +291,7 @@ fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Regi
         error.InvalidUntil, error.UntilTooLong => return .{ .failure = try ctx.allocator.dupe(u8, "monitor reminder failed to register.") },
     };
     defer ctx.allocator.free(mon_id);
-    debug_trace.logf("monitor", "event=start kind=reminder id={s} every={s} prompt_bytes={d}", .{ mon_id, input.every, input.prompt.len });
+    debug_trace.logf("monitor", "event=start kind=reminder id={f} every={s} prompt_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.prompt.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         "Monitor {s} ({s}) started as a reminder every {s} (first reminder in {s}), up to {d} events. Stop it with action=stop and id={s}.",
@@ -390,7 +390,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         };
     };
     defer ctx.allocator.free(mon_id);
-    debug_trace.logf("monitor", "event=start kind=scheduled_command id={s} every={s} command_bytes={d}", .{ mon_id, input.every, input.command.len });
+    debug_trace.logf("monitor", "event=start kind=scheduled_command id={f} every={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.command.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         "Monitor {s} ({s}) started, running every {s} (first run started now, 60s timeout per run). Events arrive only when output or exit code changes, up to {d} events. Stop it with action=stop and id={s}.",
@@ -413,7 +413,7 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
         },
         else => {
             // No look at it: treat it as running, and the loop reports its end.
-            debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={s}", .{ id, @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_skipped id={f} reason={s}", .{ monitor.traceId(id), @errorName(err) });
             return null;
         },
     };
@@ -421,12 +421,12 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
     const snapshot = prepared.snapshot;
     if (snapshot.state == .running) {
         runtime.cancelDelivery(id, prepared.reservation_id) catch |err|
-            debug_trace.logf("monitor", "event=first_look_cancel_failed id={s} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_cancel_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
         return null;
     }
     runtime.commitDelivery(id, prepared.reservation_id) catch |err|
-        debug_trace.logf("monitor", "event=first_look_commit_failed id={s} err={s}", .{ id, @errorName(err) });
-    debug_trace.logf("monitor", "event=not_started id={s} reason=ended_at_once output_bytes={d}", .{ id, snapshot.output_delta.len });
+        debug_trace.logf("monitor", "event=first_look_commit_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
+    debug_trace.logf("monitor", "event=not_started id={f} reason=ended_at_once output_bytes={d}", .{ monitor.traceId(id), snapshot.output_delta.len });
     return try endedText(ctx.allocator, snapshot.output_delta, monitor.endedOf(snapshot.state));
 }
 
@@ -484,7 +484,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
     };
     if (kept.exec_id.len == 0) {
         registry.freeKept(kept);
-        debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+        debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
         return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
     }
     const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = kept.exec_id }) catch |err| {
@@ -500,7 +500,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
         .success => |body| {
             ctx.allocator.free(body);
             registry.freeKept(kept);
-            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
         .failure, .rich => {
@@ -513,7 +513,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             }
             stopped.deinit(ctx.allocator);
             registry.freeKept(kept);
-            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{input.id});
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
         },
     }
@@ -535,7 +535,7 @@ fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
     var stop_commit: ?result_commit.Token = null;
     stop_ctx.result_commit_sink = &stop_commit;
     defer if (stop_commit) |token| token.commit() catch |err|
-        debug_trace.logf("monitor", "event=stop_commit_failed id={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("monitor", "event=stop_commit_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
     const result = runShell(stop_ctx, shell_args) catch return;
     result.deinit(ctx.allocator);
 }

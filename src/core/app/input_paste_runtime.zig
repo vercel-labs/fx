@@ -23,6 +23,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 pub const PasteCaptureTarget = struct {
     owner: paste_framing.Owner,
@@ -147,12 +148,16 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The notice for a paste whose owner takes no text, such as a decision
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
 /// share it.
+/// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
+pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
+
 pub const no_text_notice = "this prompt doesn't take pasted text";
 
 /// The notices for clipboard text or an image that ends after a masked key
 /// field opened: it is dropped, never held, so it can neither mix with the
 /// key nor land in the draft after it, and the person pastes again.
 pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
+pub const key_field_typing_notice = "typing not added while the key field is open";
 pub const key_field_image_notice = "image not attached while the key field is open; paste again";
 
 /// The notice for a sign-in paste longer than its entry takes.
@@ -230,7 +235,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             max_input_len: usize,
         ) PasteCaptureTarget {
             const buffer_limit = switch (owner) {
-                .composer => app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len),
+                .composer => composerPasteRoom(app, agent, max_input_len),
                 .auth_code => login_flow.max_manual_code_bytes,
                 .auth_picker => apiKeyRoom(app),
                 .none, .decision_prompt, .question_freeform, .approval_amendment => max_input_len,
@@ -239,6 +244,19 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .owner = owner,
                 .buffer_limit = buffer_limit,
             };
+        }
+
+        /// The bytes a composer paste may hold: the draft's room, and one
+        /// more right after an image's own separator, which takes the
+        /// paste's first space (`pastedTextAtCursor`). `finalizePastedBlock`
+        /// refuses a paste whose text without that space still passes the
+        /// room, so the byte serves only that space.
+        fn composerPasteRoom(app: *App, agent: *AppAgent, max_input_len: usize) usize {
+            const room = app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len);
+            if (app.input_runtime.edit_state.selectionRange() != null) return room;
+            const input = app.input_runtime.edit_state.input.items;
+            if (app.input_runtime.entities.imageWithSeparatorEndingAt(input, app.input_runtime.edit_state.cursor) == null) return room;
+            return room +| 1;
         }
 
         fn composerTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
@@ -251,8 +269,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
-            // A turn that does not wait for the sign-in hides its picker, and
-            // the composer takes the paste (`composer_menu.SignInPicker.place`).
+            // The full transcript and a turn that does not wait for the
+            // sign-in hide its picker, and the composer takes the paste
+            // (`composer_menu.SignInPicker.place`).
             const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
             const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
@@ -407,12 +426,18 @@ pub fn PasteEditRuntime(comptime App: type) type {
             );
             // The paste is kept, but input that followed its end marker in the
             // same delivery never runs: it may be clipboard content after an
-            // end marker embedded in the paste.
+            // end marker embedded in the paste. The trace says what the bytes
+            // were by kind. A terminal's report that came right after a paste
+            // is no input the person typed, so only other bytes get a status
+            // note (RULES.md R3.8).
+            var dropped_other_bytes: usize = 0;
             if (finish.dropped_suffix_bytes > 0) {
+                const shape = app.input_runtime.paste.suffixShape();
+                dropped_other_bytes = shape.other_bytes;
                 debug_trace.logf(
                     "input",
-                    "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker",
-                    .{ @tagName(owner), finish.dropped_suffix_bytes },
+                    "paste suffix dropped owner={s} bytes={d} reason=same_delivery_as_end_marker terminal_reports={d} report_bytes={d} other_bytes={d}",
+                    .{ @tagName(owner), finish.dropped_suffix_bytes, shape.reports, shape.report_bytes, shape.other_bytes },
                 );
             }
             if (finish.reply_bytes > 0) {
@@ -423,13 +448,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 );
             }
             try finishPaste(app, agent, max_input_len);
-            if (finish.dropped_suffix_bytes > 0) {
-                try app.writeDomainNotice(.{
-                    .topic = "input",
-                    .tone = .warning,
-                    .body = "Input that arrived right after the paste was ignored.",
-                }, true);
-            }
+            if (dropped_other_bytes > 0) try status_note.showOn(app, .{
+                .topic = "input",
+                .tone = .warning,
+                .body = suffix_dropped_notice,
+            });
             return true;
         }
 
@@ -438,11 +461,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn rejectUnsupportedPaste(app: *App, reason: paste_framing.ResetReason, render_reason: render_request.Reason) !void {
             app.input_runtime.paste.resetWithTrace(reason);
             app.shell.render_requests.request(render_reason);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .@"error",
                 .body = "Pasted text contains unsupported bytes and was not added to the draft.",
-            }, true);
+            });
         }
 
         /// True when every payload byte of the paste was one the owner's filter dropped.
@@ -677,12 +700,20 @@ pub fn PasteEditRuntime(comptime App: type) type {
             debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
             paste.beginHandling();
             paste.finishSecretHandled();
+            try noticeKeyFieldHoldsComposer(app, key_field_paste_notice);
+        }
+
+        /// Says with `body` that input bound for the composer went nowhere,
+        /// because a key field takes keys and its line holds the composer
+        /// (`provider_picker_runtime.keyFieldTakesKeys`): a paste that ends
+        /// then, or keys typed while the full transcript hides the field.
+        pub fn noticeKeyFieldHoldsComposer(app: *App, body: []const u8) !void {
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
-                .body = key_field_paste_notice,
-            }, true);
+                .body = body,
+            });
         }
 
         fn dropAuthPickerPaste(app: *App) !void {
@@ -691,11 +722,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
             paste.beginHandling();
             paste.finishSecretHandled();
             app.shell.render_requests.request(.footer);
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
                 .body = no_text_notice,
-            }, true);
+            });
         }
 
         /// Whether a menu holds the composer as its search
@@ -737,17 +768,33 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return rejectFilteredPaste(app, .composer, .footer);
             }
 
+            const pasted = pastedTextAtCursor(app);
+            if (pasted.len == 0) {
+                debug_trace.logf("input", "composer paste took the image separator bytes=1", .{});
+                app.input_runtime.paste.buffer.clearRetainingCapacity();
+                return;
+            }
+            // The capture's extra byte after an image's separator is only for
+            // the space that separator takes (`composerPasteRoom`).
+            if (pasted.len > app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len)) {
+                const attempted_bytes = app.input_runtime.paste.buffer.items.len;
+                debug_trace.logf("input", "composer paste dropped bytes={d} reason=input_limit", .{attempted_bytes});
+                app.input_runtime.paste.buffer.clearRetainingCapacity();
+                try input_limit_feedback.report(App, app, .composer, attempted_bytes);
+                return;
+            }
+
             // Inline image paths create pending attachments, not pasted-text blocks.
-            if (image_attachments.hasImagePathToken(app.input_runtime.paste.buffer.items)) {
+            if (image_attachments.hasImagePathToken(pasted)) {
                 if (!composerBorrowedAsQuery(app)) {
-                    try handlePastedBytes(app, agent, app.input_runtime.paste.buffer.items, max_input_len);
+                    try handlePastedBytes(app, agent, pasted, max_input_len);
                     app.input_runtime.paste.buffer.clearRetainingCapacity();
                     return;
                 }
                 debug_trace.logf("input", "image path paste kept as text reason=menu_borrows_composer", .{});
             }
 
-            const text = try app.alloc.dupe(u8, app.input_runtime.paste.buffer.items);
+            const text = try app.alloc.dupe(u8, pasted);
             var text_owned_by_block = false;
             errdefer if (!text_owned_by_block) app.alloc.free(text);
 
@@ -809,6 +856,20 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 app.input_runtime.historyBoundary(app.alloc);
             }
             app.input_runtime.paste.buffer.clearRetainingCapacity();
+        }
+
+        /// The paste buffer as the composer inserts it: without its first
+        /// space right after an image's own separator, which stands in for
+        /// it. Every later step, from the size check to the image tokens'
+        /// offsets, measures this text. Borrows the paste buffer.
+        fn pastedTextAtCursor(app: *App) []const u8 {
+            const pasted = app.input_runtime.paste.buffer.items;
+            if (app.input_runtime.edit_state.selectionRange() != null) return pasted;
+            return app.input_runtime.entities.textToPasteAt(
+                app.input_runtime.edit_state.input.items,
+                app.input_runtime.edit_state.cursor,
+                pasted,
+            );
         }
 
         /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no

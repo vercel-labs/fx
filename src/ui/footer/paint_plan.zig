@@ -1021,6 +1021,7 @@ pub fn composeFooterFrame(
     try pushFooterBandRow(alloc, &frame, plan, rows.bottom_divider, &bottom_row);
 
     var danger_status_visible = false;
+    var hint_row_is_status_line = false;
     var hint_row = if (approval_active)
         try approval_ui.composeInlineApprovalHintRow(
             alloc,
@@ -1074,6 +1075,7 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
     else blk: {
+        hint_row_is_status_line = true;
         danger_status_visible = input_presentation.dangerStatusText(
             approval_active,
             ctx,
@@ -1088,6 +1090,7 @@ pub fn composeFooterFrame(
         );
     };
     frame.danger_status_visible = danger_status_visible;
+    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, approval_active);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
     if (input.input_visible) {

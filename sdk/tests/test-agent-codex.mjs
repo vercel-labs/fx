@@ -313,6 +313,7 @@ for (const host of ["refused", "opaque", "followed"]) {
   const issuer = await redirectingIssuer({ access_token: jwt("redirected", tenDays), refresh_token: "rt-redirected", expires_in: tenDays });
   const redirect = host === "refused" ? issuer.send : host === "opaque" ? opaqueRedirect : issuer.follow;
   const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
+  const expiring = jwt("expiring", 60);
   const shown = [];
   let refreshes = 0;
   try {
@@ -323,7 +324,7 @@ for (const host of ["refused", "opaque", "followed"]) {
         return redirect(input, init);
       },
       onEvent: (event) => shown.push(event),
-      credentials: () => ({ accessToken: jwt("expiring", 60), refreshToken: "rt-1" }),
+      credentials: () => ({ accessToken: expiring, refreshToken: "rt-1" }),
     }).catch((error) => ({ error }));
     const requests = shown.filter((event) => event.type === "transport.start" && event.endpoint.startsWith("https://chatgpt.com/backend-api/codex/"));
     assert.deepEqual(requests.map((event) => event.method), ["GET", "POST"], `${host}: the model list and the reply are each sent once`);
@@ -346,6 +347,7 @@ for (const host of ["refused", "opaque", "followed"]) {
 {
   const issuer = await redirectingIssuer({ detail: "token expired" }, "application/json", 401);
   const world = codexWorld({ refreshedToken: jwt("refreshed", tenDays) });
+  const first = jwt("first", tenDays);
   const saved = [];
   let outcome;
   let elapsed;
@@ -353,7 +355,7 @@ for (const host of ["refused", "opaque", "followed"]) {
     const startedAt = performance.now();
     outcome = await runTurn({
       fetch: (input, init) => String(input?.url ?? input) === "https://chatgpt.com/backend-api/codex/responses" ? issuer.follow(input, init) : world.fetch(input, init),
-      credentials: () => ({ accessToken: jwt("first", tenDays), refreshToken: "rt-1" }),
+      credentials: () => ({ accessToken: first, refreshToken: "rt-1" }),
       onCredentials: (credentials) => { saved.push(credentials); },
     }).catch((error) => ({ error }));
     elapsed = performance.now() - startedAt;

@@ -1643,10 +1643,80 @@ _COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mcp-list-populated-text", ("mcp", "list")),
 )
 
+_COLD_RODATA_GOOGLE_STATUS_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("status-google-populated-json", ("status", "--json")),
+    ("status-google-populated-text", ("status",)),
+)
+
 _COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("tui-first-frame", ()),
     ("tui-debug-record", ("FX_DEBUG_RECORD=1",)),
 )
+
+_COLD_RODATA_POPULATED_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tui-populated-mcp", ()),
+)
+
+
+def _set_private_mode(path: pathlib.Path, mode: int, what: str) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError as error:
+        raise PgsoError(f"could not set permissions on {what}: {path_error(path, error)}") from error
+
+
+def _prepare_google_auth_probe_home(
+    base_root: pathlib.Path,
+) -> dict[str, str]:
+    """Create a synthetic offline file-backed Google session under a private
+    `0700` `.fx` folder (`0600` `google-auth.json`) so `status` exercises the
+    logged-in Google parse path on both Linux and macOS (`FX_DISABLE_KEYCHAIN=1`)
+    without touching Keychain or the network."""
+    google_home = base_root / "google-auth-home"
+    google_fx_dir = google_home / ".fx"
+    make_folder(google_home, "cold-rodata Google auth home")
+    make_folder(google_fx_dir, "cold-rodata Google auth profile folder")
+    _set_private_mode(google_fx_dir, 0o700, "cold-rodata Google auth profile folder")
+    google_auth_file = google_fx_dir / "google-auth.json"
+    write_text(
+        google_auth_file,
+        json.dumps(
+            {
+                "accounts": {
+                    "example-subject-01": {
+                        "access_token": "example-access-token",
+                        "access_token_expires_at_s": 4102444800,
+                        "client_id": "example-client",
+                        "dpop_private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                        "email": "example@example.com",
+                        "granted_scopes": ["openid"],
+                        "refresh_token": "example-refresh-token",
+                        "refresh_token_expires_at_s": 4102444800,
+                        "subject": "example-subject-01",
+                    }
+                },
+                "active_account_sub": "example-subject-01",
+                "schema_version": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        "cold-rodata Google auth fixture",
+    )
+    _set_private_mode(google_auth_file, 0o600, "cold-rodata Google auth fixture")
+    google_env = hermetic_environment(google_home)
+    google_env.update(
+        {
+            "FX_HOME": str(google_fx_dir),
+            "FX_DISABLE_KEYCHAIN": "1",
+            "FX_PROVIDER": "google",
+            "FX_SOUND": "0",
+            "FX_AUTO_UPGRADE": "0",
+            "FX_TEST_SKIP_ONBOARDING": "1",
+            "NO_COLOR": "1",
+        }
+    )
+    return google_env
 
 
 def _prepare_populated_probe_home(
@@ -1873,7 +1943,7 @@ def collect_cold_rodata_exclude_functions(
                     f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
                 )
             raw_files.extend(produced)
-        _pop_home, pop_ws, populated_env = _prepare_populated_probe_home(
+        pop_home, pop_ws, populated_env = _prepare_populated_probe_home(
             paths,
             session_fixture_script=session_fixture_script,
             root_dir=root_dir,
@@ -1887,6 +1957,23 @@ def collect_cold_rodata_exclude_functions(
                 (str(instrumented_binary), *argv),
                 cwd=pop_ws,
                 env={**populated_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+            )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        google_env = _prepare_google_auth_probe_home(tmp_root)
+        for tag, argv in _COLD_RODATA_GOOGLE_STATUS_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=pop_ws,
+                env={**google_env, "LLVM_PROFILE_FILE": str(pattern)},
                 timeout_s=30,
                 log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
             )
@@ -1924,6 +2011,49 @@ def collect_cold_rodata_exclude_functions(
                 tuple(tui_argv),
                 cwd=root_dir,
                 env=base_env,
+                timeout_s=60,
+                log_path=paths.logs / f"cold-rodata-probe-{tui_tag}.json",
+            )
+            tui_produced = _probe_profiles(probe_dir, tui_tag)
+            if not tui_produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(tui_produced)
+        pop_fx_dir = pop_home / ".fx"
+        for tui_tag, extra_env in _COLD_RODATA_POPULATED_TUI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tui_tag)
+            tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
+            pop_tui_argv: list[str] = [
+                sys.executable,
+                str(first_frame_script),
+                "--cwd",
+                str(pop_ws),
+                "--runs",
+                "1",
+                "--warmup",
+                "0",
+                "--window",
+                "0.5",
+                "--binary",
+                str(instrumented_binary),
+                "--env",
+                f"LLVM_PROFILE_FILE={tui_pattern}",
+                "--env",
+                f"HOME={pop_home}",
+                "--env",
+                f"FX_HOME={pop_fx_dir}",
+                "--env",
+                "FX_SOUND=0",
+                "--env",
+                "FX_TEST_SKIP_ONBOARDING=1",
+            ]
+            for entry in extra_env:
+                pop_tui_argv.extend(("--env", entry))
+            run_checked(
+                tuple(pop_tui_argv),
+                cwd=root_dir,
+                env=populated_env,
                 timeout_s=60,
                 log_path=paths.logs / f"cold-rodata-probe-{tui_tag}.json",
             )

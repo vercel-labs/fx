@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const composer_menu = @import("composer_menu.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -370,6 +371,10 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
+                .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
+                .deliver_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "deliverModelRequest")) agentDeliverModelRequest else null,
+                .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
+                .confirm_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "confirmModelRequest")) agentConfirmModelRequest else null,
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
@@ -394,7 +399,6 @@ pub fn Bindings(comptime App: type) type {
                 .subagent_status_renderer = subagentStatusRenderer(agent),
                 .permission_target_for_call = agentPermissionTargetForCall,
                 .mcp_permission_for_call = if (comptime @hasDecl(App, "mcpPermissionForCallWithAdvertised")) agentMcpPermissionForCall else null,
-                .mcp_alias_owned_by = agentMcpAliasOwnedBy,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
@@ -622,7 +626,7 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        pub fn pacerPausedByPrompt(app: *const App, agent: *const AppAgent) bool {
+        pub fn pacerPausedByPrompt(app: *App, agent: *const AppAgent) bool {
             const approval = if (comptime agents.hasAgentField(App, "approval_prompt"))
                 agent.approval_prompt.isActive()
             else
@@ -631,8 +635,10 @@ pub fn Bindings(comptime App: type) type {
                 agent.question_prompt.isActive()
             else
                 false;
+            // A key entry that a turn or the full transcript hides takes no
+            // keys, so the turn's text goes on.
             const api_key = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
-                app.auth.apiKeyEntryActive()
+                app.auth.apiKeyEntryActive() and composer_menu.Menus(App).signInPlace(app, agent) != .hidden
             else
                 false;
             return approval or question or api_key;
@@ -919,6 +925,26 @@ pub fn Bindings(comptime App: type) type {
             return if (waited) .delivered else .none;
         }
 
+        fn agentAdmitModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.admitModelRequest(turn_id);
+        }
+
+        fn agentDeliverModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.deliverModelRequest(turn_id);
+        }
+
+        fn agentWithdrawModelRequest(ctx: *anyopaque, turn_id: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.withdrawModelRequest(turn_id);
+        }
+
+        fn agentConfirmModelRequest(ctx: *anyopaque, turn_id: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.confirmModelRequest(turn_id);
+        }
+
         fn agentTakeSteeringBoundary(
             ctx: *anyopaque,
             arena: std.mem.Allocator,
@@ -1160,13 +1186,6 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.mcpPermissionForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names);
-        }
-
-        fn agentMcpAliasOwnedBy(ctx: *anyopaque, _: Allocator, name: []const u8, server: []const u8) bool {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "aliasOwnedBy")) return app.mcp.aliasOwnedBy(name, server);
-            return false;
         }
 
         fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -2666,7 +2685,7 @@ const NoOverridePersistentApp = struct {
         _ = prompt;
     }
 
-    fn writeDomainNotice(self: *NoOverridePersistentApp, notice: types.SemanticNotice, record: bool) !void {
+    pub fn writeDomainNotice(self: *NoOverridePersistentApp, notice: types.SemanticNotice, record: bool) !void {
         _ = self;
         _ = notice;
         _ = record;
@@ -3857,7 +3876,7 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
         fn recordHistoryOutcome(_: *@This(), _: anytype, _: agent_runtime.HistoryOutcome) void {}
         fn writeUserPromptCard(_: *@This(), _: anytype, _: types.UserTurn) !void {}
         fn writeTranscript(_: *@This(), _: []const u8, _: bool) !void {}
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
         fn pacerCallbacks(_: *@This()) void {}
         fn writeCommandOutputChunk(_: *@This(), _: command_output_content.Stream, _: []const u8, _: bool) !void {}
         fn flushCommandOutputSummary(_: *@This(), _: bool) !void {}
@@ -3909,6 +3928,36 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+}
+
+const PacerKeyEntryApp = struct {
+    main_agent: struct {
+        stream: types.StreamState = .{},
+    } = .{},
+    auth: struct {
+        api_key_inline: bool = false,
+
+        pub fn apiKeyEntryActive(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn pickerView(self: *const @This()) struct { active: bool, stage: auth_runtime.PickerStage, api_key_inline: bool } {
+            return .{ .active = true, .stage = .api_key, .api_key_inline = self.api_key_inline };
+        }
+    } = .{},
+};
+
+test "pacerPausedByPrompt pauses for a key entry only while it shows" {
+    const pausedByPrompt = Bindings(PacerKeyEntryApp).pacerPausedByPrompt;
+    var app: PacerKeyEntryApp = .{};
+    try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
+    // A turn that does not wait for the sign-in hides the picker's key
+    // entry (`composer_menu.SignInPicker.place`), so the turn's text goes on.
+    app.main_agent.stream.active = true;
+    try std.testing.expect(!pausedByPrompt(&app, &app.main_agent));
+    // The composer's key field shows under any turn.
+    app.auth.api_key_inline = true;
+    try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
 }
 
 test "workerBridgeDrainAssistantText blocks while pacer has pending output" {

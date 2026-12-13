@@ -325,6 +325,55 @@ test "markdown rows after a quote rail or a list marker that wraps hold no row o
     }
 }
 
+// From #5857's deep review (FXC-4188): when the marker wraps, the blanks and
+// marks that start its text go where that text starts, and a mark that only
+// a tab comes before goes with the tab (FXC-4024). Without that rule, as in
+// #5857's own tree, `\t\u0301abc` drew its mark on the gutter or on the tab's
+// blank cells and took a row of its own.
+test "markdown rows after a marker that wraps draw no mark that only a tab comes before" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without: []const u8 };
+    for ([_]Case{
+        .{ .text = "> > \t{mark}abc", .without = "> > abc" },
+        .{ .text = "> \t{mark}abc", .without = "> abc" },
+        .{ .text = "- \t{mark}abc", .without = "- abc" },
+        .{ .text = "- x\n  - \t{mark}abc", .without = "- x\n  - abc" },
+        .{ .text = "1. \t{mark}abc", .without = "1. abc" },
+        .{ .text = "1234. \t{mark}abc", .without = "1234. abc" },
+        .{ .text = "- [ ] \t{mark}abc", .without = "- [ ] abc" },
+        .{ .text = "- [x] \t{mark}abc", .without = "- [x] abc" },
+        // A footnote's continuation line comes right after the definition;
+        // after a blank line, an indented line is a code block (FXC-4213).
+        .{ .text = "a[^1]\n\n[^1]: x\n  \t{mark}abc", .without = "a[^1]\n\n[^1]: x\n  abc" },
+        // FXC-4053's own row: a space after the tab.
+        .{ .text = "> > \t {mark}abc", .without = "> > abc" },
+    }) |case| for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
+        const text = try std.mem.replaceOwned(u8, alloc, case.text, "{mark}", mark);
+        defer alloc.free(text);
+        for (1..9) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+            const rows = try renderRows(alloc, text, cols, .{});
+            defer alloc.free(rows);
+            errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(rows)});
+            try assistant_wrap.expectNoMarkOnRowBlanks(rows, cols);
+            const without = try renderRows(alloc, case.without, cols, .{});
+            defer alloc.free(without);
+            try std.testing.expect(std.mem.count(u8, rows, "\n") <= std.mem.count(u8, without, "\n"));
+        }
+    };
+    // The footnote case reaches the wrap as a continuation line, after the
+    // definition's dim indent, and its mark goes at every width.
+    for (1..9) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        const rows = try renderRows(alloc, "a[^1]\n\n[^1]: x\n  \t\u{301}abc", cols, .{});
+        defer alloc.free(rows);
+        errdefer std.debug.print("{d} columns: rows {f}\n", .{ cols, std.zig.fmtString(rows) });
+        try std.testing.expect(std.mem.find(u8, rows, "\u{301}") == null);
+        if (cols == 8) try std.testing.expect(std.mem.endsWith(u8, rows, "\x1b[2m    \x1b[22mab\n      c"));
+    }
+}
+
 // From #5687's deep review (FXC-4045, B-1): a link whose text is only a
 // mark, after a space, opened again on the next row over the plain text
 // there, and no row closed it.
@@ -381,24 +430,56 @@ test "markdown document rows each close the styles and links they open" {
     try std.testing.expect(try expectRowsFit(rows, 24) > 2);
 
     var lines = std.mem.splitScalar(u8, rows, '\n');
+    var links: usize = 0;
     while (lines.next()) |line| {
-        var bold = false;
-        var link = false;
-        var index: usize = 0;
-        while (index < line.len) {
-            if (line[index] != 0x1b) {
-                index += 1;
-                continue;
-            }
-            const end = display_width.ansiSequenceEnd(line, index);
-            const sequence = line[index..end];
-            if (std.mem.eql(u8, sequence, "\x1b[1m")) bold = true;
-            if (std.mem.eql(u8, sequence, "\x1b[22m") or std.mem.eql(u8, sequence, "\x1b[0m")) bold = false;
-            if (std.mem.startsWith(u8, sequence, "\x1b]8;")) link = !std.mem.startsWith(u8, sequence, "\x1b]8;;");
-            index = end;
+        const left = rowLeavesOpen(line);
+        try std.testing.expect(!left.bold);
+        try std.testing.expect(!left.link);
+        links += std.mem.count(u8, line, "https://example.com/a");
+    }
+    // The label wraps, so more than one row opens the link and closes it.
+    try std.testing.expect(links > 1);
+}
+
+/// Whether the row `line` leaves bold or a link open at its end. Links are
+/// read by the one OSC 8 parser (R1.8): this read an opener with empty
+/// parameters as a close, a close with parameters as an opener, and an OSC 8
+/// with no second `;`, which is no link, as an opener (FXC-4214).
+fn rowLeavesOpen(line: []const u8) struct { bold: bool, link: bool } {
+    const link_rows = @import("../../core/shared/link_rows.zig");
+    var bold = false;
+    var link: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < line.len) {
+        if (line[index] != 0x1b) {
+            index += 1;
+            continue;
         }
-        try std.testing.expect(!bold);
-        try std.testing.expect(!link);
+        const end = display_width.ansiSequenceEnd(line, index);
+        const sequence = line[index..end];
+        if (std.mem.eql(u8, sequence, "\x1b[1m")) bold = true;
+        if (std.mem.eql(u8, sequence, "\x1b[22m") or std.mem.eql(u8, sequence, "\x1b[0m")) bold = false;
+        link_rows.updateLink(sequence, &link);
+        index = @max(end, index + 1);
+    }
+    return .{ .bold = bold, .link = link != null };
+}
+
+test "rowLeavesOpen reads OSC 8 as the terminal does" {
+    const Case = struct { line: []const u8, link: bool };
+    for ([_]Case{
+        // An opener with empty parameters, ended by ESC \ or by BEL.
+        .{ .line = "\x1b]8;;https://example.com\x1b\\a", .link = true },
+        .{ .line = "\x1b]8;;https://example.com\x07a", .link = true },
+        // A close with parameters, after an opener with them.
+        .{ .line = "\x1b]8;id=1;https://example.com\x1b\\a\x1b]8;id=1;\x1b\\", .link = false },
+        // A close ended by BEL.
+        .{ .line = "\x1b]8;;https://example.com\x07a\x1b]8;;\x07", .link = false },
+        // An OSC 8 with no second `;` is no link.
+        .{ .line = "\x1b]8;https://example.com\x1b\\a", .link = false },
+    }) |case| {
+        errdefer std.debug.print("line {f}\n", .{std.zig.fmtString(case.line)});
+        try std.testing.expectEqual(case.link, rowLeavesOpen(case.line).link);
     }
 }
 

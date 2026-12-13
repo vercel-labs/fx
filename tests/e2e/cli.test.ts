@@ -588,12 +588,15 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(r.code).toBe(0);
         expect(r.stderr).toBe("");
         expect(r.stdout).toContain(
-          "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]",
+          "Usage:\n  fx acp [login] [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]",
         );
         expect(r.stdout).toContain("--model <id>");
         expect(r.stdout).toContain("--ultrafast");
         expect(r.stdout).toContain("--no-ultrafast");
         expect(r.stdout).toContain("--log-file <path>");
+        expect(r.stdout).toContain(
+          "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.",
+        );
       }
     },
     TIMEOUT,
@@ -632,9 +635,36 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(result.stdout).toBe("");
         expect(result.stderr).toBe(
           problem +
-            "usage: fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
+            "usage: fx acp [login] [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]\n",
         );
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp runs the login a client appends to the flags its editor starts fx acp with",
+    async () => {
+      // A host-managed profile answers the login at once, with no terminal.
+      const env = { FX_AUTH_MODE: "host-managed" };
+      const login = await runFx(["login"], { env });
+      expect(login.code).toBe(0);
+      expect(login.stdout).toContain("Authentication is managed by the host.");
+      const configured: string[][] = [
+        [],
+        ["--full-access"],
+        ["--model", "openai/gpt-5", "--effort", "high"],
+        ["--log-file", join(tmpdir(), "fx-acp-login-unused.log")],
+      ];
+      for (const flags of configured) {
+        const r = await runFx(["acp", ...flags, "login"], { env });
+        expect([flags, r.code, r.stdout, r.stderr]).toEqual([flags, 0, login.stdout, login.stderr]);
+      }
+      // A flag the server would refuse is still a usage error.
+      const refused = await runFx(["acp", "--bogus", "login"], { env });
+      expect(refused.code).toBe(2);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toContain("fx acp: unknown flag --bogus\n");
     },
     TIMEOUT,
   );
@@ -969,9 +999,14 @@ describe("cli: closed terminal", () => {
   // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
   // that never ends reaches this, not a runner that stalls fx for a few
   // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
-  // 15 s TIMEOUT after the helper's 8 s needle deadline, less 2 s to start and
-  // clean up, so a real hang fails here with fx killed and its wait printed.
+  // 15 s TIMEOUT after NEEDLE_BOUND_S, less 2 s to start and clean up, so a
+  // real hang fails here with fx killed and its wait printed.
   const CHILD_EXIT_BOUND_S = 5;
+  // How long the helper waits for a needle, or for `closeWhen`, before it
+  // closes the terminal anyway. fx shows each needle here within about a
+  // second, so a test whose close should follow an event names that event
+  // with `closeWhen` and does not wait this long.
+  const NEEDLE_BOUND_S = 8;
   const PTY_HELPER = [
     "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "flags = sys.argv[1].split('+')[1:]",
@@ -1051,7 +1086,7 @@ describe("cli: closed terminal", () => {
     "    buf = bytearray()",
     "    sent_11 = False",
     "    sent_6n = False",
-    "    deadline = time.monotonic() + 8.0",
+    `    deadline = time.monotonic() + ${NEEDLE_BOUND_S}`,
     "    while time.monotonic() < deadline:",
     "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
     "        if close_on_stdin and 0 in r:",
@@ -1122,7 +1157,7 @@ describe("cli: closed terminal", () => {
     controllingTerminal?: boolean;
     /** Gives fx /dev/null as stdin, so only stdout is the terminal that hangs up. */
     stdinDevNull?: boolean;
-    /** Closes the terminal when this settles, instead of at a needle or the 8 s deadline. */
+    /** Closes the terminal when this settles, instead of at a needle or at NEEDLE_BOUND_S. */
     closeWhen?: Promise<unknown>;
     /**
      * Sends fx's stdout to a file, returned as `stdout`, and makes stderr the
@@ -1671,13 +1706,14 @@ describe("cli: closed terminal", () => {
         chmodSync(join(bin, name), 0o700);
       }
       try {
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the model list still waits.
+        // The terminal closes once fx asks for the model list, after the login
+        // is saved, while that answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["login", "codex"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: {
             HOME: home,
@@ -1756,13 +1792,14 @@ describe("cli: closed terminal", () => {
       });
       try {
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the model list still waits.
+        // The terminal closes once fx asks for the model list, while that
+        // answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["models"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "models-fake-key" },
         });
@@ -1803,13 +1840,14 @@ describe("cli: closed terminal", () => {
       });
       try {
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the credits lookup still waits.
+        // The terminal closes once fx asks for the credits, while that answer
+        // is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["credits"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "credits-fake-key" },
         });
@@ -1862,13 +1900,14 @@ describe("cli: closed terminal", () => {
       try {
         writeSeededFxAuth(home, "team_old", base);
         const before = profileFiles(home);
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, while the pick's check still waits.
+        // The terminal closes once fx sends the pick's own check, while that
+        // answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
         });
@@ -4440,13 +4479,14 @@ describe("cli: closed terminal", () => {
         chmodSync(join(bin, name), 0o700);
       }
       try {
-        // A needle fx never prints: the helper closes the terminal at its
-        // 8 s deadline, well after the grant.
+        // The terminal closes once fx asks for the account, after the grant,
+        // while that answer is held.
         const run = runInPty({
           mode: "wait_needle",
           argv: ["login", "grok"],
           cwd: home,
           needle: "NEVER-PRINTED",
+          closeWhen: asked,
           stdinDevNull: true,
           env: {
             HOME: home,
@@ -5796,6 +5836,97 @@ describe("cli: status", () => {
         expect(doctor.code).toBe(0);
         expect(doctor.stdout).toContain("tool_placement uses older words: web_search is toolbox, now called on_demand");
         expect(doctor.stdout).toContain("fix: change toolbox to on_demand and direct to always in ~/.fx/settings.json");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "config get names as an origin only a layer the loader merged for the key: the top level and the workspace entry apart",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-origin-applied-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const file = "~/.fx/settings.json";
+        type Origin = "default" | "global" | "workspace";
+        const rows: Array<{ settings: object; key: string; value: string | number; origin: Origin }> = [
+          // A top level refused for its permission_mode gives nothing, in every spelling...
+          { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto", origin: "default" },
+          { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto", origin: "default" },
+          { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable", origin: "default" },
+          // ...but its provider, which the loader salvages, and its own workspace entry, which the loader merges.
+          { settings: { provider: "GATEWAY", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
+          { settings: { provider: "gateway", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
+          { settings: { permission_mode: "bogus", workspaces: { [cwd]: { effort: "high" } } }, key: "effort", value: "high", origin: "workspace" },
+          { settings: { permission_mode: "bogus", workspaces: { [cwd]: { max_agent_steps: 7 } } }, key: "max_agent_steps", value: 7, origin: "workspace" },
+          // A refused workspace entry gives only its salvaged provider; the merged top level keeps its values.
+          { settings: { workspaces: { [cwd]: { provider: "GATEWAY", permission_mode: "bogus" } } }, key: "provider", value: "gateway", origin: "workspace" },
+          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "max_agent_steps", value: 7, origin: "global" },
+          // A workspace entry never sets update_channel.
+          { settings: { workspaces: { [cwd]: { update_channel: "STABLE" } } }, key: "update_channel", value: "stable", origin: "default" },
+          { settings: { workspaces: { [cwd]: { update_channel: "stable" } } }, key: "update_channel", value: "stable", origin: "default" },
+          { settings: { workspaces: { [cwd]: { provider: "GATEWAY" } } }, key: "provider", value: "gateway", origin: "workspace" },
+        ];
+        for (const row of rows) {
+          writeFileSync(settingsPath, JSON.stringify(row.settings), { mode: 0o600 });
+          const get = await runFx(["config", "get", row.key, "--json"], { cwd, env });
+          expect([JSON.stringify(row.settings), get.code]).toEqual([JSON.stringify(row.settings), 0]);
+          const where = row.origin === "default" ? {} : row.origin === "global" ? { file } : { file, workspace: cwd };
+          expect([JSON.stringify(row.settings), JSON.parse(get.stdout).entries]).toEqual([
+            JSON.stringify(row.settings),
+            [{ key: row.key, value: row.value, origin: row.origin, ...where }],
+          ]);
+          const text = await runFx(["config", "get", "--show-origin", row.key], { cwd, env });
+          const label = row.origin === "default" ? "default" : row.origin === "global" ? `file:${file}` : `workspace:${cwd}`;
+          expect([JSON.stringify(row.settings), text.stdout]).toEqual([JSON.stringify(row.settings), `${label}\t${row.value}\n`]);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "config get names the settings file as the origin of a value fx reads in another case, with spaces, or as null",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-origin-read-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const written = {
+          provider: "GATEWAY",
+          first_call_tool_choice: " None ",
+          update_channel: "DEV",
+          review_model: " openai/gpt-5 ",
+          effort: null,
+        };
+        writeFileSync(settingsPath, JSON.stringify(written), { mode: 0o600 });
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        for (const [key, value] of [
+          ["provider", "gateway"],
+          ["first_call_tool_choice", "none"],
+          ["update_channel", "dev"],
+          ["review_model", "openai/gpt-5"],
+          ["effort", "auto"],
+        ]) {
+          const get = await runFx(["config", "get", key, "--json"], { cwd, env });
+          expect([key, get.code, get.stderr]).toEqual([key, 0, ""]);
+          expect(JSON.parse(get.stdout).entries).toEqual([{ key, value, origin: "global", file: "~/.fx/settings.json" }]);
+          const text = await runFx(["config", "get", "--show-origin", key], { cwd, env });
+          expect(text.stdout).toBe(`file:~/.fx/settings.json\t${value}\n`);
+        }
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual(written);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -10745,13 +10876,17 @@ describe("cli: credits", () => {
       mkdirSync(workspace);
       const tracePath = join(home, "title-trace.log");
       let titleSent = false;
+      // The test's end stops the title wait, so it does not poll a removed folder.
+      const stopTitleWait = new AbortController();
       const gateway = startFakeGateway([
         async () => {
-          const deadline = Date.now() + 10_000;
-          while (Date.now() < deadline) {
-            if (titleSent && existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=title_generation_done")) break;
-            await Bun.sleep(10);
-          }
+          // Reply once the title is done, or after 10 s, as before.
+          await waitForCondition(
+            () => titleSent && existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=title_generation_done"),
+            10_000,
+            10,
+            stopTitleWait.signal,
+          ).catch(() => false);
           return fakeGatewayFinalText("CATALOG_PASS_ASK");
         },
       ], {
@@ -10792,6 +10927,7 @@ describe("cli: credits", () => {
         expect(trace).not.toContain("reason=exit_no_wait");
         expect(Object.values(JSON.parse(readFileSync(join(home, ".fx", "token-pass.json"), "utf8")).teams)).toEqual(["has_pass"]);
       } finally {
+        stopTitleWait.abort();
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
@@ -17240,9 +17376,19 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const MCP_QUESTION = "Choose a number or enter a value";
   const COPY_QUESTION = "Copy this repository";
 
+  // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
+  // so no byte of one is left as text (FXC-4133).
   function plainText(text: string): string {
-    return text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\r/g, "");
+    return text
+      .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
+      .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+      .replace(/\x1b[ -\/]*[0-~]/g, "")
+      .replace(/\r/g, "");
   }
+
+  test("plainText leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(plainText("pa01\x1b7pa02\x1b(Bpa03\r\n")).toBe("pa01pa02pa03\n");
+  });
 
   function countOf(text: string, needle: string): number {
     return text.split(needle).length - 1;

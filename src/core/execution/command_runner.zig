@@ -4745,6 +4745,12 @@ test "a graceful deadline control round-trips, and a control with no mode keeps 
 /// a hang: a loaded runner can take seconds to start a shell or Python.
 const marker_wait_ms: i64 = 30_000;
 
+/// The timeout a test gives a command that it expects to end on its own or
+/// by its cancel. It only guards against a hang, so it outlasts
+/// `marker_wait_ms`: a test that waits that long for the command's marker
+/// still cancels it before the timeout.
+const command_guard_timeout_ms: usize = 2 * marker_wait_ms;
+
 /// Spawns, before its readiness, a child that writes `marker_path` only once
 /// it has lived 30 s, so a cleanup that kills it leaves no file and one that
 /// waits for its own end leaves one, on a runner of any speed. It is one
@@ -5993,8 +5999,10 @@ test "zero-output cancellation remains a bare error" {
     defer alloc.free(ready_path);
     const quoted_ready = try shellQuote(alloc, ready_path);
     defer alloc.free(quoted_ready);
+    // The sleep outlasts the guard timeout, so only the cancel ends the
+    // command, however late the watcher sees the marker.
     const command = try alloc.print(
-        ": > {s}; exec sleep 5",
+        ": > {s}; exec sleep 120",
         .{quoted_ready},
     );
     defer alloc.free(command);
@@ -6008,7 +6016,7 @@ test "zero-output cancellation remains a bare error" {
             seen: *std.atomic.Value(bool),
         ) void {
             const started_ms = io_mod.milliTimestamp();
-            while (io_mod.milliTimestamp() - started_ms < 2000) {
+            while (io_mod.milliTimestamp() - started_ms < marker_wait_ms) {
                 if (absoluteFileExists(path)) {
                     seen.store(true, .seq_cst);
                     break;
@@ -6028,7 +6036,7 @@ test "zero-output cancellation remains a bare error" {
     try std.testing.expectError(error.Cancelled, executeCommand(.{
         .max_command_output_bytes = 1024,
         .cancel_flag = &cancel,
-        .timeout_ms = 3000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace));
     try std.testing.expect(ready_seen.load(.seq_cst));
 }
@@ -6080,7 +6088,7 @@ test "artifact write failure after cancellation remains a bare error" {
     const Watcher = struct {
         fn run(path: []const u8, flag: *std.atomic.Value(bool), seen: *std.atomic.Value(bool)) void {
             const started_ms = io_mod.milliTimestamp();
-            while (io_mod.milliTimestamp() - started_ms < 2000) {
+            while (io_mod.milliTimestamp() - started_ms < marker_wait_ms) {
                 if (absoluteFileExists(path)) {
                     seen.store(true, .seq_cst);
                     break;
@@ -6415,14 +6423,35 @@ test "timeout terminates foreground process group descendants" {
     );
     defer alloc.free(command);
 
-    try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
-    }, alloc, command, workspace));
-
-    const pid_text = try readAbsoluteFile(alloc, ready_path, 64);
-    defer alloc.free(pid_text);
-    const pid = try testing_pid.parse(pid_text);
+    const Reported = struct {
+        /// The child's pid, or null when the shell wrote none before the
+        /// timeout stopped it.
+        fn pid(path: []const u8) !?std.posix.pid_t {
+            const text = readAbsoluteFile(std.testing.allocator, path, 64) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer std.testing.allocator.free(text);
+            if (text.len == 0) return null;
+            return try testing_pid.parse(text);
+        }
+    };
+    // The timeout counts from the call, so on a loaded runner it can stop
+    // the shell before the shell starts the child. That run checks nothing,
+    // so the test runs again with twice the timeout, while the timeout stays
+    // within `marker_wait_ms`.
+    var timeout_ms: usize = 2000;
+    const pid = while (true) : (timeout_ms *= 2) {
+        try std.testing.expectError(error.TimeoutExpired, executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = timeout_ms,
+        }, alloc, command, workspace));
+        if (try Reported.pid(ready_path)) |reported| break reported;
+        if (2 * timeout_ms > marker_wait_ms) {
+            std.debug.print("the shell started no child within a {d} ms timeout\n", .{timeout_ms});
+            return error.TestUnexpectedResult;
+        }
+    };
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
@@ -6457,7 +6486,7 @@ test "a command that stops a daemon it started sees the daemon gone" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
 
@@ -6483,7 +6512,7 @@ test "a command's exit code stays its own while the supervisor reaps orphans tha
     for (0..8) |_| {
         const result = try executeCommand(.{
             .max_command_output_bytes = 1024,
-            .timeout_ms = 10_000,
+            .timeout_ms = command_guard_timeout_ms,
         }, alloc, command, workspace);
         defer alloc.free(result.output);
         try std.testing.expectEqual(@as(?i64, 7), result.command_result.?.exit_code);
@@ -6663,7 +6692,7 @@ test "natural command completion terminates background child inheriting pipes" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6698,7 +6727,7 @@ test "natural command completion terminates background child with redirected str
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 2000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6748,7 +6777,7 @@ test "natural command completion keeps a daemon that detached after setsid" {
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6799,7 +6828,7 @@ test "natural command completion keeps a double-forked daemon and its children" 
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -6825,6 +6854,11 @@ test "natural command completion returns while a detached daemon keeps command o
     const pid_name = "output-holder.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon keeps a duplicate of the output pipe on a high descriptor,
     // so end of file never arrives while it runs.
     const command = try alloc.print(
@@ -6850,14 +6884,16 @@ test "natural command completion returns while a detached daemon keeps command o
     const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, result.output, "BEFORE-EXIT") != null);
     try std.testing.expect(elapsed_ms >= natural_completion_wait_ms);
-    try std.testing.expect(elapsed_ms < 5_000);
+    // The drain ended at its wait limit, not at the deadline or when the
+    // daemon ends.
+    try expectDrainStopReasonForTest(alloc, trace_path, "wait_limit");
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -6900,7 +6936,7 @@ test "natural command completion keeps a detached daemon that hides its descript
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7027,7 +7063,7 @@ test "natural command completion stops a same-session process that left the proc
 
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
     try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7123,6 +7159,11 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const pid_name = "chatty-daemon.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
     // The daemon writes to the command's output every 5 ms, so the pipes
     // never reach end of file and no read waits a whole poll.
     const command = try alloc.print(
@@ -7145,13 +7186,11 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     );
     defer alloc.free(command);
 
-    const started_ms = io_mod.milliTimestamp();
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
     }, alloc, command, workspace);
     defer alloc.free(result.output);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
 
     const pids = try readPidsForTest(alloc, pid_path);
     defer alloc.free(pids);
@@ -7159,7 +7198,9 @@ test "natural completion stops waiting on a detached daemon that keeps writing" 
     const command_result = result.command_result.?;
     try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
     try std.testing.expect(!command_result.output_incomplete);
-    try std.testing.expect(elapsed_ms < 5_000);
+    // The waits the daemon's output ended add up to the wait limit, so the
+    // drain ends there, not at the deadline or when the daemon ends.
+    try expectDrainStopReasonForTest(alloc, trace_path, "wait_limit");
 }
 
 const CancelOnOutput = struct {
@@ -7221,7 +7262,7 @@ test "natural completion ends live delivery of drained output at a cancel" {
     };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7251,7 +7292,7 @@ test "natural completion keeps complete output when a cancel follows the command
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "FINAL-LINE", .delay_ms = 300 };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7306,7 +7347,7 @@ test "natural completion keeps complete output when a cancel follows only daemon
     var trigger = CancelOnOutput{ .cancel = &cancel, .needle = "LATE-DAEMON-OUTPUT" };
     const result = try executeCommand(.{
         .max_command_output_bytes = 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = command_guard_timeout_ms,
         .cancel_flag = &cancel,
         .output_chunk_ctx = @ptrCast(&trigger),
         .on_output_chunk = CancelOnOutput.onChunk,
@@ -7974,7 +8015,7 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     if (fail_at == .before_abort) return error.TestInjectedFailure;
 
     try observer.waiter.done.waitTimeout(io, .{ .duration = .{
-        .raw = .fromNanoseconds(5 * std.time.ns_per_s),
+        .raw = .fromMilliseconds(marker_wait_ms),
         .clock = .awake,
     } });
     try std.testing.expectEqual(true, observer.waiter.isReady());
@@ -8243,7 +8284,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     var line_len: usize = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8265,7 +8306,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;
@@ -8278,7 +8319,7 @@ test "refreshForegroundTargetTree adopts macOS grandchild without witness fd whe
     line_len = 0;
     while (line_len < line_buf.len) {
         var pfd = [_]std.posix.pollfd{.{ .fd = out_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((try std.posix.poll(&pfd, 10_000)) == 0) return error.TestTimedOut;
+        if ((try std.posix.poll(&pfd, @intCast(marker_wait_ms))) == 0) return error.TestTimedOut;
         const got = try std.posix.read(out_fd, line_buf[line_len .. line_len + 1]);
         if (got == 0) return error.TestUnexpectedResult;
         if (line_buf[line_len] == '\n') break;

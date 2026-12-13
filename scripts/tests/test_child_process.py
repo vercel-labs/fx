@@ -112,6 +112,11 @@ def to_main(signum: int) -> None:
     signal.pthread_kill(threading.main_thread().ident, signum)
 
 
+def handlers() -> dict[int, object]:
+    """This process's actions for the signals that the tests change."""
+    return {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+
 def alive(pid: int) -> bool:
     """Whether `pid` runs. A zombie counts as gone, since some sandboxes have
     no first process that reaps orphans (scripts/tests/process_state.py)."""
@@ -129,6 +134,20 @@ def gone(pid: int) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def default_sigterm():
+    """Gives SIGTERM its default action, which a run from a terminal has,
+    while the block starts children through code that sets no action of its
+    own. A test run started with SIGTERM ignored, as `trap '' TERM` starts
+    one, starts each child with it ignored, and a shell cannot undo that, so
+    the child outlived the stop's SIGTERM until its SIGKILL (FXC-4211)."""
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def read_pid(fifo: pathlib.Path) -> int:
     """The pid a child writes to `fifo`. The test holds a write end too, so
     the read waits for the child's line and never meets an early end."""
@@ -144,6 +163,10 @@ def read_pid(fifo: pathlib.Path) -> int:
 
 class Scratch(unittest.TestCase):
     def setUp(self) -> None:
+        # The first cleanup runs last, after every restore: a later test in
+        # this process runs with the actions that this one leaves.
+        found = handlers()
+        self.addCleanup(lambda: self.assertEqual(found, handlers(), "the test left a signal's action changed"))
         self.folder = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.folder)], check=False))
         self.pids: list[int] = []
@@ -210,7 +233,7 @@ class ChildProcessTests(Scratch):
 
     def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
         # As `subprocess.run` refuses it.
-        with self.assertRaises(TypeError):
+        with self.assertRaises(TypeError), default_sigterm():
             child_process.run(["cat"], timeout_s=10, input="in")
 
     def test_a_feed_to_a_child_with_no_stdin_pipe_says_so_for_text_and_bytes(self) -> None:
@@ -282,14 +305,14 @@ class ChildProcessTests(Scratch):
     def test_a_time_limit_stops_a_grandchild_that_holds_the_pipes(self) -> None:
         pid_file = self.folder / "pid"
         began = time.monotonic()
-        with self.assertRaisesRegex(zig_facts.FactsError, "did not finish in 1 s"):
+        with self.assertRaisesRegex(zig_facts.FactsError, "did not finish in 1 s"), default_sigterm():
             zig_facts.zig_run(["sh", "-c", GRANDCHILD, "sh", str(pid_file)], 1)
         pid = self.watch(int(pid_file.read_text()))
         self.assertLess(time.monotonic() - began, 1 + child_process.STOP_GRACE_SECONDS)
         self.assertTrue(gone(pid), "the grandchild still runs")
 
     def test_the_output_before_a_time_limit_is_kept(self) -> None:
-        with self.assertRaises(subprocess.TimeoutExpired) as late:
+        with self.assertRaises(subprocess.TimeoutExpired) as late, default_sigterm():
             child_process.run(["sh", "-c", "echo early; exec sleep 20"], timeout_s=0.5, text=True)
         self.assertEqual("early\n", late.exception.output)
 
@@ -297,21 +320,35 @@ class ChildProcessTests(Scratch):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum.name):
                 fifo = self.fifo(signum.name)
+                # A test run started with the signal ignored, as `nohup`
+                # starts one with SIGHUP ignored, starts each script with it
+                # ignored too. Python keeps an ignored signal ignored, and so
+                # does child_process, so the script never ended and the wait
+                # timed out. The script sets the signal's default action, which
+                # it has when started from a terminal, so the test holds however
+                # its run was started. It sets SIGTERM's too, since the stop
+                # sends it to the child: a child that kept it ignored outlived
+                # it until the SIGKILL after STOP_GRACE_SECONDS (FXC-4211).
                 script = self.script(
                     """
-                    import sys
+                    import signal, sys
                     from scripts import zig_facts
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(int(sys.argv[3]), signal.SIG_DFL)
                     zig_facts.zig_run(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], 60)
                     print("the script went on")
                     """,
                     CHILD,
                     str(fifo),
+                    str(int(signum)),
                 )
                 pid = self.watch(read_pid(fifo))
+                began = time.monotonic()
                 script.send_signal(signum)
                 output, _ = script.communicate(timeout=END_SECONDS)
                 self.assertEqual(-signum, script.returncode, output)
                 self.assertTrue(gone(pid), "the child still runs")
+                self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_ctrl_c_stops_the_fuzzer_group(self) -> None:
         # A test run that a shell starts in the background, as `cmd &`,
@@ -319,12 +356,15 @@ class ChildProcessTests(Scratch):
         # Python keeps an ignored signal ignored, and so does child_process,
         # so the script never took the Ctrl-C and the wait timed out. The
         # script sets Python's own handler, which it has when started from a
-        # terminal, so the test holds however its run was started.
+        # terminal, so the test holds however its run was started. It sets
+        # SIGTERM's default action too, since the stop sends it to the group
+        # (FXC-4211).
         fifo = self.fifo()
         script = self.script(
             """
             import pathlib, signal, sys
             from scripts import fuzz_nightly
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.signal(signal.SIGINT, signal.default_int_handler)
             fuzz_nightly.run_process(["sh", "-c", sys.argv[1], "sh", sys.argv[2]], pathlib.Path("."), 60)
             """,
@@ -505,7 +545,7 @@ class OneOwnerTests(Scratch):
                 late.append(signal.Signals(signum).name)
             killpg(pgid, signum)
 
-        with mock.patch.object(child_process.os, "killpg", checked):
+        with mock.patch.object(child_process.os, "killpg", checked), default_sigterm():
             child_process.run(["true"], timeout_s=10)
             with self.assertRaises(subprocess.TimeoutExpired):
                 child_process.run(["sleep", "20"], timeout_s=0.2)
@@ -546,8 +586,11 @@ class SignalTests(Scratch):
             patch = mock.patch.object(child_process, name, seconds)
             patch.start()
             self.addCleanup(patch.stop)
-        self.originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in self.originals.items()])
+        # A test sets self.originals to the handlers it installs, so the
+        # restore keeps its own copy of the ones the test found (FXC-4227).
+        found = handlers()
+        self.originals = dict(found)
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in found.items()])
 
     @contextlib.contextmanager
     def signals_at(self, *plan: tuple[str, int]):
@@ -631,7 +674,13 @@ class SignalTests(Scratch):
                     """
                     import os, signal, subprocess, sys
                     from scripts import child_process
+                    # A run that starts with a signal ignored, as `cmd &`
+                    # ignores SIGINT and nohup SIGHUP, passes it on ignored,
+                    # and the Child leaves an ignored signal alone: its swap
+                    # and restore steps would never come.
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGHUP, signal.SIG_DFL)
                     sent = []
                     def hook(step):
                         if step == sys.argv[1] and not sent:
@@ -691,6 +740,9 @@ class SignalTests(Scratch):
         calls: list[int] = []
         signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
         signal.signal(signal.SIGINT, lambda number, _frame: calls.append(number))
+        # The Child leaves an ignored SIGTERM alone, as a run under
+        # `trap '' TERM` has it, and then no "restoring SIGTERM" step comes.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         self.originals = {number: signal.getsignal(number) for number in self.originals}
         pid_file = self.folder / "pid"
         fds = set(os.listdir("/dev/fd"))

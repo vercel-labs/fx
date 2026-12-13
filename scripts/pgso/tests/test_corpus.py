@@ -126,6 +126,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-slow-terminal.test.ts",
     "gateway-endpoint.test.ts",
     "tui-theme-hold.test.ts",
+    "tui-terminal-replies-composer.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -134,6 +135,7 @@ EXCLUDED_E2E_TESTS = (
     "file-wait-helpers.test.ts",
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
+    "pty-hangup.test.ts",
     "tmux-helpers.test.ts",
     "trace-report.test.ts",
     "tui-agent.test.ts",

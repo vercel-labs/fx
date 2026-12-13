@@ -1,0 +1,309 @@
+import { afterEach, expect, test } from "bun:test";
+import { type FSWatcher, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, startFakeGateway } from "./tmux-helpers";
+import { bunSpawnFx } from "./fx-spawn";
+
+// fx runs on its own pty and this test is the terminal: it answers fx's
+// queries and writes terminal replies into fx's input as a terminal does.
+// Inside tmux fx asks `CSI 6 n`, not `CSI ? 6 n`, so these run outside it.
+
+const TIMEOUT = 60_000;
+const MARKER = "zq9";
+const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
+
+let root: string | null = null;
+let gateway: ReturnType<typeof startFakeGateway> | null = null;
+let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
+let ptyOutput = "";
+let tracePath = "";
+let traceWatcher: FSWatcher | null = null;
+// Each wait parks here until fx writes output, sends a request, or writes
+// its trace.
+let waiters: Array<() => void> = [];
+
+function wake(): void {
+  const ready = waiters;
+  waiters = [];
+  for (const waiter of ready) waiter();
+}
+
+afterEach(async () => {
+  ptyFx?.kill();
+  await ptyFx?.exited;
+  ptyFx = null;
+  traceWatcher?.close();
+  traceWatcher = null;
+  gateway?.stop();
+  gateway = null;
+  if (root) rmSync(root, { recursive: true, force: true });
+  root = null;
+});
+
+function visibleText(output: string): string {
+  return output
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
+}
+
+// The test's own timeout bounds every wait.
+async function waitFor(check: () => boolean, label: string): Promise<void> {
+  const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
+  while (!check()) {
+    const reason = await Promise.race([
+      new Promise<null>((resolve) => waiters.push(() => resolve(null))),
+      exited,
+    ]);
+    if (reason) throw new Error(reason);
+  }
+}
+
+async function waitForRequests(count: number): Promise<void> {
+  await waitFor(() => (gateway?.requestCount() ?? 0) >= count, `request ${count}`);
+}
+
+function userText(requestIndex: number): string {
+  const body = JSON.parse(gateway!.requests[requestIndex]!.body) as {
+    prompt: Array<{ role: string; content: unknown }>;
+  };
+  const user = body.prompt.filter((message) => message.role === "user").at(-1);
+  const content = user?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((part: { type?: string }) => part.type === "text")
+      .map((part: { text?: string }) => part.text ?? "")
+      .join("");
+  }
+  return "";
+}
+
+function write(bytes: string): void {
+  ptyFx!.terminal!.write(bytes);
+}
+
+function trace(): string {
+  try {
+    return readFileSync(tracePath, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+// A key typed while a turn ends would steer it, so each next prompt waits
+// for the worker to finish the turn before.
+function turnsFinished(): number {
+  return trace().split("finish processing").length - 1;
+}
+
+type CursorAnswer = (column: number) => string;
+
+// `answerPrivateCursor` gives the reply to each `CSI ? 6 n`; fx sends them in
+// pairs, at columns 1 and 2.
+async function startFx(
+  rows: number,
+  replies: string[],
+  answerPrivateCursor: CursorAnswer | null = null,
+): Promise<{ privateQueries: () => number }> {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-replies-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
+  tracePath = join(root, "trace.log");
+  traceWatcher = watch(root, wake);
+  const answers = replies.map((reply) => () => {
+    queueMicrotask(wake);
+    return fakeGatewayFinalText(reply);
+  });
+  gateway = startFakeGateway(answers, {
+    models: [{
+      id: FAKE_GATEWAY_MODEL,
+      type: "language",
+      tags: ["tool-use"],
+      context_window: 200_000,
+      max_tokens: 8_000,
+    }],
+  });
+
+  let privateQueries = 0;
+  ptyOutput = "";
+  ptyFx = bunSpawnFx([], {
+    bin: BIN,
+    cwd: workspace,
+    env: fxChildEnv({
+      HOME: home,
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      AI_GATEWAY_API_KEY: "fake-terminal-replies-key",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "theme,resize,clipboard,worker",
+    }),
+    terminal: {
+      cols: 100,
+      rows,
+      data(terminal, chunk) {
+        const text = Buffer.from(chunk).toString("latin1");
+        ptyOutput += text;
+        if (text.includes("\x1b[6n")) terminal.write(`\x1b[${rows};1R`);
+        if (text.includes("\x1b[c")) terminal.write("\x1b[?62;22;52c");
+        for (const _ of text.matchAll(/\x1b\[\?6n/g)) {
+          const column = privateQueries % 2 === 0 ? 1 : 2;
+          privateQueries += 1;
+          if (answerPrivateCursor) terminal.write(answerPrivateCursor(column));
+        }
+        wake();
+      },
+    },
+  });
+  await waitFor(() => visibleText(ptyOutput).includes("Run /help for commands"), "the composer");
+  return { privateQueries: () => privateQueries };
+}
+
+// Types the marker and sends it; the request shows what the composer held.
+async function submitMarker(requestCount: number): Promise<string> {
+  write(MARKER);
+  write("\r");
+  await waitForRequests(requestCount);
+  return userText(requestCount - 1);
+}
+
+// `CSI ? row ; column [; page] R`, the answer to `CSI ? 6 n`, for rows whose
+// digits start like the clipboard mode report `CSI ? 5522 ; Ps $ y`.
+const ROW_55_FAMILY = [
+  "\x1b[?55;1R",
+  "\x1b[?55;2R",
+  "\x1b[?55;1;1R",
+  "\x1b[?55;2;1R",
+  "\x1b[?550;1R",
+  "\x1b[?553;1;1R",
+  "\x1b[?552;2;1R",
+  "\x1b[?5522;1R",
+  "\x1b[?5522;2;1R",
+];
+
+test(
+  "cursor position reports for rows that start with 55 never reach the composer",
+  async () => {
+    await startFx(40, ["ok"]);
+    write(ROW_55_FAMILY.join(""));
+    expect(await submitMarker(1)).toBe(MARKER);
+    expect(trace()).not.toContain("clipboard reply start dropped");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "each row-55 cursor report, written alone, types nothing",
+  async () => {
+    await startFx(40, ROW_55_FAMILY.map(() => "ok"));
+    const typed: string[] = [];
+    for (let index = 0; index < ROW_55_FAMILY.length; index += 1) {
+      write(ROW_55_FAMILY[index]!);
+      typed.push(`${JSON.stringify(ROW_55_FAMILY[index])} -> ${JSON.stringify(await submitMarker(index + 1))}`);
+      await waitFor(() => turnsFinished() > index, "the end of the turn");
+    }
+    expect(typed).toEqual(ROW_55_FAMILY.map((report) => `${JSON.stringify(report)} -> ${JSON.stringify(MARKER)}`));
+  },
+  TIMEOUT,
+);
+
+test(
+  "a row-55 cursor report split across reads by a short stall types nothing",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b[?55");
+    // The stall itself: longer than the theme monitor's short reply timeout,
+    // shorter than its hold of a clipboard reply start.
+    await Bun.sleep(300);
+    write(";1;1R");
+    expect(await submitMarker(1)).toBe(MARKER);
+  },
+  TIMEOUT,
+);
+
+// The rest of a stalled report comes before any key typed after it, so
+// fx drops it up to its final byte and keeps the keys.
+test(
+  "a row-55 cursor report split by a stall longer than the clipboard hold types nothing, and the next typed word survives",
+  async () => {
+    await startFx(40, ["ok"]);
+    write("\x1b[?55");
+    await waitFor(() => trace().includes("clipboard reply start dropped"), "the dropped start");
+    write(";1R");
+    // The space ends the clipboard resync, so the request comes either way.
+    write(`${MARKER} abc`);
+    write("\r");
+    await waitForRequests(1);
+    expect(userText(0)).toBe(`${MARKER} abc`);
+  },
+  TIMEOUT,
+);
+
+// Replies other terminals send: none of them is typed text.
+const OTHER_REPLIES = [
+  "\x1b[?5;55R", // private cursor report, column 55
+  "\x1b[55;55R", // ANSI cursor report, row and column 55
+  "\x1b[?62;22;52c", // primary device attributes
+  "\x1b[?997;1n", // color-scheme report
+  "\x1b]11;rgb:0000/0000/0000\x1b\\", // OSC 11 background
+  "\x1b[?31u", // kitty keyboard flags
+  "\x1b[I\x1b[O", // focus in and out
+  "\x1b[?2026;2$y", // DECRPM for another mode
+  "\x1b[?5522;0$y", // clipboard mode report, no request open
+];
+
+test(
+  "other terminal replies never reach the composer",
+  async () => {
+    await startFx(40, ["ok"]);
+    write(OTHER_REPLIES.join(""));
+    expect(await submitMarker(1)).toBe(MARKER);
+  },
+  TIMEOUT,
+);
+
+const SEVENTY_LINES = Array.from({ length: 70 }, (_, index) => `line ${index + 1}`).join("\n");
+
+async function shrinkAfterLongReply(started: { privateQueries: () => number }): Promise<void> {
+  write("print lines");
+  write("\r");
+  await waitForRequests(1);
+  await waitFor(() => visibleText(ptyOutput).includes("line 70") && turnsFinished() > 0, "the long reply");
+  const before = started.privateQueries();
+  ptyFx!.terminal!.resize(100, 57);
+  await waitFor(() => started.privateQueries() >= before + 2, "the resize cursor query");
+}
+
+test(
+  "a resize whose cursor reports name row 55 types nothing",
+  async () => {
+    const started = await startFx(60, [SEVENTY_LINES, "ok"], (column) => `\x1b[?55;${column};1R`);
+    await shrinkAfterLongReply(started);
+    await waitFor(() => /cursor_measure_/.test(trace().split("cursor_measure_requested").at(-1) ?? ""), "the measure result");
+    expect(await submitMarker(2)).toBe(MARKER);
+  },
+  TIMEOUT,
+);
+
+test(
+  "a resize cursor report that comes after the probe gave up types nothing",
+  async () => {
+    const started = await startFx(60, [SEVENTY_LINES, "ok"]);
+    await shrinkAfterLongReply(started);
+    await waitFor(() => trace().includes("cursor_measure_late_window_expired"), "the end of the probe's late window");
+    write("\x1b[?55;1R\x1b[?55;2R");
+    expect(await submitMarker(2)).toBe(MARKER);
+  },
+  TIMEOUT,
+);
