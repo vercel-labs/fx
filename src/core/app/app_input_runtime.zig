@@ -25058,6 +25058,52 @@ fn checkImagePathPasteAllocationFailureIsAtomic(
     try std.testing.expectEqual(@as(usize, 8), app.next_image_id_counter);
 }
 
+fn checkImagePastedAfterBareImageCommandIsAtomic(
+    failing: *std.testing.FailingAllocator,
+    path: []const u8,
+) !void {
+    const alloc = failing.allocator();
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.next_image_id_counter = 7;
+    try app.input_runtime.textReplacementState().replace(alloc, "/image ");
+
+    Runtime(FakeSubmitApp).handlePastedBytes(
+        &app,
+        (&app).agent(),
+        path,
+        FakeSubmitApp.input_byte_limit,
+    ) catch |err| {
+        try std.testing.expectEqualStrings("/image ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+        try std.testing.expectEqual(@as(usize, 7), app.next_image_id_counter);
+        return err;
+    };
+
+    try std.testing.expectEqualStrings("[Image #7] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime an image path pasted after a bare /image keeps the draft when the paste cannot allocate" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "slash.png");
+    const path = try realTmpPath(std.testing.allocator, &tmp, "slash.png");
+    defer std.testing.allocator.free(path);
+
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkImagePastedAfterBareImageCommandIsAtomic(&probe, path);
+    const allocation_count = probe.alloc_index;
+
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkImagePastedAfterBareImageCommandIsAtomic(&failing, path) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
 test "app_input_runtime image path paste stays atomic across allocation failures" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
