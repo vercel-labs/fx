@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line, workflow_job, workflow_step
+from scripts.tests.workflow_text import comment_out, first_code_line, has_line, step_index, workflow_job, workflow_step
 
 from scripts.binary_size import (
     BinarySizeError,
@@ -387,6 +387,21 @@ def checkout_fetches_full_history(workflow: str) -> bool:
 # base measurement in the workflow, and the comparison in the report action.
 # The cache save step; its push gate keeps pull requests from saving.
 SAVE_STEP = "      - name: Save head binary\n"
+KEEP_STEP = "      - name: Keep head binary for later pull requests\n"
+SAVE_USES = "        uses: actions/cache/save@v4\n"
+
+
+def keep_before_save(workflow: str) -> str:
+    """The text from the step that keeps the head binary to the first cache
+    save. The save step must be there as its whole `uses:` line at its step
+    key indent, so a save that is gone raises instead of ending the text at a
+    comment of it. The text ends at the first other line that names a cache
+    save, in any form, so a second save before the copy cuts it short (R7.4);
+    a comment line is not a save."""
+    keep = step_index(workflow, KEEP_STEP)
+    step_index(workflow, SAVE_USES)
+    return workflow[keep : max(keep, first_code_line(workflow, "actions/cache/save@"))]
+
 GATE_LINES = (
     "if: github.event_name == 'push'",
     "if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'",
@@ -402,7 +417,7 @@ MACOS_INPUT = "binary-size-input-${{ env.EVIDENCE_NAME }}"
 def action_step(action: str, name: str) -> str:
     """Returns the text of the composite action step named `name`, up to the
     next step. Composite steps sit at four spaces, not a workflow's six."""
-    start = action.index(f"    - name: {name}\n")
+    start = step_index(action, f"    - name: {name}\n")
     later = re.compile(r"^    - ", re.MULTILINE).search(action, start + 1)
     return action[start : len(action) if later is None else later.start()]
 
@@ -410,6 +425,15 @@ def action_step(action: str, name: str) -> str:
 def reads_contents(workflow: str) -> bool:
     """The workflow token gets read access to the repository contents."""
     return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+
+
+class ActionStepTests(unittest.TestCase):
+    def test_a_deeper_copy_of_the_step_line_is_not_the_step(self) -> None:
+        # The deep review of #5976: a workflow-depth `- name:` line, as in a
+        # block scalar, holds the composite step's line as a substring.
+        doc = "    - name: Doc\n      run: |\n        - name: Smoke\n"
+        step = "    - name: Smoke\n      run: fx --version\n"
+        self.assertEqual(step, action_step(f"runs:\n  steps:\n{doc}{step}", "Smoke"))
 
 
 class BinarySizeWorkflowTests(unittest.TestCase):
@@ -517,9 +541,31 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("actions/cache", self.macos)
         self.assertNotIn("actions/cache", self.report)
-        keep = self.workflow.index("- name: Keep head binary for later pull requests")
-        save = self.workflow.index("uses: actions/cache/save@v4")
-        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', self.workflow[keep:save])
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(self.workflow))
+
+    def test_a_commented_out_cache_save_is_not_the_save(self) -> None:
+        broken = comment_out(self.workflow, SAVE_USES.strip())
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            keep_before_save(broken)
+        # A comment line in the keep step's script that names the save, before
+        # its copy, is no save, so it does not end the text there.
+        decoy = self.workflow.replace(
+            "          set -euo pipefail\n          mkdir -p",
+            "          set -euo pipefail\n          # uses: actions/cache/save@v4\n          mkdir -p",
+            1,
+        )
+        self.assertNotEqual(self.workflow, decoy)
+        self.assertIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(decoy))
+
+    def test_a_second_cache_save_before_the_copy_is_found(self) -> None:
+        keep = step_index(self.workflow, KEEP_STEP)
+        for early in (
+            "      - uses: actions/cache/save@v4\n        with:\n          path: early\n          key: early\n",
+            "      - name: Save early\n        uses: actions/cache/save@v4 # early\n        with:\n          path: early\n          key: early\n",
+        ):
+            with self.subTest(early=early):
+                broken = self.workflow[:keep] + early + self.workflow[keep:]
+                self.assertNotIn('"$RUNNER_TEMP/fx-binary-size-base-bin/fx"', keep_before_save(broken))
 
     def test_a_base_that_does_not_build_warns_and_skips_the_comparison(self) -> None:
         self.assertIn("::warning title=Base commit does not build::", self.workflow)

@@ -195,7 +195,7 @@ const acp_option_docs = agentRunOptions("sessions this server starts", "", .with
     .{ .flag = "--log-file <path>", .description = "Write ACP logs to a file" },
 };
 
-pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>]";
+pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>] [login]";
 
 const pr_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted pull request via the GitHub CLI" },
@@ -227,6 +227,14 @@ const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_in
 /// How many recent runs `fx hook log` shows when `--limit` is not given. Its
 /// help and its parser read it from here.
 pub const hook_log_default_limit = 20;
+
+/// Longest text `fx ask --json` shows of one tool call argument string or
+/// result, in bytes.
+pub const ask_tool_call_text_max_bytes = 4096;
+const ask_tool_call_detail = std.fmt.comptimePrint(
+    "Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
+    .{ ask_tool_call_text_max_bytes, ask_tool_call_text_max_bytes },
+);
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
 const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
@@ -401,6 +409,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             "Operational progress and diagnostics are written to stderr. JSON `output` keeps accumulated assistant Markdown; `final_output` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, `partial` is `true`.",
             "JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.",
             "JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.",
+            ask_tool_call_detail,
             "--system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.",
             "With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.",
         },
@@ -411,6 +420,9 @@ const top_level_specs_src = [_]TopLevelSpec{
         .usage = acp_usage,
         .summary = "Start an ACP server over stdio",
         .options = &acp_option_docs,
+        .details = &.{
+            "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.",
+        },
     },
     .{
         .kind = .pr,

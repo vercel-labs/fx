@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { closeSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { joinStdout } from "./render-lab/joined-stdout";
 import { readWholeStdoutFrames, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 
@@ -21,9 +21,40 @@ export async function writtenBytes(tapePath: string, timeoutMs: number): Promise
   return joinedBytes(await readWholeStdoutFrames(tapePath, timeoutMs));
 }
 
+/// `writtenBytes`, read again until `holds` takes them, within `timeoutMs`.
+/// fx records a write after the terminal takes it, so the screen can show a
+/// state before the tape holds the write that drew it (#5947). A test that
+/// reads the tape after it saw that state waits here for the bytes it needs,
+/// and checks the rest of what it reads, such as a sequence that must not be
+/// there, only once they are in. Throws, naming `what`, when the time runs
+/// out. A tape fx has not created yet holds nothing.
+export async function writtenBytesHolding(
+  tapePath: string,
+  what: string,
+  holds: (bytes: Buffer) => boolean,
+  timeoutMs: number,
+): Promise<Buffer> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const bytes = existsSync(tapePath) ? await writtenBytes(tapePath, Math.max(1, deadline - Date.now())) : Buffer.alloc(0);
+    if (holds(bytes)) return bytes;
+    if (Date.now() >= deadline) throw new Error(`the tape ${tapePath} did not hold ${what} within ${timeoutMs} ms`);
+    await Bun.sleep(20);
+  }
+}
+
 /// `writtenBytes` for the tape of a session that has ended.
 export function writtenBytesAfterExit(tapePath: string): Buffer {
   return joinedBytes(stdoutFrames(tapePath));
+}
+
+/// Whether the tape of a session that has ended holds `text`: in fx's stdout
+/// writes joined, so a text that two writes split is found, or anywhere in the
+/// file, so a frame of another kind, such as recorded input, counts too. The
+/// file alone has a frame header between two writes (FXC-4196).
+export function tapeHoldsText(tapePath: string, text: string): boolean {
+  const bytes = Buffer.from(text, "utf8");
+  return writtenBytesAfterExit(tapePath).includes(bytes) || readFileSync(tapePath).includes(bytes);
 }
 
 /// The stdout writes of `frames`, joined by the one rule the tape checks

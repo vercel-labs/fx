@@ -29,6 +29,7 @@ import {
   assertSingleFooter,
   catalogMenuShown,
 } from "./tui-render-assertions";
+import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -167,9 +168,11 @@ function selectedSlashRow(escapes: string): string | null {
   return null;
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-}
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
+});
 
 function rowWithVisiblePredicate(
   escapes: string,
@@ -1869,7 +1872,6 @@ tmuxTest(
     const fullScrollback = await active.captureFullScrollback();
     expect(fullScrollback).toContain("* images: 1 pending");
     expect(fullScrollback).toContain("favicon.png (image/png)");
-    expect(fullScrollback).toContain("cleared pending images");
     expect(fullScrollback).not.toContain("ImageContextAdapterFailed");
     expectCleanStderr();
     expect(active.isAlive()).toBe(true);

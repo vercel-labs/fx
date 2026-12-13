@@ -2018,6 +2018,8 @@ describe("mods change a running fx", () => {
       expect(pane).not.toMatch(/^┃ \/trace/m);
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_local_command_routed turn_id=\d+ phase=adopted/);
 
+      // With the pins free the skill refresh ends, and the waiting prompt goes out.
+      held.locks.release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
     } finally {
       held?.locks.release();
@@ -2304,6 +2306,8 @@ describe("mods change a running fx", () => {
       expect(f.requests.length).toBe(first);
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=prompt_held_for_pending turn_id=\d+ phase=adopted held=1/);
 
+      // With the pins free the skill refresh ends, and the first prompt goes out with the second behind it.
+      held.locks.release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
       // A plain held prompt joins the first prompt's turn: one request carries
       // both, the second after the first as the person's steering.
@@ -2938,8 +2942,8 @@ describe("mod threats in the installed store", () => {
   // store would, and check the loader's own defense.
 
   test.skipIf(!tmuxAvailable())("a skill folder that links outside the mod does not load", async () => {
-    // Defense: the mod root is strict like the managed root, so `collectSkillEntries`
-    // skips a linked entry (`allow_linked` is false) in `skill_runtime.zig`.
+    // Defense: the mod root is strict like the managed root, so `appendSkillCandidate`
+    // in `skill_runtime.zig` follows no linked entry and reports `link_not_followed`.
     const f = fixture(() => completion("glm-model", "reply"));
     let session: TmuxSession | null = null;
     try {

@@ -11,13 +11,23 @@
 (* yet stored. A snapshot stands for the stored events through `at`, and  *)
 (* a load folds the snapshot and the stored events after it.              *)
 (*                                                                         *)
-(* A cancel reaches the running core (`HearCancel`, ACP `session/cancel`). *)
-(* The core sends the mark at once, while a progress is on record, and    *)
-(* never waits for it: after a cancel it refuses every request to the     *)
-(* host. The turn then ends (`CancelEnd`), or yields first when the yield *)
-(* raced the cancel. A cancel can also come after the core stopped the    *)
-(* turn at its yield (`LateCancel`): the core is idle and writes nothing, *)
-(* so the engine ends the turn with a cancelled resume (`EndYielded`).    *)
+(* The host cancels the running turn (`HostCancel`, engine.js             *)
+(* `turn.cancel()`): it sends ACP `session/cancel` and leaves the turn's  *)
+(* open model request to the native core. The cancel then reaches the     *)
+(* core (`HearCancel`). The core sends the mark at once, while a progress *)
+(* is on record, and never waits for it: after a cancel it refuses every  *)
+(* request to the host. Only then does it abort its own open request      *)
+(* (server.zig `handleUserCancel`, `Config.host_fetch_abort`), so the     *)
+(* turn ends cancelled (`CancelEnd`), or yields first when the yield      *)
+(* raced the cancel. A host that aborts the request itself, before the    *)
+(* core has the cancel (planted AbortFirst, engine.js before), lets the   *)
+(* failed request end the turn as a finished turn ("a", `AbortedEnd`)     *)
+(* with no mark, and the core finds no open turn to mark when the cancel  *)
+(* arrives. A reply that completes before the core takes the cancel is    *)
+(* not modeled: that turn ended before its cancel. A cancel can also     *)
+(* come after the core stopped the turn at its yield (`LateCancel`): the  *)
+(* core is idle and writes nothing, so the engine ends the turn with a    *)
+(* cancelled resume (`EndYielded`).                                       *)
 (* The engine says "cancelled" (`SayCancelled`) only for a turn that      *)
 (* ended, once every event it sent is stored (engine.js                   *)
 (* `journalSettled`), so the mark is stored first. A snapshot is refused  *)
@@ -34,6 +44,11 @@
 (* of the code that fails without the rule:                               *)
 (*   HearCancel: libfx_journal.zig "a journal noteCancelling appends one  *)
 (*     barrier turn_cancelling event, only while a progress stands"       *)
+(*   HostCancel, HearCancel, CancelEnd (AbortFirst): server.zig "a host's *)
+(*     cancel aborts its open request only after fx marks the turn        *)
+(*     cancelling and sets its cancel flags", and test-journal.mjs "a     *)
+(*     cancel the native core takes late still ends the turn cancelled,   *)
+(*     with its mark ahead of its end"                                    *)
 (*   Store, SayCancelled (ResultSkipsSettle): test-journal.mjs "a turn's  *)
 (*     result says cancelled only once its cancel is stored, ahead of its *)
 (*     end on the native core"                                            *)
@@ -67,19 +82,26 @@ CONSTANTS
     SnapshotDropsMark,  \* planted: a snapshot is taken while the mark stands
     ResultSkipsSettle,  \* planted: the result says cancelled before the turn's
                         \* events are stored
-    SayAtYield          \* planted: the result says cancelled for a turn the core
+    SayAtYield,         \* planted: the result says cancelled for a turn the core
                         \* kept open at its yield (engine.js before)
+    AbortFirst          \* planted: the host aborts the core's open request as it
+                        \* cancels, before the core has the cancel (engine.js before)
 
 ASSUME Durable \in BOOLEAN
 ASSUME MaxSends \in Nat /\ MaxCrashes \in Nat
 ASSUME NoMark \in BOOLEAN /\ ResumeIgnoresMark \in BOOLEAN /\ ResumeThenCancel \in BOOLEAN
 ASSUME SnapshotDropsMark \in BOOLEAN /\ ResultSkipsSettle \in BOOLEAN /\ SayAtYield \in BOOLEAN
+ASSUME AbortFirst \in BOOLEAN
 
-Events == {"p", "y", "m", "e"}
+\* "a" is the end of a turn that finished, not cancelled.
+Events == {"p", "y", "m", "e", "a"}
 
 VARIABLES
     phase,       \* the live process's turn: "idle", "running", "yielded",
                  \* "ended", or "opened" (a new process, before its resume)
+    asked,       \* the live host cancelled the turn (engine.js `cancelled`)
+    aborted,     \* the live core's open request was aborted before the core
+                 \* had the cancel
     heard,       \* the live core has the cancel
     marked,      \* the live journal holds the mark (`Journal.cancel_marked`)
     pending,     \* events sent and not yet stored, in order
@@ -96,10 +118,11 @@ VARIABLES
     yields,      \* yields
     act          \* the step that led here
 
-vars == <<phase, heard, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields, act>>
+vars == <<phase, asked, aborted, heard, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields, act>>
 
 TypeOK ==
     /\ phase \in {"idle", "running", "yielded", "ended", "opened"}
+    /\ asked \in BOOLEAN /\ aborted \in BOOLEAN
     /\ heard \in BOOLEAN /\ marked \in BOOLEAN
     /\ pending \in Seq(Events) /\ stored \in Seq(Events)
     /\ snap \in [on: BOOLEAN, at: Nat]
@@ -111,7 +134,7 @@ Has(seq, e) == \E i \in 1..Len(seq): seq[i] = e
 
 \* What a load folds: the stored events after the snapshot.
 Folded == IF snap.on THEN SubSeq(stored, snap.at + 1, Len(stored)) ELSE stored
-Ended == Has(stored, "e")
+Ended == Has(stored, "e") \/ Has(stored, "a")
 OpenOnRecord == ~Ended /\ (snap.on \/ Has(stored, "p"))
 MarkedOnRecord == OpenOnRecord /\ Has(Folded, "m")
 
@@ -119,6 +142,7 @@ Send(e) == pending' = Append(pending, e)
 
 Init ==
     /\ phase = "idle"
+    /\ asked = FALSE /\ aborted = FALSE
     /\ heard = FALSE /\ marked = FALSE
     /\ pending = <<>> /\ stored = <<>>
     /\ snap = [on |-> FALSE, at |-> 0]
@@ -132,18 +156,18 @@ Start ==
     /\ phase' = "running"
     /\ Send("p")
     /\ act' = "start"
-    /\ UNCHANGED <<heard, marked, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<asked, aborted, heard, marked, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
 \* A model request, after the progress that saves the turn so far. A core
-\* that has the cancel sends none.
+\* that has the cancel sends none, nor one whose request was aborted.
 ModelRequest ==
-    /\ phase = "running" /\ ~heard
+    /\ phase = "running" /\ ~heard /\ ~aborted
     /\ sends < MaxSends
     /\ sends' = sends + 1
     /\ sentAfter' = IF said \/ late THEN sentAfter + 1 ELSE sentAfter
     /\ Send("p")
     /\ act' = "model_request"
-    /\ UNCHANGED <<phase, heard, marked, stored, snap, worldCancel, recorded, said, late, crashes, yields>>
+    /\ UNCHANGED <<phase, asked, aborted, heard, marked, stored, snap, worldCancel, recorded, said, late, crashes, yields>>
 
 \* The person's cancel is stored in the session's log before cancel()
 \* returns.
@@ -153,27 +177,47 @@ DurableCancel ==
     /\ worldCancel' = TRUE
     /\ recorded' = TRUE
     /\ act' = "durable_cancel"
-    /\ UNCHANGED <<phase, heard, marked, pending, stored, snap, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<phase, asked, aborted, heard, marked, pending, stored, snap, said, late, sends, sentAfter, crashes, yields>>
 
-\* The running core gets the cancel, and sends the mark at once.
-HearCancel ==
-    /\ phase = "running" /\ ~heard
+\* The host cancels the running turn: it sends the cancel to the core, and
+\* with AbortFirst also aborts the core's open request at once.
+HostCancel ==
+    /\ phase = "running" /\ ~asked
     /\ ~Durable \/ worldCancel
+    /\ asked' = TRUE
+    /\ aborted' = (AbortFirst /\ ~heard)
+    /\ act' = "host_cancel"
+    /\ UNCHANGED <<phase, heard, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+
+\* The running core gets the host's cancel, and sends the mark at once.
+HearCancel ==
+    /\ phase = "running" /\ ~heard /\ asked
     /\ heard' = TRUE
     /\ IF ~NoMark /\ ~marked
        THEN Send("m") /\ marked' = TRUE
        ELSE UNCHANGED <<pending, marked>>
     /\ act' = "hear_cancel"
-    /\ UNCHANGED <<phase, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<phase, asked, aborted, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
-\* The turn ends, after the mark.
+\* The core aborts its own open request, after the mark, and the turn ends
+\* cancelled.
 CancelEnd ==
     /\ phase = "running" /\ heard
     /\ phase' = "ended"
     /\ marked' = FALSE
     /\ Send("e")
     /\ act' = "cancel_end"
-    /\ UNCHANGED <<heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<asked, aborted, heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+
+\* A request the host aborted before the core had the cancel fails, and the
+\* core ends the turn as a finished one: no cancel flag is set yet.
+AbortedEnd ==
+    /\ phase = "running" /\ aborted /\ ~heard
+    /\ phase' = "ended"
+    /\ marked' = FALSE
+    /\ Send("a")
+    /\ act' = "aborted_end"
+    /\ UNCHANGED <<asked, aborted, heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
 \* The turn stops at its time, before its next model request; it may have
 \* the cancel already, when the yield raced it.
@@ -183,7 +227,7 @@ Yield ==
     /\ yields' = 1
     /\ Send("y")
     /\ act' = "yield"
-    /\ UNCHANGED <<heard, marked, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes>>
+    /\ UNCHANGED <<asked, aborted, heard, marked, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes>>
 
 \* The host stores the next event.
 Store ==
@@ -192,15 +236,16 @@ Store ==
     /\ pending' = Tail(pending)
     /\ recorded' = (recorded \/ Head(pending) = "m")
     /\ act' = "store"
-    /\ UNCHANGED <<phase, heard, marked, snap, worldCancel, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<phase, asked, aborted, heard, marked, snap, worldCancel, said, late, sends, sentAfter, crashes, yields>>
 
-\* The cancel comes after the core stopped the turn at its yield: the core is
-\* idle, so nothing is written.
+\* The host's cancel comes after the core stopped the turn at its yield: the
+\* core is idle, so nothing is written.
 LateCancel ==
     /\ phase = "yielded" /\ ~heard
     /\ heard' = TRUE
+    /\ asked' = TRUE
     /\ act' = "late_cancel"
-    /\ UNCHANGED <<phase, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<phase, aborted, marked, pending, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
 \* The engine ends a cancelled turn the core kept open at its yield, with a
 \* resume that asks the model nothing.
@@ -210,17 +255,18 @@ EndYielded ==
     /\ marked' = FALSE
     /\ Send("e")
     /\ act' = "end_yielded"
-    /\ UNCHANGED <<heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<asked, aborted, heard, stored, snap, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
 \* The engine says the turn is cancelled, once it ended and every event it
-\* sent is stored.
+\* sent is stored: for a turn its host cancelled, whether or not the core had
+\* the cancel when the turn ended.
 SayCancelled ==
-    /\ ~said /\ heard
+    /\ ~said /\ (heard \/ asked)
     /\ phase = "ended" \/ (SayAtYield /\ phase = "yielded")
     /\ pending = <<>> \/ ResultSkipsSettle
     /\ said' = TRUE
     /\ act' = "say_cancelled"
-    /\ UNCHANGED <<phase, heard, marked, pending, stored, snap, worldCancel, recorded, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<phase, asked, aborted, heard, marked, pending, stored, snap, worldCancel, recorded, late, sends, sentAfter, crashes, yields>>
 
 \* A snapshot of a turn that yielded with nothing waiting, once its events
 \* are stored. The load from it starts after `at`.
@@ -229,7 +275,7 @@ Snapshot ==
     /\ ~marked \/ SnapshotDropsMark
     /\ snap' = [on |-> TRUE, at |-> Len(stored)]
     /\ act' = "snapshot"
-    /\ UNCHANGED <<phase, heard, marked, pending, stored, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<phase, asked, aborted, heard, marked, pending, stored, worldCancel, recorded, said, late, sends, sentAfter, crashes, yields>>
 
 \* The process dies; a new one opens the session from what the host stored.
 Crash ==
@@ -237,6 +283,7 @@ Crash ==
     /\ crashes' = crashes + 1
     /\ pending' = <<>>
     /\ phase' = "opened"
+    /\ asked' = FALSE /\ aborted' = FALSE
     /\ heard' = FALSE
     \* `journal.open` folds the mark into the pending resume.
     /\ marked' = MarkedOnRecord
@@ -254,12 +301,12 @@ Resume ==
             /\ UNCHANGED <<marked, pending>>
     /\ late' = (recorded \/ said)
     /\ act' = "resume"
-    /\ UNCHANGED <<stored, snap, worldCancel, recorded, said, sends, sentAfter, crashes, yields>>
+    /\ UNCHANGED <<asked, aborted, stored, snap, worldCancel, recorded, said, sends, sentAfter, crashes, yields>>
 
 Next ==
-    \/ Start \/ ModelRequest \/ DurableCancel \/ HearCancel \/ CancelEnd
-    \/ Yield \/ LateCancel \/ EndYielded \/ Store \/ SayCancelled
-    \/ Snapshot \/ Crash \/ Resume
+    \/ Start \/ ModelRequest \/ DurableCancel \/ HostCancel \/ HearCancel
+    \/ CancelEnd \/ AbortedEnd \/ Yield \/ LateCancel \/ EndYielded \/ Store
+    \/ SayCancelled \/ Snapshot \/ Crash \/ Resume
 
 Spec == Init /\ [][Next]_vars
 
@@ -274,4 +321,10 @@ CancelledTurnNeverSent == sentAfter = 0
 (* end is stored.                                                          *)
 (***************************************************************************)
 SaidAfterMark == said => (recorded \/ Ended)
+
+(***************************************************************************)
+(* fx never says "cancelled" of a turn its store ends as a finished turn:  *)
+(* a turn the host cancelled while it ran ends cancelled.                  *)
+(***************************************************************************)
+SaidCancelledEndsCancelled == said => ~Has(stored, "a")
 =============================================================================

@@ -11,7 +11,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { writeFxLogin } from "./fx-login-fakes";
 import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
@@ -451,8 +451,10 @@ describe("gateway endpoint setting", () => {
     const { fixture, gateway } = await setUp();
     gateway.plan();
     const before = readFileSync(settingsPath(fixture.home), "utf8");
-    const env = Object.fromEntries(Object.entries({ ...process.env, ...fxEnv(fixture) }).filter(([, v]) => v !== undefined)) as Record<string, string>;
-    delete env.AI_GATEWAY_API_KEY;
+    // Only the names the test sets reach fx, so a name on
+    // DEFAULT_UNSET_ENV_KEYS in this shell, such as FX_AUTH_MODE, cannot
+    // change the sign-in (FXC-4179).
+    const env = plainEnv(fxChildEnv({ ...fxEnv(fixture), AI_GATEWAY_API_KEY: undefined }));
     const login = Bun.spawnSync(["python3", "-c", PASTE_DRIVER, "vck_saved_for_later", FX_BIN, "login", "vercel", "--api-key"], { env, cwd: fixture.home });
     const out = login.stdout.toString();
     expect(login.exitCode, out).toBe(0);

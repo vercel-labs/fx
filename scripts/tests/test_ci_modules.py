@@ -13,6 +13,8 @@ import pathlib
 import re
 import unittest
 
+from scripts.tests.workflow_text import step_start, workflow_step
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 LIST = REPO_ROOT / "scripts" / "tests" / "ci_modules.txt"
 CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -49,13 +51,14 @@ RUN_ELSEWHERE = {
 # The test modules no CI step runs, each with the reason. None today.
 NOT_IN_CI: dict[str, str] = {}
 
-STEP = (
-    "      - name: Test CI and release scripts\n"
+STEP_NAME = "      - name: Test CI and release scripts\n"
+STEP_BODY = (
     "        run: |\n"
     "          mapfile -t modules < scripts/tests/ci_modules.txt\n"
     '          test "${#modules[@]}" -gt 0\n'
     '          python3 -m unittest "${modules[@]}"\n'
 )
+STEP = STEP_NAME + STEP_BODY
 
 
 def code_of(line: str) -> str:
@@ -73,7 +76,10 @@ def ci_runs_the_list(ci: str) -> bool:
     """Whether ci.yml's text has the step that runs the list, once, and names
     the list nowhere else outside a comment."""
     named = sum("scripts/tests/ci_modules.txt" in code_of(line) for line in ci.splitlines())
-    return ci.count(STEP) == 1 and named == 1
+    start = step_start(ci, STEP_NAME)
+    if start == -1 or step_start(ci[start + len(STEP_NAME) :], STEP_NAME) != -1:
+        return False
+    return workflow_step(ci, STEP_NAME).startswith(STEP_BODY) and named == 1
 
 
 def runs_module(ci: str, listed_text: str, module: str) -> bool:
@@ -163,6 +169,14 @@ class CiModulesTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertNotEqual(ci, text)
                 self.assertFalse(ci_runs_the_list(text))
+
+    def test_a_comment_that_names_the_step_is_not_the_step(self) -> None:
+        # The deep review of #6030: the step's text matched with its name line
+        # at the end of a longer line, here a comment in a renamed step.
+        ci = CI.read_text(encoding="utf-8")
+        renamed = ci.replace(STEP_NAME, f"      - name: Test scripts\n        #{STEP_NAME}", 1)
+        self.assertIn(STEP, renamed)
+        self.assertFalse(ci_runs_the_list(renamed))
 
     def test_each_broken_list_fails(self) -> None:
         listed, test_files, workflows = real_inputs()

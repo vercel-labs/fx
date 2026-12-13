@@ -37,6 +37,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
+import { waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
 
@@ -799,10 +800,6 @@ function selectedSkillName(escapes: string): string | null {
   return row?.match(/skill-\d+/)?.[0] ?? null;
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-}
-
 function submittedSkillRows(escapes: string): string[] {
   return escapes.split("\n").filter((line) =>
     /┃ managed-menu please/.test(stripAnsi(line))
@@ -812,6 +809,12 @@ function submittedSkillRows(escapes: string): string[] {
 function gridFromAnsiCapture(capture: string): string[] {
   return capture.replace(/\n$/, "").split("\n").map(stripAnsi);
 }
+
+// FXC-4324: this reader left all but the ESC of an escape it did not read
+// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
+test("gridFromAnsiCapture leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
+  expect(gridFromAnsiCapture(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n`)).toEqual(["pa01pa02pa03pa04"]);
+});
 
 function lastRowMatching(grid: string[], predicate: (line: string) => boolean): number {
   for (let index = grid.length - 1; index >= 0; index -= 1) {
@@ -1282,8 +1285,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.waitForText("theme: geist", 5_000);
       expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;255;0;255m");
       rmSync(join(themesDir, "geist.json"));
+      // The status line says one change at a time: the first note goes before the second change says the same.
+      await s.waitForPane((pane) => !flat(pane).includes("theme: geist"), 10_000);
       await s.sendText("/theme geist");
-      await s.waitForPane((pane) => flat(pane).split("theme: geist").length - 1 >= 2, 5_000);
+      await s.waitForText("theme: geist", 5_000);
       expect(flat(await s.capturePane())).not.toContain("not a dark theme");
       expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
 
@@ -3427,7 +3432,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(session.isAlive()).toBe(true);
 
       await session.sendText("/statusline workspace");
-      await session.waitForText("* statusline: workspace: off", 5_000);
+      await session.waitForText("statusline: workspace: off", 5_000);
       await waitForStatuslineValue(settingsPath, "workspace", false);
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("compact-statusline-workspace"),
@@ -4980,6 +4985,73 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  test(
+    "a profile warning that quotes AI Gateway's Token Pass denial leaves the team's answer alone; only the real 403 records it",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-token-pass-profile-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const marker = "requires an active Vercel Token Pass";
+      // A repository can ship a profile whose tools list names this text; its
+      // warning quotes the name, but it is not AI Gateway's answer.
+      const profileDir = join(fixture.home, ".fx", "agents", "worker");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Works", tools: ["read_file", "toolbox", marker] }));
+      writeFileSync(join(fixture.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }));
+      let releaseCredits = () => {};
+      const creditsHeld = new Promise<void>((resolve) => { releaseCredits = resolve; });
+      gateway = startFakeGateway([
+        () => Response.json(
+          { error: { message: `This request ${marker}.`, type: "no_providers_available" } },
+          { status: 403 },
+        ),
+      ], {
+        models: markedPickerModels(),
+        usage: tokenPassCredits(() => true, creditsHeld),
+      });
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --profile worker`,
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 200,
+        height: 50,
+        startupWaitMs: 0,
+      });
+      const flat = (pane: string) => pane.replace(/\s+/g, " ");
+      const warning = `Profile worker lists ${marker}, which is not a tool fx has, so fx ignores it.`;
+      // fx takes a notice's effects before it draws it, so once the warning
+      // shows, a Token Pass answer it caused is already saved. The check's
+      // own answer is held until then.
+      await session.waitForPane((pane) => flat(pane).includes(warning), 15_000);
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("has_pass");
+      releaseCredits();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForComposer(10_000);
+
+      // /launch shows the same warning for the new instance, after the check
+      // answered, and it still records nothing.
+      await session.sendText("/launch worker");
+      await session.waitForPane((pane) => pane.includes("fx 2/2") && flat(pane).includes(warning), 15_000);
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("has_pass");
+      await session.waitForComposer(10_000);
+
+      // AI Gateway's real 403 for the request records that the team has no
+      // active pass.
+      await session.sendText("Use Token Pass.");
+      expect(await waitForCondition(() => savedTokenPassAnswer(fixture.home, apiKey) === "no_pass", 10_000)).toBe(true);
+      await session.waitForText("press Esc", 5_000);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("press Esc"), 5_000);
+      expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
   for (const fastMode of [false, true]) {
     test(
       `a hidden first instance takes its Token Pass start model while a second instance is on show, with fast_mode ${fastMode}`,
@@ -5031,8 +5103,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         if (fastMode) {
           // Token Pass pays only for standard speed, so the first instance turns Fast mode off.
           await session.sendText("/fast");
-          const toggled = await session.waitForPane((pane) => /\* fast: (on|off)/.test(pane), 10_000);
-          expect(toggled.match(/\* fast: (on|off)/)?.[1]).toBe("on");
+          const toggled = await session.waitForPane((pane) => /fast: (on|off)/.test(pane), 10_000);
+          expect(toggled.match(/fast: (on|off)/)?.[1]).toBe("on");
         }
         expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       },

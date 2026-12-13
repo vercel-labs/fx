@@ -288,6 +288,19 @@ pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
+test "a record an fx that named monitors after their label saved still reads into the restart note" {
+    const alloc = std.testing.allocator;
+    const text = "{\"monitors\":[{\"id\":\"fx-main-ci\",\"label\":\"fx main CI\",\"command\":\"gh pr checks 9 --watch\"},{\"id\":\"1-415-867-5309-call-back\",\"label\":\"+1 415 867 5309 call back\",\"every\":\"1d\",\"prompt\":\"+1 415 867 5309 call back\"}]}";
+    var loaded = decode(alloc, text).?;
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+    // Such ids are no mon-N number, so the next minted id starts at mon-1.
+    try std.testing.expectEqual(@as(u64, 1), loaded.next_id);
+    const restart = try note(alloc, loaded.entries);
+    defer alloc.free(restart);
+    try std.testing.expect(std.mem.find(u8, restart, "fx main CI") != null);
+}
+
 test "a record reads back what was saved" {
     const text = try encode(std.testing.allocator, 4, &.{
         .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },

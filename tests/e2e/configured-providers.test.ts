@@ -9,12 +9,13 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
-import { endedLogLines, holdChildAnswer, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
+import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
+import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -587,23 +588,27 @@ describe("configured providers", () => {
     const childModel = mode === "inherited" ? "local-model" : mode === "override" ? "child-model" : "unknown-model";
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
-      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "parent reply");
+      if (body.messages.some((message: any) => message.role === "tool")) {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      hold.message();
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "helper", message: "child-marker", ...(mode === "inherited" ? {} : { model: childModel }) } });
     });
     // The child answers only once the parent has saved the turn that sent its
     // message, so its report starts the next turn instead of joining that one.
-    const hold = holdChildAnswer(f.home);
+    const hold = holdChildAnswerInOrder(f.home);
     f.settings.providers.local.model_metadata["local-model"].max_output_tokens = 512;
     (f.settings.providers.local.model_metadata as any)["child-model"] = { context_window: 32768, max_output_tokens: 1024, supports_tool_use: true };
     f.save();
     try {
       const result = await runFx(["ask", "--json", "Delegate a task"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
-      hold.check();
+      hold.check(1);
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       // The parent's turn ends with the receipt; the child's report starts its next one.
       const output = JSON.parse(result.stdout).output;
@@ -622,18 +627,25 @@ describe("configured providers", () => {
     let callId = 0;
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
-      if (body.messages.at(-1)?.role === "tool") return completion(body.model, "parent reply");
-      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${++callId}`);
+      if (body.messages.at(-1)?.role === "tool") {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      callId += 1;
+      // The third run's child cannot reach its endpoint and never asks (see
+      // below), so only the first two messages get an answer.
+      if (callId <= 2) hold.message();
+      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${callId}`);
     });
     // Each run's child answers only once the parent has saved the turn that
     // sent its message, so its report starts the next turn instead of joining
     // that one.
-    const hold = holdChildAnswer(f.home);
+    const hold = holdChildAnswerInOrder(f.home);
     f.settings.models.local = "shared-model";
     f.settings.models.remote = "shared-model";
     (f.settings.providers.local as any).model_metadata = { "shared-model": { context_window: 32768, max_output_tokens: 512, supports_tool_use: true } };
@@ -641,15 +653,13 @@ describe("configured providers", () => {
     f.save();
     try {
       const first = await runFx(["ask", "--json", "Create the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "remote" }, timeoutMs: 30000 });
-      hold.check();
+      hold.check(1);
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       // Parent call, the child and the parent after its receipt, then the report turn.
       expect(f.requests.map(request => request.body.max_tokens)).toEqual([1024, 1024, 1024, 1024]);
-      // The resumed run's child waits for a turn past the ones the first run saved.
-      hold.mark();
       const resumed = await runFx(["ask", "--json", "--resume", id, "Continue the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, timeoutMs: 30000 });
-      hold.check();
+      hold.check(2);
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       const resumedRequests = f.requests.slice(4);
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
@@ -2470,17 +2480,10 @@ describe("custom connection command auth", () => {
         stderr: "pipe",
       });
 
-      const pidAppeared = await waitForCondition(() => {
-        if (!existsSync(pidFile)) return false;
-        const parsed = Number(readFileSync(pidFile, "utf8").trim());
-        if (Number.isInteger(parsed) && parsed > 0) {
-          helperPid = parsed;
-          return true;
-        }
-        return false;
-      }, 5000);
-      expect(pidAppeared).toBe(true);
-      expect(helperPid).not.toBeNull();
+      // The shell creates the file before it writes the pid: wait for the
+      // whole line (FXC-4311).
+      helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
+      expect(processAlive(helperPid)).toBe(true);
 
       child.kill("SIGINT");
       const exitPromise = child.exited;
@@ -2493,19 +2496,10 @@ describe("custom connection command auth", () => {
         throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
       }
 
-      const helperGone = await waitForCondition(() => {
-        try {
-          process.kill(helperPid!, 0);
-          return false;
-        } catch {
-          return true;
-        }
-      }, 3000);
+      const helperGone = await waitForCondition(() => !processAlive(helperPid!), 3000);
       expect(helperGone).toBe(true);
     } finally {
-      if (helperPid !== null) {
-        try { process.kill(helperPid, "SIGKILL"); } catch {}
-      }
+      if (helperPid !== null && processAlive(helperPid)) signalProcess(helperPid, "SIGKILL");
       f.close();
     }
   }, 25000);

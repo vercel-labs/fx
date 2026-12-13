@@ -1452,7 +1452,7 @@ fn writeSkillFileNotice(
     try model_context_encoding.writeScalar(writer, skill_name);
     try writer.writeByte('/');
     try model_context_encoding.writeScalar(writer, resource);
-    try writer.print("{s}: it is {d} bytes, over ", .{ what, observed_bytes });
+    try writer.print("{s}: it is {f}, over ", .{ what, context_limits.byteAmount(observed_bytes) });
     try context_limits.writeLimit(writer, limit_name, limit.effectiveBytes(), "bytes", limit.source);
     try context_limits.writeChangeHint(writer, limit_name);
 }
@@ -1483,6 +1483,17 @@ test "skill limit notices encode untrusted names and resource paths" {
         "The rest of skill file \"review/notes.md\" was not loaded: it is 20 bytes, over 4 bytes, the skill_file_bytes limit set on the command line; " ++
             "change it with --context-limit skill_file_bytes=BYTES|off",
         plain_blocked,
+    );
+}
+
+test "a skill file of one byte over its limit reads in the singular" {
+    const limit = context_limits.Resolved{ .value = .{ .bytes = 0 }, .source = .command_line };
+    const blocked = try formatSkillFileBlockedNotice(std.testing.allocator, "review", "notes.md", 1, limit);
+    defer std.testing.allocator.free(blocked);
+    try std.testing.expectEqualStrings(
+        "The rest of skill file \"review/notes.md\" was not loaded: it is 1 byte, over 0 bytes, the skill_file_bytes limit set on the command line; " ++
+            "change it with --context-limit skill_file_bytes=BYTES|off",
+        blocked,
     );
 }
 

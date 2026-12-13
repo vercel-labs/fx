@@ -689,7 +689,7 @@ fn sandboxFailedUnlessStopped(arena: Allocator, stderr: *std.Io.Writer, context:
     return sandboxFailed(arena, stderr, context, err);
 }
 
-/// A sandbox step that failed: N1 for a refusal, or the error's name for anything else.
+/// A sandbox step that failed: N1 for a refusal, or the error in words (`failedRun`) for anything else.
 fn sandboxFailed(arena: Allocator, stderr: *std.Io.Writer, context: *const vercel.SandboxContext, err: anyerror) u8 {
     if (err == error.Refused) return pushRefusal(arena, stderr, context.failure) catch exit_did_not_run;
     return failedRun(arena, stderr, err);
