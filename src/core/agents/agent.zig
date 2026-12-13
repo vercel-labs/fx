@@ -15,6 +15,7 @@ const submission_state = @import("../session/submission_state.zig");
 const session_runtime = @import("../session/session.zig");
 const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const turn_marks = @import("../session/turn_marks.zig");
 const child_run_mod = @import("child_run.zig");
 const mcp_call_agent = @import("mcp_call_agent.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -27,12 +28,29 @@ pub const max_history_turns: usize = 8;
 /// instance or another subagent started.
 pub const Role = enum { instance, subagent };
 
+/// The turn a cancel notice names. A worker's turn id is never 0, and 0
+/// means "no turn" there, so a notice cannot name it: a press that cancelled
+/// no turn has no notice to settle (`tests/tla/turn_cancel/TurnCancel.tla`
+/// HeldNoticesSettle).
+pub const NoticeTurn = enum(u64) {
+    _,
+
+    /// The notice turn of worker turn `turn_id`, or null for 0, no turn.
+    pub fn of(turn_id: u64) ?NoticeTurn {
+        return if (turn_id == 0) null else @fromBackingInt(turn_id);
+    }
+
+    pub fn id(self: NoticeTurn) u64 {
+        return @backingInt(self);
+    }
+};
+
 /// A cancel whose "Cancelled" waits until the turn's durable cancel mark is
 /// synced, or the turn's own end is saved (D108,
 /// `tests/tla/recovery/Resume.tla` ShownCancelKept): the turn it cancelled,
 /// and where its "Cancelling…" shows.
 pub const CancelNotice = struct {
-    turn_id: u64,
+    turn: NoticeTurn,
     shown_on: enum {
         /// A line of its own, after the turn's text.
         line,
@@ -44,6 +62,52 @@ pub const CancelNotice = struct {
     /// The line asks what fx can do differently. A cancel that stopped a
     /// request fx was retrying asks nothing.
     asks: bool = true,
+    /// The pinned "Cancelling…" entry of a `line` or `question` notice,
+    /// which the settle changes in place wherever later lines put it; 0
+    /// when the notice has none.
+    line: u32 = 0,
+    /// The later turn whose begin moved this notice below it, or 0 while it
+    /// has the slot. Once that turn ends, the notice releases its line's
+    /// pin, so no later output waits behind it for longer than one turn.
+    parked_after: u64 = 0,
+};
+
+test "a notice never names no turn" {
+    try std.testing.expect(NoticeTurn.of(0) == null);
+    try std.testing.expectEqual(@as(u64, 41), NoticeTurn.of(41).?.id());
+}
+
+/// Earlier turns' cancels that still say "Cancelling…" once a later turn
+/// began, oldest first. Each says "Cancelled" below the later turns' lines
+/// once its turn is final (`tests/tla/turn_cancel/TurnCancel.tla`
+/// NoticeKept). They are at most as many turns as the turn marks' ring
+/// holds, the ring that tells the screen a turn is final; `park` refuses one
+/// more, which then keeps saying "Cancelling…".
+pub const ClosingCancelNotices = struct {
+    items: [turn_marks.capacity]CancelNotice = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const ClosingCancelNotices) []const CancelNotice {
+        return self.items[0..self.len];
+    }
+
+    /// Keeps `notice`, or replaces the one of its turn. False when full.
+    pub fn park(self: *ClosingCancelNotices, notice: CancelNotice) bool {
+        for (self.items[0..self.len]) |*held| if (held.turn == notice.turn) {
+            held.* = notice;
+            return true;
+        };
+        if (self.len == self.items.len) return false;
+        self.items[self.len] = notice;
+        self.len += 1;
+        return true;
+    }
+
+    /// Removes the notice at `index`, keeping the others in order.
+    pub fn remove(self: *ClosingCancelNotices, index: usize) void {
+        @memmove(self.items[index .. self.len - 1], self.items[index + 1 .. self.len]);
+        self.len -= 1;
+    }
 };
 
 /// Who is told the turn of the next prompt built for an agent's worker
@@ -69,10 +133,10 @@ pub const Agent = struct {
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
-    /// An earlier turn's cancel that still says "Cancelling…" once a later
-    /// turn began: the later turn's first write closes that turn's log turn,
+    /// Earlier turns' cancels that still say "Cancelling…" once a later
+    /// turn began: a later turn's first write closes such a turn's log turn,
     /// and then it says "Cancelled" (`turn_marks.closed_by_another_turn_is_final`).
-    closing_cancel_notice: ?CancelNotice = null,
+    closing_cancel_notices: ClosingCancelNotices = .{},
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
     /// The card a view shows for a wait only the person can continue, while

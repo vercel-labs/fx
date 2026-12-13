@@ -34,7 +34,7 @@ pub fn explicitThemeOverride() ?bool {
 /// query goes out first, so its answer arrives before this reply.
 pub fn detectTheme(
     _: std.mem.Allocator,
-    terminal_state: *const shell_runtime.TerminalState,
+    terminal_state: *shell_runtime.TerminalState,
     launch: ?*launch_cursor.LaunchCursor,
 ) Detection {
     if (explicitThemeOverride()) |light| return .{ .light = light, .rgb = null };
@@ -63,7 +63,7 @@ pub fn environmentMode() ?bool {
 /// the background query arrives last. A terminal that ignores the background
 /// query then costs one round trip instead of the whole timeout, which stays
 /// only for terminals that answer neither.
-fn queryTerminalBackground(terminal_state: *const shell_runtime.TerminalState, launch: ?*launch_cursor.LaunchCursor) ?TerminalBackground {
+fn queryTerminalBackground(terminal_state: *shell_runtime.TerminalState, launch: ?*launch_cursor.LaunchCursor) ?TerminalBackground {
     var stdout_file = std.Io.File.stdout();
     stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch return null;
     return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200, launch);
@@ -79,7 +79,7 @@ const read_max_bytes = launch_cursor.max_handed_bytes;
 const max_fence_bytes = 192;
 
 fn readBackgroundReplyUntilDeadline(
-    terminal_state: *const shell_runtime.TerminalState,
+    terminal_state: *shell_runtime.TerminalState,
     deadline_ms: i64,
     launch: ?*launch_cursor.LaunchCursor,
 ) ?TerminalBackground {
@@ -134,7 +134,7 @@ fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, repl
 
 /// What the probe read, up to the fence, the end of its buffer, or the
 /// deadline.
-fn readBackgroundBytes(terminal_state: *const shell_runtime.TerminalState, deadline_ms: i64, read: *BackgroundBytes) void {
+fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms: i64, read: *BackgroundBytes) void {
     while (read.len < read.buf.len) {
         // Past the deadline, bytes that already wait are still read: a reply
         // that came in time was only read late. The loop ends when none wait.
@@ -243,7 +243,7 @@ test "the startup background query reads a reply that waited past its deadline" 
     };
     const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
     try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
-    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
     const background = readBackgroundReplyUntilDeadline(&terminal, 0, null) orelse return error.TestUnexpectedResult;
     try std.testing.expect(background.light);
@@ -258,7 +258,7 @@ test "the background probe finds its reply after the launch cursor answer, and h
     // The launch answer, a key, the background reply, a key, the fence, and a key after it.
     const bytes = "\x1b[2;1R\x1b[2;2Rk\x1b]11;rgb:ffff/ffff/ffff\x1b\\j\x1b[?62;22cz";
     try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
 
@@ -280,7 +280,7 @@ test "a background probe that runs out of time hands on every byte it read that 
     // A slow terminal: the start of the background reply only.
     const bytes = "\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ff";
     try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
 
@@ -356,7 +356,7 @@ test "a background probe ends no delivery at a reply or a fence a paste holds, s
             _ = std.c.close(fd);
         };
         try std.testing.expectEqual(@as(isize, @intCast(case.bytes.len)), std.c.write(stdin_pipe[1], case.bytes.ptr, case.bytes.len));
-        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
 
@@ -381,7 +381,7 @@ test "a background probe that stops at the fence holds the bytes ready after it,
         const bytes = "\x1b[200~PASTE_A\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
         try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
         if (after.len > 0) try std.testing.expectEqual(@as(isize, @intCast(after.len)), std.c.write(stdin_pipe[1], after.ptr, after.len));
-        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
 
@@ -402,7 +402,7 @@ test "a background probe whose buffer fills holds the bytes ready after it, and 
         };
         const noise: [read_max_bytes + 1]u8 = @splat('x');
         try std.testing.expectEqual(@as(isize, @intCast(count)), std.c.write(stdin_pipe[1], &noise, count));
-        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
 
@@ -419,7 +419,7 @@ test "the startup background query ends at its deadline when nothing waits" {
     defer for (stdin_pipe) |fd| {
         _ = std.c.close(fd);
     };
-    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
     const started = io_mod.milliTimestamp();
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
@@ -434,7 +434,7 @@ test "the startup background query reads at most its buffer past its deadline" {
     };
     const noise: [read_max_bytes + 108]u8 = @splat('x');
     try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
-    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
     var left: usize = 0;
@@ -457,7 +457,7 @@ test "a background probe finds its reply and its fence after a paste that came f
     const paste = "\x1b[200~" ++ text_utils.repeat("p", 600) ++ "\x1b[201~";
     const bytes = paste ++ "\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
     try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
 
@@ -482,7 +482,7 @@ test "a background probe whose buffer fills before its fence leaves the terminal
         if (reply_first) try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
         const noise: [read_max_bytes + 1]u8 = @splat('x');
         try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
-        const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
 

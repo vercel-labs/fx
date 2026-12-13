@@ -1701,7 +1701,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             provider_picker_runtime.Runtime(App).abandon(app);
         }
 
-        fn composerAgentOf(app: *App) *AppAgent {
+        /// The agent whose composer the person sees: the agent on screen,
+        /// read from `agent_on_screen` and not `screenAgentOf`, since a visit
+        /// puts a hidden agent in `screen_owner` while its events run. The
+        /// composer and every menu that holds it, such as Ctrl+P, are its.
+        pub fn composerAgentOf(app: *App) *AppAgent {
             if (comptime @hasField(App, "agent_on_screen")) {
                 return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
             }

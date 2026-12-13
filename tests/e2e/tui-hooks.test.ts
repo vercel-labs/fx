@@ -1270,7 +1270,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText(`/image ${imagePath}`);
     await session.waitForText("attached image: held-image.png", TIMEOUT);
     await session.sendText("image held prompt");
-    await session.waitForText("┋ [Image #1]image held prompt", 3_000);
+    await session.waitForText("┋ [Image #1] image held prompt", 3_000);
 
     const copy = makeFixture();
     cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
@@ -2249,11 +2249,11 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Checking hooks for the setting change", 5_000);
     await session.sendLiteralText("typed while the statusline check runs");
     await session.waitForText("typed while the statusline check runs", 3_000);
-    expect(await session.capturePane()).not.toContain("* statusline: session:");
+    expect(await session.capturePane()).not.toContain("statusline: session:");
 
-    // The hook allows the change once its gate file exists, and the item then reports its new value.
+    // The hook allows the change once its gate file exists, and the status line then says the item's new value.
     writeFileSync(gate, "");
-    await session.waitForText("* statusline: session:", 10_000);
+    await session.waitForText("statusline: session:", 10_000);
   },
   TEST_TIMEOUT,
 );
@@ -2883,6 +2883,194 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// The person steers while the turn's first command runs; the steer grace is held, so it waits in the queue. When the
+// command ends, the turn's second step takes the steer, and that step's automatic compaction runs a PreCompact hook
+// before its request leaves, so the turn holds a steer that no request has carried. An exit there must name it: the
+// session is unsaved, so nothing else keeps it (R3.8). The hook writes its pid and its run count, then sleeps; only
+// fx stops it.
+const STEER_TAKEN_PROMPT = "STEER_TAKEN_NOT_SENT";
+const UNSAVED_STEER_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
+const RUN_COUNTING_HOOK_CMD = 'N=$(cat "$REV_COUNT" 2>/dev/null || echo 0); echo $$ > "$REV_PID"; echo $((N+1)) > "$REV_COUNT"; exec sleep 30';
+
+// Two exits: /quit, and Ctrl+C twice, whose first press cancels the turn before its request, so the turn has ended
+// when the second press decides the exit.
+for (const [exit, name] of [
+  ["quit", "/quit names a steer that the running turn took but no request carried, in an unsaved session"],
+  ["ctrl_c_twice", "Ctrl+C twice names a steer that the turn took but no request carried, after the first press ended the turn"],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    const letters = "a b c d e f g h i j k l m n o p q r s t";
+    writeFileSync(join(fixture.workspace, "a.txt"), `${letters}\n${`${letters}\n`.repeat(999)}`);
+    const pidFile = join(fixture.root, "steer-pre.pid");
+    const countFile = join(fixture.root, "steer-pre.count");
+    const hookRuns = () => (existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim()) : 0);
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const steerTaken = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=prompt_steering_consumed");
+    writeProjectHooks(fixture, {
+      hooks: { PreCompact: [{ hooks: [{ type: "command", id: "steer-pre", command: RUN_COUNTING_HOOK_CMD, timeout: 60 }] }] },
+    });
+    await trust(fixture, "steer-pre");
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    let steerReachedModel = false;
+    let summaryRequests = 0;
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes(STEER_TAKEN_PROMPT)) steerReachedModel = true;
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) {
+        summaryRequests++;
+        return fakeGatewayFinalText(COMPACT_SUMMARY);
+      }
+      turnRequests++;
+      // a.txt's preview puts the turn's next request over the line, so it compacts first. The command holds the
+      // step while the person steers.
+      if (turnRequests === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "steer-read-a", toolName: "read_file", input: { path: "a.txt", line_count: 1000 } },
+          {
+            type: "tool-call",
+            toolCallId: "steer-hold",
+            toolName: "shell",
+            input: { request: { action: "run", yield_time_ms: 30_000, command: `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done` } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    }, { models: () => autoCatalog });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, {
+        REV_PID: pidFile,
+        REV_COUNT: countFile,
+        FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "worker",
+      }),
+    });
+    shell = { session, gateway, fixture };
+    try {
+      await session.waitForText("Sessions are not saved", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Read a.txt.");
+      expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
+      await session.sendText(STEER_TAKEN_PROMPT);
+      await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┋") && line.includes(STEER_TAKEN_PROMPT)), TIMEOUT);
+      expect(steerTaken()).toBe(false);
+      writeFileSync(goFile, "");
+      expect(await waitForCondition(() => steerTaken() && hookRuns() === 1, TIMEOUT)).toBe(true);
+
+      if (exit === "quit") {
+        await session.sendText("/quit");
+      } else {
+        session.sendKeysImmediate(["C-c"]);
+        // The cancel has ended the turn, well inside the second press's window: the worker says so once it is done.
+        await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+        expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=processing_finished"), TIMEOUT)).toBe(true);
+        session.sendKeysImmediate(["C-c"]);
+      }
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+      expect(session.paneStatus().status).toBe(0);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(1);
+      expect(steerReachedModel).toBe(false);
+      expect(turnRequests).toBe(1);
+      expect(summaryRequests).toBe(0);
+    } finally {
+      const hookPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// The turn's second request carries the steer, and the gateway reads it but never answers, as a pooled connection
+// that died with no reset after a network change, or a gateway slow to send its headers. The provider may or may not
+// have the steer, so an exit in an unsaved session names it with that doubt, and never as not sent (R3.8).
+const DOUBT_STEER_PROMPT = "STEER_SENT_NO_ANSWER";
+const UNSAVED_DOUBT_EXIT_LINE = "1 prompt may not have reached the model. It was not saved, so it cannot come back.";
+
+for (const [exit, name] of [
+  ["quit", "/quit names a steer whose request got no answer as one that may not have reached the model"],
+  ["ctrl_c_twice", "Ctrl+C twice names a steer whose request got no answer as one that may not have reached the model"],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
+  async () => {
+    const fixture = makeFixture();
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    let turnRequests = 0;
+    let steerRequestHeld = false;
+    const gateway = startDynamicFakeGateway((raw) => {
+      turnRequests++;
+      if (turnRequests === 1) {
+        return fakeShellRun("steer-hold", `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done`);
+      }
+      if (raw.includes(DOUBT_STEER_PROMPT)) {
+        steerRequestHeld = true;
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, { FX_TEST_STEER_YIELD_GRACE_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" }),
+    });
+    shell = { session, gateway, fixture };
+    await session.waitForText("Sessions are not saved", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command.");
+    expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
+    await session.sendText(DOUBT_STEER_PROMPT);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┋") && line.includes(DOUBT_STEER_PROMPT)), TIMEOUT);
+    writeFileSync(goFile, "");
+    // The next request carries the steer, and the gateway holds it with no response byte.
+    expect(await waitForCondition(() => steerRequestHeld && traced("prompt_steering_consumed"), TIMEOUT)).toBe(true);
+
+    if (exit === "quit") {
+      await session.sendText("/quit");
+    } else {
+      session.sendKeysImmediate(["C-c"]);
+      await session.waitForPane((pane) => pane.includes("Cancelled"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(await waitForCondition(() => traced("processing_finished"), TIMEOUT)).toBe(true);
+      session.sendKeysImmediate(["C-c"]);
+    }
+    expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+    expect(session.paneStatus().status).toBe(0);
+    const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(count(printed, UNSAVED_DOUBT_EXIT_LINE)).toBe(1);
+    expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(0);
+    expect(turnRequests).toBe(2);
+  },
+  TEST_TIMEOUT,
+);
+
 const STEER_SKILL = "steer-skill";
 const SKILL_BODY = "SKILL_STEER_BODY";
 const SKILL_STEER_TEXT = "SKILL_STEER_NOW";
@@ -3311,9 +3499,9 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
 // `docs` alone gives its `prod_delete_2` the plain alias `mcp_docs_prod_delete_2`,
 // the name an older fx gave `docs_prod`'s `delete`. Once `docs_prod` joins in the
 // same session, docs' tools get hashed aliases, and the plain one is kept only as a
-// reservation. It is no tool's current alias, so a PostToolUse hook written with
-// that legacy name still runs for `docs_prod.delete` and replaces its output: one
-// server never narrows another server's hooks (F1 of the #5825 gate).
+// reservation. A PostToolUse hook written with that legacy name still runs for
+// `docs_prod.delete` and replaces its output: no server's list ever stops a hook
+// the person trusted (F1 of the #5825 gate, #130).
 test.skipIf(!tmuxAvailable())(
   "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
   async () => {

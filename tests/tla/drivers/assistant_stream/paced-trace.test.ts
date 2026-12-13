@@ -14,10 +14,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary, targetHelpers, targetModule } from "../lib/context";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
+import { observedScreen } from "./screen";
 
 const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
 
 const TIMEOUT_MS = 30_000;
+
+// FXC-4133: the driver's screen reader took ESC and one byte as an escape,
+// so the B of ESC ( B stayed on the row as a cell.
+test("the screen reader leaves no byte of ESC 7 or ESC ( B on a row", () => {
+  const row = observedScreen("w1 \x1b7w2\x1b(B w3\x1b$(B", { headingKey: "none" }, 1).rows[0]!;
+  expect({ text: row.text, cells: row.cells.map((cell) => cell.text) }).toEqual({ text: "w1 w2 w3", cells: ["w1", "w2", "w3"] });
+});
 // The pane is read only to see the reply end; the tape counts the frames.
 const PANE_POLL_MS = 20;
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
