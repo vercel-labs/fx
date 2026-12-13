@@ -6353,6 +6353,8 @@ for (const mode of ["503", "200-delayed"] as const) {
       let signedIn = false;
       const newToken = chatgptAccessToken("acct_e2e", "rotated");
       const reportAuths: string[] = [];
+      let hiddenRetried!: () => void;
+      const retried = new Promise<void>((resolve) => (hiddenRetried = resolve));
       gateway = startDynamicFakeGateway(async (body) => {
         if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
         if (body.includes("ROTATED_FORK_TURN")) {
@@ -6394,12 +6396,15 @@ for (const mode of ["503", "200-delayed"] as const) {
         modelsResponse: async () => {
           if (!signedIn) return;
           if (mode === "503") return Response.json({ error: { message: "unavailable" } }, { status: 503 });
-          await Bun.sleep(400);
+          // The model list answers late: after the hidden turn sent again,
+          // so the fork's switch applies only once the sign-in continued it.
+          await retried;
         },
         responsesHandler: async (body, authorization) => {
           const sent = authorization === `Bearer ${newToken}` ? "NEW" : authorization === `Bearer ${chatgptOauth!.accessToken}` ? "OLD" : "OTHER";
           if (body.includes("ROTATED_CHILD_DONE")) {
             reportAuths.push(sent);
+            if (reportAuths.length === 2) hiddenRetried();
             // The first try's token expired; once the sign-in rotated it,
             // only the new token is taken.
             if (sent !== "NEW") return Response.json({ error: { message: "expired ChatGPT token" } }, { status: 401 });
@@ -6466,12 +6471,19 @@ for (const mode of ["503", "200-delayed"] as const) {
       expect(reportAuths).toEqual(["OLD", "NEW"]);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).not.toContain("err=CredentialAuthorityChanged");
+      expect(trace.match(/signed in; continuing the waiting request/g) ?? []).toHaveLength(1);
       expect(trace.match(/request waits for sign-in/g) ?? []).toHaveLength(1);
       const forkIds = rootSessionIds(home!).filter((id) => id !== originalId);
       expect(forkIds).toHaveLength(1);
       expect(savedText(home!, forkIds[0]!)).not.toContain("ROTATED_RETRIED_DONE");
-      const pane = await session.waitForPane((text) => text.includes("fx 2/2") && !text.includes("needs you"), TIMEOUT);
-      expect(pane).not.toContain("fx 1 needs you");
+      const footerOf = (text: string) => text.split("\n").find((line) => line.includes("fx 2/2")) ?? "";
+      // The fork stays on AI Gateway when its switch fails, and runs Codex
+      // once the late model list answered.
+      const pane = await session.waitForPane(
+        (text) => footerOf(text) !== "" && !text.includes("needs you") && (mode === "503" || footerOf(text).includes("gpt-5.6-sol")),
+        TIMEOUT,
+      );
+      if (mode === "503") expect(footerOf(pane)).not.toContain("gpt-5.6-sol");
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
