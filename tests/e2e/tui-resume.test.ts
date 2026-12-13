@@ -54,7 +54,7 @@ import {
 } from "./tmux-helpers";
 import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
-import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding } from "./tape-writes";
+import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
@@ -1669,7 +1669,7 @@ printf '${trailingMarker}   '
         normalizeVolatileStatusRows(compactGrid),
       );
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      const tape = await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT);
       expect(tape.includes(Buffer.from(`│ ${ansiMarker}`))).toBe(false);
       expect(tape.includes(Buffer.from(`\x1b[31m${ansiMarker}`))).toBe(false);
       expect(tape.includes(Buffer.from(`NUL:\x00:END`))).toBe(false);
@@ -3754,7 +3754,7 @@ test.skipIf(!tmuxAvailable())(
       await Bun.sleep(250);
       const inlineAfterWheel = (await active.capturePaneGrid()).join("\n");
       expect(inlineAfterWheel).not.toContain("esc close · pgup/pgdn scroll");
-      expect((await writtenBytes(tapePath, TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
+      expect((await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       expect(readFileSync(tracePath, "utf8")).not.toContain(
         "depth_transition from=inline to=full",
       );
@@ -3765,7 +3765,13 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("Right");
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      expect((await writtenBytes(tapePath, TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
+      // fx records a write after the terminal takes it, so the check waits
+      // for the view's enter and its footer.
+      const viewerOpen = await writtenBytesHolding(tapePath, "Ctrl-O's view and its footer", (bytes) => {
+        const enter = bytes.lastIndexOf("\x1b[?1049h");
+        return enter > bytes.lastIndexOf("\x1b[?1049l") && bytes.indexOf("esc close", enter) > enter;
+      }, TIMEOUT);
+      expect(viewerOpen.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       const alternateScrollTraceStart = statSync(tracePath).size;
       await active.sendHexBytes(["1b", "5b", "41"]);
       await active.sendHexBytes(["1b", "5b", "42"]);
@@ -4462,6 +4468,9 @@ test.skipIf(!tmuxAvailable())(
     writeFileSync(stderrPath, "");
 
     const priorSummary = "CTRL_O_FILE_PRIOR_SUMMARY";
+    // The command ends, and the file approval comes, only once the test
+    // creates this file, after the tape shows Ctrl-O's view open.
+    const handoffGate = join(realpathSync(workspace), "ctrl-o-handoff.gate");
     const priorCommand = "zsh -lc 'for i in {1..650}; do printf \"CTRL_O_FILE_FOLD_%04d: preserve full scrollback semantics\\n\" \"$i\"; done'";
     const fileContent = Array.from(
       { length: 80 },
@@ -4482,7 +4491,7 @@ test.skipIf(!tmuxAvailable())(
           input: {
             request: {
               action: "run",
-              command: "sh -c 'sleep 5; printf \"CTRL_O_HANDOFF_READY\\n\"'",
+              command: `sh -c 'while [ ! -e ${handoffGate} ]; do sleep 0.05; done; printf "CTRL_O_HANDOFF_READY\\n"'`,
               yield_time_ms: 30_000,
               timeout_ms: 600_000,
             },
@@ -4535,9 +4544,11 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
-      await Bun.sleep(150);
+      await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf("\x1b[?1049h") > bytes.lastIndexOf("\x1b[?1049l"), TIMEOUT);
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
+      writeFileSync(handoffGate, "");
       await active.waitForText("Apply this change?", TIMEOUT);
 
       await active.sendKeys("3");
@@ -4558,8 +4569,10 @@ test.skipIf(!tmuxAvailable())(
         expect(occurrences).toBeGreaterThanOrEqual(1);
         expect(occurrences).toBeLessThanOrEqual(2);
       }
-      const tape = (await writtenBytesHolding(tapePath, "the alternate screen's leave", (bytes) =>
-        bytes.includes(Buffer.from("\x1b[?1049l")), TIMEOUT)).toString("latin1");
+      // The reply comes after the leave, so the tape holds every enter and
+      // leave once it holds the reply's end.
+      const tape = (await writtenBytesHolding(tapePath, "the alternate screen's leave and the reply", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1049l")) && bytes.includes(Buffer.from("CTRL_O_HANDOFF_DONE")), TIMEOUT)).toString("latin1");
       expect(countOccurrences(tape, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(tape, "\x1b[?1049l")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
@@ -4589,6 +4602,7 @@ test.skipIf(!tmuxAvailable())(
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const stderrPath = join(root, "stderr.log");
+    const tapePath = join(root, "ctrl-o-shell-approval.fxtape");
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(
@@ -4597,9 +4611,15 @@ test.skipIf(!tmuxAvailable())(
     );
     writeFileSync(stderrPath, "");
 
+    // The approval must reach fx while Ctrl-O's view is open, so the gateway
+    // sends the command only after the tape shows the view open.
+    let releaseCommand!: () => void;
+    const commandGate = new Promise<void>((resolve) => {
+      releaseCommand = resolve;
+    });
     const gateway = startFakeGateway([
       async () => {
-        await Bun.sleep(300);
+        await commandGate;
         return fakeShellRun(
           "ctrl-o-shell-approval",
           "sh -c 'printf \"CTRL_O_SHELL_APPROVAL_RAN\\n\"'",
@@ -4612,7 +4632,7 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(workspace),
-        env: gatewayEnv(home, gateway),
+        env: { ...gatewayEnv(home, gateway), FX_RECORD: tapePath },
         stderrPath,
         width: 100,
         height: 32,
@@ -4620,6 +4640,9 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared shell command.");
       await active.sendKeys("C-o");
+      await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf("\x1b[?1049h") > bytes.lastIndexOf("\x1b[?1049l"), TIMEOUT);
+      releaseCommand();
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
 
       await active.sendKeys("1");
@@ -14036,7 +14059,7 @@ test.skipIf(!tmuxAvailable())(
         height: 24,
       });
       await active.waitForComposer(TIMEOUT);
-      const initialTape = await writtenBytes(initialTapePath, TIMEOUT);
+      const initialTape = await writtenBytesThroughEcho(active, initialTapePath, "tapebarrier", TIMEOUT);
       expect(initialTape.includes(Buffer.from("\x1b[?1002h"))).toBe(false);
       expect(initialTape.includes(Buffer.from("\x1b[?1006h"))).toBe(false);
       expect(initialTape.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
@@ -14066,7 +14089,7 @@ test.skipIf(!tmuxAvailable())(
 
       const resumed = await waitForScrollback(active, earlyMarker);
       expect(resumed).toContain(earlyMarker);
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      const tape = await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT);
       expect(tape.includes(Buffer.from("\x1b[?1002h"))).toBe(false);
       expect(tape.includes(Buffer.from("\x1b[?1006h"))).toBe(false);
       expect(tape.includes(Buffer.from("\x1b[?1049h"))).toBe(false);

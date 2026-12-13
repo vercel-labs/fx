@@ -37,6 +37,7 @@ import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { PtySession } from "./pty-session";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
+import { writtenBytesThroughEcho } from "./tape-writes";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -1937,7 +1938,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("generic approval denied handled", TIMEOUT);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
-      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the reply the screen shows, and any write before it.
+      const stdout = await writtenBytesThroughEcho(ctx.session, tapePath, "tapebarrier", TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const mouseTrackingEnter = Buffer.from("\x1b[?1000h\x1b[?1006h");
       const mouseTrackingLeave = Buffer.from("\x1b[?1000l\x1b[?1006l");
