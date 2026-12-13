@@ -22,21 +22,15 @@ pub const Owner = enum {
     compact_menu,
 };
 
-/// How long a paste that ends on a stall may wait for its next read. A paste
-/// that waits longer has lost its end marker, so it ends and the person's
-/// keys are their own again.
+/// How long a paste may wait for its next read. A paste that waits longer has
+/// lost its end marker, so it ends and the person's keys are their own again.
+/// Every owner's paste ends so (`State.stalled`): one that kept waiting would
+/// take every later key, Esc and Ctrl+C included, as paste bytes.
 const paste_stall_ms: i64 = 1000;
 
 /// Whether `owner` holds a secret, which the paste wipes when it ends.
 fn holdsSecret(owner: Owner) bool {
     return owner == .auth_code or owner == .auth_picker;
-}
-
-/// Whether a paste owned by `owner` ends once it stalls: a sign-in paste and a
-/// composer paste. Either one is dropped, not kept in part, so a stalled
-/// paste never puts half a key in the key field or half a paste in the draft.
-fn endsWhenStalled(owner: Owner) bool {
-    return holdsSecret(owner) or owner == .composer;
 }
 
 pub const InputLimits = struct {
@@ -170,11 +164,14 @@ pub const State = struct {
     }
 
     /// Whether the open paste ends at `now_ms` because no bytes came for too
-    /// long. Each check that finds new bytes since the last one moves the
-    /// paste's clock to `now_ms`, so the clock follows the bytes however the
-    /// caller reads and settles them.
+    /// long, whatever its owner. It is dropped, not kept in part, so a stalled
+    /// paste never puts half a key in the key field or half a paste in a
+    /// draft or an answer, and a paste over a prompt or menu that takes no
+    /// text ends as it would have. Each check that finds new bytes since the
+    /// last one moves the paste's clock to `now_ms`, so the clock follows the
+    /// bytes however the caller reads and settles them.
     pub fn stalled(self: *State, now_ms: i64) bool {
-        if (!self.active() or !endsWhenStalled(self.owner)) return false;
+        if (!self.active()) return false;
         if (self.boundary == .end_candidate) return false;
         return self.quietFor(now_ms, paste_stall_ms);
     }
@@ -324,6 +321,15 @@ pub const State = struct {
         };
     }
 
+    /// Every payload byte the open paste brought, whether its owner kept it:
+    /// an owner that takes no text only counts them (`captureByte`).
+    fn broughtBytes(self: *const State) usize {
+        return switch (self.owner) {
+            .decision_prompt, .compact_menu => self.decision_bytes,
+            .none, .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.carried_bytes,
+        };
+    }
+
     pub fn attemptedBytes(self: *const State) usize {
         return self.buffer.items.len +| self.overflow_bytes;
     }
@@ -399,7 +405,7 @@ pub const State = struct {
             .stalled => debug_trace.logf(
                 "input",
                 "{s} paste dropped bytes={d} reason=stalled",
-                .{ ownerLabel(self.owner), self.carried_bytes },
+                .{ ownerLabel(self.owner), self.broughtBytes() },
             ),
             .new_paste_stale_state => {
                 if (self.decision_bytes > 0) {
@@ -571,7 +577,7 @@ fn ownerLabel(owner: Owner) []const u8 {
     };
 }
 
-test "a sign-in or composer paste stalls only after a second with no bytes, however its bytes are read" {
+test "a paste of any owner stalls only after a second with no bytes, however its bytes are read" {
     var state: State = .{};
     defer state.deinit(std.testing.allocator);
     state.begin(.auth_picker, 1 << 20);
@@ -589,12 +595,16 @@ test "a sign-in or composer paste stalls only after a second with no bytes, howe
     try std.testing.expect(!state.stalled(now + 499));
     try std.testing.expect(state.stalled(now + 500));
 
-    // A composer paste stalls the same way, and a question's answer does not.
-    state.begin(.composer, 64);
-    state.noteStarted(0);
-    try std.testing.expect(!state.stalled(999));
-    try std.testing.expect(state.stalled(1_000));
-    state.begin(.question_freeform, 64);
+    // Every other owner's paste stalls the same way.
+    for (std.enums.values(Owner)) |owner| {
+        if (owner == .none) continue;
+        state.begin(owner, 64);
+        state.noteStarted(0);
+        try std.testing.expect(!state.stalled(999));
+        try std.testing.expect(state.stalled(1_000));
+    }
+    // With no paste open, nothing stalls.
+    state.begin(.none, 64);
     state.noteStarted(0);
     try std.testing.expect(!state.stalled(60_000));
 }
@@ -1231,6 +1241,36 @@ test "traced reset reports dropped captures and clears only paste state" {
     try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=7 reason=finalize_failed error=OutOfMemory") != null);
 }
 
+test "a stalled paste traces every byte it brought, also for an owner that only counts them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "stalled.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    for ([_]Owner{ .decision_prompt, .compact_menu, .composer }) |owner| {
+        var state: State = .{};
+        defer state.deinit(alloc);
+        state.begin(owner, std.math.maxInt(usize));
+        for ("TEXTWORD") |byte| try state.consumeByte(alloc, byte);
+        state.resetWithTrace(.stalled);
+    }
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "decision prompt paste dropped bytes=8 reason=stalled") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "compact menu paste dropped bytes=8 reason=stalled") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=8 reason=stalled") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "TEXTWORD") == null);
+}
+
 test "a sign-in paste that kept no bytes still traces every byte it brought when it is dropped" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1439,8 +1479,16 @@ fn expectEmptyPasteCarriesNothing(alloc: Allocator, owner: Owner, buffer_limit: 
     for (paste_end_marker) |byte| {
         try empty.consumeByte(alloc, byte);
     }
-    try std.testing.expectEqual(@as(usize, 0), empty.carried_bytes);
+    try std.testing.expectEqual(@as(usize, 0), empty.broughtBytes());
     try std.testing.expectEqual(@as(usize, 0), empty.buffer.items.len);
+}
+
+/// A paste still capturing when its bytes stop ends once it has had none for
+/// `paste_stall_ms`, whatever its owner, so no paste keeps the person's keys.
+fn expectOpenPasteStalls(state: *State) !void {
+    if (!state.active() or state.boundary != .capturing) return;
+    try std.testing.expect(!state.stalled(1));
+    try std.testing.expect(state.stalled(1 + paste_stall_ms));
 }
 
 // Each path gets its own State: ingestDecodedSlice asserts that no byte of a
@@ -1452,10 +1500,12 @@ fn expectOwnerLawsOnInput(owner: Owner, buffer_limit: usize, input: []const u8) 
     var consumed: State = .{};
     defer consumed.deinit(alloc);
     consumed.begin(owner, buffer_limit);
+    consumed.noteStarted(0);
     for (input) |byte| {
         try consumed.consumeByte(alloc, byte);
         try expectKeptBytesAccepted(owner, &consumed);
     }
+    try expectOpenPasteStalls(&consumed);
 
     var ingested: State = .{};
     defer ingested.deinit(alloc);
@@ -1467,14 +1517,13 @@ fn expectOwnerLawsOnInput(owner: Owner, buffer_limit: usize, input: []const u8) 
 fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     var input_buffer: [fuzz_input_bytes]u8 = undefined;
     const input = input_buffer[0..@intCast(smith.slice(&input_buffer))];
-    try expectOwnerLawsOnInput(.composer, fuzz_composer_limit_bytes, input);
-    try expectOwnerLawsOnInput(.question_freeform, fuzz_prompt_limit_bytes, input);
-    try expectOwnerLawsOnInput(.approval_amendment, fuzz_prompt_limit_bytes, input);
-    try expectOwnerLawsOnInput(.auth_code, fuzz_prompt_limit_bytes, input);
-    try expectOwnerLawsOnInput(.auth_picker, fuzz_prompt_limit_bytes, input);
+    // Every owner a paste can have, so a new one is checked too.
+    for (std.enums.values(Owner)) |owner| {
+        const limit: usize = if (owner == .composer) fuzz_composer_limit_bytes else fuzz_prompt_limit_bytes;
+        try expectOwnerLawsOnInput(owner, limit, input);
+    }
     // A full key field has no room left.
     try expectOwnerLawsOnInput(.auth_picker, 0, input);
-    try expectOwnerLawsOnInput(.decision_prompt, fuzz_prompt_limit_bytes, input);
 }
 
 test "paste_framing keeps its laws on fuzzed bytes" {

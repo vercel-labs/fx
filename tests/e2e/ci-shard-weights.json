@@ -47,7 +47,7 @@
   { "file": "tui-auth-source-selection.test.ts", "weight": 762, "parts": 2 },
   { "file": "tui-command-permissions.test.ts", "weight": 130 },
   { "file": "tui-compaction-activity.test.ts", "weight": 84 },
-  { "file": "tui-composer-edit-contracts.test.ts", "weight": 102 },
+  { "file": "tui-composer-edit-contracts.test.ts", "weight": 105 },
   { "file": "tui-usage.test.ts", "weight": 47 },
   { "file": "tui-decision-prompts.test.ts", "weight": 202 },
   { "file": "tui-control-dir.test.ts", "weight": 52 },

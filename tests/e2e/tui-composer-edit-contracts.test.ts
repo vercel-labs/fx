@@ -609,6 +609,35 @@ tmuxTest(
   TIMEOUT,
 );
 
+// A paste whose end marker is lost over `/statusline` ends after the stall,
+// as any paste does, so Esc and typed keys are the person's again.
+tmuxTest(
+  "a bracketed paste whose end never comes over /statusline ends after a second and gives Esc and typed keys back",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const payload = "STALLED_BEHIND_STATUSLINE";
+
+    await active.sendText("/statusline");
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.sendHexBytes([...PASTE_START, ...textHex(payload)]);
+    await waitForTraceOrExit(active, `compact menu paste dropped bytes=${payload.length} reason=stalled`);
+    const noticePane = await active.waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), TIMEOUT);
+    expect(noticePane).toContain("↑↓ navigate");
+
+    await active.sendKeys("Escape");
+    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.sendLiteralText("Z");
+    const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+    const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+    expect(composer?.trimEnd()).toBe("┃ Z");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).not.toContain(payload);
+    expect(gateway!.requests).toHaveLength(0);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
 tmuxTest(
   "Ctrl+V pastes short clipboard text into the composer and submits it",
   async () => {
