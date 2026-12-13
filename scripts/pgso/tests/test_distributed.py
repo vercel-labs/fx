@@ -183,9 +183,10 @@ def crash_report_problems(workflow: str) -> list[str]:
         folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
         collect = step_or_empty(job_text, COLLECT_STEP)
         upload = step_or_empty(job_text, upload_line)
+        upload_start = step_start(job_text, upload_line)
         if not collect.startswith(f'        if: always()\n        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n'):
             found.append(f"{job}: no step collects the crash reports into {folder}")
-        elif step_start(job_text, upload_line) < step_start(job_text, COLLECT_STEP):
+        elif upload_start != -1 and upload_start < step_start(job_text, COLLECT_STEP):
             found.append(f"{job}: the crash reports are collected after the upload")
         if UPLOAD_ARTIFACT.search(upload) is None or not has_line(upload, f"${{{{ runner.temp }}}}/{folder}", "            "):
             found.append(f"{job}: the upload leaves out {folder}")
@@ -295,6 +296,19 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(problem=problem):
                 self.assertNotEqual(workflow, text)
                 self.assertEqual([problem], crash_report_problems(text))
+        # The deep review of #6054: a missing or renamed upload step also
+        # reported a collection after the upload.
+        for job, output, upload_line in CRASH_REPORT_JOBS:
+            folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+            upload = upload_line + workflow_step(workflow, upload_line)
+            no_upload = {
+                "missing": workflow.replace(upload, "", 1),
+                "renamed": workflow.replace(upload_line, "      - name: Upload evidence\n", 1),
+            }
+            for case, text in no_upload.items():
+                with self.subTest(job=job, upload=case):
+                    self.assertNotEqual(workflow, text)
+                    self.assertEqual([f"{job}: the upload leaves out {folder}"], crash_report_problems(text))
 
     def test_a_comment_that_names_the_collect_step_is_not_the_step(self) -> None:
         # The deep review of #6030: the step's text matched with its name line
