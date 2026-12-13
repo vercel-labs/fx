@@ -2473,12 +2473,14 @@ pub fn Runtime(comptime App: type) type {
 
         /// Only the draft the composer shows. Ctrl+C also stops a turn and
         /// arms exit, so over an empty composer it does that and leaves a
-        /// draft that history browsing set aside for Down. While a menu
-        /// holds the composer, even one the sign-in picker covers, the
-        /// composer shows the menu's search, and the staged images belong to
-        /// the draft the menu set aside (R3.8).
+        /// draft that history browsing set aside for Down. While a menu or a
+        /// model picker borrows the composer (`composerBorrowedAsQuery`), even
+        /// one the sign-in picker or `/fork`'s question covers, or a key
+        /// field's line holds it, the composer shows no draft of the
+        /// person's, and the staged images belong to the draft set aside
+        /// (R3.8).
         fn composerShowsDraft(app: *App, agent: *AppAgent) bool {
-            if (composer_menus.active(app, agent) != null) return false;
+            if (paste_rt.composerBorrowedAsQuery(app) or provider_picker_rt.keyFieldTakesKeys(app)) return false;
             return app.input_runtime.edit_state.input.items.len > 0 or
                 app.input_runtime.entities.pasted_blocks.items.len > 0 or
                 agent.pending_images.items.len > 0;
@@ -16845,19 +16847,88 @@ test "app_input_runtime a control key a wait card lets through over a key field 
     try std.testing.expect(std.mem.find(u8, trace, "reason=card_holds_keys") != null);
 }
 
-test "app_input_runtime Ctrl+C under /fork's question over a key field reaches the Ctrl+C handler" {
+test "app_input_runtime Ctrl+C under /fork's question over a key field arms the exit or stops the turn, and keeps the key field, its line, and the draft it set aside with its image" {
     const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    try HiddenPickerEntry.key_field.open(&app, alloc);
-    try askRoutingForkQuestion(&app);
-    const notes_before = app.notice_write_count;
+    for ([_]bool{ false, true }) |turn_runs| {
+        errdefer std.debug.print("turn_runs={}\n", .{turn_runs});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        try stageRoutingImageDraft(&app, "keep [Image #1]");
+        try HiddenPickerEntry.key_field.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+        try askRoutingForkQuestion(&app);
+        app.agent().stream.active = turn_runs;
+        const notes_before = app.notice_write_count;
 
-    try feedRoutingBytes(&app, &.{3});
+        try feedRoutingBytes(&app, &.{3});
+        settleKeyColumnForTest(&app);
 
-    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
-    try std.testing.expectEqual(notes_before, app.notice_write_count);
-    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+        try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+        try std.testing.expectEqual(turn_runs, app.agent().worker.cancel_requested);
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+        try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+        try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+        try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .google_api_key);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+        // The key field's close gives the draft back with its image.
+        try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).closeKeyColumn(&app));
+        try expectRoutingImageDraft(&app, "keep [Image #1]");
+    }
+}
+
+test "app_input_runtime a control key the session picker's folder question lets through over a key field the full transcript hides goes to the question, not the key field's drop" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    var sink = try tmp.dir.createFile(std.testing.io, "folder-question-over-key-field.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    for (wait_card_pass_through_edit_bytes) |byte| {
+        errdefer std.debug.print("byte=0x{x}\n", .{byte});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openFullTranscriptForTest(&app, sink);
+        const persistence = &app.agent().session_persistence;
+        persistence.session_picker.active = true;
+        persistence.session_picker.load_state = .ready;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        // The open owns its request and folder, which it frees with the C allocator.
+        open.question = .{
+            .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+            .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+        };
+        try HiddenPickerEntry.key_field.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+        const notes_before = app.notice_write_count;
+
+        try feedRoutingBytes(&app, &.{byte});
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        try std.testing.expect(open.question != null);
+        try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+        try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+    }
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "folder question ignored shortcut reason=not_an_answer") != null);
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {

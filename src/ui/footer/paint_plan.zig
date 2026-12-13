@@ -1521,6 +1521,42 @@ test "transcript viewer footer shows the status note beside its keys" {
         "  esc close · pgup/pgdn scroll                      Failed to copy to clipboard.",
     );
     try std.testing.expect(std.mem.find(u8, warn_frame.rows.items[0].text.items, ui_render.red_style) != null);
+
+    // An armed Ctrl+C shows the note beside its prompt.
+    planner_input.ctx.status_note = "typing not added while the key field is open";
+    planner_input.ctx.status_note_warns = false;
+    planner_input.ctx.ctrl_c_pending = true;
+    const armed_plan = planFooterPaint(&shell, planner_input);
+    var armed_frame = try composeFooterFrame(alloc, &shell, planner_input, armed_plan.paint);
+    defer armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &armed_frame,
+        armed_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  press ctrl+c again to exit        typing not added while the key field is open",
+    );
+
+    // On a narrow terminal the note takes the keys' place for its few
+    // seconds, but an armed Ctrl+C keeps its row.
+    shell.layout.cols = 40;
+    planner_input.ctx.ctrl_c_pending = false;
+    const narrow_plan = planFooterPaint(&shell, planner_input);
+    var narrow_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_plan.paint);
+    defer narrow_frame.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), narrow_frame.rows.items.len);
+    try expectFrameRowContains(&narrow_frame, narrow_plan.paint.footer.hint, shell.layout.cols, "typing not added");
+    try std.testing.expect(std.mem.find(u8, narrow_frame.rows.items[0].text.items, "esc close") == null);
+
+    planner_input.ctx.ctrl_c_pending = true;
+    const narrow_armed_plan = planFooterPaint(&shell, planner_input);
+    var narrow_armed_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_armed_plan.paint);
+    defer narrow_armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &narrow_armed_frame,
+        narrow_armed_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  press ctrl+c again to exit",
+    );
 }
 
 test "transcript viewer footer says when older history could not load or is damaged" {
