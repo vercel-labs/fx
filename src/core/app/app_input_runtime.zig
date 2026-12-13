@@ -458,6 +458,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
             }
+            if (action != .redraw and try dropKeyOverKeyField(app, "shortcut")) return;
             switch (action) {
                 .move => |intent| {
                     const cursor_before = app.input_runtime.edit_state.cursor;
@@ -1393,11 +1394,14 @@ pub fn Runtime(comptime App: type) type {
             }
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
+            if (try routeUpgradeShortcut(app, agent, byte)) return;
+            // Every byte left is the composer's. Ctrl+L only redraws.
+            const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
+            if (!redraws and try dropKeyOverKeyField(app, "byte")) return;
             if (byte >= 0x80) {
                 try handleTextByte(app, agent, .composer, byte, max_input_len);
                 return;
             }
-            if (try routeUpgradeShortcut(app, agent, byte)) return;
             // A byte that a prompt lets through, such as Ctrl+U past `/fork`'s
             // question or a wait card, moves no picker and closes no menu
             // or sign-in behind it, as the sign-in picker took none of it
@@ -2911,6 +2915,22 @@ pub fn Runtime(comptime App: type) type {
         fn waitCardHoldsKeys(app: *App, agent: *AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
+        }
+
+        /// Drops a key bound for the composer while a key field takes keys:
+        /// the field's line holds the composer, and only the field may change
+        /// it (`provider_picker_runtime.keyFieldTakesKeys`). The field takes
+        /// its own keys while it shows (`routeAuthPickerByte`), so a key gets
+        /// here only while something hides the field, such as the full
+        /// transcript. The key goes nowhere, as a paste does then
+        /// (`input_paste_runtime.finishPaste`), and the field keeps what it
+        /// holds for when it shows again. The trace names the kind of key,
+        /// never the key, which may be part of the secret (R4.8).
+        fn dropKeyOverKeyField(app: *App, kind: []const u8) !bool {
+            if (!provider_picker_rt.keyFieldTakesKeys(app)) return false;
+            debug_trace.logf("input", "composer key dropped kind={s} reason=key_field_takes_keys", .{kind});
+            try paste_rt.noticeKeyFieldHoldsComposer(app);
+            return true;
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
@@ -15762,13 +15782,16 @@ test "app_input_runtime a long key-field paste whose reads come with no settle b
     try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
 }
 
-/// The entries of the sign-in picker that take typed text, none of them the
-/// composer's key field, so each hides under a turn that does not wait for
-/// the sign-in (`composer_menu.SignInPicker.place`).
+/// The entries of the sign-in picker that take typed text. All but the
+/// composer's key field hide under a turn that does not wait for the
+/// sign-in, and the full transcript hides every one
+/// (`composer_menu.SignInPicker.place`).
 const HiddenPickerEntry = enum {
     sign_in_code,
     team_search,
     key_entry,
+    /// The composer's key field, as a worker's Gemini key prompt opens it.
+    key_field,
 
     fn open(entry: HiddenPickerEntry, app: *RoutingFakeApp, alloc: std.mem.Allocator) !void {
         switch (entry) {
@@ -15781,7 +15804,16 @@ const HiddenPickerEntry = enum {
                 app.auth.picker_stage = .change_team;
             },
             .key_entry => app.auth.openApiKeyPicker(alloc),
+            .key_field => try provider_picker_runtime.Runtime(RoutingFakeApp).openGoogleApiKeyPrompt(app),
         }
+    }
+
+    /// Whether the entry's own line holds the composer, so no key or paste
+    /// may change the line while the entry takes keys
+    /// (`provider_picker_runtime.keyFieldTakesKeys`). Such an entry shows
+    /// under any turn.
+    fn holdsComposer(entry: HiddenPickerEntry) bool {
+        return entry == .key_field;
     }
 
     /// The text the entry holds.
@@ -15789,7 +15821,7 @@ const HiddenPickerEntry = enum {
         return switch (entry) {
             .sign_in_code => app.auth.sign_in_code_input.items,
             .team_search => app.auth.team_query.items,
-            .key_entry => app.auth.api_key_input.items,
+            .key_entry, .key_field => app.auth.api_key_input.items,
         };
     }
 
@@ -15798,13 +15830,21 @@ const HiddenPickerEntry = enum {
             .sign_in_code => app.auth.signInCodeEntryActive(),
             .team_search => app.auth.teamPickerActive(),
             .key_entry => app.auth.apiKeyEntryActive(),
+            .key_field => app.auth.apiKeyInlineActive() and app.input_runtime.picker.key_field_open,
         };
     }
 };
 
+/// Settles the key column as the loop does after every key
+/// (`provider_picker_runtime.settleKeyColumn`).
+fn settleKeyColumnForTest(app: *RoutingFakeApp) void {
+    provider_picker_runtime.Runtime(RoutingFakeApp).settleKeyColumn(app);
+}
+
 test "app_input_runtime a typed key goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
     const alloc = std.testing.allocator;
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try entry.open(&app, alloc);
@@ -15826,6 +15866,7 @@ test "app_input_runtime a typed key goes to the composer while a turn hides the 
     // Ctrl+C and Ctrl+D cancel an entry that shows. A hidden one keeps
     // them from it: Ctrl+C goes to the turn, and Ctrl+D to the composer.
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         for ([_]u8{ 3, 4 }) |byte| {
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
@@ -15852,6 +15893,7 @@ test "app_input_runtime a typed key goes to the composer while a turn hides the 
 test "app_input_runtime a key action goes to the composer while a turn hides the sign-in picker" {
     const alloc = std.testing.allocator;
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try app.input_runtime.edit_state.input.appendSlice(alloc, "ab");
@@ -15872,6 +15914,7 @@ test "app_input_runtime a key action goes to the composer while a turn hides the
 test "app_input_runtime a paste goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
     const alloc = std.testing.allocator;
     for (std.enums.values(HiddenPickerEntry)) |entry| {
+        if (entry.holdsComposer()) continue;
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try entry.open(&app, alloc);
@@ -15909,6 +15952,20 @@ fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
     try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 }
 
+/// What a key or a paste that the full transcript keeps from `entry` does
+/// to the composer, which held `line`: it adds `text`, unless the entry's
+/// own line holds the composer. Then the composer keeps the line, and fx
+/// says why the input went nowhere, as for a paste
+/// (`input_paste_runtime.finishPaste`).
+fn expectComposerPastHiddenEntry(app: *const RoutingFakeApp, entry: HiddenPickerEntry, line: []const u8, text: []const u8) !void {
+    if (entry.holdsComposer()) {
+        try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    } else {
+        try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "app_input_runtime a typed key or Ctrl+C under the full transcript never reaches the sign-in entry it hides" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15920,16 +15977,20 @@ test "app_input_runtime a typed key or Ctrl+C under the full transcript never re
         defer app.deinit();
         try openFullTranscriptForTest(&app, sink);
         try entry.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
 
         try feedRoutingBytes(&app, "z");
+        settleKeyColumnForTest(&app);
 
         try std.testing.expectEqualStrings("", entry.field(&app));
         try std.testing.expect(entry.stillOpen(&app));
-        try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+        try expectComposerPastHiddenEntry(&app, entry, line, "z");
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 
         // Ctrl+C closes the transcript and leaves the entry open.
         try feedRoutingBytes(&app, &.{3});
+        settleKeyColumnForTest(&app);
 
         try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(entry.stillOpen(&app));
@@ -15937,8 +15998,9 @@ test "app_input_runtime a typed key or Ctrl+C under the full transcript never re
 
         // The entry shows again and takes the next key.
         try feedRoutingBytes(&app, "b");
+        settleKeyColumnForTest(&app);
         try std.testing.expectEqualStrings("b", entry.field(&app));
-        try std.testing.expectEqualStrings("z", app.input_runtime.edit_state.input.items);
+        try expectComposerPastHiddenEntry(&app, entry, line, "z");
     }
 }
 
@@ -15953,6 +16015,8 @@ test "app_input_runtime Ctrl+O and the scroll keys reach the full transcript ove
         defer app.deinit();
         try openFullTranscriptForTest(&app, sink);
         try entry.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
 
         app.shell.render_requests.clearReason(.modal);
         try feedRoutingBytes(&app, "\x1b[5~");
@@ -15961,7 +16025,16 @@ test "app_input_runtime Ctrl+O and the scroll keys reach the full transcript ove
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(entry.stillOpen(&app));
 
+        // Alt+Backspace, an edit the transcript does not take, goes past
+        // the entry too.
+        try feedRoutingBytes(&app, "\x1b\x7f");
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expect(entry.stillOpen(&app));
+        try expectComposerPastHiddenEntry(&app, entry, line, "");
+
         try feedRoutingBytes(&app, &.{ctrl_o_byte});
+        settleKeyColumnForTest(&app);
 
         try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(entry.stillOpen(&app));
@@ -15980,12 +16053,15 @@ test "app_input_runtime a paste under the full transcript never reaches the sign
         defer app.deinit();
         try openFullTranscriptForTest(&app, sink);
         try entry.open(&app, alloc);
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
 
         try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+        settleKeyColumnForTest(&app);
 
         try std.testing.expectEqualStrings("", entry.field(&app));
         try std.testing.expect(entry.stillOpen(&app));
-        try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+        try expectComposerPastHiddenEntry(&app, entry, line, "xyz");
     }
     // A sign-in that takes a code opens no code entry for a paste under the
     // transcript.
@@ -15996,6 +16072,41 @@ test "app_input_runtime a paste under the full transcript never reaches the sign
     try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
     try std.testing.expect(!app.auth.signInCodeEntryActive());
     try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime a key typed under the full transcript over a key field reaches no composer, trace, or notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-secret.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+    defer alloc.free(line);
+
+    const secret = "AIzaSECRETKEY";
+    try feedRoutingBytes(&app, secret);
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") != null);
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {

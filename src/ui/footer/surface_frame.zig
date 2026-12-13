@@ -2469,6 +2469,38 @@ test "the footer reads each surface of its menu block as composer_menu names it"
     }
 }
 
+// The frame draws no surface while the transcript shows (`viewer_active`), so
+// this pins the projection itself: it must place the picker where the input
+// side does (`composer_menu.Menus.signInPlace`), or a reader of the place
+// that the frame does not gate would show a picker the keys never reach.
+test "the footer places the sign-in picker and its key field as hidden under the full transcript" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const menu: auth_runtime.PickerView = .{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+    };
+    var key_field = menu;
+    key_field.stage = .api_key;
+    key_field.api_key_inline = true;
+    const cases = [_]struct { picker: auth_runtime.PickerView, place: composer_menu.SignInPicker.Place }{
+        .{ .picker = menu, .place = .menu_block },
+        .{ .picker = key_field, .place = .composer },
+    };
+    for (cases) |case| {
+        var ctx = surfaceTestContext(&input);
+        ctx.auth_picker = case.picker;
+        try std.testing.expectEqual(case.place, signInPickerOf(ctx).place());
+        ctx.transcript_depth = .full;
+        try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, signInPickerOf(ctx).place());
+    }
+}
+
 test "surface footer measurement reserves only the compact auth picker rows" {
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const alloc = std.testing.allocator;

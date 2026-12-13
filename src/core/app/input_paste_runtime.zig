@@ -622,6 +622,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             debug_trace.logf("input", "composer paste dropped bytes={d} reason=key_field_takes_keys", .{paste.carried_bytes});
             paste.beginHandling();
             paste.finishSecretHandled();
+            try noticeKeyFieldHoldsComposer(app);
+        }
+
+        /// Says that input bound for the composer went nowhere, because a
+        /// key field takes keys and its line holds the composer
+        /// (`provider_picker_runtime.keyFieldTakesKeys`): a paste that ends
+        /// then, or a key typed while the full transcript hides the field.
+        pub fn noticeKeyFieldHoldsComposer(app: *App) !void {
             app.shell.render_requests.request(.footer);
             try app.writeDomainNotice(.{
                 .topic = "input",
