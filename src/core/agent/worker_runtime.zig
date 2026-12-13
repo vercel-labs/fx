@@ -1210,6 +1210,11 @@ pub const WorkerRuntime = struct {
     /// app installs it once, when the agent comes to exist
     /// (`installCooperativePulse`); a threaded host never reads it.
     cooperative_pulse: ?stream_provider.CooperativePulse = null,
+    /// Set while `publishContextCompaction` holds a save behind a finished
+    /// turn's commit. The host's pulse then also reveals paced text, whose
+    /// boundary can hold that commit; outside the hold it reveals none.
+    /// Guarded by `worker_mutex`.
+    compaction_save_held: bool = false,
     /// The main loop let a turn held for the restart return. Guarded by `worker_mutex`.
     yield_released: bool = false,
     /// The running turn holds at its step boundary for the restart. Guarded by `worker_mutex`.
@@ -4699,7 +4704,9 @@ pub const WorkerRuntime = struct {
     /// host's pulse until no finish waits: saved first, the compaction would
     /// come before the finished turn, which its summary covers, and a reload
     /// would show that turn twice (`tests/tla/subagent/MainMail.tla`
-    /// CommitBeforeCompaction, Cooperative). The pacing keeps its pace. A
+    /// CommitBeforeCompaction, Cooperative). While the save waits, the pulse
+    /// also reveals the paced text at its pace (`compaction_save_held`), so
+    /// the boundary ends as it does between work items (PacerAdvances). A
     /// stop ends the hold, and so does a pulse that fails, as every other
     /// one-thread wait treats it.
     pub fn publishContextCompaction(
@@ -4711,6 +4718,8 @@ pub const WorkerRuntime = struct {
     ) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        self.compaction_save_held = true;
+        defer self.compaction_save_held = false;
         while (self.finishWaitsLocked()) {
             if (self.worker_stop_requested) return error.Aborted;
             if (self.cooperative_pulse == null) {
@@ -4722,6 +4731,15 @@ pub const WorkerRuntime = struct {
             self.waitThroughPulse(.none) catch return error.Aborted;
         }
         try self.publishContextCompactionLocked(alloc, event, ctx, handler);
+    }
+
+    /// Whether `publishContextCompaction` holds a save behind a finished
+    /// turn's commit, so the host's pulse reveals paced text as its loop
+    /// does between work items.
+    pub fn compactionSaveHeld(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.compaction_save_held;
     }
 
     /// A finished turn's finish waits in the queue for the host to commit it.
@@ -6893,6 +6911,7 @@ test "on a one-thread host, a compaction is saved only after the host's pulse co
         pulses: usize = 0,
         order: [4]u8 = undefined,
         len: usize = 0,
+        held_in_pulse: bool = true,
 
         fn note(self: *@This(), kind: u8) void {
             self.order[self.len] = kind;
@@ -6904,6 +6923,7 @@ test "on a one-thread host, a compaction is saved only after the host's pulse co
         fn pulse(raw: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.pulses += 1;
+            self.held_in_pulse = self.held_in_pulse and self.runtime.compactionSaveHeld();
             if (self.pulses == 1) return;
             var events = self.runtime.takeEvents();
             defer events.deinit(std.testing.allocator);
@@ -6933,6 +6953,9 @@ test "on a one-thread host, a compaction is saved only after the host's pulse co
     }, &host, Host.commit);
     try std.testing.expectEqualStrings("fc", host.order[0..host.len]);
     try std.testing.expectEqual(@as(usize, 2), host.pulses);
+    // The pulse reveals paced text only while the save waits.
+    try std.testing.expect(host.held_in_pulse);
+    try std.testing.expect(!runtime.compactionSaveHeld());
 }
 
 test "on a one-thread host, a stop ends the hold of a compaction behind a finished turn that never commits" {
@@ -6963,6 +6986,7 @@ test "on a one-thread host, a stop ends the hold of a compaction behind a finish
         .max_history_turns = 8,
     }, &host, Host.commit));
     try std.testing.expectEqual(@as(usize, 0), host.commits);
+    try std.testing.expect(!runtime.compactionSaveHeld());
 }
 
 test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {

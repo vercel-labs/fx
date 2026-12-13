@@ -601,12 +601,31 @@ const App = struct {
             input_now_ms,
             input_escape_timeout_ms,
         ));
+        try self.pulseWorkerEvents(agent);
+        try self.flushRequestedFrame();
+    }
+
+    /// The worker's part of a cooperative pulse: drains the agent's events,
+    /// and while a compaction's save waits for a finished turn's commit
+    /// (`WorkerRuntime.compactionSaveHeld`), reveals paced text as the loop
+    /// does between work items. That text's boundary can hold the commit,
+    /// and only the loop reveals it otherwise, so the save would wait until
+    /// a stop (`tests/tla/subagent/MainMail.tla` PacerAdvances). A prompt
+    /// that pauses the pacer pauses it here too. Outside the hold the pulse
+    /// reveals nothing.
+    fn pulseWorkerEvents(self: *Self, agent: *agents.Agent) !void {
         try WorkerAppRuntime.tick(
             self,
             agent,
             app_callbacks.Bindings(App).workerEventHandlers(agent),
         );
-        try self.flushRequestedFrame();
+        if (!agent.worker.compactionSaveHeld()) return;
+        const now_ns = io_mod.nanoTimestamp();
+        if (app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent)) {
+            self.pacer.pause(now_ns);
+            return;
+        }
+        try self.pacer.tick(self.alloc, now_ns, self.pacerCallbacks());
     }
 
     /// The loop's fact collection waits for a cooperative turn to return, so
@@ -10996,6 +11015,73 @@ test "a failed prompt for a hidden agent with no kept draft traces only its size
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=no_hidden_draft prompt_bytes=18") != null);
     try std.testing.expect(std.mem.find(u8, trace, "lost failed prompt") == null);
+}
+
+test "a compaction held behind a finished turn is saved once the pulse reveals the paced text that held it, with no tail after that text" {
+    // The browser terminal: only its loop between work items revealed paced
+    // text, so while a compaction's save waited on the turn's own stack,
+    // visible text with no tail after it held the boundary, the finished
+    // turn behind a subagent's message never committed, and the save waited
+    // until a stop (`tests/tla/subagent/MainMail.tla` PacerAdvances).
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    // The worker's queue is allocated with `c_allocator`, and the turn the
+    // pulse commits lands in the agent's session and names its title.
+    defer agent.worker.deinit(gpa);
+    defer agent.session_persistence.deinit(alloc);
+    defer agent.session.deinit(alloc);
+    defer agent.session_title.deinit(alloc);
+
+    // Streamed words with no tail after them: the pacer holds the boundary
+    // until it has revealed them all.
+    try agent.worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("Words that the pacer reveals one frame at a time") } });
+    try agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("A subagent's message") });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try agent.worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+
+    const Host = struct {
+        app: *App,
+        pulses: usize = 0,
+        commits: usize = 0,
+        held_by_text: bool = false,
+        const max_pulses = 200;
+
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.pulses += 1;
+            if (self.pulses > max_pulses) return self.app.main_agent.worker.requestShutdown();
+            try self.app.pulseWorkerEvents(&self.app.main_agent);
+            // The first drain stops before the subagent's message, and the
+            // finish waits behind it.
+            if (self.pulses == 1) self.held_by_text = self.app.pacer.hasPending() and
+                self.app.main_agent.worker.hasPendingEvents();
+        }
+
+        fn commit(raw: *anyopaque, _: worker_runtime.ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commits += 1;
+        }
+    };
+    var pulse_host: Host = .{ .app = &app };
+    agent.worker.installCooperativePulse(.{ .ctx = &pulse_host, .run = Host.pulse });
+    defer agent.worker.installCooperativePulse(null);
+
+    try agent.worker.publishContextCompaction(alloc, .{
+        .turn_id = 42,
+        .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
+        .max_history_turns = 8,
+    }, &pulse_host, Host.commit);
+    try std.testing.expect(pulse_host.held_by_text);
+    try std.testing.expectEqual(@as(usize, 1), pulse_host.commits);
+    try std.testing.expect(pulse_host.pulses <= Host.max_pulses);
+    try std.testing.expect(!agent.worker.hasPendingEvents());
+    try std.testing.expect(!agent.worker.compactionSaveHeld());
 }
 
 test "the shown tail stays until the committed text replaces it in the same tick" {
