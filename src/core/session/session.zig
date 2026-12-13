@@ -1585,6 +1585,16 @@ pub const SessionRuntime = struct {
         warmer.destroy();
     }
 
+    /// `closeCacheWarmer` for an agent's close on the input loop: warming
+    /// stops at once, and its task is never waited for there
+    /// (`cache_warmer.Warmer.leave`).
+    pub fn leaveCacheWarmer(self: *SessionRuntime) void {
+        if (comptime host_target.is_wasm) return;
+        const warmer = self.cache_warmer orelse return;
+        self.cache_warmer = null;
+        warmer.leave();
+    }
+
     fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
         if (comptime host_target.is_wasm) return;
         if (self.cache_warmer) |warmer| warmer.disarm(why);
@@ -2636,6 +2646,30 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
     return result.tool_name;
 }
 
+/// The tool message a saved result of a step whose calls are `calls` gives
+/// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
+/// only what deciding the user's answer needed.
+fn savedResultChatMessage(
+    scratch: Allocator,
+    calls: []const core_types.ToolCall,
+    result: core_types.PersistedToolResult,
+) Allocator.Error!core_types.ChatMessage {
+    const ran_tool = try savedRanToolName(scratch, calls, result);
+    const memory = toolResultMemory(result);
+    return .{
+        .role = .tool,
+        .content = result.output,
+        .tool_call_id = result.tool_call_id,
+        .tool_name = result.tool_name,
+        .tool_result_status = result.status,
+        .tool_result_memory = memory,
+        // A turn resumed from its checkpoint keeps each result's time.
+        .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
+        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, result.status, result.output),
+        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, result.status, result.output, memory),
+    };
+}
+
 pub fn appendExecutionMemoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2668,22 +2702,7 @@ pub fn appendExecutionMemoryChatMessages(
             .standalone_response = step.tool_calls.len == 0,
         });
         for (step.tool_results) |result| {
-            const ran_tool = try savedRanToolName(scratch_state.allocator(), step.tool_calls, result);
-            const memory = toolResultMemory(result);
-            const is_answer = try core_types.isUserAnswer(scratch_state.allocator(), ran_tool, result.status, result.output);
-            const answer_source = try core_types.userAnswerSource(scratch_state.allocator(), ran_tool, result.status, result.output, memory);
-            try messages.append(alloc, .{
-                .role = .tool,
-                .content = result.output,
-                .tool_call_id = result.tool_call_id,
-                .tool_name = result.tool_name,
-                .tool_result_status = result.status,
-                .tool_result_memory = memory,
-                // A turn resumed from its checkpoint keeps each result's time.
-                .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
-                .user_answer = is_answer,
-                .user_answer_source = answer_source,
-            });
+            try messages.append(alloc, try savedResultChatMessage(scratch_state.allocator(), step.tool_calls, result));
         }
         for (step.tool_results) |result| {
             for (result.permission_feedback) |feedback| {
@@ -2990,6 +3009,7 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .subagent_started = result.subagent_started,
         .opened_record = result.opened_record,
         .display_output = result.display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 

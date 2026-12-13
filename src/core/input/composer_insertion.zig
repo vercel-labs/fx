@@ -83,7 +83,7 @@ pub const State = struct {
         bytes: []const u8,
     ) Allocator.Error!void {
         if (bytes.len == 0) return;
-        if (bytes.len == 1 and self.claimPendingAutoSeparator(bytes[0])) return;
+        if (bytes.len == 1 and self.claimAutoSeparator(bytes[0])) return;
 
         const insert_start = self.edit.cursor;
         var prepared = if (self.entities.entityContaining(
@@ -119,7 +119,7 @@ pub const State = struct {
         if (!self.canInsert(bytes.len, max_len)) {
             if (bytes.len == 1) {
                 const pending_auto_separator = self.entities.pending_auto_separator;
-                if (self.claimPendingAutoSeparator(bytes[0])) {
+                if (self.claimAutoSeparator(bytes[0])) {
                     self.input_limit_rejection.* = input_limit_rejection.clear();
                     return .inserted;
                 }
@@ -148,11 +148,11 @@ pub const State = struct {
         self.reconcilePickerAfterEdit();
     }
 
-    fn claimPendingAutoSeparator(
+    fn claimAutoSeparator(
         self: State,
         byte: u8,
     ) bool {
-        if (!self.entities.claimPendingAutoSeparator(
+        if (!self.entities.claimAutoSeparator(
             self.edit.input.items,
             self.edit.cursor,
             byte,

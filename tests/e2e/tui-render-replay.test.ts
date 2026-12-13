@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
-import { firstFrameCommitEnd, frameIndexAt, joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets, TAPE_BYTES_COLUMNS, TAPE_BYTES_ROWS, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import {
   assertPaneContains,
@@ -598,47 +598,60 @@ function assertNoPostFrameScrollSplits(path: string, failures: string[]): void {
   }
 }
 
+const SCREEN_CLEAR = "\x1b[2J\x1b[3J";
+// fx's reset after a resize: the screen clear between an SGR reset and the
+// cursor's move home.
+const TERMINAL_RESET = `\x1b[0m${SCREEN_CLEAR}\x1b[H`;
+const CLEAR_SCROLLBACK = "\x1b[3J";
+
 function assertNoFooterlessCapturedRepaintSplit(path: string, failures: string[]): void {
-  const frames = stdoutFrames(path);
-  for (let i = 0; i + 2 < frames.length; i++) {
-    const clear = frames[i]!.payload.toString("binary");
-    const syncEnd = frames[i + 1]!.payload.toString("binary");
-    const footer = frames[i + 2]!.payload.toString("utf8");
-    if (
-      clear.includes("\x1b[2J\x1b[3J") &&
-      syncEnd === "\x1b[?2026l" &&
-      /┃|\[\d+\/\d+\]\s┃/.test(footer)
-    ) {
-      failures.push(`captured repaint exposed footerless sync split at stdout frames ${frames[i]!.index}-${frames[i + 2]!.index}`);
+  // The writes keep their shape: a write that holds only an end marker, and
+  // the footer in the write after it. The clear is read over the joined
+  // writes, so a clear that two writes split counts for the write that ends
+  // it (FXC-4009).
+  const stdout = joinStdout(readTapeFrames(path));
+  const frames = stdout.frames;
+  for (let i = 1; i + 1 < frames.length; i++) {
+    const syncEnd = frames[i]!.payload.toString("binary");
+    const footer = frames[i + 1]!.payload.toString("utf8");
+    if (syncEnd !== "\x1b[?2026l" || !/┃|\[\d+\/\d+\]\s┃/.test(footer)) continue;
+    const clearAt = stdout.text.lastIndexOf(SCREEN_CLEAR, stdout.starts[i]! - SCREEN_CLEAR.length);
+    if (clearAt >= 0 && clearAt + SCREEN_CLEAR.length > stdout.starts[i - 1]!) {
+      failures.push(`captured repaint exposed footerless sync split at stdout frames ${frames[i - 1]!.index}-${frames[i + 1]!.index}`);
     }
   }
 }
 
 function assertResizeResetFrames(path: string, failures: string[]): void {
   const frames = readTapeFrames(path);
-  // Read over the joined writes, so a frame commit that two writes split
-  // still counts (FXC-4005).
-  const commitEnd = firstFrameCommitEnd(joinStdout(frames));
+  // Read over the joined writes, so a frame commit or a reset that two writes
+  // split still counts (FXC-4005, FXC-4009). A reset counts at the write that
+  // ends it.
+  const stdout = joinStdout(frames);
+  const commitEnd = firstFrameCommitEnd(stdout);
+  const resetStarts = sequenceOffsets(stdout, TERMINAL_RESET);
+  const resetClears = new Set(resetStarts.map((start) => start + TERMINAL_RESET.indexOf(CLEAR_SCROLLBACK)));
+  for (const clear of sequenceOffsets(stdout, CLEAR_SCROLLBACK)) {
+    if (!resetClears.has(clear)) {
+      failures.push(`resize reset used an unexpected clear sequence at tape frame ${stdout.frames[frameIndexAt(stdout, clear)]!.index}`);
+    }
+  }
+  const resetEnds = resetStarts.map((start) => start + TERMINAL_RESET.length);
   let written = 0;
+  let nextReset = 0;
   let seenFrameCommit = false;
   const pendingResizeFrames: number[] = [];
   for (const frame of frames) {
-    if (frame.kind === 1) written += frame.payload.length;
     if (frame.kind === 3 && seenFrameCommit) {
       pendingResizeFrames.push(frame.index);
       continue;
     }
     if (frame.kind !== 1) continue;
-
-    const text = frame.payload.toString("binary");
-    const reset = text.includes("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-    if (text.includes("\x1b[3J") && !reset) {
-      failures.push(`resize reset used an unexpected clear sequence at tape frame ${frame.index}`);
-    }
-    if (reset && pendingResizeFrames.length === 0) {
-      failures.push(`captured terminal reset without a preceding resize at tape frame ${frame.index}`);
-    }
-    if (reset) {
+    written += frame.payload.length;
+    for (; nextReset < resetEnds.length && resetEnds[nextReset]! <= written; nextReset += 1) {
+      if (pendingResizeFrames.length === 0) {
+        failures.push(`captured terminal reset without a preceding resize at tape frame ${frame.index}`);
+      }
       pendingResizeFrames.length = 0;
     }
     if (written >= commitEnd) seenFrameCommit = true;
@@ -715,6 +728,25 @@ describe("tui: render tape checks over the joined writes", () => {
       { kind: 1, payload: text.slice(at + 1) },
     ]);
 
+  // FXC-4165: an empty sequence starts at every offset, so the search never
+  // ended.
+  test("sequenceOffsets refuses an empty sequence", () => {
+    const joined = joinStdout(readTapeFrames(tapeOf([{ kind: 1, payload: "ab" }])));
+    expect(() => sequenceOffsets(joined, "")).toThrow(RangeError);
+    expect(sequenceOffsets(joined, "b")).toEqual([1]);
+  });
+
+  // FXC-4135: tapeBytes named a terminal of no columns and no rows, which fx
+  // replay refuses.
+  test("fx replay takes a tapeBytes tape and draws its writes", () => {
+    const tapePath = tapeOf([{ kind: 1, payload: "replayed\r\n" }]);
+    const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
+    expect({ cols: replay.cols, rows: replay.rows, frames: replay.frame_count }).toEqual({ cols: TAPE_BYTES_COLUMNS, rows: TAPE_BYTES_ROWS, frames: 1 });
+    const goldenPath = join(dir!, "replayed.golden");
+    execFxSync(["replay", tapePath, "--golden", goldenPath]);
+    expect(readFileSync(goldenPath, "utf8").split("\n")[0]).toBe(`|${"replayed".padEnd(TAPE_BYTES_COLUMNS)}|`);
+  });
+
   test("the composer cursor check reads a paint that the terminal took in two writes", () => {
     const paint = `${COMMIT}w${END}\x1b[?25h`;
     for (const writes of cutsOf(paint)) {
@@ -755,6 +787,53 @@ describe("tui: render tape checks over the joined writes", () => {
       const kept: string[] = [];
       assertResizeResetFrames(tapeOf([...writes, { kind: 3, payload: "" }, { kind: 1, payload: `${COMMIT}${reset}${END}` }]), kept);
       expect(kept).toEqual([]);
+    }
+  });
+
+  // FXC-4009: the reset and the CSI 3 J were matched in each write on its
+  // own, so a write that cut one hid it.
+  const FIRST_PAINT = { kind: 1, payload: `${COMMIT}a${END}` };
+  const cutLabel = (writes: { payload: string }[]): number => writes[0]!.payload.length;
+
+  test("a terminal reset that two writes split answers the resize before it", () => {
+    for (const writes of cutsOf(`${COMMIT}${TERMINAL_RESET}rows${END}`)) {
+      const failures: string[] = [];
+      assertResizeResetFrames(tapeOf([FIRST_PAINT, { kind: 3, payload: "" }, ...writes]), failures);
+      expect({ cut: cutLabel(writes), failures }).toEqual({ cut: cutLabel(writes), failures: [] });
+    }
+  });
+
+  test("a terminal reset with no resize before it fails wherever a write cut it", () => {
+    for (const writes of cutsOf(`${COMMIT}${TERMINAL_RESET}rows${END}`)) {
+      const failures: string[] = [];
+      assertResizeResetFrames(tapeOf([FIRST_PAINT, ...writes]), failures);
+      expect({ cut: cutLabel(writes), failures }).toEqual({ cut: cutLabel(writes), failures: [expect.stringContaining("without a preceding resize")] });
+    }
+  });
+
+  test("a CSI 3 J outside a terminal reset fails wherever a write cut it, also beside a reset", () => {
+    for (const text of [`${COMMIT}a${CLEAR_SCROLLBACK}b${END}`, `${COMMIT}${TERMINAL_RESET}a${CLEAR_SCROLLBACK}b${END}`]) {
+      for (const writes of cutsOf(text)) {
+        const failures: string[] = [];
+        assertResizeResetFrames(tapeOf([FIRST_PAINT, { kind: 3, payload: "" }, ...writes]), failures);
+        expect({ cut: cutLabel(writes), unexpected: failures.filter((failure) => failure.includes("unexpected clear sequence")).length })
+          .toEqual({ cut: cutLabel(writes), unexpected: 1 });
+      }
+    }
+  });
+
+  test("a screen clear that two writes split still counts for a footerless repaint", () => {
+    const update = `${COMMIT}rows${SCREEN_CLEAR}more`;
+    const footer = { kind: 1, payload: Buffer.from("┃ > ", "utf8").toString("binary") };
+    const clearAt = update.indexOf(SCREEN_CLEAR);
+    for (let cut = 1; cut < update.length; cut += 1) {
+      const failures: string[] = [];
+      const writes = [{ kind: 1, payload: update.slice(0, cut) }, { kind: 1, payload: update.slice(cut) }];
+      assertNoFooterlessCapturedRepaintSplit(tapeOf([...writes, { kind: 1, payload: END }, footer]), failures);
+      // The write before the lone end marker ends the clear unless the cut
+      // came after the whole clear.
+      const flagged = cut < clearAt + SCREEN_CLEAR.length ? 1 : 0;
+      expect({ cut, failures: failures.length }).toEqual({ cut, failures: flagged });
     }
   });
 });

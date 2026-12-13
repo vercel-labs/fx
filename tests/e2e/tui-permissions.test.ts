@@ -32,7 +32,7 @@ import {
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stopBusyReader } from "./busy-terminal";
-import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
@@ -194,19 +194,10 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
   return rows;
 }
 
+/// The screen clears on the tape, counted over the joined writes, so a clear
+/// that two writes split counts once (FXC-4009).
 async function fullDisplayClearCount(tapePath: string): Promise<number> {
-  const clear = Buffer.from("\x1b[2J");
-  let count = 0;
-  for (const frame of await readWholeStdoutFrames(tapePath, TIMEOUT)) {
-    let offset = 0;
-    while (offset < frame.payload.length) {
-      const next = frame.payload.indexOf(clear, offset);
-      if (next < 0) break;
-      count += 1;
-      offset = next + clear.length;
-    }
-  }
-  return count;
+  return sequenceOffsets(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)), "\x1b[2J").length;
 }
 
 /// The approval screen closes inside one synchronized update: the update
@@ -244,6 +235,17 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   expect(end).toBeGreaterThan(restoreIndex);
   expect(payload.length).toBeGreaterThan(restore.length);
 }
+
+/// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
+/// ESC ( B, left out, so no byte of one is left as text (FXC-4133). An OSC's
+/// text stays, as it did when only CSI went.
+function withoutEscapes(text: string): string {
+  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[ -/]*[0-~]/g, "");
+}
+
+test("withoutEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(withoutEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b[1mpa04")).toBe("pa01pa02pa03pa04");
+});
 
 function sessionIdFromHome(root: IsolatedRoot): string {
   return onlySessionId(root.home);
@@ -709,13 +711,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
-      const publishedBeforeApproval = stdoutBeforeDecision.slice(0, approvalEnter)
-        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes(marker);
+      const publishedBeforeApproval = withoutEscapes(stdoutBeforeDecision.slice(0, approvalEnter)).includes(marker);
       // Complete blocks may publish before approval and be repainted as review
       // context. Only text not yet published must stay out of the owned screen.
       if (!publishedBeforeApproval) {
-        expect(stdoutBeforeDecision.slice(approvalEnter)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).not.toContain(marker);
       }
 
       const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
@@ -729,8 +729,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
       if (!publishedBeforeApproval) {
-        expect(stdoutAfterDecision.slice(approvalEnter, approvalExit)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutAfterDecision.slice(approvalEnter, approvalExit))).not.toContain(marker);
       }
       expect((await session.capturePane()).split(marker)).toHaveLength(2);
       expect(gateway.requests).toHaveLength(2);
@@ -3228,4 +3227,20 @@ describe("expectAtomicApprovalExit over the joined writes", () => {
     // A reset in a later update is that update's own.
     await expectAtomicApprovalExit(tapeOf([update, `\x1b[?2026h${reset}more\x1b[?2026l`]), 0);
   });
+});
+
+// FXC-4009: the count matched each write on its own, so a clear that a write
+// cut was not counted.
+test("fullDisplayClearCount counts a screen clear that two writes split once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-clear-count-joined-"));
+  try {
+    const text = "a\x1b[2Jb\x1b[2Jc";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: text.slice(cut) }]));
+      expect({ cut, clears: await fullDisplayClearCount(tapePath) }).toEqual({ cut, clears: 2 });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

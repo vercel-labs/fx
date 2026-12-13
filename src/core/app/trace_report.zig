@@ -880,24 +880,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
     return text_utils.dupeValidUtf8(arena, value);
 }
 
-pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
-    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
-    const secs: u64 = @intCast(@divFloor(ms, 1000));
-    const ms_part: u64 = @intCast(@mod(ms, 1000));
-    const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
-    const day_seconds = epoch_secs.getDaySeconds();
-    const year_day = epoch_secs.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        year_day.year,
-        month_day.month.numeric(),
-        month_day.day_index + 1,
-        day_seconds.getHoursIntoDay(),
-        day_seconds.getMinutesIntoHour(),
-        day_seconds.getSecondsIntoMinute(),
-        ms_part,
-    });
-}
+const formatUtc = local_time.formatUtc;
 
 /// `ms` as a UTC clock time to the minute, such as `2026-11-18 01:42 UTC`. The
 /// time must be one that `formatUtc` accepts, so check it first.
@@ -4980,13 +4963,6 @@ test "trace time to the minute reads as a UTC clock time" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("2026-11-18 01:42 UTC", try formatUtcMinute(&buf, 1_794_966_120_000));
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
-}
-
-test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
-    var buf: [40]u8 = undefined;
-    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
-    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
-    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
 }
 
 test "trace last crash record shows a crash one hour old" {

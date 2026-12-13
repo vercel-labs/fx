@@ -16,6 +16,8 @@ const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
+const turn_marks = @import("../../session/turn_marks.zig");
+
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -262,6 +264,18 @@ pub const CurrentSelection = struct {
 };
 
 pub const AgentRuntimeDeps = struct {
+    /// One turn in its host's record of cancels (`turn_cancel`).
+    pub const TurnCancel = struct {
+        marks: *const turn_marks.TurnMarks,
+        turn: u64,
+
+        /// Whether this turn's cancel mark was asked for: the person or a
+        /// parent cancelled this turn, and no other.
+        pub fn kept(self: TurnCancel) bool {
+            return self.marks.requested(self.turn);
+        }
+    };
+
     /// The steps of `start_workspace_capture`.
     pub const WorkspaceCaptureStep = enum { begin, capture, settle };
 
@@ -333,6 +347,19 @@ pub const AgentRuntimeDeps = struct {
         turn_id: u64,
         kind: worker_runtime.SteeringBoundaryKind,
     ) anyerror!worker_runtime.SteeringBoundaryResult = null,
+    /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
+    /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
+    admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Asked each time one of the turn's model requests is about to send its first byte
+    /// (`WorkerRuntime.deliverModelRequest`). False refuses it as `admit_model_request` does; true lets it go,
+    /// from when it may reach the provider.
+    deliver_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Told when the client judges that the latest attempt never reached the provider and sends the request
+    /// again (`WorkerRuntime.withdrawModelRequest`).
+    withdraw_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
+    /// Told when a response byte of one of the turn's model requests comes back
+    /// (`WorkerRuntime.confirmModelRequest`).
+    confirm_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
     /// Set only by a host whose subagents' reports and messages reach this
     /// agent's worker through a hand-off that the worker cannot see, as the
     /// TUI's main loop is. Called as an empty reply's step ends, with no lock
@@ -398,12 +425,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
-    /// The host's flag that says the person cancelled this turn, the one its
-    /// session's cancel mark follows (D108). A close writes no clean record
-    /// for such a turn's request: its mark decides the next launch
+    /// This turn, in the host's record of the turns whose cancel their log
+    /// keeps (D108). A close writes no clean record for the request of a
+    /// turn whose mark was asked for: its mark decides the next launch
     /// (`tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel). Null on
     /// hosts that keep no cancel mark.
-    cancel_intent: ?*const std.atomic.Value(bool) = null,
+    turn_cancel: ?TurnCancel = null,
     /// `append_turn_piece` writes to a session log, which keeps the turn
     /// open until its end is written: a failure that ends the turn with no
     /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`

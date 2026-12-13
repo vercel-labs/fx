@@ -15,7 +15,7 @@ from unittest import mock
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
 from scripts.tests.test_ci_modules import LIST, runs_module
-from scripts.tests.workflow_text import workflow_files, workflow_job
+from scripts.tests.workflow_text import step_start, workflow_files, workflow_job, workflow_job_span
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -108,6 +108,12 @@ def session_manager_src(root: pathlib.Path) -> pathlib.Path:
 
 IMPORTS_WRITE = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
 SHARD_BUILD = 'zig build "$step"'
+SHARD_FILTERS = '"${filters[@]}"'
+# The unit test job. Other jobs, such as the macOS compile, write the imports
+# file too, so the checks read only this one.
+UNIT_JOB = "zig_mode"
+UNIT_TEST_STEP = "      - name: Test\n"
+LIVE_JOB = "e2e_acp_live"
 SHARD_CHECK = "python3 -m scripts.unit_test_shards check"
 
 
@@ -119,23 +125,14 @@ def with_line_commented(ci: str, needle: str) -> str:
     return ci.replace(lines[0], "# " + lines[0])
 
 
-def unit_job_span(ci: str) -> tuple[int, int]:
-    """Where the unit test job, zig_mode, starts and ends in `ci`: from its
-    header up to the next job's header or the end. Other jobs, such as the
-    macOS compile, write the imports file too."""
-    start = re.search(r"(?m)^  zig_mode:\n", ci).start()
-    found = re.search(r"(?m)^  [A-Za-z0-9_-]+:[ \t]*$", ci[start + 1 :])
-    return start, (start + 1 + found.start() if found else len(ci))
-
-
 def with_unit_job_line_commented(ci: str, needle: str) -> str:
     """`ci` with the one line of the unit test job that holds `needle`
     commented out."""
-    start, end = unit_job_span(ci)
+    start, end = workflow_job_span(ci, UNIT_JOB)
     job = ci[start:end]
     lines = [line for line in job.splitlines(keepends=True) if needle in line]
     if len(lines) != 1:
-        raise AssertionError(f"expected one line with {needle!r} in zig_mode, found {len(lines)}")
+        raise AssertionError(f"expected one line with {needle!r} in {UNIT_JOB}, found {len(lines)}")
     return ci[:start] + job.replace(lines[0], "# " + lines[0]) + ci[end:]
 
 
@@ -146,19 +143,35 @@ def without_yaml_comments(ci: str) -> str:
 
 def live_section(ci: str) -> str:
     """The e2e_acp_live job's text, with `#` comments removed, up to its first `zig build`."""
-    live = without_yaml_comments(ci)
-    live = live[live.index("\n  e2e_acp_live:\n") :]
+    live = workflow_job(without_yaml_comments(ci), LIVE_JOB)
     return live[: live.index("zig build")]
 
 
+def shard_build(step: str) -> re.Match[str] | None:
+    """The shard build line in `step`, from `zig build "$step"` to the line's
+    end, or None when `step` has none."""
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD) + r"[^\n]*", step)
+
+
+def passes_shard_filters(build: re.Match[str] | None) -> bool:
+    """Whether the shard build line `build` passes the shard's filters. Without
+    them every shard runs every test."""
+    return build is not None and SHARD_FILTERS in build.group(0).split()
+
+
+def unit_test_step(ci: str) -> str:
+    """The unit test job's text from its Test step to the job's end, with `#`
+    comments removed; empty when the job has no Test step."""
+    job = workflow_job(without_yaml_comments(ci), UNIT_JOB)
+    start = step_start(job, UNIT_TEST_STEP)
+    return job[start:] if start != -1 else ""
+
+
 def write_and_build_offsets(ci: str) -> tuple[int, int]:
-    """The offsets of the imports write and the shard build in the Test step, with
-    `#` comments removed; -1 for one that is missing."""
-    ci = without_yaml_comments(ci)
-    start, end = unit_job_span(ci)
-    test_step = ci[start:end]
-    test_step = test_step[test_step.index("      - name: Test\n") :]
-    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD), test_step)
+    """The offsets of the imports write and the shard build in the unit test
+    job's Test step, with `#` comments removed; -1 for one that is missing."""
+    test_step = unit_test_step(ci)
+    build = shard_build(test_step)
     return test_step.find(IMPORTS_WRITE), (build.start() if build else -1)
 
 
@@ -169,6 +182,11 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
     found = []
     if not runs_module(ci, listed, "scripts.tests.test_unit_test_shards"):
         found.append("does not run scripts.tests.test_unit_test_shards")
+    test_step = unit_test_step(ci)
+    if not test_step:
+        found.append(f"the {UNIT_JOB} job has no Test step")
+    elif not passes_shard_filters(shard_build(test_step)):
+        found.append(f"does not pass {SHARD_FILTERS} to the shard build")
     ci = without_yaml_comments(ci)
     if SHARD_CHECK not in ci:
         found.append(f"does not run {SHARD_CHECK!r}")
@@ -184,8 +202,8 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
 
 MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
-MACOS_SHARD_FILTERS = '"${filters[@]}"'
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
+MACOS_RUN_STEP = "      - name: Run unit tests\n"
 
 
 def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
@@ -210,13 +228,14 @@ def macos_unit_problems(workflow: str) -> list[str]:
         found.append("does not take UNIT_SHARD_COUNT from the matrix's size")
     if MACOS_FILTERS not in job:
         found.append(f"does not run {MACOS_FILTERS!r}")
-    run = job[job.index("      - name: Run unit tests\n") :] if "      - name: Run unit tests\n" in job else ""
-    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD) + r"[^\n]*", run)
+    start = step_start(job, MACOS_RUN_STEP)
+    run = job[start:] if start != -1 else ""
+    build = shard_build(run)
     write = run.find(IMPORTS_WRITE)
     if write == -1 or build is None or write > build.start():
         found.append("does not write the imports file before the shard build")
-    if build is None or MACOS_SHARD_FILTERS not in build.group(0).split():
-        found.append(f"does not pass {MACOS_SHARD_FILTERS} to the shard build")
+    if not passes_shard_filters(build):
+        found.append(f"does not pass {SHARD_FILTERS} to the shard build")
     # The same proof Linux's shard 0 gives: only `zig build test` runs the
     # session manager, fuzz seed, flight recorder lab, and benchmark tests.
     if shards.outside_problems(ci_yml_text=run):
@@ -534,18 +553,18 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertGreater(ci.count(IMPORTS_WRITE), 1)
         write, _ = write_and_build_offsets(with_unit_job_line_commented(ci, IMPORTS_WRITE))
         self.assertEqual(-1, write)
-        later = f"  zig_mode:\n      - name: Test\n        run: {SHARD_BUILD}\n  other:\n        run: {IMPORTS_WRITE}\n"
+        later = f"jobs:\n  {UNIT_JOB}:\n{UNIT_TEST_STEP}        run: {SHARD_BUILD}\n  other:\n        run: {IMPORTS_WRITE}\n"
         self.assertEqual(-1, write_and_build_offsets(later)[0])
 
     def test_a_longer_name_before_the_shard_build_does_not_count(self) -> None:
-        ci = f"  zig_mode:\n      - name: Test\n        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
+        ci = f"jobs:\n  {UNIT_JOB}:\n{UNIT_TEST_STEP}        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
         write, build = write_and_build_offsets(ci)
         self.assertNotEqual(-1, write)
         self.assertEqual(-1, build)
 
     def test_a_trailing_comment_after_a_test_step_anchor_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for anchor in ("  zig_mode:\n", "      - name: Test\n"):
+        for anchor in (f"  {UNIT_JOB}:\n", UNIT_TEST_STEP):
             with self.subTest(anchor=anchor):
                 write, build = write_and_build_offsets(ci.replace(anchor, anchor[:-1] + "  # note\n", 1))
                 self.assertNotEqual(-1, write)
@@ -656,6 +675,34 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle), listed))
         # This module's line in the list, commented out.
         self.assertNotEqual([], shard_run_problems(ci, with_line_commented(listed, "scripts.tests.test_unit_test_shards")))
+        with self.subTest(dropped=SHARD_FILTERS):
+            start, end = workflow_job_span(ci, UNIT_JOB)
+            unfiltered = ci[:start] + ci[start:end].replace(f" {SHARD_FILTERS}", "", 1) + ci[end:]
+            self.assertNotEqual(ci, unfiltered)
+            self.assertNotEqual([], shard_run_problems(unfiltered, listed))
+
+    def test_a_unit_job_without_its_test_step_is_a_problem(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        listed = LIST.read_text(encoding="utf-8")
+        start, end = workflow_job_span(ci, UNIT_JOB)
+        renamed = ci[:start] + ci[start:end].replace(UNIT_TEST_STEP, "      - name: Unit tests\n", 1) + ci[end:]
+        for name, broken in (("commented", with_unit_job_line_commented(ci, UNIT_TEST_STEP)), ("renamed", renamed)):
+            with self.subTest(name):
+                self.assertNotEqual(ci, broken)
+                self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
+
+    def test_a_deeper_test_step_line_does_not_stand_for_a_renamed_test_step(self) -> None:
+        # The deep review of #5903: with the real step renamed, a deeper
+        # `- name: Test` line, as in a block scalar, matched and hid it.
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        listed = LIST.read_text(encoding="utf-8")
+        start, end = workflow_job_span(ci, UNIT_JOB)
+        for decoy in ("  " + UNIT_TEST_STEP, "    " + UNIT_TEST_STEP):
+            with self.subTest(decoy=decoy):
+                job = ci[start:end].replace(UNIT_TEST_STEP, decoy + "      - name: Unit tests\n", 1)
+                broken = ci[:start] + job + ci[end:]
+                self.assertNotEqual(ci, broken)
+                self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
 
     def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -695,13 +742,23 @@ class UnitTestShardTests(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertNotEqual([], macos_unit_problems(with_line_commented(workflow, needle)))
-        with self.subTest(dropped=MACOS_SHARD_FILTERS):
-            unfiltered = workflow.replace(f" {MACOS_SHARD_FILTERS}", "", 1)
+        with self.subTest(dropped=SHARD_FILTERS):
+            unfiltered = workflow.replace(f" {SHARD_FILTERS}", "", 1)
             self.assertNotEqual(workflow, unfiltered)
             self.assertNotEqual([], macos_unit_problems(unfiltered))
         relabeled = workflow.replace('label: "2/4"', 'label: "2/3"', 1)
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
+
+    def test_a_deeper_run_step_line_does_not_stand_for_a_renamed_macos_run_step(self) -> None:
+        workflow = MACOS_YML.read_text(encoding="utf-8")
+        start, end = workflow_job_span(workflow, "unit")
+        for decoy in ("  " + MACOS_RUN_STEP, "    " + MACOS_RUN_STEP):
+            with self.subTest(decoy=decoy):
+                job = workflow[start:end].replace(MACOS_RUN_STEP, decoy + "      - name: Unit tests\n", 1)
+                broken = workflow[:start] + job + workflow[end:]
+                self.assertNotEqual(workflow, broken)
+                self.assertIn("does not write the imports file before the shard build", macos_unit_problems(broken))
 
     def test_the_macos_check_requires_every_unit_shard(self) -> None:
         # A matrix job's result is success only when every shard succeeds.
@@ -715,12 +772,28 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_a_commented_out_live_cache_key_does_not_count(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        start = ci.index("\n  e2e_acp_live:\n")
-        commented = ci[:start] + ci[start:].replace(
+        start, end = workflow_job_span(ci, LIVE_JOB)
+        commented = ci[:start] + ci[start:end].replace(
             "          cache-key: ci-build-ReleaseSafe\n", "          # cache-key: ci-build-ReleaseSafe\n", 1
-        )
+        ) + ci[end:]
+        self.assertNotEqual(ci, commented)
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
         self.assertNotIn("cache-key: ci-build-ReleaseSafe\n", live_section(commented))
+
+    def test_the_live_section_is_read_only_from_the_live_job(self) -> None:
+        job = (
+            f"  {LIVE_JOB}:\n    steps:\n      - uses: ./.github/actions/setup-zig\n        with:\n"
+            "          cache-key: ci-build-ReleaseSafe\n      - run: zig build\n"
+        )
+        with self.subTest("a decoy under on:"):
+            workflow = f"on:\n  {LIVE_JOB}:\n    cache-key: decoy\n    zig build\njobs:\n{job}"
+            self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(workflow))
+            self.assertNotIn("decoy", live_section(workflow))
+        with self.subTest("a decoy under a later top-level key"):
+            # With the job gone, a decoy that holds the key must not stand in for it.
+            workflow = f"jobs:\n  other:\n    steps:\n      - run: zig build\nenv:\n  {LIVE_JOB}:\n    cache-key: ci-build-ReleaseSafe\n    zig build\n"
+            with self.assertRaises(AssertionError):
+                live_section(workflow)
 
     def test_valid_outside_entry_passes_build_proof(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

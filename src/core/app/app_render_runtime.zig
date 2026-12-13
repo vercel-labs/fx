@@ -298,6 +298,15 @@ fn buildPendingCardProjection(
 }
 
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+/// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
+/// shows there whichever kind it is.
+fn statusNoteText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "status_note")) return "";
+    const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
+    return app.status_note.textBefore(io_mod.milliTimestamp(), mcp_said_ms);
+}
+
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "hook_job")) {
@@ -1155,6 +1164,10 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
+                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                    .state = app.monitor_menu,
+                    .filter = app.input_runtime.edit_state.input.items,
+                } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
                     app.slashRegistry(),
@@ -1234,6 +1247,8 @@ pub fn Runtime(comptime App: type) type {
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
+                .status_note = statusNoteText(app),
+                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -2264,6 +2279,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
@@ -3508,6 +3525,9 @@ const ThemeQueryTerminal = struct {
     notification_enables: u8 = 0,
     scheme_queries: u8 = 0,
     background_queries: u8 = 0,
+    /// Whether writing the background query fails, as on a terminal that
+    /// went away.
+    background_query_fails: bool = false,
 
     pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
         self.notification_enables += 1;
@@ -3519,6 +3539,7 @@ const ThemeQueryTerminal = struct {
 
     pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
         self.background_queries += 1;
+        if (self.background_query_fails) return error.BrokenPipe;
     }
 };
 
@@ -3656,6 +3677,61 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
         for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
         try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
+    // From #5860's deep review: a switch during a paste held its scheme
+    // request, and after the paste a second switch's background query failed
+    // to write before that switch sent the held request. The failed read kept
+    // COLORFGBG's guess for the request's report but cleared the mark, so the
+    // loop never read the terminal again and nothing settled the guess
+    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+
+        app.input_runtime.paste.on = true;
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        app.input_runtime.paste.on = false;
+        // Before the loop's next pass, the theme is pinned and left again,
+        // and that switch cannot write its query.
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "off");
+        app.terminal.background_query_fails = true;
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist");
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+        // No report comes, so the loop reads the terminal for the guess.
+        app.terminal.background_query_fails = false;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?theme_monitor.QueryRequest, .response_fence), monitor.takeQueryRequest(now));
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, COLORFGBG's light guess settles at the read's
+            // deadline.
+            for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            monitor.poll(now + 10_000);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        }
     }
 }
 
@@ -7817,7 +7893,7 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.installed_flow_unwritten);
+        try std.testing.expect(app.shell.flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
@@ -7910,7 +7986,7 @@ const ResumeGrowth = enum {
 
 /// The resumed flow's first frame committed and no history row is owed.
 fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
-    return !app.shell.installed_flow_unwritten and
+    return !app.shell.flow_unwritten and
         !app.shell.historyCatchupPending() and
         app.shell.transcriptCommitDiagnostic().state == .stable;
 }

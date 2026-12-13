@@ -396,6 +396,7 @@ pub const DispatchContext = struct {
     command_result_json_sink: ?*?[]const u8 = null,
     result_commit_sink: ?*?result_commit.Token = null,
     display_output_sink: ?*?[]u8 = null,
+    status_detail_sink: ?*?[]u8 = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -670,6 +671,16 @@ pub fn recordFailureDisplayOutput(ctx: DispatchContext, text: ?[]u8) void {
         sink.* = plain;
     } else {
         ctx.allocator.free(plain);
+    }
+}
+
+pub fn recordFailureStatusDetail(ctx: DispatchContext, text: ?[]u8) void {
+    const detail = text orelse return;
+    if (ctx.status_detail_sink) |sink| {
+        if (sink.*) |old| ctx.allocator.free(old);
+        sink.* = detail;
+    } else {
+        ctx.allocator.free(detail);
     }
 }
 
@@ -1113,6 +1124,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     var captured_model_content_kind: ModelContentKind = .ordinary;
     var captured_command_result_json: ?[]const u8 = null;
     var captured_display_output: ?[]u8 = null;
+    var captured_status_detail: ?[]u8 = null;
     var call_ctx = ctx;
     if (call_ctx.inner_usage_sink == null) call_ctx.inner_usage_sink = &captured_usage;
     if (call_ctx.web_search_completion_sink == null) call_ctx.web_search_completion_sink = &captured_web_search_completion;
@@ -1124,6 +1136,9 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     const own_display_sink = call_ctx.display_output_sink == null;
     if (own_display_sink) call_ctx.display_output_sink = &captured_display_output;
     errdefer if (own_display_sink) if (captured_display_output) |plain| ctx.allocator.free(plain);
+    const own_status_detail_sink = call_ctx.status_detail_sink == null;
+    if (own_status_detail_sink) call_ctx.status_detail_sink = &captured_status_detail;
+    errdefer if (own_status_detail_sink) if (captured_status_detail) |detail| ctx.allocator.free(detail);
 
     const admission = try admitToolCall(call_ctx, registry, call);
     switch (admission) {
@@ -1149,6 +1164,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
             const tool_result_memory = if (admitted.context.tool_result_memory_sink) |slot| slot.* else captured_tool_result_memory;
             const command_result_json = if (admitted.context.command_result_json_sink) |slot| slot.* else captured_command_result_json;
             const display_output = if (own_display_sink) captured_display_output else null;
+            const status_detail = if (own_status_detail_sink) captured_status_detail else null;
             const output = result.intoAuthorized();
             return .{
                 .status = output.status,
@@ -1158,6 +1174,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
                     .ordinary,
                 .body = output.body,
                 .images = output.images,
+                .status_detail = status_detail,
                 .inner_usage = inner_usage,
                 .web_search_completion = web_search_completion,
                 .web_fetch_completion = web_fetch_completion,

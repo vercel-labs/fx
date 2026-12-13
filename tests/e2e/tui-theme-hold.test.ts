@@ -14,6 +14,8 @@ const OSC11_QUERY = "\x1b]11;?\x1b\\";
 const DA1_QUERY = "\x1b[c";
 const SCHEME_QUERY = "\x1b[?996n";
 const CPR_QUERY = "\x1b[6n";
+/// Every query the terminal answers.
+const QUERIES = [OSC11_QUERY, DA1_QUERY, SCHEME_QUERY, CPR_QUERY];
 const LIGHT_REPLY = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
 const LIGHT_REPORT = "\x1b[?997;2n";
 const DA1_REPLY = "\x1b[?1;2c";
@@ -47,6 +49,18 @@ function count(bytes: ThemeByte[], kind: string): number {
   return bytes.filter((byte) => byte.kind === kind).length;
 }
 
+function queryCount(output: string): number {
+  let total = 0;
+  for (const query of QUERIES) {
+    let at = output.indexOf(query);
+    while (at >= 0) {
+      total += 1;
+      at = output.indexOf(query, at + query.length);
+    }
+  }
+  return total;
+}
+
 /// A light terminal that answers every query fx writes, in order. With
 /// `reportFirstFrom`, its first background reply after that point comes
 /// after a color-scheme report of the same mode, and it answers no
@@ -59,6 +73,10 @@ class LightTerminal {
   private reportedFirst = false;
   pasting = false;
   private pastedAt = 0;
+  /// The queries it took, also the color-scheme requests it leaves
+  /// unanswered, and the output it last read them from.
+  taken = 0;
+  seen = "";
 
   constructor(private readonly pty: PtySession) {}
 
@@ -68,18 +86,22 @@ class LightTerminal {
       this.pty.write("a");
     }
     const output = this.pty.output();
+    this.seen = output;
     const queries: { at: number; query: string }[] = [];
-    for (const query of [OSC11_QUERY, DA1_QUERY, SCHEME_QUERY, CPR_QUERY]) {
-      let at = output.indexOf(query, Math.max(0, this.scanned - 16));
+    for (const query of QUERIES) {
+      let at = output.indexOf(query, this.scanned);
       while (at >= 0) {
-        if (at >= this.scanned) queries.push({ at, query });
+        queries.push({ at, query });
         at = output.indexOf(query, at + query.length);
       }
     }
-    // A query that has not all come yet is answered once it has.
-    const complete = queries.filter(({ at, query }) => at + query.length <= output.length);
-    complete.sort((a, b) => a.at - b.at);
-    for (const { at, query } of complete) {
+    queries.sort((a, b) => a.at - b.at);
+    // The next look starts past every query answered now, and reads the
+    // last 16 bytes again, as a query there may not have all come yet.
+    let next = output.length - 16;
+    for (const { at, query } of queries) {
+      next = Math.max(next, at + query.length);
+      this.taken += 1;
       if (query === OSC11_QUERY) {
         const first = this.reportFirstFrom !== null && at >= this.reportFirstFrom && !this.reportedFirst;
         if (first) this.reportedFirst = true;
@@ -94,7 +116,7 @@ class LightTerminal {
         this.pty.write(`\x1b[1;${column}R`);
       }
     }
-    this.scanned = Math.max(this.scanned, output.length - 16);
+    this.scanned = Math.max(this.scanned, next);
   }
 }
 
@@ -130,6 +152,12 @@ async function until(run: Run, ready: () => boolean, timeoutMs: number): Promise
     await Bun.sleep(5);
   }
   return ready();
+}
+
+/// The terminal took each query fx wrote once, as a terminal answers it.
+function expectEachQueryTakenOnce(run: Run): void {
+  run.terminal.answer();
+  expect(run.terminal.taken).toBe(queryCount(run.terminal.seen));
 }
 
 /// Answers queries until fx has written nothing for `quietMs`.
@@ -213,6 +241,7 @@ describe("a switch out of a pinned theme while a paste can hold fx's input", () 
       scheme_query: count(after, "scheme_query"),
       osc11_query: count(after, "osc11_query"),
     }).toEqual({ notify_on: 1, scheme_query: 1, osc11_query: 1 });
+    expectEachQueryTakenOnce(run);
     expect(run.pty.stderr()).toBe("");
   }, 40_000);
 
@@ -226,6 +255,7 @@ describe("a switch out of a pinned theme while a paste can hold fx's input", () 
     expect(await untilQuiet(run, 300)).toBe(true);
     const after = themeBytes(run.pty.output(), switchAt);
     expect({ osc11_query: count(after, "osc11_query"), da1: count(after, "da1") }).toEqual({ osc11_query: 1, da1: 1 });
+    expectEachQueryTakenOnce(run);
     expect(run.pty.stderr()).toBe("");
   }, 40_000);
 });

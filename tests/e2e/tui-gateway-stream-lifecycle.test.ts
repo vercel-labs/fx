@@ -17,7 +17,8 @@ import {
 } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -60,7 +61,8 @@ import {
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -1573,12 +1575,11 @@ async function waitForOnlyChildPid(
 }
 
 async function waitForPath(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
+  try {
+    await waitForCondition(() => existsSync(path), `artifact ${path}`, timeoutMs);
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`timed out waiting for artifact ${path}`);
 }
 
 async function waitForPaneOrDone(
@@ -1961,6 +1962,40 @@ function heldReadResponse(
     { headers: { "content-type": "text/event-stream" } },
   );
 }
+
+/// The cursor's visibility after the last paint that drew `draft`: the last
+/// `ESC[?25h` or `ESC[?25l` from that draw to the next paint's start, or null
+/// when no paint drew it. It reads fx's stdout writes joined, so a draft or a
+/// marker that two writes split reads whole (FXC-4165).
+function cursorAfterLastDraw(frames: TapeFrame[], draft: string): "h" | "l" | null {
+  const text = joinStdout(frames).text;
+  const drawn = text.lastIndexOf(Buffer.from(draft, "utf8").toString("binary"));
+  if (drawn < 0) return null;
+  const nextPaint = text.indexOf("\x1b[?2026h", drawn);
+  const shown = [...text.slice(drawn, nextPaint < 0 ? text.length : nextPaint).matchAll(/\x1b\[\?25([hl])/g)];
+  return (shown.at(-1)?.[1] as "h" | "l" | undefined) ?? null;
+}
+
+// FXC-4165: the check read each write on its own, so a draft or a cursor
+// marker that the terminal took in two writes went unseen.
+test("the cursor check after a typed draft reads a paint that two writes split", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-draft-cursor-joined-"));
+  try {
+    const draw = (cursor: "h" | "l") => `\x1b[?2026h\x1b[?25l┃ my draft\x1b[?2026l\x1b[?25${cursor}`;
+    // A later paint that draws no draft hides the cursor; it does not count.
+    const later = { kind: 1, payload: "\x1b[?2026h\x1b[?25lWorking\x1b[?2026l" };
+    for (const cursor of ["h", "l"] as const) {
+      const paint = Buffer.from(draw(cursor), "utf8").toString("binary");
+      for (let cut = 1; cut < paint.length; cut += 1) {
+        const tapePath = join(dir, `${cursor}-${cut}.fxtape`);
+        writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: paint.slice(0, cut) }, { kind: 1, payload: paint.slice(cut) }, later]));
+        expect({ cut, cursor: cursorAfterLastDraw(readTapeFrames(tapePath), "my draft") }).toEqual({ cut, cursor });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test("autonomous retry settles a streamed tool start and permits a later prompt", async () => {
@@ -6078,17 +6113,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendLiteral(draft);
       const pane = await session.waitForText(draft, TIMEOUT);
 
-      const draftFrames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).filter((frame) =>
-        frame.payload.includes(Buffer.from(draft)),
-      );
-      const cursorVisibility = draftFrames.flatMap((frame) =>
-        [...frame.payload.toString("binary").matchAll(/\x1b\[\?25([hl])/g)]
-          .map((match) => match[1]!),
-      );
+      const cursor = cursorAfterLastDraw(await readWholeStdoutFrames(tapePath, TIMEOUT), draft);
 
       expect(pane).toContain("Working");
-      expect(draftFrames).not.toHaveLength(0);
-      expect(cursorVisibility.at(-1)).toBe("h");
+      expect(cursor).toBe("h");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
@@ -8590,22 +8618,25 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       const traced = (matches: (line: string) => boolean) =>
         existsSync(tracePath) && readFileSync(tracePath, "utf8").split("\n").some(matches);
-      // fx reads the project's rules once, when the steering is submitted;
-      // its enqueue line follows that read. A rewrite from then on must not
+      // The steering's turn reads the rules once, when it starts after the
+      // held turn ends: the image folder's rules (D93) and then the check of
+      // every rule file the model holds. A rewrite from then on must not
       // reach the steering request.
       await waitForCondition(
         () => traced((line) => line.includes("[prompt] enqueue ") && line.includes(steeringPrompt)),
         "the steering's submission",
       );
-      writeFileSync(join(home, ".fx", "AGENTS.md"), `${newGlobalRule}\n`);
-      writeFileSync(join(launchAncestor, "AGENTS.md"), `${newAncestorRule}\n`);
-      writeFileSync(join(workspace, "AGENTS.md"), `${newRootRule}\n`);
-      // The image folder's rules come with the steering's turn (D93), which
-      // reads them when it starts, after the held turn ends.
       await waitForCondition(
         () => traced((line) => line.includes("[context] attached folder rules images=1 ")),
         "the steering turn's image folder rules",
       );
+      await waitForCondition(
+        () => readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[context] rule updates checked ")).length >= 2,
+        "the steering turn's rule check",
+      );
+      writeFileSync(join(home, ".fx", "AGENTS.md"), `${newGlobalRule}\n`);
+      writeFileSync(join(launchAncestor, "AGENTS.md"), `${newAncestorRule}\n`);
+      writeFileSync(join(workspace, "AGENTS.md"), `${newRootRule}\n`);
       writeFileSync(join(nested, "AGENTS.md"), `${newNestedRule}\n`);
       writeFileSync(join(sibling, "AGENTS.md"), `${newSiblingRule}\n`);
 
@@ -8670,6 +8701,106 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(session.isPaneAlive()).toBe(true);
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "an edited rule file reaches the next turn as its changed lines while the instructions keep their bytes",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-rule-updates-")));
+      const home = join(root, "home");
+      const workspace = join(home, "work");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(workspace, "sub"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const rootRules = ["# Rules", "Use tabs.", "Test first.", "Keep functions small.", "Name things for what they are.", "Return early on errors."].join("\n") + "\n";
+      const subRules = ["# Sub rules", "Use spaces.", "Prefer small modules.", "Document every export.", "Keep tests beside the code."].join("\n") + "\n";
+      writeFileSync(join(workspace, "AGENTS.md"), rootRules);
+      writeFileSync(join(workspace, "sub", "AGENTS.md"), subRules);
+      writeFileSync(join(workspace, "sub", "seed.txt"), "seed\n");
+      const rootEdit = "RULE_UPDATE_ROOT_EDIT: answer in French.";
+      const subEdit = "RULE_UPDATE_SUB_EDIT: use snake_case.";
+      const rootEditWhileClosed = "RULE_UPDATE_ROOT_EDIT_WHILE_CLOSED";
+      type Message = { role: string; content: unknown };
+      const promptOf = (body: string) => (JSON.parse(body) as { prompt: Message[] }).prompt;
+      const ruleGateway = startDynamicFakeGateway((body) => {
+        const prompt = promptOf(body);
+        const turns = prompt.filter((message) => message.role === "user").length;
+        if (turns === 1 && prompt.at(-1)!.role !== "tool") {
+          return fakeGatewayToolCall("rule_update_seed", "read_file", { path: "sub/seed.txt" });
+        }
+        return fakeGatewayFinalText(`RULE_UPDATE_DONE_${turns}`);
+      });
+      gateway = ruleGateway;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-rule-update-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: ruleGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: ruleGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: ruleGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${ruleGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      };
+      const stderrPath = join(root, "stderr.log");
+      session = await TmuxSession.create({ cwd: workspace, stderrPath, width: 120, height: 40, env });
+      await session.waitForComposer(TIMEOUT);
+      const turn = async (text: string, done: string) => {
+        await session!.sendText(text);
+        await session!.waitForReplyAndTurnEnd(done, TIMEOUT);
+      };
+      await turn("Read the seed.", "RULE_UPDATE_DONE_1");
+      writeFileSync(join(workspace, "AGENTS.md"), `${rootRules}${rootEdit}\n`);
+      writeFileSync(join(workspace, "sub", "AGENTS.md"), `${subRules}${subEdit}\n`);
+      await turn("Go on.", "RULE_UPDATE_DONE_2");
+      await turn("Go on again.", "RULE_UPDATE_DONE_3");
+
+      const prompts = ruleGateway.requests.map((request) => promptOf(request.body));
+      expect(prompts).toHaveLength(4);
+      const instructions = (prompt: Message[]) => JSON.stringify(prompt.filter((message) => message.role === "system"));
+      const lastUser = (prompt: Message[]) => JSON.stringify(prompt.filter((message) => message.role === "user").at(-1));
+      // The instructions keep the bytes the provider cached (PromptCache.tla
+      // MidSessionKeepsHistory); the edits ride on the next turn's message.
+      expect(instructions(prompts[2]!)).toBe(instructions(prompts[0]!));
+      expect(instructions(prompts[3]!)).toBe(instructions(prompts[0]!));
+      const updated = lastUser(prompts[2]!);
+      expect(updated).toContain(`<project-rules-update from=\\"AGENTS.md\\">`);
+      expect(updated).toContain(`+${rootEdit}`);
+      expect(updated).toContain(`<project-rules-update from=\\"sub/AGENTS.md\\">`);
+      expect(updated).toContain(`+${subEdit}`);
+      expect(updated).not.toContain("Use tabs.");
+      expect(lastUser(prompts[3]!)).not.toContain("project-rules");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      // A new process gathers the instructions again. A file an update note
+      // covers that changed while fx was closed comes whole, so the older
+      // note does not contradict the instructions.
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      writeFileSync(join(workspace, "AGENTS.md"), `${rootRules}${rootEdit}\n${rootEditWhileClosed}\n`);
+      const resumedStderr = join(root, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        stderrPath: resumedStderr,
+        width: 120,
+        height: 40,
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await turn("Go on after the resume.", "RULE_UPDATE_DONE_4");
+      const resumed = promptOf(ruleGateway.requests[4]!.body);
+      expect(instructions(resumed)).toContain(rootEditWhileClosed);
+      const resumedTurn = lastUser(resumed);
+      expect(resumedTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+      expect(resumedTurn).toContain("The rules below replace the earlier copy from the same file.");
+      expect(resumedTurn).toContain(rootEditWhileClosed);
+      expect(resumedTurn).not.toContain("sub/AGENTS.md");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
   );
 
   test(
@@ -9302,7 +9433,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       // Long absolute paths, which the row once cut before the file names.
       const folder = join(workspace, "notes", "command-line-shape-reference-material", "skills", "fx-cli-shape");
       mkdirSync(join(folder, "references"), { recursive: true });
@@ -9388,7 +9519,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       const notes = join(workspace, "notes", "reference-notes.md");
       // Large enough that fx saves the read behind a handle, with each word
       // on one line, so each search's result is short.
@@ -9527,7 +9658,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // refuses the first one's address before it sends anything.
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
+        JSON.stringify({ max_tool_result_bytes: 16 * 1024, permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
       );
       const refusedUrl = "http://127.0.0.1/protocol/v1/prompt-turn";
       const deniedUrl = "https://agentclientprotocol.com/protocol/v1/slash-commands";
@@ -9761,7 +9892,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       const notes = join(workspace, "notes", "reference-notes.md");
       // Large enough that fx saves the read behind a handle.
       writeFileSync(notes, `${Array.from({ length: 3000 }, (_, index) => `note ${String(index).padStart(5, "0")} of the reference text for the cancelled search rows`).join("\n")}\n`);
@@ -10289,7 +10420,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       let executedBeforeRetry: boolean | undefined;
       let executionAtFinal: string | undefined;
-      let executionBeforeNextRetry: string | undefined;
       const refreshGateway = startFakeGateway([
         fakeShellRun("before_instruction_refresh", command, { cwd: nested }),
         () => {
@@ -10303,10 +10433,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           return fakeGatewayFinalText(finalText);
         },
         fakeShellRun("retained_scope_next_turn", command, { cwd: nested }),
-        () => {
-          executionBeforeNextRetry = readFileSync(markerPath, "utf8");
-          return fakeShellRun("changed_scope_after_refresh", command, { cwd: nested });
-        },
         fakeGatewayFinalText(nextFinalText),
       ]);
       gateway = refreshGateway;
@@ -10353,14 +10479,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }
 
       // The rules file changes before the next turn. The instructions stay as the
-      // session started them; the call that reaches the folder again gets the
-      // current rules on its tool result, replacing the earlier copy, and runs
-      // only when the model issues it again (D93).
+      // session started them; the next turn's own message carries the current
+      // rules, replacing the earlier copy, so the call that reaches the folder
+      // again runs at once and its result carries no rules.
       writeFileSync(join(nested, "AGENTS.md"), `${currentInstruction}\n`);
       await session.sendText("Run that same command once more.");
       await session.waitForText(nextFinalText, TIMEOUT);
       await session.waitForComposer(TIMEOUT);
-      expect(refreshGateway.requests).toHaveLength(6);
+      expect(refreshGateway.requests).toHaveLength(5);
       for (const request of refreshGateway.requests.slice(3)) {
         const instructions = (parseGatewayRequest(request.body).prompt ?? [])
           .filter((message) => message.role === "system")
@@ -10368,15 +10494,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(instructions).not.toContain(currentInstruction);
         expect(instructions).not.toContain(instruction);
       }
-      expect(refreshGateway.requests[3]!.body).not.toContain(currentInstruction);
-      const refreshedPrompt = parseGatewayRequest(refreshGateway.requests[4]!.body).prompt ?? [];
-      const refreshedResult = refreshedPrompt[refreshedPrompt.length - 1]!;
-      expect(refreshedResult.role).toBe("tool");
-      const refreshedOutput = JSON.stringify(refreshedResult.content);
-      expect(refreshedOutput).toContain("Scoped project instructions were added before execution.");
-      expect(refreshedOutput).toContain("The rules below replace the earlier copy from the same file.");
-      expect(refreshedOutput).toContain(currentInstruction);
-      expect(executionBeforeNextRetry).toBe("executed\n");
+      const nextTurnPrompt = parseGatewayRequest(refreshGateway.requests[3]!.body).prompt ?? [];
+      const nextTurnMessage = JSON.stringify(nextTurnPrompt.filter((message) => message.role === "user").at(-1));
+      expect(nextTurnMessage).toContain("The rules below replace the earlier copy from the same file.");
+      expect(nextTurnMessage).toContain(currentInstruction);
+      const ranPrompt = parseGatewayRequest(refreshGateway.requests[4]!.body).prompt ?? [];
+      const ranResult = ranPrompt[ranPrompt.length - 1]!;
+      expect(ranResult.role).toBe("tool");
+      const ranOutput = JSON.stringify(ranResult.content);
+      expect(ranOutput).not.toContain("Scoped project instructions were added before execution.");
+      expect(ranOutput).not.toContain("The rules below replace the earlier copy from the same file.");
+      expect(ranOutput).not.toContain("scoped-rules");
       expect(readFileSync(markerPath, "utf8")).toBe("executed\nexecuted\n");
       // Neither turn's hold for project instructions gets a row.
       expect(countOccurrences(await session.captureFullScrollback(), refreshLabel)).toBe(0);

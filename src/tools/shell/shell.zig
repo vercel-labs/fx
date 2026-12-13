@@ -37,7 +37,6 @@ const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
-const result_store = @import("../../core/session/result_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
@@ -1574,6 +1573,11 @@ fn busyRetryDelayMs(attempt: usize) ?u64 {
     return @as(u64, busy_terminal_first_backoff_ms) << @intCast(attempt - 1);
 }
 
+/// Test builds: the retry-wait sleeps that began after process exit had
+/// begun. A wait checks for exit before each sleep, so at most one begins
+/// after it: the one whose check came just before exit began.
+var test_busy_sleeps_after_exit = std.atomic.Value(usize).init(0);
+
 /// Waits `delay_ms` before a refused request runs again. Returns false, at
 /// once, when process exit begins before or during the wait, so exit never
 /// waits out a retry.
@@ -1583,6 +1587,7 @@ fn waitBusyBackoff(ctx: tool_dispatch.DispatchContext, delay_ms: u64) bool {
         if (exitBegan(ctx)) return false;
         const left_ms = deadline_ms - io_mod.milliTimestamp();
         if (left_ms <= 0) return true;
+        if (builtin.is_test and exitBegan(ctx)) _ = test_busy_sleeps_after_exit.fetchAdd(1, .monotonic);
         io_mod.sleep(@as(u64, @intCast(@min(left_ms, busy_wait_exit_check_ms))) * std.time.ns_per_ms);
     }
 }
@@ -3036,10 +3041,7 @@ fn formatSnapshotWithLimit(
     accepted_bytes: ?u32,
     max_bytes: usize,
 ) ![]u8 {
-    const inline_max_bytes = @min(
-        max_bytes,
-        result_store.large_result_threshold_bytes,
-    );
+    const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external);
     if (try formatModelSafeSnapshotRaw(
         alloc,
         snapshot,
@@ -6213,6 +6215,8 @@ const StartGate = struct {
     var shell_held: std.Io.Event = .unset;
     var release_shell: std.Io.Event = .unset;
     var copies = std.atomic.Value(u32).init(0);
+    /// Holds that ended at `max_wait_ms` rather than at their release.
+    var timeouts = std.atomic.Value(u32).init(0);
     var id_buf: [128]u8 = undefined;
     var id_len: usize = 0;
 
@@ -6229,6 +6233,7 @@ const StartGate = struct {
         shell_held = .unset;
         release_shell = .unset;
         copies.store(0, .release);
+        timeouts.store(0, .release);
         id_len = 0;
         native.test_gap = &hook;
         test_after_start = &afterStart;
@@ -6284,8 +6289,11 @@ const StartGate = struct {
     }
 
     fn waitBounded(event: *std.Io.Event) void {
-        // A timeout lets the held call go on, so a test that failed still ends.
-        event.waitTimeout(std.testing.io, timeout()) catch {};
+        // A timeout lets the held call go on, so a test that failed still
+        // ends, and it counts, so a test can see that no release came.
+        event.waitTimeout(std.testing.io, timeout()) catch {
+            _ = timeouts.fetchAdd(1, .acq_rel);
+        };
     }
 
     fn waitFor(event: *std.Io.Event) !void {
@@ -6652,14 +6660,27 @@ test "start in flight, steered: a sync before the resident is registered opens n
 }
 
 test "a start in flight, plain or steered, joins inside the gate's wait when the sync cannot start" {
-    // The start waits out its steer yield unless the failed sync puts the yield
-    // flag back, so both modes must end inside the gate's own bounded wait.
+    // The failed sync must release the gate's holds, or each waits out its
+    // bound, and must put the yield flag back, or a steered start waits out
+    // its steer yield. So no hold ends at its bound, and a steered start's
+    // wait ends on the yield flag.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    defer debug_trace.resetForTest();
     for ([_]StartMode{ plain_mode, steered_mode }) |mode| {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, if (mode.steered) "steered.log" else "plain.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "shell");
         var starter: testing_threads.Starter = .{ .fail_at = 1 };
-        const began = io_mod.milliTimestamp();
         try std.testing.expectError(error.SystemResources, caseBeforeResidentRegistered(mode, &starter));
-        const elapsed_ms = io_mod.milliTimestamp() - began;
-        try std.testing.expect(elapsed_ms < StartGate.max_wait_ms);
+        try std.testing.expectEqual(@as(u32, 0), StartGate.timeouts.load(.acquire));
+        const trace = try readTraceForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(mode.steered, std.mem.find(u8, trace, "tty wait yielded for steering session=") != null);
     }
 }
 
@@ -7201,15 +7222,22 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     io_mod.sleep(300 * std.time.ns_per_ms);
 
     // Exit ends the waits at once, and the stop logs what it dropped.
-    const started_ms = io_mod.milliTimestamp();
+    const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
-    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    try expectExitEndedBusyWait(sleeps_before);
     const trace = try readTraceForTest(t.alloc, trace_path);
     defer t.alloc.free(trace);
     _ = try traceLineWith(trace, "steering-detached command stop refused session_id=", " reason=terminal_busy");
     _ = try traceLineWith(trace, "steering-detached command stop gave up session_id=", " reason=runtime_stopping");
     _ = try traceLineWith(trace, "steering-detached command stop failed session_id=", " err=runtime_stopping dropped=background_command_stop");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "dropped=background_command_stop"));
+}
+
+/// Fails unless the retry wait that process exit interrupted ended at its
+/// next exit check: at most one of its sleeps began after exit began. A wait
+/// that ran on to its end would begin one every `busy_wait_exit_check_ms`.
+fn expectExitEndedBusyWait(sleeps_before: usize) !void {
+    try std.testing.expect(test_busy_sleeps_after_exit.load(.monotonic) - sleeps_before <= 1);
 }
 
 /// Flushes the trace and returns the file at `trace_path`, which the caller
@@ -7267,10 +7295,10 @@ test "process exit during a busy-client retry of the lease release ends it at on
     task.concurrent(io, releaseLeaseForTest, .{ t.context(), command, &result }) catch return error.SkipZigTest;
     io_mod.sleep(300 * std.time.ns_per_ms);
 
-    const started_ms = io_mod.milliTimestamp();
+    const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
     task.await(io) catch {};
-    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    try expectExitEndedBusyWait(sleeps_before);
     try std.testing.expectError(error.TerminalLeaseCleanupFailed, result);
     const trace = try readTraceForTest(t.alloc, trace_path);
     defer t.alloc.free(trace);
@@ -7300,10 +7328,10 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     task.concurrent(io, closeTtyBestEffort, .{ t.context(), command }) catch return error.SkipZigTest;
     io_mod.sleep(300 * std.time.ns_per_ms);
 
-    const started_ms = io_mod.milliTimestamp();
+    const sleeps_before = test_busy_sleeps_after_exit.load(.monotonic);
     t.runtime.terminateForProcessExit();
     task.await(io) catch {};
-    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    try expectExitEndedBusyWait(sleeps_before);
     const trace = try readTraceForTest(t.alloc, trace_path);
     defer t.alloc.free(trace);
     _ = try traceLineWith(trace, "unpublished TTY cleanup refused session_id=", " reason=terminal_busy");

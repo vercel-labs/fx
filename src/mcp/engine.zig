@@ -20,6 +20,7 @@ const auth_client = @import("auth/client.zig");
 const trace = @import("io/trace.zig");
 const process = @import("io/process.zig");
 const Bell = @import("io/bell.zig").Bell;
+const Wiping = @import("io/wiping.zig").Wiping;
 const Host = @import("host.zig").Host;
 
 pub const Phase = core.Phase;
@@ -154,6 +155,10 @@ const empty_list: tools.List = .{};
 pub const Engine = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    /// `gpa` for each slot's copy of its server's config, wiping each block
+    /// before it goes back: its headers, client secret, and saved login can
+    /// be credentials (`RULES.md` R4.8).
+    wiping: Wiping,
     host: Host,
     options: Options,
     slots: std.ArrayList(*Slot) = .empty,
@@ -169,10 +174,14 @@ pub const Engine = struct {
     event_count: usize = 0,
 
     pub fn init(e: *Engine, io: std.Io, gpa: std.mem.Allocator, host: Host, options: Options, servers: []const Config) Error!void {
-        e.* = .{ .io = io, .gpa = gpa, .host = host, .options = options, .bell = undefined };
+        e.* = .{ .io = io, .gpa = gpa, .wiping = .{ .child = gpa }, .host = host, .options = options, .bell = undefined };
         e.bell.init(io);
         errdefer e.deinit();
-        for (servers) |c| try e.slots.append(gpa, try e.newSlot(c));
+        for (servers) |c| {
+            const slot = try e.newSlot(c);
+            errdefer e.dropNewSlot(slot);
+            try e.slots.append(gpa, slot);
+        }
     }
 
     /// Stdio servers stop together; whatever is still up after 3.5 s is killed.
@@ -201,13 +210,27 @@ pub const Engine = struct {
         var kept: std.ArrayList(*Slot) = .empty;
         errdefer kept.deinit(e.gpa);
         try kept.ensureTotalCapacity(e.gpa, servers.len);
+        var made: std.ArrayList(*Slot) = .empty;
+        defer made.deinit(e.gpa);
+        try made.ensureTotalCapacity(e.gpa, servers.len);
+        try e.retired.ensureUnusedCapacity(e.gpa, e.slots.items.len);
+        // A failed reload drops the slots it made and gives `slots` back the
+        // ones it took, which fit in the room they left.
+        errdefer for (kept.items) |slot| {
+            if (std.mem.findScalar(*Slot, made.items, slot) != null) e.dropNewSlot(slot) else e.slots.appendAssumeCapacity(slot);
+        };
         for (servers) |c| {
             const old = for (e.slots.items, 0..) |slot, i| {
                 if (same(slot.config, c)) break i;
             } else null;
-            if (old) |i| kept.appendAssumeCapacity(e.slots.swapRemove(i)) else kept.appendAssumeCapacity(try e.newSlot(c));
+            if (old) |i| {
+                kept.appendAssumeCapacity(e.slots.swapRemove(i));
+            } else {
+                const slot = try e.newSlot(c);
+                made.appendAssumeCapacity(slot);
+                kept.appendAssumeCapacity(slot);
+            }
         }
-        try e.retired.ensureUnusedCapacity(e.gpa, e.slots.items.len);
         for (e.slots.items) |slot| {
             try e.step(slot, .{ .drop = .{ .keep = false } });
             if (slot.server) |s| s.close() catch {};
@@ -701,7 +724,7 @@ pub const Engine = struct {
     fn newSlot(e: *Engine, c: Config) Error!*Slot {
         const slot = try e.gpa.create(Slot);
         errdefer e.gpa.destroy(slot);
-        slot.* = .{ .engine = e, .arena = .init(e.gpa), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
+        slot.* = .{ .engine = e, .arena = .init(e.wiping.allocator()), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
         errdefer slot.arena.deinit();
         const a = slot.arena.allocator();
         slot.config = .{
@@ -724,6 +747,14 @@ pub const Engine = struct {
             if (@field(c.auth, field)) |v| @field(auth, field) = try a.dupe(u8, v);
         }
         return slot;
+    }
+
+    /// Frees a slot `newSlot` made that never joined `slots`: it has no
+    /// server or calls yet, and the host never heard of it. Its arena wipes
+    /// the config copy, credentials included, as it goes back (`wiping`).
+    fn dropNewSlot(e: *Engine, slot: *Slot) void {
+        slot.arena.deinit();
+        e.gpa.destroy(slot);
     }
 
     fn destroySlot(e: *Engine, slot: *Slot) void {
@@ -981,6 +1012,94 @@ test "a slot copies every auth string, so the host may free its configs" {
         ?[]const u8 => try std.testing.expectEqualStrings("borrowed", @field(slot.config.auth, name).?),
         else => {},
     };
+}
+
+test "a server's slot gives back wiped every block that held its header, its client secret, or its saved login" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var e: Engine = undefined;
+        const headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer SECRET_MARK-header" }};
+        const servers = [_]Config{.{
+            .name = "web",
+            .transport = .{ .http = .{ .url = "http://127.0.0.1:9/mcp", .headers = &headers } },
+            .auth = .{ .client_id = "cid", .client_secret = "SECRET_MARK-secret" },
+        }};
+        try e.init(std.testing.io, scan.allocator(), .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+            .client = .{ .info = .{ .name = "test", .version = "0" } },
+        }, &servers);
+        defer e.deinit();
+        try e.restoreCredential("web", "{\"access\":\"SECRET_MARK-saved\"}");
+    }
+    try scan.expectWiped();
+}
+
+const oom_test_host: Host = .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log };
+const oom_test_options: Options = .{ .client = .{ .info = .{ .name = "test", .version = "0" } } };
+const oom_test_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer SECRET_MARK-header" }};
+const oom_test_web: Config = .{
+    .name = "web",
+    .transport = .{ .http = .{ .url = "http://127.0.0.1:9/mcp", .headers = &oom_test_headers } },
+    .auth = .{ .client_id = "cid", .client_secret = "SECRET_MARK-secret", .saved = "{\"access\":\"SECRET_MARK-saved\"}" },
+};
+
+test "a server's slot that init cannot list for want of memory goes back wiped, not leaked" {
+    // Safe build modes overwrite every block `free` gives back, so the scan
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    const servers = [_]Config{oom_test_web};
+    // The list's room for the slot is init's last allocation. The count runs
+    // on a scan too, which never resizes, so both runs allocate alike.
+    var count_scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var counting: std.testing.FailingAllocator = .init(count_scan.allocator(), .{});
+    var counted: Engine = undefined;
+    try counted.init(std.testing.io, counting.allocator(), oom_test_host, oom_test_options, &servers);
+    const allocations = counting.alloc_index;
+    counted.deinit();
+
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{ .fail_index = allocations - 1 });
+    var e: Engine = undefined;
+    try std.testing.expectError(error.OutOfMemory, e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &servers));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try scan.expectWiped();
+}
+
+test "a reload that runs out of memory at any allocation keeps the servers it had and leaks no slot it made" {
+    const http = @import("io/http.zig");
+    const argv = [_][]const u8{"x"};
+    const running: Config = .{ .name = "running", .transport = .{ .stdio = .{ .argv = &argv } } };
+    const servers = [_]Config{ running, oom_test_web, .{ .name = "other", .transport = .{ .stdio = .{ .argv = &argv } } } };
+    // Each run refuses every allocation of the reload from the `fail_index`th
+    // on, until a reload asks for fewer and succeeds.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{});
+        var e: Engine = undefined;
+        try e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &.{running});
+        failing.fail_index = failing.alloc_index + fail_index;
+        const reloaded = e.reload(&servers);
+        failing.fail_index = std.math.maxInt(usize);
+        const listed = e.len();
+        const still_running = e.keeps(running);
+        e.deinit();
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try scan.expectWiped();
+        if (reloaded) |_| {
+            try std.testing.expectEqual(@as(usize, 3), listed);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            // Nothing changed: the server it had runs on, and no new one is listed.
+            try std.testing.expectEqual(@as(usize, 1), listed);
+            try std.testing.expect(still_running);
+        }
+    }
+    try std.testing.expect(fail_index > 0);
 }
 
 test "the resource is part of a server's config, so a new one restarts it" {

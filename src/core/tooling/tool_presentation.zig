@@ -2427,10 +2427,7 @@ pub fn isCapturedCommandCall(
     const expected = tool.captured_command_action orelse return false;
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, expected)) return false;
-    if (std.mem.eql(u8, call.name, "monitor")) {
-        const cmd = tool_args.optionalStringArg(args, "command") orelse return false;
-        return std.mem.trim(u8, cmd, " \t\r\n").len > 0;
-    }
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(args) != null;
     return true;
 }
 
