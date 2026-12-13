@@ -3298,8 +3298,9 @@ test.skipIf(!tmuxAvailable())(
     const replies = "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07";
     await session.sendHexBytes([...Buffer.from(`fg\r${replies}\r`)].map((byte) => byte.toString(16).padStart(2, "0")));
     await waitForTrace(tracePath, (trace) => trace.includes("event=job_control_resume_redraw"), "the resume");
-    await waitForTrace(tracePath, (trace) => trace.includes("event=typeahead_sequences_dropped count=2"), "the replies read as type-ahead");
+    await waitForTrace(tracePath, (trace) => trace.includes("event=typeahead_sequences"), "the replies read as type-ahead");
     await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    expect(readFileSync(tracePath, "utf8")).toContain("event=typeahead_sequences_dropped count=2");
     expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
     expect(gateway.requests).toHaveLength(1);
     // The approval still waits for the person, who denies it.

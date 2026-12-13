@@ -231,6 +231,29 @@ pub const TerminalState = struct {
         self.typeahead = .{};
         if (!found.canonical or !found.cr_to_nl) return;
         self.typeahead = typeaheadFromQueue(found, queuedInputBytes(self.stdin_fd));
+        self.holdTypeahead();
+    }
+
+    /// Reads the type-ahead into its hold now, while every byte of it waits
+    /// in the tty. A type-ahead that leaves nothing to hand on, such as one
+    /// of escape sequences and an Enter, is then done before the first
+    /// `read`, which would otherwise wait for the next key with no frame
+    /// drawn, as on a resume from a job-control stop.
+    fn holdTypeahead(self: *TerminalState) void {
+        while (self.typeahead.holding()) {
+            const n = self.readTty(self.typeahead.holdSpace()) catch |err| {
+                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={s} bytes={d}", .{ @errorName(err), self.typeahead.left });
+                self.typeahead = .{};
+                return;
+            };
+            if (n == 0) {
+                debug_trace.logf("input", "event=typeahead_dropped reason=terminal_gone bytes={d}", .{self.typeahead.left});
+                self.typeahead = .{};
+                return;
+            }
+            self.typeahead.took(n);
+        }
+        self.traceTypeaheadSequences();
     }
 
     pub fn disableRawMode(self: *TerminalState) void {
@@ -1022,7 +1045,8 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
-    try std.testing.expectEqual(@as(usize, 11), terminal.typeahead.left);
+    // The type-ahead went to its hold at once, and its paste waits in fx.
+    try std.testing.expect(terminal.typeahead.waiting());
 
     // Typed after raw mode turned on: Enter, Ctrl+J, then a paste.
     const later = "\r\n\x1b[200~p\nq\x1b[201~";
@@ -1055,7 +1079,7 @@ test "terminal replies and other escape sequences queued before raw mode are dro
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
-    try std.testing.expect(terminal.typeahead.left > 0);
+    try std.testing.expect(terminal.typeahead.waiting());
 
     const later = "\r";
     try writeTestBytes(pty.master, later);
@@ -1088,7 +1112,10 @@ test "replies queued while fx was stopped hand on nothing when it resumes, so no
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
-    try std.testing.expect(terminal.typeahead.left > 0);
+    // All of it was read and dropped at the switch: nothing waits in fx or
+    // in the tty, so no read waits on it with no frame drawn.
+    try std.testing.expect(!terminal.typeahead.waiting());
+    try std.testing.expect(!(try terminal.pollInput(0)).readable);
 
     // A key typed after the resume reads as it came, and nothing before it.
     try writeTestBytes(pty.master, "z");

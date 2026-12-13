@@ -350,17 +350,14 @@ fn drain(typeahead: *Typeahead, tty: []const u8, read_size: usize, out: []u8) []
 
 /// What `queued`, all of it type-ahead, followed by `later`, reads as.
 fn expectReads(expected: []const u8, queued: []const u8, later: []const u8) !void {
-    var tty: [8192]u8 = undefined;
+    var tty: [16384]u8 = undefined;
     @memcpy(tty[0..queued.len], queued);
     @memcpy(tty[queued.len..][0..later.len], later);
     for ([_]usize{ 1, 2, 3, 7, 64 }) |read_size| {
         var typeahead = Typeahead.start(cooked, queued.len);
-        var out: [8192]u8 = undefined;
+        var out: [16384]u8 = undefined;
         const got = drain(&typeahead, tty[0 .. queued.len + later.len], read_size, &out);
-        std.testing.expectEqualStrings(expected, got) catch |err| {
-            std.debug.print("read size {d}, queued {any}\n", .{ read_size, queued });
-            return err;
-        };
+        try std.testing.expectEqualStrings(expected, got);
     }
 }
 
