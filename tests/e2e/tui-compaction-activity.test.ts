@@ -232,7 +232,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     const tracePath = join(root, `terminal-${launchIndex}.trace`);
     // Wait only after submission: the composer accepts input during restoration,
     // and the resumed flow's first frame commits before the reply can show.
-    await until(() => readFileSync(tracePath, "utf8").includes("resumed history owed rows="),
+    await until(() => readFileSync(tracePath, "utf8").includes("unwritten flow owed rows="),
       `resumed flow's first frame in ${tracePath}`, 60_000);
   }
   function durable() {
