@@ -2159,7 +2159,19 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
     if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record);
     if (isSessionFollowUp(scratch, record)) return null;
+    if (std.mem.eql(u8, record.tool_name, "shell") and !shellCallRuns(scratch, record)) return null;
     return shellArgString(scratch, record, "command");
+}
+
+/// Whether a shell call runs a command, as the shell reads it
+/// (`tool_args.shellActionIsRun`). A shell call's arguments are small, so
+/// they are parsed whole here. A call whose arguments do not parse yet, such
+/// as one still streaming in, keeps its command.
+fn shellCallRuns(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    const json = record.arguments_json orelse return true;
+    const outer = tool_args.parseToolArgsObject(scratch, json) catch return true;
+    const args = (tool_args.unwrapRequest(scratch, outer) catch return true) orelse return false;
+    return tool_args.shellActionIsRun(args);
 }
 
 /// A field of a shell call as the shell reads it: it drops a null
@@ -6609,6 +6621,13 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
         // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
         .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"null\"}", .command = null },
         .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"echo null\"}", .command = "echo null" },
+        // The shell refuses an action that is not the string "run", and a call with
+        // no action whose command sits beside a session (src/tools/shell/shell.zig inferAction).
+        .{ .tool = "shell", .args = "{\"action\":null,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":\"bogus\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"command\":\"git status\"}", .command = "git status" },
     };
     for (cases) |case| {
         const record: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = .command, .arguments_json = @constCast(case.args) };

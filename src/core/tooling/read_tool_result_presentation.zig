@@ -544,6 +544,8 @@ test "a reopened record names its saved call by the argument that names it" {
         // The shell refuses an action that is not a string, so the call ran nothing.
         .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":null,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
         .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        // The shell refuses a call with no action whose command sits beside a session.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":\"shell-1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
         .{ .head = "T19 read_file: \n" ++ call_head ++ "{\"path\":\"  \"}\n\nResult:\n", .kind = null },
         .{ .head = "T20 read_file: x\n" ++ call_head ++ "{\"path\":\"" ++ text_utils.repeat("a", types.OpenedRecord.max_target_bytes + 1) ++ "\"}\n\nResult:\n", .kind = null },
         .{ .head = "T21 read_file: x\n" ++ call_head ++ "not json\n\nResult:\n", .kind = null },
