@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
+import { runTrace, type TraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { endedLogLines, logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
@@ -16,11 +16,14 @@ import {
 } from "./fx-login-fakes";
 import {
   fakeGatewayFinalText,
+  fakeGatewayTitleDefault,
   fakeShellRun,
   startDynamicFakeGateway,
   startUpgradeServer,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  type FakeGatewayTitleResponse,
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 
@@ -570,11 +573,8 @@ function traceTmpDir(root: FixtureRoot): string {
 }
 
 async function captureTraceReport(tui: TmuxSession, root: FixtureRoot): Promise<TraceReport> {
-  const before = new Set(traceReportNames(traceTmpDir(root)));
-  await tui.sendText("/trace");
-  // The file name shows before its content is written, so this waits for
-  // the report's end record.
-  return waitForNewTraceReport(traceTmpDir(root), before);
+  // The whole file, and the notice that lets the next /trace start.
+  return runTrace(tui, traceTmpDir(root));
 }
 
 test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", async () => {
@@ -719,6 +719,146 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 120_000);
+
+// A bare /rename asks the title model again, from the chat's newest
+// messages, and saves its answer as the person's own title.
+
+const SLACK_LINK = "https://example.slack.com/archives/C0123/p1796941198307639";
+const RENAMED_TITLE = "Flaky resize test fix";
+
+function startRenameGateway(titleResponses: FakeGatewayTitleResponse[]) {
+  let turn = 0;
+  return startDynamicFakeGateway(() => fakeGatewayFinalText(`MAIN_ANSWER_${++turn}`), {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    titleResponses,
+  });
+}
+
+async function startRenameTui(root: FixtureRoot, gateway: ReturnType<typeof startRenameGateway>): Promise<TmuxSession> {
+  const tui = await TmuxSession.create({
+    cmd: JSON.stringify(FX_BIN),
+    cwd: root.workspace,
+    isolated: true,
+    remainOnExit: true,
+    stderrPath: join(root.root, "stderr.log"),
+    env: baseEnv(root, gateway),
+  });
+  await tui.waitForStableComposer(15000);
+  return tui;
+}
+
+test.skipIf(SKIP_TMUX)("tui /rename with no title names the session again from its recent messages", async () => {
+  const root = createFixtureRoot("tui-rename-again", JSON.stringify({ status_line: { session: true } }));
+  const gateway = startRenameGateway([fakeGatewayFinalText("Slack thread"), fakeGatewayFinalText(RENAMED_TITLE)]);
+  let tui: TmuxSession | undefined;
+  try {
+    tui = await startRenameTui(root, gateway);
+    await tui.sendText(SLACK_LINK);
+    await tui.waitForText("MAIN_ANSWER_1", 20000);
+    await tui.waitForText("Slack thread", 15000);
+    await tui.waitForPane(turnSettled, 15000);
+    await tui.sendText("now fix the flaky resize test");
+    await tui.waitForText("MAIN_ANSWER_2", 20000);
+    await tui.waitForPane(turnSettled, 15000);
+
+    await tui.sendText("/rename");
+    await tui.waitForText(`renamed to "${RENAMED_TITLE}"`, 15000);
+    expect(titleRequests(gateway)).toHaveLength(2);
+    const request = titleRequests(gateway)[1]!;
+    expect(request.headers.get("ai-language-model-id")).toBe(TITLE_MODEL);
+    expect(request.body).toContain("from its most recent messages");
+    expect(request.body).toContain(SLACK_LINK);
+    expect(request.body).toContain("now fix the flaky resize test");
+    expect(request.body).toContain("MAIN_ANSWER_2");
+    expect(lastTitle(root)).toBe(RENAMED_TITLE);
+    expect(gateway.requests).toHaveLength(2);
+
+    const list = await runFx(["sessions", "--json"], { cwd: root.workspace, env: baseEnv(root, gateway), timeoutMs: 15_000 });
+    expect(list.code).toBe(0);
+    expect(list.stdout).toContain(RENAMED_TITLE);
+    expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    await tui?.kill();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test.skipIf(SKIP_TMUX)("tui /rename with no title keeps the old title and says why when it cannot name the chat", async () => {
+  const root = createFixtureRoot("tui-rename-kept");
+  const gateway = startRenameGateway([fakeGatewayTitleDefault(), new Response("forbidden", { status: 403 })]);
+  let tui: TmuxSession | undefined;
+  try {
+    tui = await startRenameTui(root, gateway);
+    // A chat with no message yet has nothing to name.
+    await tui.sendText("/rename");
+    await tui.waitForText("nothing to name yet: send a message first", 10000);
+    expect(titleRequests(gateway)).toHaveLength(0);
+
+    await tui.sendText(FIRST_PROMPT);
+    await tui.waitForText("MAIN_ANSWER_1", 20000);
+    await tui.waitForPane(turnSettled, 15000);
+    await waitUntil(() => titleRequests(gateway).length === 1, "the first title request");
+
+    await tui.sendText("/rename");
+    await tui.waitForText("the title model refused the request (forbidden)", 15000);
+    expect(await tui.capturePane()).toContain(`kept "${FIRST_PROMPT}"`);
+    expect(titleRequests(gateway)).toHaveLength(2);
+    expect(lastTitle(root)).toBe(FIRST_PROMPT);
+    expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    await tui?.kill();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+test.skipIf(SKIP_TMUX)("tui /rename with no title ends with its session, and its answer never reaches the next one", async () => {
+  const root = createFixtureRoot("tui-rename-session-switch");
+  const tracePath = join(root.root, "trace.log");
+  let releaseHeld!: () => void;
+  const held = new Promise<void>((resolve) => { releaseHeld = resolve; });
+  const gateway = startRenameGateway([fakeGatewayTitleDefault(), async () => {
+    await held;
+    return new Response("forbidden", { status: 403 });
+  }]);
+  let tui: TmuxSession | undefined;
+  try {
+    tui = await TmuxSession.create({
+      cmd: JSON.stringify(FX_BIN),
+      cwd: root.workspace,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath: join(root.root, "stderr.log"),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+    });
+    await tui.waitForStableComposer(15000);
+    await tui.sendText(FIRST_PROMPT);
+    await tui.waitForText("MAIN_ANSWER_1", 20000);
+    await tui.waitForPane(turnSettled, 15000);
+    await waitUntil(() => titleRequests(gateway).length === 1, "the first title request");
+
+    await tui.sendText("/rename");
+    await tui.waitForText("naming the session from its recent messages", 10000);
+    await waitUntil(() => titleRequests(gateway).length === 2, "the held /rename request");
+
+    await tui.sendText("/new");
+    await waitUntil(() => traceHas(tracePath, "event=title_rename_dropped reason=session_closed"), "the /rename request to end with its session");
+    releaseHeld();
+    // The new session asks for its own title; the old request does not hold it.
+    await tui.sendText("/rename");
+    await tui.waitForText("nothing to name yet: send a message first", 10000);
+    const pane = await tui.captureFullScrollback();
+    expect(pane).not.toContain("already naming the session");
+    expect(pane).not.toContain("the title model refused the request");
+    expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    releaseHeld();
+    await tui?.kill();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
 
 // Title requests made with a refreshable sign-in. Another fx process can
 // refresh the shared fx login after this one has read it, so the token it holds

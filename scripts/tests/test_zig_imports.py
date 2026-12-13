@@ -25,6 +25,7 @@ from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports, zig_text
 from scripts.tests.git_env import PlainGitModule
+from scripts.tests.sigterm import default_sigterm
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -121,13 +122,23 @@ class ShellScriptTests(unittest.TestCase):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     # A scan's files whose named functions may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_in", ())]
+                    # A target pick scan's files whose named function may pick the target.
+                    names += [path for path, _ in getattr(rule, "picks_allowed_in", ())]
                     # A door scan's files whose named declarations may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_decls", ())]
                     # The files whose functions a start-door rule names.
                     names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
+                    # A reach rule's banned and step-banned files and folders.
+                    for place in (*getattr(rule, "banned", ()), *getattr(rule, "step_banned", ())):
+                        names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
+            # A front-door module declares the constant its rule names.
+            for rules in check_boundaries.RULES.values():
+                for rule in rules:
+                    if hasattr(rule, "constant"):
+                        (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
             git(repo, "add", "-A")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
@@ -1371,7 +1382,9 @@ class ToolTests(unittest.TestCase):
             sleeper.chmod(0o755)
             with mock.patch.object(zig_facts, "_tool", sleeper), mock.patch.object(zig_facts, "READ_SECONDS", 1):
                 start = time.perf_counter()
-                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"):
+                # A sleeper that ignored SIGTERM, as one from a run under
+                # `trap '' TERM` does, slept out its 5 s (FXC-4267).
+                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"), default_sigterm():
                     zig_facts.read_text("const a = 1;\n")
                 self.assertLess(time.perf_counter() - start, 4.0)
 

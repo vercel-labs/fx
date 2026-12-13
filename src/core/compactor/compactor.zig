@@ -119,9 +119,17 @@ pub const Progress = struct {
     written_fn: ?*const fn (context: *anyopaque, percent: u8) void = null,
     /// A summary request is about to be sent; called before each one.
     asked_fn: ?*const fn (context: *anyopaque) void = null,
+    /// The provider wrote no compaction block, so fx writes its own summary
+    /// of every turn, which takes longer; called once, before that summary.
+    provider_failed_fn: ?*const fn (context: *anyopaque, reason: FailureReason) void = null,
 
     fn report(self: ?Progress, step: Step) !void {
         if (self) |reported| try reported.report_fn(reported.context, step);
+    }
+
+    fn providerFailed(self: ?Progress, reason: FailureReason) void {
+        const reported = self orelse return;
+        if (reported.provider_failed_fn) |tell| tell(reported.context, reason);
     }
 };
 
@@ -338,6 +346,7 @@ fn finished(
             .removed_turn_count = chosen.cut.turns,
             .compaction_count = latestCompactionCount(history) + 1,
             .kept_turns = chosen.retained_history.len,
+            .open_turn_in_parts = if (payload.open) |open| open.last_part > 0 else false,
         },
         .model_text = try out.dupe(u8, model_text),
         .retained_history = chosen.retained_history,
@@ -446,6 +455,7 @@ fn compactWithProvider(
         .block => |block| block,
         .failed => |failure| {
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason={s} {s}; fx writes its own summary and keeps no turns", .{ caller.model, @tagName(failure.reason), failure.detail });
+            Progress.providerFailed(request.progress, failure.reason);
             return null;
         },
     };

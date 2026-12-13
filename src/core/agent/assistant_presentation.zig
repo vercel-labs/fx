@@ -3,6 +3,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 const display_width = @import("../shared/display_width.zig");
+const link_rows = @import("../shared/link_rows.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ansi = @import("presentation/ansi.zig");
@@ -159,7 +160,7 @@ fn eventWordCount(event: Event) usize {
 fn textWordCount(text: []const u8) usize {
     var count: usize = 0;
     var pos: usize = 0;
-    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEnd(text, pos, true);
+    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEndIgnoringAnsi(text, pos);
     return count;
 }
 
@@ -175,15 +176,17 @@ pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocat
     }
     var left = words;
     for (events) |event| {
+        // Room first, so the list always takes what was just built.
+        try out.ensureUnusedCapacity(alloc, 1);
         const event_words = eventWordCount(event);
         if (event_words <= left) {
-            try out.append(alloc, try event.clone(alloc));
+            out.appendAssumeCapacity(try event.clone(alloc));
             left -= event_words;
             continue;
         }
         if (left > 0) switch (event) {
-            .text => |text| try out.append(alloc, .{ .text = try cutText(alloc, text, left) }),
-            .attempt_restart => |text| try out.append(alloc, .{ .attempt_restart = try cutText(alloc, text, left) }),
+            .text => |text| out.appendAssumeCapacity(.{ .text = try cutText(alloc, text, left) }),
+            .attempt_restart => |text| out.appendAssumeCapacity(.{ .attempt_restart = try cutText(alloc, text, left) }),
             else => {},
         };
         break;
@@ -192,27 +195,27 @@ pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocat
 }
 
 const sgr_reset = "\x1b[0m";
-const osc8_close = "\x1b]8;;\x1b\\";
 
+/// The first `words` pieces of `text`. Its links keep the rule of every
+/// writer (`link_rows`): it leaves out a close that closes nothing and an
+/// opener after its last cell, and closes the link still open at its end.
 fn cutText(alloc: Allocator, text: []const u8, words: usize) Allocator.Error![]u8 {
     var end: usize = 0;
-    for (0..words) |_| end = display_width.nextWordPieceEnd(text, end, true);
+    for (0..words) |_| end = display_width.nextWordPieceEndIgnoringAnsi(text, end);
     const kept = text[0..end];
-    const open = openStylesAndLink(kept);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, kept);
-    if (open.link) try out.appendSlice(alloc, osc8_close);
-    if (open.styles) try out.appendSlice(alloc, sgr_reset);
+    var held: ?[]const u8 = null;
+    try link_rows.appendRowText(alloc, &out, kept, &held);
+    if (held != null) try out.appendSlice(alloc, link_rows.link_close);
+    if (stylesOpenAtEnd(kept)) try out.appendSlice(alloc, sgr_reset);
     return out.toOwnedSlice(alloc);
 }
 
-const OpenAtEnd = struct { styles: bool = false, link: bool = false };
-
-/// Whether `bytes` ends inside a style or an OSC 8 link. Any SGR other than
-/// a plain reset counts as a style, since closing one more is harmless.
-fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
-    var open: OpenAtEnd = .{};
+/// Whether `bytes` ends inside a style. Any SGR other than a plain reset
+/// counts as one, since closing one more is harmless.
+fn stylesOpenAtEnd(bytes: []const u8) bool {
+    var open = false;
     var index: usize = 0;
     while (index < bytes.len) {
         if (bytes[index] != 0x1b) {
@@ -226,15 +229,28 @@ fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
         }
         const sequence = bytes[index..end];
         if (std.mem.startsWith(u8, sequence, "\x1b[") and sequence[sequence.len - 1] == 'm') {
-            open.styles = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
-        } else if (std.mem.startsWith(u8, sequence, "\x1b]8;")) {
-            const params_end = std.mem.findScalarPos(u8, sequence, 4, ';') orelse sequence.len;
-            const uri_start = @min(params_end + 1, sequence.len);
-            open.link = uri_start < sequence.len and !std.mem.startsWith(u8, sequence[uri_start..], "\x1b\\") and sequence[uri_start] != 0x07;
+            open = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
         }
         index = end;
     }
     return open;
+}
+
+fn checkTailCutAllocationFailures(alloc: Allocator) !void {
+    const events = [_]Event{
+        .{ .text = @constCast("one \x1b[1mtwo\x1b[22m ") },
+        .thematic_rule,
+        .{ .text = @constCast("\x1b]8;;https://example.com\x1b\\three four\x1b]8;;\x1b\\ five") },
+    };
+    const cut = try cutToWords(alloc, &events, 4);
+    defer freeEventSlice(alloc, cut);
+    try std.testing.expectEqual(@as(usize, 3), cut.len);
+}
+
+test "a tail cut frees what it built when an allocation fails" {
+    // From #5423's deep review: a clone or cut that its list then failed to
+    // take was never freed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkTailCutAllocationFailures, .{});
 }
 
 test "a tail cut keeps whole word pieces and closes the style and link it leaves open" {
@@ -258,6 +274,47 @@ test "a tail cut keeps whole word pieces and closes the style and link it leaves
     const whole = try cutToWords(alloc, &events, wordCount(&events));
     defer freeEventSlice(alloc, whole);
     try std.testing.expectEqualStrings(&link_text, whole[2].text);
+}
+
+// From #5677's deep review (FXC-4032): the cut read its links by a rule of
+// its own, not by `link_rows`, the one rule of every writer (R1.8).
+test "a tail cut leaves out a link close that closes nothing and an opener after its last cell" {
+    const alloc = std.testing.allocator;
+    var lone_close = ("one " ++ link_rows.link_close ++ "two three").*;
+    // A wide character ends the piece before it, so the cut ends right
+    // after the opener.
+    var trailing_opener = ("one" ++ link_rows.test_link_a ++ "\u{65e5} more").*;
+    const cases = [_]struct { text: []u8, words: usize, want: []const u8 }{
+        .{ .text = &lone_close, .words = 2, .want = "one two " },
+        .{ .text = &trailing_opener, .words = 1, .want = "one" },
+    };
+    for (cases) |case| {
+        const events = [_]Event{.{ .text = case.text }};
+        const cut = try cutToWords(alloc, &events, case.words);
+        defer freeEventSlice(alloc, cut);
+        try std.testing.expectEqualStrings(case.want, cut[0].text);
+    }
+}
+
+test "a tail cut closes a link that a malformed OSC 8 leaves open" {
+    const alloc = std.testing.allocator;
+    // `ESC]8;bad` has no second `;`, so the terminal reads it as no link and
+    // keeps the link before it open.
+    var text = (link_rows.test_link_a ++ "one \x1b]8;bad\x1b\\two three").*;
+    const events = [_]Event{.{ .text = &text }};
+    const cut = try cutToWords(alloc, &events, 2);
+    defer freeEventSlice(alloc, cut);
+    try std.testing.expectEqualStrings(link_rows.test_link_a ++ "one \x1b]8;bad\x1b\\two " ++ link_rows.link_close, cut[0].text);
+}
+
+test "a tail cut writes no close for an OSC 8 opener with no terminator" {
+    // An escape with no terminator runs to the end of the text, so only a
+    // cut of the whole text keeps one: the terminal reads it as no link.
+    const alloc = std.testing.allocator;
+    const text = "see \x1b]8;;https://example.com the";
+    const cut = try cutText(alloc, text, textWordCount(text));
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings(text, cut);
 }
 
 /// Frees every event in `events` and the slice itself.
@@ -487,15 +544,20 @@ pub const MarkdownProcessor = struct {
             // or the shorter decided part could still fit under the pipe
             // buffer cap and join them.
             if (preview.in_pipe_block and !table_row) try preview.finalizePipeBlock(alloc, &out, completions.table);
+            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             // The open line shows only what later bytes cannot change, so no
             // shown word changes its style or kind (FXC-2779). Table rows keep
             // their own preview.
             if (!table_row) {
+                // The cut reads the line as it shows. A control byte in the
+                // raw line can turn a link off that its escaped form turns on.
+                try preview.makeOpenLineTerminalSafe(alloc);
+                const shown_bytes = preview.line_buf.items.len;
                 preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
+                if (preview.line_buf.items.len != shown_bytes) result.open_end_applied = true;
                 // What is left is decided, so it renders as committed text does.
                 preview.open_line_mode = .committed;
             }
-            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             hideBlockMarkersOnlyLine(&preview, &result);
             // Only a line that can be a table header gets the guessed
             // delimiter row. A cut line is prose, though its decided part
@@ -639,6 +701,15 @@ pub const MarkdownProcessor = struct {
         self.safe_line.clearRetainingCapacity();
         try text_utils.appendTerminalSafeText(alloc, &self.safe_line, line);
         try self.handleLine(alloc, self.safe_line.items, line_has_lf, out, completions);
+    }
+
+    /// Replaces the open line with the copy that `handleModelLine` renders.
+    /// The copy holds no control byte and no invalid UTF-8, so the copy that
+    /// `handleModelLine` makes of it later is the same bytes.
+    fn makeOpenLineTerminalSafe(self: *MarkdownProcessor, alloc: Allocator) !void {
+        self.safe_line.clearRetainingCapacity();
+        try text_utils.appendTerminalSafeText(alloc, &self.safe_line, self.line_buf.items);
+        std.mem.swap(std.ArrayList(u8), &self.line_buf, &self.safe_line);
     }
 
     fn handleLine(
@@ -1586,7 +1657,7 @@ test "markdown images preserve code isolation, chunk buffering, and heading unde
 
     try processor.push(alloc, "`![literal](https://example.com/literal.png)`\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;255m![literal](https://example.com/literal.png)\x1b[39m\n",
+        shared_theme.fx_dark.inline_code_open ++ "![literal](https://example.com/literal.png)\x1b[39m\n",
         out.items,
     );
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
@@ -1748,7 +1819,7 @@ test "rejected angle candidates suppress nested link emission" {
         "<https://escaped.example>\n" ++
         "<a:x> <dev@bad-.example> <https://has space>\n" ++
         "<not-an-autolink https://unterminated.example\n" ++
-        "\x1b[38;5;255m<https://code.example>\x1b[39m\n";
+        shared_theme.fx_dark.inline_code_open ++ "<https://code.example>\x1b[39m\n";
 
     try processor.push(alloc, input, &out);
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1790,7 +1861,7 @@ test "standalone URL in code is linked while excluded boundaries stay literal" {
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b[38;5;255m\x1b]8;id=fx-{d};https://code.example\x1b\\https://code.example\x1b]8;;\x1b\\\x1b[39m wordhttps://word.example <<https://angle.example>>\n",
+        shared_theme.fx_dark.inline_code_open ++ "\x1b]8;id=fx-{d};https://code.example\x1b\\https://code.example\x1b]8;;\x1b\\\x1b[39m wordhttps://word.example <<https://angle.example>>\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1808,8 +1879,8 @@ test "inline code URLs keep literal bytes and trailing punctuation outside links
     var expected_buf: [1024]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "See \x1b[38;5;255m\x1b]8;id=fx-{d};https://example.com/path_~*\x1b\\https://example.com/path_~*\x1b]8;;\x1b\\.\x1b[39m and " ++
-            "\x1b[38;5;255m\x1b]8;id=fx-{d};https://example.com/a\\_b\x1b\\https://example.com/a\\_b\x1b]8;;\x1b\\\x1b[39m.\n",
+        "See " ++ shared_theme.fx_dark.inline_code_open ++ "\x1b]8;id=fx-{d};https://example.com/path_~*\x1b\\https://example.com/path_~*\x1b]8;;\x1b\\.\x1b[39m and " ++
+            shared_theme.fx_dark.inline_code_open ++ "\x1b]8;id=fx-{d};https://example.com/a\\_b\x1b\\https://example.com/a\\_b\x1b]8;;\x1b\\\x1b[39m.\n",
         .{ id_before, id_before +% 1 },
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1836,7 +1907,7 @@ test "inline code URLs preserve literal trailing URI punctuation" {
         var expected_buf: [256]u8 = undefined;
         const expected = try std.mem.print(
             &expected_buf,
-            "Open \x1b[38;5;255m\x1b]8;id=fx-{d};{s}\x1b\\{s}\x1b]8;;\x1b\\\x1b[39m\n",
+            "Open " ++ shared_theme.fx_dark.inline_code_open ++ "\x1b]8;id=fx-{d};{s}\x1b\\{s}\x1b]8;;\x1b\\\x1b[39m\n",
             .{ id_before, url, url },
         );
         try std.testing.expectEqualStrings(expected, out.items);
@@ -1871,6 +1942,90 @@ test "non-URL and unsafe inline code stays literal" {
     defer out.deinit(alloc);
     try processor.push(alloc, input, &out);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
+}
+
+// FXC-3745: no part of a link's address may turn around or hide from the
+// reader, who sees only its text in the reply.
+test "a link whose address holds a character that draws nothing or turns text around stays text" {
+    const alloc = std.testing.allocator;
+    const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
+    // From U+00AD on, format characters that the escapes' list lacks
+    // (#5443's gate).
+    const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
+    for (hidden_characters) |hidden| for (forms) |form| {
+        const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", hidden);
+        defer alloc.free(input);
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, input, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
+        try std.testing.expectEqualStrings(input, out.items);
+    };
+}
+
+// #5443's gate: in prose, a control in an address becomes its visible escape
+// before the parser reads the line, so the link it makes holds only text
+// and no control reaches the terminal.
+test "prose shows a control in a link's address as its escape, so the link holds no control" {
+    const alloc = std.testing.allocator;
+    const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
+    const Case = struct { control: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .control = "\x1b", .shown = "\\x1b" },
+        .{ .control = "\x07", .shown = "\\x07" },
+        .{ .control = "\x7f", .shown = "\\x7f" },
+        .{ .control = "\u{9b}", .shown = "\\u{009b" },
+    };
+    for (cases) |case| for (forms) |form| {
+        const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", case.control);
+        defer alloc.free(input);
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, input, &out);
+        errdefer std.debug.print("out {f}\n", .{std.zig.fmtString(out.items)});
+        const target = try std.mem.concat(alloc, u8, &.{ ";https://a.example/", case.shown });
+        defer alloc.free(target);
+        try std.testing.expect(std.mem.find(u8, out.items, target) != null);
+        // fx's own escapes are the only ones: each opens a style or a link,
+        // or ends a link.
+        for (out.items, 0..) |byte, index| {
+            if (byte == 0x1b) {
+                try std.testing.expect(index + 1 < out.items.len and std.mem.findScalar(u8, "[]\\", out.items[index + 1]) != null);
+            } else {
+                try std.testing.expect(byte >= 0x20 or byte == '\n');
+            }
+            try std.testing.expect(byte != 0x7f);
+        }
+        try std.testing.expect(std.mem.find(u8, out.items, "\u{9b}") == null);
+    };
+}
+
+test "a link whose address holds other UTF-8 text, or whose text holds an emoji sequence, stays a link" {
+    const alloc = std.testing.allocator;
+    const Case = struct { input: []const u8, target: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "See [Zürich](https://例え.jp/Zürich) now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "Zürich" },
+        .{ .input = "See <https://例え.jp/Zürich> now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "https://例え.jp/Zürich" },
+        .{ .input = "See https://例え.jp/Zürich now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "https://例え.jp/Zürich" },
+        // The link's text keeps its emoji sequence, joiner and all.
+        .{ .input = "See [\u{1f469}\u{200d}\u{1f4bb} dev](https://example.com/dev) now.\n", .target = ";https://example.com/dev\x1b\\", .text = "\u{1f469}\u{200d}\u{1f4bb} dev" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(case.input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, case.input, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, case.target) != null);
+        try std.testing.expect(std.mem.find(u8, out.items, case.text) != null);
+    }
 }
 
 test "unsafe bare URL renders literally" {
@@ -2044,7 +2199,7 @@ test "backslash escapes survive heading preprocessing and code spans" {
 
     try processor.push(alloc, "## \\*\\*literal bold\\*\\* and `\\*code\\*`\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[1m**literal bold** and \x1b[38;5;255m\\*code\\*\x1b[39m\x1b[22m\n",
+        "\x1b[1m**literal bold** and " ++ shared_theme.fx_dark.inline_code_open ++ "\\*code\\*\x1b[39m\x1b[22m\n",
         out.items,
     );
 }
@@ -2352,7 +2507,7 @@ test "underscore emphasis preserves code literals and keeps unpaired markers lit
     try std.testing.expectEqualStrings(
         "_unclosed\n" ++
             "__unclosed\n" ++
-            "\x1b[38;5;255m_literal_ __literal__\x1b[39m\n",
+            shared_theme.fx_dark.inline_code_open ++ "_literal_ __literal__\x1b[39m\n",
         out.items,
     );
 }
@@ -2427,7 +2582,7 @@ test "double backtick code span keeps inner backticks and trims one padding spac
 
     try processor.push(alloc, "use `` a ` b `` and ``x`` here\n", &out);
     try std.testing.expectEqualStrings(
-        "use \x1b[38;5;255ma ` b\x1b[39m and \x1b[38;5;255mx\x1b[39m here\n",
+        "use " ++ shared_theme.fx_dark.inline_code_open ++ "a ` b\x1b[39m and " ++ shared_theme.fx_dark.inline_code_open ++ "x\x1b[39m here\n",
         out.items,
     );
 }
@@ -2441,7 +2596,7 @@ test "code span closes only on a backtick run of the same length" {
 
     try processor.push(alloc, "`a``b` and ``` lonely **bold**\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;255ma``b\x1b[39m and ``` lonely \x1b[1mbold\x1b[22m\n",
+        shared_theme.fx_dark.inline_code_open ++ "a``b\x1b[39m and ``` lonely \x1b[1mbold\x1b[22m\n",
         out.items,
     );
 }
@@ -2490,7 +2645,7 @@ test "code span content is not entity decoded but prose is" {
 
     try processor.push(alloc, "a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x2192; `&amp;` &unknown; &amp\n", &out);
     try std.testing.expectEqualStrings(
-        "a & b <c> \"d\" 'e' \xe2\x86\x92 \x1b[38;5;255m&amp;\x1b[39m &unknown; &amp\n",
+        "a & b <c> \"d\" 'e' \xe2\x86\x92 " ++ shared_theme.fx_dark.inline_code_open ++ "&amp;\x1b[39m &unknown; &amp\n",
         out.items,
     );
 }
@@ -2504,7 +2659,7 @@ test "heading strips emphasis markers around a multi backtick code span" {
 
     try processor.push(alloc, "## Run ``**raw**`` now\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[1mRun \x1b[38;5;255m**raw**\x1b[39m now\x1b[22m\n",
+        "\x1b[1mRun " ++ shared_theme.fx_dark.inline_code_open ++ "**raw**\x1b[39m now\x1b[22m\n",
         out.items,
     );
 }
@@ -2517,7 +2672,7 @@ test "inline code backticks wrap with ANSI" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "run `zig build` now\n", &out);
-    try std.testing.expectEqualStrings("run \x1b[38;5;255mzig build\x1b[39m now\n", out.items);
+    try std.testing.expectEqualStrings("run " ++ shared_theme.fx_dark.inline_code_open ++ "zig build\x1b[39m now\n", out.items);
 }
 
 test "inline code uses the selected light background" {
@@ -2531,7 +2686,7 @@ test "inline code uses the selected light background" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "run `zig build` now\n", &out);
-    try std.testing.expectEqualStrings("run \x1b[38;5;235mzig build\x1b[39m now\n", out.items);
+    try std.testing.expectEqualStrings("run " ++ shared_theme.fx_light.inline_code_open ++ "zig build\x1b[39m now\n", out.items);
 }
 
 test "stray asterisk between spaces stays literal" {
@@ -3402,7 +3557,7 @@ test "blockquote renders headings and list items inside the quote" {
         "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[1mNote\x1b[22m\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m\xe2\x80\xa2 \x1b[22mone\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m2.\x1b[22m two\n" ++
-            "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[38;5;252m\xe2\x9c\x93\x1b[39m done\n" ++
+            "\x1b[2m\xe2\x94\x82 \x1b[22m" ++ shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m done\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22mplain\n",
         out.items,
     );
@@ -3588,8 +3743,8 @@ test "task list items render static pending and completed markers" {
     );
     try std.testing.expectEqualStrings(
         "\x1b[2m\xe2\x98\x90 \x1b[22mpending \x1b[1mtask\x1b[22m\n" ++
-            "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m done\n" ++
-            "  \x1b[38;5;252m\xe2\x9c\x93\x1b[39m nested done\n" ++
+            shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m done\n" ++
+            "  " ++ shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m nested done\n" ++
             "\x1b[2m\xe2\x98\x90\x1b[22m\n",
         out.items,
     );
@@ -3605,7 +3760,7 @@ test "ordered task list items retain their number markers" {
     try processor.push(alloc, "1. [ ] first\n2. [X] done\n", &out);
     try std.testing.expectEqualStrings(
         "  \x1b[2m1.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22mfirst\n" ++
-            "  \x1b[2m2.\x1b[22m \x1b[38;5;252m\xe2\x9c\x93\x1b[39m done\n",
+            "  \x1b[2m2.\x1b[22m " ++ shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m done\n",
         out.items,
     );
 }
@@ -3648,7 +3803,7 @@ test "task list prefix is retained across streamed input chunks" {
     try processor.push(alloc, "- [x]", &out);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     try processor.push(alloc, " streamed task\n", &out);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m\xe2\x9c\x93\x1b[39m streamed task\n", out.items);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m streamed task\n", out.items);
 }
 
 test "blockquote gets a dim vertical rule and renders inline markdown" {
@@ -4218,7 +4373,7 @@ test "line intake buffers partial lines and shows standalone carriage returns as
     try processor.push(alloc, "run `zig", &out);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     try processor.push(alloc, " build` now\n", &out);
-    try std.testing.expectEqualStrings("run \x1b[38;5;255mzig build\x1b[39m now\n", out.items);
+    try std.testing.expectEqualStrings("run " ++ shared_theme.fx_dark.inline_code_open ++ "zig build\x1b[39m now\n", out.items);
 
     out.clearRetainingCapacity();
     // Only a line feed ends a line. A carriage return inside one would move the
@@ -4289,8 +4444,8 @@ test "emphasis pairs by the delimiter stack and unmatched runs stay literal" {
             "\x1b[1mbold\x1b[22m then **open\n" ++
             "\x1b[9mgone\x1b[29m and ~~stays\n" ++
             "a ` b \x1b[1mbold\x1b[22m\n" ++
-            "\x1b[1mbold with \x1b[38;5;255mcode\x1b[39m inside\x1b[22m \x1b[3mit\x1b[23m\n" ++
-            "\x1b[3m\x1b[1mboth\x1b[22m\x1b[23m and \x1b[1m\x1b[38;5;255mcode\x1b[39m\x1b[22m\n" ++
+            "\x1b[1mbold with " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m inside\x1b[22m \x1b[3mit\x1b[23m\n" ++
+            "\x1b[3m\x1b[1mboth\x1b[22m\x1b[23m and \x1b[1m" ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\x1b[22m\n" ++
             "See \x1b[3mitalic\x1b[23m* plain\n" ++
             "text **** here \x1b[1mbold\x1b[22m and ~~~~ then \x1b[9mgone\x1b[29m and *** end\n" ++
             "\x1b[1ma \x1b[1mb\x1b[22m\x1b[1m c\x1b[22m and \x1b[3mx \x1b[3my\x1b[23m\x1b[3m z\x1b[23m\n" ++
@@ -4309,20 +4464,20 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     // A backtick inside link text is not a code opener and a star inside a
     // code span is not a closer.
     try processor.push(alloc, "[use `](https://example.com) **bold** `code`\n[use `](https://example.com) *open `code*`\n", &out);
-    try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 0).?, " \x1b[1mbold\x1b[22m \x1b[38;5;255mcode\x1b[39m"));
-    try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 1).?, " *open \x1b[38;5;255mcode*\x1b[39m"));
+    try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 0).?, " \x1b[1mbold\x1b[22m " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m"));
+    try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 1).?, " *open " ++ shared_theme.fx_dark.inline_code_open ++ "code*\x1b[39m"));
 
     // Emphasis around a multi backtick code span still pairs.
     out.clearRetainingCapacity();
     try processor.push(alloc, "See _a ``b`c`` d_ end\n", &out);
-    try std.testing.expectEqualStrings("See \x1b[3ma \x1b[38;5;255mb`c\x1b[39m d\x1b[23m end\n", out.items);
+    try std.testing.expectEqualStrings("See \x1b[3ma " ++ shared_theme.fx_dark.inline_code_open ++ "b`c\x1b[39m d\x1b[23m end\n", out.items);
 
     // URL punctuation is never read as markup, and a delimiter that ends a
     // URL still closes the span around it.
     out.clearRetainingCapacity();
     try processor.push(alloc, "https://example.com/`x*y` **bold** `code`\n", &out);
     try std.testing.expect(std.mem.find(u8, out.items, ";https://example.com/`x*y`\x1b\\") != null);
-    try std.testing.expect(std.mem.endsWith(u8, out.items, " \x1b[1mbold\x1b[22m \x1b[38;5;255mcode\x1b[39m\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, " \x1b[1mbold\x1b[22m " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\n"));
     // A trailing delimiter is trimmed from the URL and closes the span.
     out.clearRetainingCapacity();
     try processor.push(alloc, "*see https://example.com/a* and `code`\n", &out);
@@ -4330,7 +4485,7 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     try std.testing.expect(std.mem.endsWith(
         u8,
         out.items,
-        ";https://example.com/a\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/a\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m and \x1b[38;5;255mcode\x1b[39m\n",
+        ";https://example.com/a\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/a\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m and " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\n",
     ));
     // Like a GFM autolink, a URL extends to the next whitespace regardless of
     // active styles, so interior punctuation belongs to the URL and the rest
@@ -4339,7 +4494,7 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     try processor.push(alloc, "*https://example.com/a*`some code` **bold** `x`\n", &out);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "*\x1b]8;"));
     try std.testing.expect(std.mem.find(u8, out.items, ";https://example.com/a*`some\x1b\\") != null);
-    try std.testing.expect(std.mem.endsWith(u8, out.items, " code\x1b[38;5;255m**bold**\x1b[39mx`\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, " code" ++ shared_theme.fx_dark.inline_code_open ++ "**bold**\x1b[39mx`\n"));
     out.clearRetainingCapacity();
     try processor.push(alloc, "text **** https://example.com\n", &out);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "text **** \x1b]8;"));
@@ -4443,7 +4598,7 @@ test "header with inline markdown" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "## Using `fx` in CI\n", &out);
-    try std.testing.expectEqualStrings("\x1b[1mUsing \x1b[38;5;255mfx\x1b[39m in CI\x1b[22m\n", out.items);
+    try std.testing.expectEqualStrings("\x1b[1mUsing " ++ shared_theme.fx_dark.inline_code_open ++ "fx\x1b[39m in CI\x1b[22m\n", out.items);
 }
 
 test "inline code ignores bold markers inside" {
@@ -4454,7 +4609,7 @@ test "inline code ignores bold markers inside" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "use `**literal**` here\n", &out);
-    try std.testing.expectEqualStrings("use \x1b[38;5;255m**literal**\x1b[39m here\n", out.items);
+    try std.testing.expectEqualStrings("use " ++ shared_theme.fx_dark.inline_code_open ++ "**literal**\x1b[39m here\n", out.items);
 }
 
 test "pipe table header separator has junction aligned with column pipes" {
@@ -4664,7 +4819,7 @@ test "header keeps italic and code inline" {
 
     try processor.push(alloc, "# *note* about `fx`\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[1m\x1b[4m\x1b[3mnote\x1b[23m about \x1b[38;5;255mfx\x1b[39m\x1b[24m\x1b[22m\n",
+        "\x1b[1m\x1b[4m\x1b[3mnote\x1b[23m about " ++ shared_theme.fx_dark.inline_code_open ++ "fx\x1b[39m\x1b[24m\x1b[22m\n",
         out.items,
     );
 }
@@ -5184,11 +5339,16 @@ fn expectNoRawMarks(plain: []const u8) !void {
 /// rule 4 hides, such as "1.", holds a digit but shows nothing.
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
-    // Only the decided words of the open line show; the rest waits for later bytes.
+    // Only the decided words of the open line show; the rest waits for later
+    // bytes. The preview cuts the line as it shows, its terminal-safe copy.
+    var safe_open: std.ArrayList(u8) = .empty;
+    defer safe_open.deinit(alloc);
     const decided = if (p.in_code_block or try opensTableRowSafe(alloc, p))
         p.line_buf.items
-    else
-        p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
+    else blk: {
+        try text_utils.appendTerminalSafeText(alloc, &safe_open, withoutIncompleteUtf8(p.line_buf.items));
+        break :blk safe_open.items[0..try inline_render.decidedOpenLength(alloc, safe_open.items)];
+    };
     const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
     const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
     for (parts) |held| {
@@ -5557,6 +5717,13 @@ test "a pipe line that its escaped bytes push past the cap shows only its decide
     const whole = try std.mem.concat(alloc, u8, &.{ table.items, "| \x1b\x1b\x1b **bo and no close\n" });
     defer alloc.free(whole);
     try expectShownBeforeFinal(alloc, pushed, whole);
+}
+
+test "an open line with a control byte is cut where its shown words are decided" {
+    const alloc = std.testing.allocator;
+    // Raw, the control byte makes the address no link, so the cut may fall
+    // inside the brackets. Escaped, as the line shows, the address is a link.
+    try expectShownBeforeFinal(alloc, "[a b](https://x\x01y)", "[a b](https://x\x01y) end");
 }
 
 test "a header row that leaves no room for a delimiter row never previews as a table" {

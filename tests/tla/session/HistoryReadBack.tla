@@ -46,11 +46,33 @@
 (* newest turn is a stopped one, before it is continued. FailedRequests    *)
 (* lets a turn's model request fail and write its `model_call` record, as *)
 (* every request does, before fx drops the turn.                          *)
+(*                                                                         *)
+(* Late lets the main loop commit a finished turn a step after the worker  *)
+(* finished it, while the worker begins the next turn (the app; #5962's    *)
+(* deep review, follow-up 1). The next turn's first write closes the       *)
+(* finished turn's open log turn as superseded, and the late commit then   *)
+(* writes that turn whole, closing the next turn's log turn, which writes  *)
+(* itself again. A compaction inside the next turn names the log turn the  *)
+(* history keeps from (`KeepFrom`):                                        *)
+(*   "none"          no late commit, as before                             *)
+(*   "fifo"          fx: the main loop saves the compaction only after     *)
+(*                   the finished turn's commit, which comes first in its  *)
+(*                   queue (`tests/tla/subagent/MainMail.tla`              *)
+(*                   CommitBeforeCompaction)                               *)
+(*   "compact_first" planted: the compaction is saved while the commit     *)
+(*                   waits, and the late commit's turn follows the summary *)
+(*                   that covers it, so a reload shows it twice            *)
+(*   "owner_gate"    planted: as "compact_first", with the one-line gate   *)
+(*                   on the open log turn's owner in `commitCompaction`:   *)
+(*                   the line then names no turn, and the finished turn's  *)
+(*                   late end follows it with no start (ReadsWhole), or    *)
+(*                   the running turn's own log turn, which the late copy  *)
+(*                   then follows (LiveIsReload)                           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxTurns, MaxSteps, MaxCompactions, CompactOutside, IdleCompactAfterStop,
-          FailedRequests, StaleCloses, Rewrites, Design
+          FailedRequests, StaleCloses, Rewrites, Design, Late
 
 Designs == {"current", "a", "a_restated", "b",
             "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
@@ -58,6 +80,7 @@ Designs == {"current", "a", "a_restated", "b",
             "a_hold_unflushed", "a_inner_sinks"}
 ASSUME Design \in Designs
 ASSUME {CompactOutside, IdleCompactAfterStop, FailedRequests, StaleCloses, Rewrites} \subseteq BOOLEAN
+ASSUME Late \in {"none", "fifo", "compact_first", "owner_gate"}
 
 DesignA == Design \in {"a", "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
                        "a_number_only", "a_pieces_only", "a_one_turn",
@@ -77,8 +100,11 @@ DeferPieces == Deferred \/ Design = "a_pieces_only"
 
 NoTrim == [keep |-> 0, cut |-> 0]
 NoTurn == [num |-> 0, steps |-> <<>>, stopped |-> FALSE]
-NoOpen == [t |-> 0, cont |-> "none", num |-> 0]
+(* No turn runs. A turn that runs with no log turn of its own has `t` 0    *)
+(* and `cont` "none" (`Written`).                                          *)
+NoOpen == [t |-> 0, cont |-> "idle", num |-> 0]
 NoGiveUp == [turn |-> NoTurn, chainCut |-> FALSE, preCut |-> FALSE, hops |-> 0]
+NoDone == [t |-> 0, num |-> 0, steps |-> <<>>, open |-> FALSE]
 
 Line(k, t, cont, s, how, keep, cut, of) ==
   [k |-> k, t |-> t, cont |-> cont, s |-> s, how |-> how, keep |-> keep, cut |-> cut, of |-> of]
@@ -103,10 +129,12 @@ VARIABLES
   turns,       \* log turns started
   steps,       \* steps run
   compactions, \* compactions run
-  gaveUp       \* the give-up the last action made, for the checks
+  gaveUp,      \* the give-up the last action made, for the checks
+  done,        \* a turn the worker finished whose commit has not landed (Late)
+  copyAt       \* the log line that ends the newest late commit's copy, for the checks
 
 vars == <<log, live, open, view, taken, from, pre, cutChain, stale, pending,
-          turns, steps, compactions, gaveUp>>
+          turns, steps, compactions, gaveUp, done, copyAt>>
 
 Last(s) == s[Len(s)]
 DropFirst(s, c) == SubSeq(s, c + 1, Len(s))
@@ -265,11 +293,17 @@ Fold(lg, i, a, skip) ==
 
 (* `restoreFrom`: the newest summary, every turn from the kept one on, and *)
 (* the cut taken out of the first kept turn.                               *)
+(* The first line the read folds.                                          *)
+ReadFrom(lg) ==
+  LET l == NewestCompaction(lg)
+      st == ReadStart(lg)
+  IN IF st.keep # 0 /\ HasStart(lg, st.keep) THEN StartIdx(lg, st.keep)
+     ELSE IF l = 0 THEN 1 ELSE l + 1
+
 Reader(lg) ==
   LET l == NewestCompaction(lg)
       st == ReadStart(lg)
-      first == IF st.keep # 0 /\ HasStart(lg, st.keep) THEN StartIdx(lg, st.keep)
-               ELSE IF l = 0 THEN 1 ELSE l + 1
+      first == ReadFrom(lg)
       hist == Sunk(Fold(lg, first, Acc0, l))
       trims == Len(hist) > 0 /\ hist[1].num = st.keep /\ st.cut > 0
   IN [summary |-> l,
@@ -358,8 +392,16 @@ Init ==
   /\ steps = 0
   /\ compactions = 0
   /\ gaveUp = NoGiveUp
+  /\ done = NoDone
+  /\ copyAt = 0
 
 Idle == open = NoOpen
+(* No turn runs and no finished turn waits for its commit.                 *)
+Settled == Idle /\ done = NoDone
+(* The open turn has a log turn of its own. A turn begun while a finished  *)
+(* turn's commit waits, or one a late commit closed, writes its first      *)
+(* piece later (`Step`, `Commit`).                                         *)
+Written == open.t # 0
 
 EndContinuation ==
   /\ taken' = NoTurn
@@ -370,13 +412,36 @@ EndContinuation ==
 (* A new prompt opens a turn. *)
 NewTurn ==
   /\ Idle
+  /\ done = NoDone
   /\ turns < MaxTurns
   /\ turns' = turns + 1
   /\ log' = Append(log, Start(turns + 1, "none", 0))
   /\ open' = [t |-> turns + 1, cont |-> "none", num |-> turns + 1]
   /\ view' = <<>>
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<live, taken, from, pre, cutChain, stale, pending, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, live, taken, from, pre, cutChain, stale, pending, steps, compactions>>
+
+(* Late: the worker begins the next prompt's turn while the finished       *)
+(* turn's commit still waits in the main loop (the commit gate holds only  *)
+(* mail that missed the finished turn, `tests/tla/subagent/MainMail.tla`). *)
+(* Its first piece comes in a later step.                                  *)
+NewTurnLate ==
+  /\ Late # "none"
+  /\ Idle
+  /\ done # NoDone
+  /\ turns < MaxTurns
+  /\ open' = [t |-> 0, cont |-> "none", num |-> 0]
+  /\ view' = <<>>
+  /\ gaveUp' = NoGiveUp
+  /\ UNCHANGED <<done, copyAt, log, live, taken, from, pre, cutChain, stale, pending, turns, steps, compactions>>
+
+(* The lines that give the open turn a log turn of its own, `n`: when the  *)
+(* finished turn's log turn is still open, the write closes it as          *)
+(* superseded first, since another host turn owns it                       *)
+(* (`leaveOthersTurnLocked`); then the turn as fx holds it now.            *)
+FirstLines(n) ==
+  (IF done # NoDone /\ done.open THEN <<End(done.t, "superseded")>> ELSE <<>>)
+  \o <<Start(n, "none", 0)>> \o [i \in 1..Len(view) |-> StepLine(n, view[i])]
 
 (* `fx -c`, `/resume`, or ACP `continueRecovery` continues the stopped     *)
 (* turn: fx takes it out of its history (`takeNewestTurn`,                 *)
@@ -384,6 +449,7 @@ NewTurn ==
 (* chain; with none it is a copy that numbers itself.                      *)
 Continue ==
   /\ Idle
+  /\ done = NoDone
   /\ turns < MaxTurns
   /\ Len(live.turns) > 0
   /\ Last(live.turns).stopped
@@ -400,33 +466,93 @@ Continue ==
   /\ turns' = turns + 1
   /\ cutChain' = FALSE
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<stale, pending, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, stale, pending, steps, compactions>>
 
 Step ==
   /\ ~Idle
   /\ ~stale
   /\ steps < MaxSteps
   /\ steps' = steps + 1
-  /\ log' = Append(log, StepLine(open.t, steps + 1))
+  /\ IF Written
+     THEN /\ log' = Append(log, StepLine(open.t, steps + 1))
+          /\ UNCHANGED <<done, copyAt, open, turns>>
+     ELSE /\ turns < MaxTurns
+          /\ log' = log \o FirstLines(turns + 1) \o <<StepLine(turns + 1, steps + 1)>>
+          /\ open' = [t |-> turns + 1, cont |-> "none", num |-> turns + 1]
+          /\ turns' = turns + 1
+          /\ done' = IF done # NoDone THEN [done EXCEPT !.open = FALSE] ELSE done
   /\ view' = Append(view, steps + 1)
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<live, open, taken, from, pre, cutChain, stale, pending, turns, compactions>>
+  /\ UNCHANGED <<copyAt, live, taken, from, pre, cutChain, stale, pending, compactions>>
 
+(* The open turn's commit. The main loop commits finished turns in the     *)
+(* order they finished, so a waiting finished turn commits first. A turn   *)
+(* with no log turn of its own writes it whole.                            *)
 Commit ==
   /\ ~Idle
   /\ ~stale
-  /\ log' = Append(log, End(open.t, "commit"))
-  /\ live' = [live EXCEPT !.turns = Append(@, [num |-> open.num, steps |-> view, stopped |-> FALSE])]
+  /\ done = NoDone
+  /\ IF Written
+     THEN /\ log' = Append(log, End(open.t, "commit"))
+          /\ live' = [live EXCEPT !.turns = Append(@, [num |-> open.num, steps |-> view, stopped |-> FALSE])]
+          /\ UNCHANGED turns
+     ELSE /\ turns < MaxTurns
+          /\ log' = log \o FirstLines(turns + 1) \o <<End(turns + 1, "commit")>>
+          /\ live' = [live EXCEPT !.turns = Append(@, [num |-> turns + 1, steps |-> view, stopped |-> FALSE])]
+          /\ turns' = turns + 1
   /\ open' = NoOpen
   /\ view' = <<>>
   /\ EndContinuation
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<stale, pending, turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, stale, pending, steps, compactions>>
+
+(* Late: the worker finishes a fresh turn and its history holds it at      *)
+(* once; the main loop commits it a step later (`LateCommit`).             *)
+FinishLate ==
+  /\ Late # "none"
+  /\ ~Idle
+  /\ Written
+  /\ ~stale
+  /\ open.cont = "none"
+  /\ done = NoDone
+  /\ live' = [live EXCEPT !.turns = Append(@, [num |-> open.num, steps |-> view, stopped |-> FALSE])]
+  /\ done' = [t |-> open.t, num |-> open.num, steps |-> view, open |-> TRUE]
+  /\ open' = NoOpen
+  /\ view' = <<>>
+  /\ gaveUp' = NoGiveUp
+  /\ UNCHANGED <<copyAt, log, taken, from, pre, cutChain, stale, pending, turns, steps, compactions>>
+
+(* Late: the main loop commits the finished turn. Its log turn still open  *)
+(* takes the end. One the next turn's first write closed is written whole  *)
+(* as a log turn of its own, after closing the next turn's as superseded,  *)
+(* which that turn writes again at its next write; fx's history numbers    *)
+(* the turn by its new log turn (`commitTurn`, `leaveOthersTurnLocked`).   *)
+LateCommit ==
+  /\ done # NoDone
+  /\ IF done.open
+     THEN /\ log' = Append(log, End(done.t, "commit"))
+          /\ UNCHANGED <<live, open, turns, copyAt>>
+     ELSE /\ turns < MaxTurns
+          /\ LET m == turns + 1
+                 close == IF ~Idle /\ Written THEN <<End(open.t, "superseded")>> ELSE <<>>
+             IN /\ log' = log \o close \o <<Start(m, "none", 0)>>
+                           \o [i \in 1..Len(done.steps) |-> StepLine(m, done.steps[i])]
+                           \o <<End(m, "commit")>>
+                /\ live' = [live EXCEPT !.turns = [i \in DOMAIN @ |->
+                              IF @[i].num = done.num THEN [@[i] EXCEPT !.num = m] ELSE @[i]]]
+                /\ open' = IF ~Idle /\ Written THEN [t |-> 0, cont |-> "none", num |-> 0] ELSE open
+                /\ turns' = m
+                /\ copyAt' = Len(log')
+  /\ done' = NoDone
+  /\ gaveUp' = NoGiveUp
+  /\ UNCHANGED <<view, taken, from, pre, cutChain, stale, pending, steps, compactions>>
 
 (* fx dies; the session manager ends the open turn as a crash, and the    *)
 (* next fx reads its history back from the log.                           *)
 Crash ==
   /\ ~Idle
+  /\ Written
+  /\ done = NoDone
   /\ log' = Append(log, End(open.t, "crash"))
   /\ live' = Reader(log')
   /\ open' = NoOpen
@@ -435,13 +561,15 @@ Crash ==
   /\ stale' = FALSE
   /\ pending' = <<>>
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, turns, steps, compactions>>
 
 (* A turn that is not a continuation fails, and fx leaves it out          *)
 (* (`dropFailedV2Turn`, `dropRefusedV2Turn`).                             *)
 (* A turn that ran a step is kept, so only one with none is dropped.      *)
 Drop ==
   /\ ~Idle
+  /\ Written
+  /\ done = NoDone
   /\ ~stale
   /\ open.cont = "none"
   /\ view = <<>>
@@ -449,26 +577,44 @@ Drop ==
   /\ open' = NoOpen
   /\ view' = <<>>
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<live, taken, from, pre, cutChain, stale, pending, turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, live, taken, from, pre, cutChain, stale, pending, turns, steps, compactions>>
 
 (* A model request of the open turn fails, and its `model_call` record    *)
 (* reaches the log, as every request's does.                              *)
 RequestFails ==
   /\ FailedRequests
   /\ ~Idle
+  /\ Written
+  /\ done = NoDone
   /\ ~stale
   /\ open.cont = "none"
   /\ ~\E i \in 1..Len(log) : log[i].k = "record" /\ log[i].t = open.t
   /\ log' = Append(log, RecordLine(open.t))
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<live, open, view, taken, from, pre, cutChain, stale, pending, turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, live, open, view, taken, from, pre, cutChain, stale, pending, turns, steps, compactions>>
 
 (* A compaction keeps history turn i on, the summary covering c of its     *)
 (* steps; i one past the history keeps only the open turn, cutting c of    *)
 (* its steps. A second cut of the same turn counts from its start (D87).   *)
+(* With Late, a compaction runs only inside a turn, which keeps only that  *)
+(* turn (`active_prefix`). Under "fifo" the main loop saves it after every *)
+(* finished turn's commit (`tests/tla/subagent/MainMail.tla`               *)
+(* CommitBeforeCompaction); "compact_first" and "owner_gate" save it while *)
+(* one waits. The line names the log turn the history keeps from           *)
+(* (`commitCompaction`): the open turn's own; with none, fx's code takes   *)
+(* the open log turn, which is the finished turn's while the running turn  *)
+(* has written nothing, and "owner_gate", the one-line gate on its owner   *)
+(* (`openTurnTakesLocked`), takes none then.                               *)
+KeepFrom ==
+  IF Written THEN open.num
+  ELSE IF done # NoDone /\ done.open /\ Late # "owner_gate" THEN done.t
+  ELSE 0
+
 Compact(i, c) ==
   /\ compactions < MaxCompactions
   /\ ~stale
+  /\ (Late \in {"none", "fifo"} => done = NoDone)
+  /\ (Late # "none" => ~Idle /\ i = Len(live.turns) + 1)
   /\ \/ ~Idle /\ open.cont # "none"
      \/ CompactOutside /\ ~Idle
      \/ CompactOutside /\ Idle /\ IdleCompactAfterStop
@@ -476,9 +622,10 @@ Compact(i, c) ==
      \/ CompactOutside /\ Idle /\ Len(live.turns) > 0 /\ ~Last(live.turns).stopped
   /\ i \in 1..(Len(live.turns) + 1)
   /\ LET activeKept == i = Len(live.turns) + 1
-         keepNum == IF ~activeKept THEN live.turns[i].num ELSE open.num
+         keepNum == IF ~activeKept THEN live.turns[i].num ELSE IF Idle THEN 0 ELSE KeepFrom
          room == IF ~activeKept THEN Len(live.turns[i].steps) ELSE Len(view)
-         abs == IF keepNum # 0 /\ live.trim.keep = keepNum THEN live.trim.cut + c ELSE c
+         abs == IF keepNum = 0 /\ ~Idle THEN 0
+                ELSE IF keepNum # 0 /\ live.trim.keep = keepNum THEN live.trim.cut + c ELSE c
      IN /\ c \in 0..room
         /\ log' = Append(log, Compacted(open.t, keepNum, abs))
         /\ live' = [summary |-> Len(log) + 1,
@@ -491,7 +638,7 @@ Compact(i, c) ==
         /\ cutChain' = (cutChain \/ (activeKept /\ ~Idle /\ open.cont # "none"))
   /\ compactions' = compactions + 1
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<open, taken, from, pre, stale, pending, turns, steps>>
+  /\ UNCHANGED <<done, copyAt, open, taken, from, pre, stale, pending, turns, steps>>
 
 (* The history after a give-up: the stopped turn back after what is kept   *)
 (* (`restoreTakenTurn`), and the cut that applies to it.                   *)
@@ -526,6 +673,7 @@ GiveUpRecord ==
 (* closes it as superseded.                                                *)
 GiveUp ==
   /\ ~Idle
+  /\ done = NoDone
   /\ ~stale
   /\ open.cont # "none"
   /\ LET close == <<End(open.t, "superseded")>>
@@ -540,7 +688,7 @@ GiveUp ==
   /\ view' = <<>>
   /\ gaveUp' = GiveUpRecord
   /\ EndContinuation
-  /\ UNCHANGED <<stale, pending, turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, stale, pending, turns, steps, compactions>>
 
 (* A write that reads back changed, as a turn that decided its effort     *)
 (* again after a compaction inside it does (D106), closes the open         *)
@@ -550,6 +698,7 @@ GiveUp ==
 Rewrite ==
   /\ Rewrites
   /\ ~Idle
+  /\ done = NoDone
   /\ ~stale
   /\ open.cont # "none"
   /\ turns < MaxTurns
@@ -559,7 +708,7 @@ Rewrite ==
         /\ open' = [t |-> n, cont |-> "copy", num |-> n]
         /\ turns' = n
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<live, view, taken, from, pre, cutChain, stale, pending, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, live, view, taken, from, pre, cutChain, stale, pending, steps, compactions>>
 
 (* The write that closes the given-up continuation fails, as on a full     *)
 (* disk: the turn stays open and stale, and fx's history goes on without   *)
@@ -568,6 +717,7 @@ GiveUpStale ==
   /\ StaleCloses
   /\ Design # "a_restated"
   /\ ~Idle
+  /\ done = NoDone
   /\ ~stale
   /\ open.cont # "none"
   /\ live' = GiveUpLive
@@ -575,7 +725,7 @@ GiveUpStale ==
   /\ pending' = IF DesignA /\ Design # "a_no_pending" THEN <<Fact>> ELSE <<>>
   /\ gaveUp' = GiveUpRecord
   /\ EndContinuation
-  /\ UNCHANGED <<log, open, view, turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, log, open, view, turns, steps, compactions>>
 
 (* The next write closes the stale turn first, with what its close holds. *)
 CloseStale ==
@@ -586,10 +736,13 @@ CloseStale ==
   /\ open' = NoOpen
   /\ view' = <<>>
   /\ gaveUp' = NoGiveUp
-  /\ UNCHANGED <<live, taken, from, pre, cutChain, turns, steps, compactions>>
+  /\ UNCHANGED <<done, copyAt, live, taken, from, pre, cutChain, turns, steps, compactions>>
 
 Next ==
   \/ NewTurn
+  \/ NewTurnLate
+  \/ FinishLate
+  \/ LateCommit
   \/ Continue
   \/ Step
   \/ Commit
@@ -609,13 +762,22 @@ Norm(h) == [summary |-> h.summary, turns |-> h.turns, trim |-> Eff(h.trim, h.tur
 
 (* Between turns, the history fx holds is the one a reload reads: the same *)
 (* summary, the same turns with the same steps, and the same cut.          *)
-LiveIsReload == Idle => Norm(live) = Norm(Reader(log))
+LiveIsReload == Settled => Norm(live) = Norm(Reader(log))
+
+(* Between turns, every turn end the read reaches belongs to a turn whose  *)
+(* start it read: an end with no start is a frame the reader refuses       *)
+(* (`InvalidConversationFrame`), and the session does not open.            *)
+ReadsWhole ==
+  Settled =>
+    \A i \in ReadFrom(log)..Len(log) :
+      (log[i].k = "end" /\ log[i].how # "superseded") =>
+        \E j \in ReadFrom(log)..(i - 1) : log[j].k = "start" /\ log[j].t = log[i].t
 
 (* Between turns, the listing of every turn and summary keeps log order:   *)
 (* each entry ends after the one before it, whatever ended a held turn's   *)
 (* continuation.                                                           *)
 DetailInLogOrder ==
-  Idle => LET d == Detail(log)
+  Settled => LET d == Detail(log)
           IN \A x, y \in 1..Len(d) : x < y => d[x].at < d[y].at
 
 (* A give-up puts the stopped turn back as fx took it. *)
@@ -629,6 +791,7 @@ TypeOK ==
                   keep : 0..MaxTurns, cut : 0..(MaxSteps * MaxCompactions),
                   of : 0..MaxTurns])
   /\ stale => ~Idle
+  /\ done \in [t : 0..MaxTurns, num : 0..MaxTurns, steps : Seq(1..MaxSteps), open : BOOLEAN]
   /\ stale => taken = NoTurn
   /\ ~Idle /\ open.cont # "none" /\ ~stale => taken # NoTurn
 
@@ -637,6 +800,9 @@ NeverGiveUpMultiHopCut == ~(gaveUp.chainCut /\ gaveUp.hops >= 2)
 NeverGiveUpPreCut == ~(gaveUp.chainCut /\ gaveUp.preCut)
 NeverGiveUpCopyCut == ~(gaveUp.chainCut /\ gaveUp.turn # NoTurn /\ Len(gaveUp.turn.steps) = 0)
 NeverStale == ~stale
+(* fx writes a late commit's turn whole, then saves a compaction in the    *)
+(* next turn, and the session settles.                                     *)
+NeverCompactAfterLateCopy == ~(Settled /\ copyAt > 0 /\ NewestCompaction(log) > copyAt)
 NeverContinuedAfterDrop ==
   ~(\E i, j \in 1..Len(log) :
       /\ i < j

@@ -17,6 +17,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_commands = @import("../session/session_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -29,6 +30,7 @@ const ComposerMenu = composer_menu.ComposerMenu;
 const copy_targets = @import("copy_targets.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -146,11 +148,22 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn dismissVisibleInlinePicker(app: *App, agent: *AppAgent) bool {
             const kind = visibleInlinePickerKind(app, agent) orelse return false;
-            // Escaping the picker abandons the columns it had opened, so the
-            // next `/provider` starts from the provider column again.
-            if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
             app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, kind);
+            // Escaping the picker abandons the columns it had opened, so the
+            // next `/provider` starts from the provider column again. After
+            // the hide: a key column that closes gives back the draft a
+            // worker's key prompt set aside, and that draft's list shows.
+            if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
             return true;
+        }
+
+        /// The provider picker takes keys with no turn active, or while the
+        /// turn's request waits for the person's answer, when a switch ends
+        /// that wait (`app_auth_runtime.zig` requestWaitsForAnswer).
+        fn providerPickerTakesKeys(app: *App, agent: *AppAgent) bool {
+            if (!agent.stream.active) return true;
+            if (comptime !@hasField(App, "auth")) return false;
+            return app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
         }
 
         fn visibleInlinePickerKind(app: *App, agent: *AppAgent) ?picker_state.InlinePickerKind {
@@ -164,6 +177,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 if (agent.stream.active) {
                     if (hasCopyQuery(app)) return .copy;
                     if (hasModelQuery(app)) return .model;
+                    if (providerPickerTakesKeys(app, agent) and provider_picker_runtime.Runtime(App).hasQuery(app)) return .provider;
                     if (hasFileQuery(app)) return .file;
                     if (visibleInlineSlashCompletion(app, agent) != null) return .slash;
                     if (visibleSlashCompletionCount(app, agent) > 0) return .slash;
@@ -493,7 +507,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return true;
             }
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) {
-                if (!agent.stream.active) provider_picker_runtime.Runtime(App).navigate(app, delta, try listPickerVisibleRows(app, agent));
+                if (providerPickerTakesKeys(app, agent)) provider_picker_runtime.Runtime(App).navigate(app, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
@@ -513,6 +527,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .effort => try routeEffortMenuMove(app, agent, delta),
                 .usage => try routeUsageMenuMove(app, agent, delta),
                 .mcp => try routeMcpHostMenuMove(app, agent, delta),
+                .monitors => app_monitor_runtime.Runtime(App).moveMenu(app, delta),
                 .skills => try routeSkillsMenuMove(app, agent, delta),
                 .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
                     try routeSessionPickerMove(app, agent, delta)
@@ -1676,27 +1691,25 @@ pub fn CompletionRuntime(comptime App: type) type {
             return column.rows[column.index];
         }
 
-        /// Opens the model picker for `agent`: the choice changes that
-        /// agent's model, not the one on screen (`app.model_choice_target`).
-        /// Null picks the model of the agent on screen, for main's worker.
-        /// `reason` names the opener in the traces of what it closes.
-        pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
+        /// Opens the model picker for `agent`, the subagent or instance whose
+        /// worker or card asked for it: the choice changes that agent's
+        /// model, even when another agent is on screen
+        /// (`app.model_choice_target`). `reason` names the opener in the
+        /// traces of what it closes.
+        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
+            // A model picker already open gives its draft back as the menus
+            // close, so the draft the picker sets aside is the person's and
+            // not a picker's query.
+            closeComposerMenusForPicker(app, reason);
+            // After the close, which lets go of an earlier picker's agent. A
+            // picker that cannot open lets go of this one as the draft comes
+            // back, so the card comes back.
+            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
-            // made for a subagent never costs them what they typed.
-            if (comptime @hasField(App, "input_runtime")) {
-                // A model picker already open gives its draft back as the
-                // menus close, so the draft set aside below is the person's
-                // and not a picker's query.
-                closeComposerMenusForPicker(app, reason);
-                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
-            }
-            // After the close, which lets go of an earlier picker's agent.
-            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
-            // A picker that cannot open closes as Esc closes it: it lets go
-            // of its agent, so the card comes back, and gives the draft back.
-            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraft(app, reason);
-            try openCurrentModelPicker(app);
+            // made for a subagent never costs them what they typed
+            // (`app_commands.openModelPickerOverDraft`).
+            try app_commands.Handlers(App).openModelPickerOverDraft(app, .agent_choice, openCurrentModelPicker, .{});
         }
 
         /// A model picker or key prompt that a worker or a card opens takes
@@ -1733,18 +1746,20 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// Closes the sign-in picker as Esc on it does: a sign-in in progress
         /// ends, a half-typed code, team search, or key is cleared, and a
         /// prompt that waited for the sign-in is not sent; Up brings it back.
-        /// An inline key entry keeps its `/provider ... api-key` line in the
-        /// composer until the next tick retires the key column, so it is
-        /// retired now, as that tick does after Esc: the line goes, and a
-        /// worker's key prompt gives back the draft it set aside.
+        /// The `/provider ... api-key` key column closes with it, now and not
+        /// at the next tick, since the surface that takes the composer next
+        /// would set its line aside: the line goes, and a worker's key prompt
+        /// gives back the draft it set aside. A column whose key saves has
+        /// left the picker, and closes too; the save goes on.
         fn closeAuthPicker(app: *App, reason: []const u8) void {
             if (comptime !(@hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView"))) return;
             const auth_picker = app.auth.pickerView();
-            if (!auth_picker.active) return;
-            debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
-            if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
-            app.auth.closePicker(app.alloc);
-            provider_picker_runtime.Runtime(App).closeKeyColumn(app);
+            if (auth_picker.active) {
+                debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
+                if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
+                app.auth.closePicker(app.alloc);
+            }
+            _ = provider_picker_runtime.Runtime(App).closeKeyColumn(app);
         }
 
         /// The screen is about to show another agent. The sign-in picker,
@@ -1752,15 +1767,20 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// not the agent's, and takes every key typed on screen, so it
         /// closes here as Esc closes it (`closeAuthPicker`): nothing typed on
         /// the next agent's screen reaches a field opened on this one (R4.8).
-        /// The `/provider` picker's state outside the draft closes too
-        /// (`provider_picker_runtime.abandon`), so the draft that leaves takes
-        /// no key field or team list with it. A key that already saves goes on.
+        /// The key column's line leaves the draft that leaves, even while its
+        /// key saves: the save goes on, and its end touches no composer. The
+        /// `/provider` picker's team list goes too
+        /// (`provider_picker_runtime.abandon`).
         pub fn closeAuthForScreenChange(app: *App) void {
             closeAuthPicker(app, "agent_switched");
             provider_picker_runtime.Runtime(App).abandon(app);
         }
 
-        fn composerAgentOf(app: *App) *AppAgent {
+        /// The agent whose composer the person sees: the agent on screen,
+        /// read from `agent_on_screen` and not `screenAgentOf`, since a visit
+        /// puts a hidden agent in `screen_owner` while its events run. The
+        /// composer and every menu that holds it, such as Ctrl+P, are its.
+        pub fn composerAgentOf(app: *App) *AppAgent {
             if (comptime @hasField(App, "agent_on_screen")) {
                 return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
             }

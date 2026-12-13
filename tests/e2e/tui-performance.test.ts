@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
+import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { tapeBytes } from "./render-lab/joined-stdout";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -133,7 +135,9 @@ function summary(values: readonly number[]) {
 }
 
 function stripTerminalEscapes(text: string): string {
-  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  // CSI and OSC first, then every other ECMA-35 escape, such as ESC 7 or
+  // ESC ( B, so no byte of one is left as text (FXC-4133).
+  return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g, "");
 }
 
 function frameLatency(
@@ -1171,6 +1175,10 @@ describe("tape helpers", () => {
     expect(stripTerminalEscapes("\x1b[0 q[All]")).toBe("[All]");
   });
 
+  test("stripTerminalEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+    expect(stripTerminalEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b$(Bpa04")).toBe("pa01pa02pa03pa04");
+  });
+
   test("stripTerminalEscapes removes OSC sequences ended by BEL or by ST", () => {
     expect(stripTerminalEscapes("\x1b]0;title\x07[All]")).toBe("[All]");
     expect(stripTerminalEscapes("[All]\x1b]7501;state=idle\x1b\\")).toBe("[All]");
@@ -1331,6 +1339,103 @@ describe("tape helpers", () => {
         expect((outcome as Error).message).toContain(error);
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // FXC-4196: two checks that a secret never reached the terminal searched
+  // the tape file, where a frame header sits between two writes, so a secret
+  // that fx wrote in two writes passed them unseen.
+  test("tapeHoldsText finds a text that two writes split, and one in a frame of another kind", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-secret-"));
+    try {
+      const secret = "vck_split_secret_0123456789";
+      const tapeOf = (name: string, frames: { kind: number; payload: string }[]) => {
+        const tapePath = join(dir, `${name}.fxtape`);
+        writeFileSync(tapePath, tapeBytes(frames));
+        return tapePath;
+      };
+      for (let cut = 1; cut < secret.length; cut += 1) {
+        const tapePath = tapeOf(`cut-${cut}`, [
+          { kind: 1, payload: `key ${secret.slice(0, cut)}` },
+          { kind: 1, payload: `${secret.slice(cut)} shown` },
+        ]);
+        // The file alone misses it, as the old checks did.
+        expect({ cut, held: tapeHoldsText(tapePath, secret), inFile: readFileSync(tapePath).includes(Buffer.from(secret)) })
+          .toEqual({ cut, held: true, inFile: false });
+      }
+      expect(tapeHoldsText(tapeOf("input", [{ kind: 2, payload: secret }]), secret)).toBe(true);
+      expect(tapeHoldsText(tapeOf("none", [{ kind: 1, payload: `key ${"\u2022".repeat(8)} shown` }]), secret)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("writtenBytes reads a tape whose header fx is still writing as no writes, and a bad tape as an error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const limit = TAPE_FRAME_WAIT_TIMEOUT_MS * 20;
+    try {
+      const version = Buffer.from("0.0.20");
+      const fixed = Buffer.concat([Buffer.from("FXTP\x01", "binary"), Buffer.alloc(2 + 2 + 8), Buffer.from([version.length])]);
+      const header = Buffer.concat([fixed, version]);
+      // fx creates the tape, then writes the fixed header, then the version,
+      // so a read can find the header cut at any of these bytes.
+      for (const cut of [0, 3, 5, 12, fixed.length - 1, fixed.length, header.length - 1]) {
+        const tapePath = join(dir, `header-cut-${cut}.fxtape`);
+        writeFileSync(tapePath, header.subarray(0, cut));
+        const outcome = await settledWithin(`writtenBytes of a header cut at byte ${cut}`, writtenBytes(tapePath, limit), limit / 2);
+        expect([cut, outcome]).toEqual([cut, Buffer.alloc(0)]);
+      }
+
+      const painted = join(dir, "painted.fxtape");
+      writeFileSync(painted, Buffer.concat([header, tapeFrameBytes(2, 0, "x"), tapeFrameBytes(1, 4, "paint")]));
+      expect((await writtenBytes(painted, limit)).toString()).toBe("paint");
+
+      for (const [name, bytes] of [
+        ["not-a-tape", Buffer.from("not a tape at all")],
+        ["short-not-a-tape", Buffer.from("FXQ")],
+      ] as const) {
+        const tapePath = join(dir, `${name}.fxtape`);
+        writeFileSync(tapePath, bytes);
+        const outcome = await settledWithin(`writtenBytes of the ${name} tape`, writtenBytes(tapePath, limit), limit / 2);
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toContain("invalid tape magic");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // fx records a write after the terminal takes it, so a test that read the
+  // tape once right after the screen showed a state could miss the write that
+  // drew it (FXC-4296).
+  test("writtenBytesHolding waits for a write fx records late, and names what never came", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      const tapePath = join(dir, "late.fxtape");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "screen ")]));
+      // One read misses the write, as the old checks did. It ends before the
+      // write is scheduled, so a slow read cannot see it.
+      expect((await writtenBytes(tapePath, 1_000)).includes("LATE_WRITE")).toBe(false);
+      timers.push(setTimeout(() => appendFileSync(tapePath, tapeFrameBytes(1, 4, "LATE_WRITE")), 300));
+      const held = await writtenBytesHolding(tapePath, "the late write", (bytes) => bytes.includes("LATE_WRITE"), 5_000);
+      expect(held.toString()).toBe("screen LATE_WRITE");
+
+      // A tape fx has not created yet holds nothing until it appears.
+      const created = join(dir, "created.fxtape");
+      timers.push(setTimeout(() => writeFileSync(created, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "first")])), 300));
+      expect((await writtenBytesHolding(created, "the first write", (bytes) => bytes.length > 0, 5_000)).toString()).toBe("first");
+
+      const outcome = await settledWithin(
+        "writtenBytesHolding of a write that never comes",
+        writtenBytesHolding(tapePath, "the missing write", (bytes) => bytes.includes("NEVER"), 200),
+        5_000,
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toBe(`the tape ${tapePath} did not hold the missing write within 200 ms`);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -57,7 +57,8 @@ pub fn Runtime(comptime App: type) type {
 
             // A check for an earlier credential answers for another team.
             if (state.lookup.task != null) debug_trace.logf("token_pass", "check dropped reason=credential_changed", .{});
-            state.lookup.deinit();
+            // Retired, not awaited: this runs on the input loop.
+            state.lookup.cancel();
             state.asked = named.asked;
             state.saved_as = named.saved_as;
             state.started_ms = null;
@@ -150,7 +151,7 @@ pub fn Runtime(comptime App: type) type {
                     if (app.auth.queuedPromptCredential()) |credential| {
                         if (name(app.alloc, credential.source, credential.api_key, credential.account orelse app.auth.accountId(), credential.gateway_team)) |named| {
                             const same_team = if (state.asked) |asked| std.mem.eql(u8, &asked, &named.asked) else false;
-                            state.lookup.deinit();
+                            state.lookup.cancel();
                             state.asked = named.asked;
                             state.saved_as = named.saved_as;
                             state.started_ms = null;
@@ -222,10 +223,10 @@ pub fn Runtime(comptime App: type) type {
             if (token_pass.isTokenPassProvider(served_by)) record(app, .has_pass, "served_by");
         }
 
-        /// An error the user sees: AI Gateway's denial for a team without an
-        /// active Token Pass.
-        pub fn observeErrorText(app: *App, text: []const u8) void {
-            if (token_pass.deniedCause(text) == .no_active_pass) record(app, .no_pass, "denied");
+        /// AI Gateway's 403 for a team without an active Token Pass, as the
+        /// reply's own error says (`SemanticNotice.gateway_no_active_token_pass`).
+        pub fn observeNoActivePass(app: *App) void {
+            record(app, .no_pass, "denied");
         }
 
         /// For the first prompt of a session: waits while the check that
@@ -274,9 +275,10 @@ pub fn Runtime(comptime App: type) type {
             const target = token_pass.startModelFor(current, seed.configured_model, has_pass) orelse return;
             if (std.mem.eql(u8, current, target)) return;
             debug_trace.logf("token_pass", "start model={s}", .{target});
-            // Token Pass credit pays only for standard speed; the built-in
-            // default goes back to the speed the profile chose.
-            try session_commands.Commands(App).adoptStartModel(app, agent, target, if (has_pass) false else seed.fast_mode);
+            // The speeds follow the rule `fx ask` and `fx acp` follow: the
+            // settings', then the launch's flags, and Token Pass turns off
+            // each speed that no flag set.
+            try session_commands.Commands(App).adoptStartModel(app, agent, target, token_pass.runSpeeds(startSpeedInputs(seed), has_pass));
             state.fx_moved_to_default = has_pass;
             if (!has_pass and state.default_noted) {
                 // The transcript said Token Pass is active; say what changed.
@@ -286,6 +288,23 @@ pub fn Runtime(comptime App: type) type {
                 state.default_noted = false;
             }
             try noteStartModel(app);
+        }
+
+        /// What the start model's speeds come from: the settings' speeds as
+        /// the launch read them, before its flags; the launch's
+        /// `--fast` or `--no-fast` and `--ultrafast` or `--no-ultrafast`.
+        /// The settings' ultrafast mode is FX_ULTRAFAST's, else the
+        /// settings', and holds the `--ultrafast` flag too when one was
+        /// given, which the flag overrides anyway.
+        fn startSpeedInputs(seed: anytype) token_pass.SpeedInputs {
+            return .{
+                .settings = .{
+                    .fast_mode = seed.fast_mode,
+                    .ultrafast_mode = seed.ultrafast_process_override orelse seed.configured_ultrafast_mode,
+                },
+                .fast_flag = seed.fast_process_override,
+                .ultrafast_flag = seed.launch_choices.ultrafast_mode,
+            };
         }
 
         /// Queues a start-model notice on the first instance's own worker, so
@@ -323,6 +342,22 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
         }
     };
+}
+
+test "token pass check: the start model's speed inputs take the settings, FX_ULTRAFAST, and the launch's flags" {
+    const Seed = @FieldType(@FieldType(ClosedFirstStartFakeApp, "instances"), "seed");
+    const Case = struct { name: []const u8, seed: Seed, expect: token_pass.SpeedInputs };
+    const cases = [_]Case{
+        .{ .name = "the settings alone", .seed = .{ .fast_mode = true, .configured_ultrafast_mode = true }, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true } } },
+        .{ .name = "FX_ULTRAFAST over the settings", .seed = .{ .configured_ultrafast_mode = false, .ultrafast_process_override = true }, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = true } } },
+        .{ .name = "--no-fast", .seed = .{ .fast_mode = true, .fast_process_override = false }, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = false }, .fast_flag = false } },
+        .{ .name = "--fast also sets --no-ultrafast", .seed = .{ .fast_process_override = true, .ultrafast_process_override = false, .launch_choices = .{ .ultrafast_mode = false } }, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .fast_flag = true, .ultrafast_flag = false } },
+        .{ .name = "--ultrafast also sets --no-fast", .seed = .{ .fast_mode = true, .fast_process_override = false, .ultrafast_process_override = true, .launch_choices = .{ .ultrafast_mode = true } }, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true }, .fast_flag = false, .ultrafast_flag = true } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.expect, Runtime(ClosedFirstStartFakeApp).startSpeedInputs(&case.seed));
+    }
 }
 
 test "token pass check: a Token Pass notice that could not be written counts as not shown" {
@@ -439,6 +474,10 @@ const ClosedFirstStartFakeApp = struct {
         seed: struct {
             configured_model: []const u8 = "test/configured-model",
             fast_mode: bool = false,
+            configured_ultrafast_mode: bool = false,
+            ultrafast_process_override: ?bool = null,
+            fast_process_override: ?bool = null,
+            launch_choices: struct { ultrafast_mode: ?bool = null } = .{},
         } = .{},
     } = .{},
     selected_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
@@ -955,6 +994,80 @@ test "token pass check: start asks AI Gateway's own credits lookup while the fir
     // The Codex first instance keeps its model, and its start stays open.
     try std.testing.expectEqualStrings("gpt-5.4-mini", app.selected_model.items);
     try std.testing.expect(!app.token_pass_check.start_settled);
+}
+
+test "token pass check: a credential change on the input loop retires the running check without waiting, and its late answer is never taken" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const HeldCredits = @import("../gateway/credits_lookup_testing.zig").HeldCredits;
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    var home: TempHome = undefined;
+    try home.install(alloc);
+    defer home.deinit(alloc);
+    // The old team's check answers only once released, however it is
+    // cancelled, as a slow endpoint does.
+    var old_team: HeldCredits = .{ .ignores_cancel = true, .has_pass = true };
+    var new_team: HeldCredits = .{ .has_pass = true };
+    var app: ClosedFirstStartFakeApp = .{
+        .selected_provider = .codex,
+        .model_cache = .{ .status = .unknown },
+        .token_pass_check = .{},
+        .auth = .{ .credential = .{ .source = .ai_gateway_api_key, .api_key = "vck_old", .gateway_team = "team_old" } },
+        .gateway_credits = old_team.provider(),
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    try showGatewayInstance(&app, &shown);
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+
+    Runtime(ClosedFirstStartFakeApp).start(&app);
+    const old_task = app.token_pass_check.lookup.task orelse return error.TestCheckNeverStarted;
+    // A failed yield only spins once more.
+    while (old_team.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    // Ends the old check after 2 s, or once the test sets `stop_holding`, so
+    // a start that waits for it returns, late.
+    var stop_holding: std.atomic.Value(u32) = .init(0);
+    const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &old_team, &stop_holding, 2_000 });
+    defer releaser.join();
+    defer stop_holding.store(1, .release);
+
+    app.auth.credential = .{ .source = .ai_gateway_api_key, .api_key = "vck_new", .gateway_team = "team_new" };
+    app.gateway_credits = new_team.provider();
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    Runtime(ClosedFirstStartFakeApp).start(&app);
+    input_loop_guard.leave();
+    try std.testing.expect(!old_team.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(app.token_pass_check.lookup.task != null);
+    try std.testing.expect(app.token_pass_check.lookup.task != old_task);
+
+    new_team.release();
+    var answered = false;
+    for (0..200) |_| {
+        const seen = app.token_pass_check.lookup.wakeCount();
+        if (try Runtime(ClosedFirstStartFakeApp).collect(&app)) {
+            answered = true;
+            break;
+        }
+        try app.token_pass_check.lookup.awaitFinish(seen, 100);
+    }
+    try std.testing.expect(answered);
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+
+    // The old check ends; the loop frees it and takes nothing from it.
+    stop_holding.store(1, .release);
+    old_task.done.waitUncancelable(io_mod.getIo());
+    input_loop_guard.enter();
+    const collected = Runtime(ClosedFirstStartFakeApp).collect(&app);
+    input_loop_guard.leave();
+    try std.testing.expect(!try collected);
+    try std.testing.expect(app.token_pass_check.lookup.retired == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expect(app.token_pass_check.answer == .has_pass);
 }
 
 test "token pass check: a closed Codex first instance traces no start model drop" {

@@ -28,12 +28,14 @@ const doctor_areas = @import("doctor_areas.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -719,6 +721,15 @@ fn providerLabel(provider: model_provider.ProviderId) []const u8 {
     };
 }
 
+/// The name the checks give `provider`: the gateway endpoint, by its
+/// address, while that setting is on.
+fn checkedLabel(buf: []u8, provider: model_provider.ProviderId) []const u8 {
+    if (provider == .gateway) if (gateway_endpoint.shownBaseUrl()) |base| {
+        return std.mem.print(buf, "the gateway endpoint at {s}", .{base}) catch providerLabel(provider);
+    };
+    return providerLabel(provider);
+}
+
 /// The provider and model checks from the catalog slot, read after `wait`:
 /// a request that had not finished by the deadline is a provider that could
 /// not be reached. The credential counts as accepted only when the provider
@@ -730,10 +741,11 @@ pub fn catalogChecks(
     provider: model_provider.ProviderId,
     deadline_ms: i64,
 ) !void {
-    const label = providerLabel(provider);
+    var label_buf: [96]u8 = undefined;
+    const label = checkedLabel(&label_buf, provider);
     const login = doctor_runtime.loginCommand(provider);
     if (probe.start_error) |err| {
-        try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "fx could not start the check of {s} ({s})", .{ label, @errorName(err) }), doctor_areas.Area.again(.auth));
+        try appendStaticFix(checks, alloc, .provider, .fail, try alloc.print("fx could not start the check of {s} ({f})", .{ label, error_words.of(err) }), doctor_areas.Area.again(.auth));
         return;
     }
     if (!probe.in_time) {
@@ -832,7 +844,7 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
         return timed_out;
     }
     if (c.spawn_error) |err| {
-        try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} could not be checked: fx could not start a check ({s})", .{ c.name, @errorName(err) }), "show", c.name);
+        try appendMcpCheck(checks, alloc, .fail, try alloc.print("{s} could not be checked: fx could not start a check ({f})", .{ c.name, error_words.of(err) }), "show", c.name);
         return failed;
     }
     const term = c.term orelse {
@@ -978,7 +990,7 @@ pub fn ghCheck(checks: *std.ArrayList(Check), alloc: Allocator, probe: ?*const P
         if (err == error.FileNotFound) {
             return appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "GitHub CLI not found on PATH; {s}", .{why}), "install gh from https://cli.github.com");
         }
-        return appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "GitHub CLI could not start ({s}); {s}", .{ @errorName(err), why }), "gh --version");
+        return appendStaticFix(checks, alloc, .gh, .warn, try alloc.print("GitHub CLI could not start ({f}); {s}", .{ error_words.of(err), why }), "gh --version");
     }
     if (p.stopped.load(.acquire)) {
         return appendStaticFix(checks, alloc, .gh, .warn, try fmt_rt.allocPrint(alloc, "gh repo view did not answer in {d} s", .{seconds(deadline_ms)}), see_why);
@@ -1550,6 +1562,32 @@ fn checkEveryGhOutcome(alloc: Allocator) !void {
 test "the gh check that runs out of memory at any allocation leaks nothing, however gh ended" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkEveryGhOutcome, .{});
+}
+
+test "a check fx could not start says why in words, not by the error's name" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer freeChecks(alloc, &checks);
+    var catalog: CatalogProbe = .{ .provider = undefined, .access = undefined, .endpoint = "", .model = "m", .start_error = error.AccessDenied };
+    try catalogChecks(&checks, alloc, &catalog, .gateway, 5_000);
+    var results: std.ArrayList(ServerResult) = .empty;
+    defer results.deinit(alloc);
+    var server: ProcessProbe = .{ .name = "server", .spawn_error = error.AccessDenied };
+    try serverChildChecks(&checks, &results, alloc, &.{&server}, 5_000);
+    var gh: ProcessProbe = .{ .name = "gh", .spawn_error = error.AccessDenied };
+    try ghCheck(&checks, alloc, &gh, 5_000);
+
+    var found: usize = 0;
+    for (checks.items) |check| {
+        try std.testing.expect(std.mem.find(u8, check.detail, "AccessDenied") == null);
+        if (std.mem.startsWith(u8, check.detail, "fx could not start the check of ")) {
+            try std.testing.expect(std.mem.endsWith(u8, check.detail, " (access was denied)"));
+            found += 1;
+        }
+        if (std.mem.eql(u8, check.detail, "server could not be checked: fx could not start a check (access was denied)")) found += 1;
+        if (std.mem.startsWith(u8, check.detail, "GitHub CLI could not start (access was denied); ")) found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), found);
 }
 
 test "doctor knows every status word that fx mcp list and show can write" {

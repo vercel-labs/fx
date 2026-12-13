@@ -38,10 +38,7 @@ pub const TraceCounters = struct {
 pub const RetainedTranscriptBody = frame_retention.RetainedTranscriptBody;
 pub const TranscriptBodyDisposition = frame_retention.TranscriptBodyDisposition;
 
-pub const FramePresentation = enum {
-    styled,
-    neutral,
-};
+pub const FramePresentation = frame_surface.FramePresentation;
 
 /// A frame shown in another theme than the one its rows were drawn in, as
 /// while the `/theme` list previews a theme: the cells take `recolor`'s
@@ -71,7 +68,6 @@ pub const BuildFrameOptions = struct {
     transcript_tail_painter: ?SurfacePainter = null,
     footer_painter: ?SurfacePainter = null,
     activity_painter: ?SurfacePainter = null,
-    presentation: FramePresentation = .styled,
     screen_theme: ?ScreenTheme = null,
     /// `terminal_diff.FrameCommitInput.keep_terminal_background`.
     keep_terminal_background: bool = false,
@@ -130,6 +126,7 @@ pub fn buildAndFlushFrame(
             shell.history_reset_uses_ris,
             paste_events_enabled,
         ),
+        shell.frame_presentation,
     );
     defer movement.deinit(alloc);
 
@@ -138,7 +135,7 @@ pub fn buildAndFlushFrame(
 
     try paintFrameSurface(&surface, &movement, &options);
     if (options.screen_theme) |screen| surface.recolorFxOwnedPresentation(screen.recolor, retainedArea(options.transcript_body));
-    if (options.presentation == .neutral) surface.neutralizeFxOwnedPresentation();
+    if (shell.frame_presentation == .neutral) surface.neutralizeFxOwnedPresentation();
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
@@ -153,6 +150,7 @@ pub fn buildAndFlushFrame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = &movement,
+        .presentation = shell.frame_presentation,
         .keep_terminal_background = options.keep_terminal_background,
         .sink = shell.frameSink(),
         .metrics = metrics,
@@ -430,6 +428,7 @@ const TestShell = struct {
     shadow: vt_emulator.Grid,
     shadow_vt: ?*vt_emulator.Grid,
     history_reset_uses_ris: bool = false,
+    frame_presentation: FramePresentation = .styled,
     recorded_invalidations: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     has_committed_frame: bool = false,
     committed_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
@@ -828,6 +827,7 @@ test "buildAndFlushFrame neutral presentation keeps repaint controls without sty
     var shell = try TestShell.init(std.testing.allocator, sink.sink());
     shell.bind();
     defer shell.deinit();
+    shell.frame_presentation = .neutral;
 
     var plan = testPlan();
     plan.synchronized_update = true;
@@ -841,7 +841,6 @@ test "buildAndFlushFrame neutral presentation keeps repaint controls without sty
         .plan = plan,
         .scroll_plan = testScrollPlan(0),
         .body_painter = .{ .ctx = &body, .paint = PaintCtx.painter },
-        .presentation = .neutral,
     });
 
     try std.testing.expect(result.is_committed());
@@ -1385,6 +1384,7 @@ test "traceRetainedTranscriptChanges skips scan without counters when frame_diff
         0,
         .none,
         .none,
+        .styled,
     );
     defer movement.deinit(alloc);
 

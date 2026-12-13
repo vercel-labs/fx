@@ -6,8 +6,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const display_width = @import("../../core/shared/display_width.zig");
-const vt_emulator = @import("../../core/terminal/engine.zig");
+const display_width = @import("display_width.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,6 +23,14 @@ pub const LinkSequence = union(enum) { open: []const u8, close };
 /// with no terminator or no second `;`. The one parser of OSC 8 for every
 /// writer (R1.8).
 pub fn linkSequence(sequence: []const u8) ?LinkSequence {
+    const address = linkAddress(sequence) orelse return null;
+    return if (address.len == 0) .close else .{ .open = sequence };
+}
+
+/// The address that `sequence`, one whole OSC 8 sequence, links to: what
+/// follows its second `;`, up to its terminator, and empty for a close.
+/// Null where `linkSequence` is null.
+pub fn linkAddress(sequence: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, sequence, osc8_prefix)) return null;
     const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
         1
@@ -33,7 +41,7 @@ pub fn linkSequence(sequence: []const u8) ?LinkSequence {
     if (sequence.len < osc8_prefix.len + terminator_len) return null;
     const payload = sequence[osc8_prefix.len .. sequence.len - terminator_len];
     const separator = std.mem.findScalar(u8, payload, ';') orelse return null;
-    return if (separator + 1 == payload.len) .close else .{ .open = sequence };
+    return payload[separator + 1 ..];
 }
 
 /// Sets `active` to the link open after `fragment`, from the one open
@@ -146,8 +154,9 @@ fn appendLeavingOut(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8
 
 /// Where the last cell that the row `text` draws ends, or 0 when it draws
 /// none: the escape sequences and zero-width characters after it draw no
-/// cell, as `rowFirstCell` reads them.
-fn rowCellsEnd(text: []const u8) usize {
+/// cell, as `rowFirstCell` reads them. An opener from here on is one that
+/// `appendRowText` leaves out.
+pub fn rowCellsEnd(text: []const u8) usize {
     var cells_end: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
@@ -189,6 +198,40 @@ fn nextLeftOut(bytes: []const u8, from: usize, cells_end: usize, held: *?[]const
         }
     }
     return null;
+}
+
+// From #6048's review (FXC-4316): each edge of an OSC 8, read as the
+// terminal reads it.
+test "linkAddress reads an OSC 8's address, and null for one the terminal reads as no link" {
+    const cases = [_]struct { sequence: []const u8, address: ?[]const u8 }{
+        .{ .sequence = "", .address = null },
+        .{ .sequence = "\x1b]8;", .address = null },
+        .{ .sequence = "\x1b]8;\x07", .address = null },
+        .{ .sequence = "\x1b]8;\x1b\\", .address = null },
+        // No second `;`.
+        .{ .sequence = "\x1b]8;id=1\x07", .address = null },
+        // A bare ESC, a backslash with no ESC, or nothing at the end.
+        .{ .sequence = "\x1b]8;;https://a.example\x1b", .address = null },
+        .{ .sequence = "\x1b]8;;https://a.example\\", .address = null },
+        .{ .sequence = "\x1b]8;;https://a.example", .address = null },
+        .{ .sequence = "\x1b]9;;https://a.example\x07", .address = null },
+        // A close, with either terminator.
+        .{ .sequence = "\x1b]8;;\x1b\\", .address = "" },
+        .{ .sequence = "\x1b]8;;\x07", .address = "" },
+        .{ .sequence = "\x1b]8;;https://a.example\x07", .address = "https://a.example" },
+        // Only the first `;` ends the parameters; the address keeps the rest.
+        .{ .sequence = "\x1b]8;id=1;https://a.example/b;c\x1b\\", .address = "https://a.example/b;c" },
+        .{ .sequence = "\x1b]8;id=1:x=2;;\x07", .address = ";" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.sequence)});
+        const address = linkAddress(case.sequence);
+        try std.testing.expectEqual(case.address == null, address == null);
+        if (case.address) |want| try std.testing.expectEqualStrings(want, address.?);
+        const effect = linkSequence(case.sequence);
+        try std.testing.expectEqual(case.address == null, effect == null);
+        if (case.address) |want| try std.testing.expectEqual(want.len == 0, effect.? == .close);
+    }
 }
 
 test "appendRowText leaves out each opener after the row's last cell and each close that closes nothing" {
@@ -273,6 +316,13 @@ pub const test_texts = [_]TestText{
     // From #5352's deep review: a one-row cut that keeps a close with no link
     // open, as the activity label's does.
     .{ .text = "ooo" ++ link_close ++ "oooooooooooo" },
+    // From #5491's deep review (FXC-3834): the card skipped a row of only
+    // spaces wider than the row without the link that its sequences open or
+    // close, and read only a close that ends in ST right before a cut.
+    .{ .text = "ooo " ++ test_link_b ++ "      bbb" ++ link_close, .linked_spaces = true },
+    .{ .text = test_link_a ++ "aaa " ++ link_close ++ "      ooo", .linked_spaces = true },
+    .{ .text = test_link_a ++ "aaaa\x1b]8;;\x07oooo" },
+    .{ .text = test_link_a ++ "aaaa\x1b]8;id=k1;\x1b\\oooo" },
 };
 
 /// FXC-3672: at a cut, a zero-width mark stays on the row above, and the
