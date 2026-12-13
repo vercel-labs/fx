@@ -47,6 +47,7 @@ from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
 from scripts.tests.sigterm import default_sigterm
+from scripts.tests.workflow_text import has_line, step_or_empty, step_start, workflow_job, workflow_step
 
 
 class RetriedArtifactTests(unittest.TestCase):
@@ -161,6 +162,36 @@ def _job(workflow: str, job: str) -> str:
     return re.split(r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
 
 
+COLLECT_STEP = "      - name: Collect fx crash reports\n"
+# The pgso-macos-arm64.yml jobs that run fx, each with its evidence folder and
+# the step that uploads it.
+CRASH_REPORT_JOBS = (
+    ("train", "fx-pgso-training", "      - name: Upload training evidence\n"),
+    ("behavior", "fx-pgso-behavior", "      - name: Upload behavior evidence\n"),
+)
+UPLOAD_ARTIFACT = re.compile(r"(?m)^        uses: actions/upload-artifact@")
+
+
+def crash_report_problems(workflow: str) -> list[str]:
+    """Every way pgso-macos-arm64.yml, whose text is `workflow`, could lose
+    the crash reports macOS wrote in a job that runs fx: no step that collects
+    them into the job's evidence folder, a collection after the upload, or an
+    upload that leaves the folder out."""
+    found = []
+    for job, output, upload_line in CRASH_REPORT_JOBS:
+        job_text = workflow_job(workflow, job)
+        folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+        collect = step_or_empty(job_text, COLLECT_STEP)
+        upload = step_or_empty(job_text, upload_line)
+        if not collect.startswith(f'        if: always()\n        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n'):
+            found.append(f"{job}: no step collects the crash reports into {folder}")
+        elif step_start(job_text, upload_line) < step_start(job_text, COLLECT_STEP):
+            found.append(f"{job}: the crash reports are collected after the upload")
+        if UPLOAD_ARTIFACT.search(upload) is None or not has_line(upload, f"${{{{ runner.temp }}}}/{folder}", "            "):
+            found.append(f"{job}: the upload leaves out {folder}")
+    return found
+
+
 class WorkflowContractTests(unittest.TestCase):
     workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
 
@@ -249,22 +280,31 @@ class WorkflowContractTests(unittest.TestCase):
                 )
 
     def test_fx_jobs_upload_the_crash_reports_macos_wrote(self) -> None:
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        workflow = (repo_root / ".github/workflows/pgso-macos-arm64.yml").read_text()
-        for job, output in (("train", "fx-pgso-training"), ("behavior", "fx-pgso-behavior")):
-            with self.subTest(job=job):
-                job_body = re.split(
-                    r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1
-                )[0]
-                before_upload, upload = job_body.split("uses: actions/upload-artifact@", 1)
-                folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
-                self.assertIn(
-                    "      - name: Collect fx crash reports\n"
-                    "        if: always()\n"
-                    f'        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n',
-                    before_upload,
-                )
-                self.assertIn(f"            ${{{{ runner.temp }}}}/{folder}\n", upload)
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        self.assertEqual([], crash_report_problems(workflow))
+        folder = "fx-pgso-training-${{ matrix.id }}/crash-reports"
+        collect = COLLECT_STEP + workflow_step(workflow, COLLECT_STEP)
+        upload_line = CRASH_REPORT_JOBS[0][2]
+        upload = upload_line + workflow_step(workflow, upload_line)
+        broken = {
+            f"train: no step collects the crash reports into {folder}": workflow.replace(collect, "", 1),
+            "train: the crash reports are collected after the upload": workflow.replace(collect + upload, upload + collect, 1),
+            f"train: the upload leaves out {folder}": workflow.replace(f"            ${{{{ runner.temp }}}}/{folder}\n", "", 1),
+        }
+        for problem, text in broken.items():
+            with self.subTest(problem=problem):
+                self.assertNotEqual(workflow, text)
+                self.assertEqual([problem], crash_report_problems(text))
+
+    def test_a_comment_that_names_the_collect_step_is_not_the_step(self) -> None:
+        # The deep review of #6030: the step's text matched with its name line
+        # at the end of a longer line, here a comment in a renamed step.
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        renamed = workflow.replace(COLLECT_STEP, f"      - name: Collect reports\n        #{COLLECT_STEP}", 1)
+        self.assertEqual(
+            ["train: no step collects the crash reports into fx-pgso-training-${{ matrix.id }}/crash-reports"],
+            crash_report_problems(renamed),
+        )
 
     def test_crash_report_collection_copies_only_fx_reports(self) -> None:
         script = pathlib.Path(__file__).resolve().parents[1] / "collect-crash-reports.sh"
