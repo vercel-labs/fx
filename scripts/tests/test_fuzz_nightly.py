@@ -510,6 +510,22 @@ class FuzzTargetTests(unittest.TestCase):
 
             self.assertEqual(("hang", 0), (result["status"], result["rounds"]))
 
+    def test_an_escape_that_is_not_sgr_hides_no_command_line(self) -> None:
+        # A CSI such as ESC [ 2 K or ESC [ ? 25 l, and an ECMA-35 escape such as
+        # ESC ( B or ESC 7, go whole too, so the last command still says what
+        # the build was doing (#6025's gate).
+        escapes = "\x1b[2K\x1b[?25l\x1b(B\x1b7"
+        for output, status in ((STARTED_TEST, "hang"), (INSTRUMENTED_COMPILE, "build-error")):
+            last_start = output.rstrip("\n").rfind("\n") + 1
+            hidden = output[:last_start] + escapes + output[last_start:]
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                runner = FakeRunner([Outcome(hidden, None)])
+
+                result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+                self.assertEqual((status, 0), (result["status"], result["rounds"]))
+
     def build_that_hangs(self, root: pathlib.Path) -> tuple[dict, list[list[str]], str]:
         """`fuzz_target` with a build that starts its test, which then hangs
         on an input it replays until the build's limit stops it. Returns the

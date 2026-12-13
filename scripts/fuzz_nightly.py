@@ -63,10 +63,11 @@ INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 TEST_START_LINE = re.compile(r"^info\(verbose\): .* --seed=0x[0-9a-f]+ --listen=-$")
 # The prefix of every command line `zig build --verbose` prints.
 VERBOSE_PREFIX = "info(verbose): "
-# An SGR escape. Under CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even
-# when its output is a pipe (Zig 0.17 `std.Io.Terminal.detect`), so the lines
-# are read with these taken out.
-SGR_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+# A CSI, whole, or any other ECMA-35 escape, such as ESC 7 or ESC ( B. Under
+# CLICOLOR_FORCE, Zig colors `info` and `(verbose): ` even when its output is a
+# pipe (Zig 0.17 `std.Io.Terminal.detect`), so the lines are read with every
+# escape taken out, not only the color ones, and no escape hides a command.
+TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
@@ -344,7 +345,7 @@ def _test_started(output: str) -> bool:
     the last command it printed says what was running."""
     last = None
     for line in output.splitlines():
-        line = SGR_ESCAPE.sub("", line)
+        line = TERMINAL_ESCAPE.sub("", line)
         if line.startswith(VERBOSE_PREFIX):
             last = line
     return last is not None and TEST_START_LINE.match(last) is not None
