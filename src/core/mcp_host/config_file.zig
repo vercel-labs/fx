@@ -194,8 +194,8 @@ pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
         else => return err,
     };
     defer f.close(io_mod.getIo());
-    // readFileToEnd refuses a file of its limit or more.
-    return try io_mod.readFileToEnd(alloc, &f, max_read_bytes + 1);
+    // readFileToEndPassingCancel refuses a file of its limit or more.
+    return try io_mod.readFileToEndPassingCancel(alloc, &f, max_read_bytes + 1);
 }
 
 const profile_lock_deadline_ms: u64 = 2_000;

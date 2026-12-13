@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from typing import NamedTuple
 
-from scripts.tests.workflow_text import WORKFLOWS, workflow_step
+from scripts.tests.workflow_text import WORKFLOWS, step_start, workflow_step
 
 CI = WORKFLOWS / "ci.yml"
 STEP = "      - name: Install E2E system dependencies\n"
@@ -100,7 +100,8 @@ class Run(NamedTuple):
 
 def step_script(workflow: str) -> str:
     """The run script of the step, with its 10-space indent removed."""
-    if workflow.count(STEP) != 1:
+    start = step_start(workflow, STEP)
+    if start == -1 or step_start(workflow[start + len(STEP) :], STEP) != -1:
         raise AssertionError("ci.yml must have exactly one Install E2E system dependencies step")
     lines = workflow_step(workflow, STEP).splitlines()
     start = lines.index(RUN_LINE)
@@ -192,6 +193,32 @@ UPDATE_DIRECT = ("update", False)
 UPDATE_AZURE = ("update", True)
 INSTALL_DIRECT = ("install", False)
 INSTALL_AZURE = ("install", True)
+
+
+class StepScriptTests(unittest.TestCase):
+    # The deep review of #6054: a deeper copy of the step's name line, as in a
+    # block scalar, counted as a second step.
+    DOC_STEP = "      - name: Doc\n        run: |\n" + "    " + STEP
+
+    def setUp(self) -> None:
+        self.workflow = CI.read_text(encoding="utf-8")
+
+    def test_a_deeper_copy_of_the_name_line_is_not_a_second_step(self) -> None:
+        decoy = self.workflow.replace(STEP, self.DOC_STEP + STEP, 1)
+        self.assertNotEqual(self.workflow, decoy)
+        self.assertEqual(step_script(self.workflow), step_script(decoy))
+
+    def test_a_renamed_step_fails_even_with_a_deeper_copy_of_its_name(self) -> None:
+        renamed = self.workflow.replace(STEP, self.DOC_STEP + "      - name: Install dependencies\n", 1)
+        self.assertNotEqual(self.workflow, renamed)
+        with self.assertRaisesRegex(AssertionError, "exactly one Install E2E system dependencies step"):
+            step_script(renamed)
+
+    def test_two_whole_steps_fail(self) -> None:
+        step = STEP + workflow_step(self.workflow, STEP)
+        twice = self.workflow.replace(step, step + step, 1)
+        with self.assertRaisesRegex(AssertionError, "exactly one Install E2E system dependencies step"):
+            step_script(twice)
 
 
 @unittest.skipUnless(RUNNABLE, "needs bash and GNU sed")

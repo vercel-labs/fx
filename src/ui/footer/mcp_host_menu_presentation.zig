@@ -79,6 +79,9 @@ pub const Projection = struct {
     /// The phase of fx's animation, which blinks the working marker of a
     /// server that loads.
     marker_phase: i16 = 0,
+    /// A changed config loads in the background: the list shows the servers
+    /// it has, and a row says the change is on its way.
+    reloading: bool = false,
 
     pub fn active(p: Projection) bool {
         return p.state.active;
@@ -92,6 +95,7 @@ pub const Projection = struct {
         if (!p.active()) return false;
         switch (p.state.screen) {
             .list => {
+                if (p.reloading) return true;
                 var buf: [256]menu.Row = undefined;
                 for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
                     if (loads(r)) return true;
@@ -167,7 +171,7 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
             // Every server's lines, filtered or not, so typing never shrinks the list.
             var buf: [256]menu.Row = undefined;
             const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, &buf)), 1);
-            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0));
+            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
         },
         .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
@@ -389,13 +393,15 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
         const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
         return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, row_indent);
     }
+    const tail = @as(u16, @intFromBool(has_note)) + @intFromBool(p.reloading);
+    if (p.reloading and index == row_count -| (1 + @as(u16, @intFromBool(has_note)))) return reloadingRow(alloc, width, p.marker_phase);
     if (p.rows.len == 0) return menu_frame.composeMessageRowAt(
         alloc,
         if (index == 1) "no MCP servers." else "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
         width,
         row_indent,
     );
-    const body = row_count - 1 - @as(u16, @intFromBool(has_note));
+    const body = row_count -| (1 + tail);
     if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRowAt(alloc, "no matching servers.", width, row_indent) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
     // The window keeps the selection in view.
@@ -407,6 +413,24 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
         return if (line == 0) listHeading(alloc, "Needs attention", width) else .empty;
     return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
 }
+
+/// The row under the servers while a changed config loads: fx's working
+/// marker, then what it waits for, dim like the config note.
+fn reloadingRow(alloc: Allocator, width: u16, marker_phase: i16) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendNTimes(alloc, ' ', @min(row_indent, width));
+    const room = @as(usize, width) -| row_indent;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    // The marker closes its own color, so the text takes the row's again.
+    if (marker_width > 0) try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, reloading_text, room - marker_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+const reloading_text = "loading the changed config…";
 
 /// The width of a row's name column.
 fn nameWidth(width: u16) usize {
@@ -773,13 +797,16 @@ fn drawnText(alloc: Allocator, raw: []const u8) ![]const u8 {
 /// never inside a character, keeping a word that ends right before a space,
 /// with no space at its end. A unit wider than `cols` takes a line alone. A
 /// cut inside a word moves back to the start of a visible escape it would
-/// split, so `\x01` never shows as `\x0` and `1`.
+/// split, so `\x01` never shows as `\x0` and `1`. Rows of only zero-width
+/// characters go with the break next to them (`display_width.zeroWidthRowsLenAtLineStart`).
 fn nextWrapped(rest: *[]const u8, cols: usize) []const u8 {
-    const text = rest.*;
+    // After a break the rest has none left, so this skips only at the start.
+    const text = rest.*[display_width.zeroWidthRowsLenAtLineStart(rest.*, cols)..];
     var line = display_width.wrapCutIgnoringAnsi(text, cols);
     if (line.len == 0) line = text[0..display_width.displayUnitAt(text, 0).byte_len];
     if (line.len < text.len and text[line.len] != ' ') line = text[0..escapeStartBefore(text, line.len)];
-    rest.* = std.mem.trimStart(u8, text[line.len..], " ");
+    const after = std.mem.trimStart(u8, text[line.len..], " ");
+    rest.* = after[display_width.zeroWidthRowsLenAfterBreak(after, cols)..];
     return line;
 }
 
@@ -1442,6 +1469,26 @@ test "an approval target line never ends in the spaces of its wrap point" {
         try testing.expectEqual(@as(usize, 4), lines.len);
         try testing.expectEqualStrings(case.first, lines[2].text);
         try testing.expectEqualStrings(case.second, lines[3].text);
+    }
+}
+
+// From #5544's deep review (FXC-3890): a mark that a break left alone, such
+// as one between two spaces, took a row of its own in a wrapped target or
+// address, which drew blank.
+test "a wrapped approval target leaves no blank row for a mark that a break leaves alone" {
+    const Case = struct { text: []const u8, rows: []const []const u8 };
+    const cases = [_]Case{
+        .{ .text = "abc \u{301} def", .rows = &.{ "abc", "def" } },
+        .{ .text = "abc \u{301}", .rows = &.{"abc"} },
+        .{ .text = "\u{301} def", .rows = &.{"def"} },
+        // A target of only a mark keeps its row.
+        .{ .text = "\u{301}", .rows = &.{"\u{301}"} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        var rest = case.text;
+        for (case.rows) |row| try testing.expectEqualStrings(row, nextWrapped(&rest, 3));
+        try testing.expectEqual(@as(usize, 0), rest.len);
     }
 }
 
@@ -2745,6 +2792,45 @@ test "no servers points to /mcp add" {
         \\
     , text);
     try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
+}
+
+test "while a changed config loads, the list shows the servers it has and a row with the marker that says so" {
+    var ctx = testStatus("context7", .ready);
+    ctx.tools = 2;
+    const rows = [_]menu.Row{.{ .status = ctx }};
+    var p: Projection = .{ .rows = &rows, .notes = 1 };
+    menu.open(&p.state);
+    try testing.expect(!p.showsLoading());
+    p.reloading = true;
+    try testing.expect(p.showsLoading());
+    const text = try render(p, 80);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  context7              ready · 2 tools         profile
+        \\  • loading the changed config…
+        \\  1 config note: /mcp list shows it
+        \\
+    , text);
+
+    // With no server yet, as after `fx mcp add` in a shell.
+    p.rows = &.{};
+    p.notes = 0;
+    const empty = try render(p, 80);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
+        \\  • loading the changed config…
+        \\
+    , empty);
+
+    // Every row fits a narrow panel.
+    const narrow = try render(p, 12);
+    testing.allocator.free(narrow);
 }
 
 test "a server that needs a login says so, once" {

@@ -835,7 +835,8 @@ pub const Catalog = struct {
                 if (!schema.validId(name)) continue;
                 if (std.mem.eql(u8, folder, ".tmp")) {
                     const st = s.stat(dir, name) catch continue;
-                    if (now - st.mtime_ms < sweep_after_ms) continue;
+                    // A file system can report any time; a far one must not overflow (R3.1).
+                    if (now -| st.mtime_ms < sweep_after_ms) continue;
                 }
                 s.deleteTree(dir, name) catch |io_err| return storage.ioFault(io_err);
                 swept += 1;
@@ -1462,6 +1463,42 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 0), page.items.len);
+    }
+
+    test "a rebuild's sweep takes a .tmp entry's far time without overflow: one far past is old, one far future is young" {
+        // tmpfs keeps any time; a disk file system clamps these, so the test needs it.
+        var shm = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return error.SkipZigTest;
+        defer shm.close(io);
+        var random_bytes: [8]u8 = undefined;
+        io.random(&random_bytes);
+        const hex = std.fmt.bytesToHex(random_bytes, .lower);
+        var name_buf: [48]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "fx-catalog-mtime-{s}", .{&hex});
+        shm.createDir(io, name, .default_dir) catch return error.SkipZigTest;
+        // A defer cannot return the error; a folder left here holds only an empty store.
+        defer shm.deleteTree(io, name) catch {};
+        var base = try shm.openDir(io, name, .{});
+        defer base.close(io);
+        try base.createDirPath(io, "sessions/v2/.tmp/farpast");
+        try base.createDirPath(io, "sessions/v2/.tmp/farfuture");
+        const far_ns: i96 = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+        for ([_]struct { path: []const u8, ns: i96 }{
+            .{ .path = "sessions/v2/.tmp/farpast", .ns = -far_ns },
+            .{ .path = "sessions/v2/.tmp/farfuture", .ns = far_ns },
+        }) |case| {
+            const at: std.Io.Timestamp = .{ .nanoseconds = case.ns };
+            try base.setTimestamps(io, case.path, .{ .follow_symlinks = false, .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
+            if ((try base.statFile(io, case.path, .{ .follow_symlinks = false })).mtime.nanoseconds != case.ns) return error.SkipZigTest;
+        }
+        const root_path = try std.mem.concat(gpa, u8, &.{ "/dev/shm/", name, "/sessions/v2" });
+        defer gpa.free(root_path);
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+
+        const rebuilt = try m.rebuild();
+        try testing.expectEqual(@as(u64, 1), rebuilt.swept);
+        try testing.expectError(error.FileNotFound, base.access(io, "sessions/v2/.tmp/farpast", .{}));
+        try base.access(io, "sessions/v2/.tmp/farfuture", .{});
     }
 
     test "a listing returns its answer when the index cannot be written (D107)" {

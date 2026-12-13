@@ -5,6 +5,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
@@ -121,11 +122,11 @@ pub fn Runtime(comptime App: type) type {
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
                 } else if (!isNoticeOnlyError(err)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                         .topic = "",
                         .tone = .@"error",
                         .body = body,
@@ -214,15 +215,22 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn runWorkerLoop(app: *App, agent: *AppAgent) void {
+            // Last, after the loop's own last event: the exit waits for this
+            // with its deadline (`Agent.waitWorkerEnded`).
+            defer markWorkerEnded(agent);
             workerLoop(app, agent) catch |err| {
                 const body = formatErrorBody(std.heap.c_allocator, "fx hit an internal error", err) catch return;
                 defer std.heap.c_allocator.free(body);
-                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                     .topic = "",
                     .tone = .@"error",
                     .body = body,
                 } }) catch return;
             };
+        }
+
+        fn markWorkerEnded(agent: anytype) void {
+            if (comptime @hasField(@TypeOf(agent.*), "worker_ended")) agent.worker_ended.set(io_mod.getIo());
         }
 
         fn workerLoop(app: *App, agent: *AppAgent) !void {
@@ -237,11 +245,11 @@ pub fn Runtime(comptime App: type) type {
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
                     } else if (!isNoticeOnlyError(err)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                             .topic = "",
                             .tone = .@"error",
                             .body = body,
@@ -400,7 +408,7 @@ test "formatToolExecutionError includes detail for ImageTooLarge" {
     const Rt = Runtime(DummyApp);
     const msg = try Rt.formatToolExecutionError(alloc, "image_tool", error.ImageTooLarge);
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "image exceeds") != null);
+    try std.testing.expect(std.mem.find(u8, msg, image_attachments.image_too_large_notice) != null);
 }
 
 test "formatToolExecutionError generic error has no detail" {

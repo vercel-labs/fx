@@ -17,6 +17,7 @@ const wire = @import("../protocol/wire.zig");
 const elicitation_url = @import("../protocol/elicitation_url.zig");
 const Budget = @import("budget.zig").Budget;
 const Read = @import("budget.zig").Read;
+const Wiping = @import("wiping.zig").Wiping;
 const host_api = @import("../host.zig");
 
 pub const Options = struct {
@@ -229,7 +230,7 @@ pub const Client = struct {
     /// for one to end, in order.
     pub fn send(c: *Client, key: u64, method: Method, body: ?[]const u8, headers: []const std.http.Header) Error!void {
         const slot = try c.claim(key, method);
-        errdefer slot.state = .free;
+        errdefer freeSlot(slot);
         const a = slot.arena.allocator();
         const all = try a.alloc(std.http.Header, headers.len + c.options.headers.len);
         for (headers, 0..) |h, i| all[i] = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
@@ -245,7 +246,7 @@ pub const Client = struct {
     /// `fetched`; redirects aren't followed.
     pub fn fetch(c: *Client, key: u64, method: Method, url: []const u8, body: ?[]const u8, content_type: []const u8, headers: []const std.http.Header) Error!void {
         const slot = try c.claim(key, method);
-        errdefer slot.state = .free;
+        errdefer freeSlot(slot);
         const a = slot.arena.allocator();
         const uri = try parseUrl(try a.dupe(u8, url));
         const all = try a.alloc(std.http.Header, headers.len);
@@ -256,12 +257,12 @@ pub const Client = struct {
         if (c.running < c.options.max_in_flight) try c.start(slot);
     }
 
-    /// A free slot for request `key`, its arena emptied, waiting to start.
+    /// A free slot for request `key`, waiting to start. Its arena is empty, as
+    /// `freeSlot` left it.
     fn claim(c: *Client, key: u64, method: Method) Error!*Slot {
         const slot = for (c.slots) |*s| {
             if (s.state == .free) break s;
         } else return error.TooManyInFlight;
-        _ = slot.arena.reset(.retain_capacity);
         c.sent += 1;
         slot.* = .{ .state = .waiting, .key = key, .order = c.sent, .method = method, .arena = slot.arena };
         return slot;
@@ -299,7 +300,7 @@ pub const Client = struct {
                 s.future.cancel(c.io);
                 c.running -= 1;
             }
-            s.state = .free;
+            freeSlot(s);
         };
         c.startWaiting();
     }
@@ -394,10 +395,19 @@ pub const Client = struct {
     fn settle(c: *Client, key: u64) void {
         for (c.slots) |*s| if (s.state == .running and s.key == key) {
             s.future.await(c.io);
-            s.state = .free;
+            freeSlot(s);
             c.running -= 1;
         };
         c.startWaiting();
+    }
+
+    /// Frees `slot` for the next request. Its arena goes back now, through
+    /// `wiping`, so the copies of a request's headers and body, its
+    /// credential among them, go when it ends, not at the slot's next
+    /// request or the client's end (`RULES.md` R4.8).
+    fn freeSlot(slot: *Slot) void {
+        _ = slot.arena.reset(.free_all);
+        slot.state = .free;
     }
 
     fn inFlight(c: *const Client, key: u64) bool {
@@ -497,7 +507,9 @@ pub const Client = struct {
             return .{ .status = status, .how = .rejected, .challenge = challenge.toOwnedSlice(c.gpa) catch return .{ .status = status, .how = .broken } };
         if (status == 202) return .{ .status = status, .how = .accepted };
         const content_type = response.head.content_type orelse "";
+        // An answer can quote the credential its request carried.
         var transfer: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
         if (std.ascii.startsWithIgnoreCase(content_type, "text/event-stream")) {
             if (status / 100 == 2) try c.put(.{ .opened = key });
@@ -660,7 +672,13 @@ pub const Client = struct {
             }
             // A move wipes the block it leaves.
             try body.ensureUnusedCapacity(c.wiping.allocator(), step);
-            const n = reader.readSliceShort(body.unusedCapacitySlice()[0..step]) catch return error.ReadFailed;
+            const dest = body.unusedCapacitySlice()[0..step];
+            // A read that fails, or that a cancel ends, can first copy part
+            // of the answer here, past the length `freeWiped` wipes.
+            const n = reader.readSliceShort(dest) catch {
+                std.crypto.secureZero(u8, dest);
+                return error.ReadFailed;
+            };
             body.items.len += n;
             if (n < step) return;
         }
@@ -705,7 +723,9 @@ pub const Client = struct {
         if (challenge.items.len > 0) got.challenge = challenge.toOwnedSlice(c.gpa) catch null;
         // The head's bytes don't outlive reading the body.
         if (response.head.content_type) |media| got.media = c.gpa.dupe(u8, media) catch null;
+        // A fetch's answer can be the tokens themselves.
         var transfer: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         got.body = response.reader(&transfer).allocRemaining(c.wiping.allocator(), .limited(1 << 20)) catch |err| {
             if (err == error.ReadFailed and req.connection != null and connectionCanceled(req.connection.?)) return error.Canceled;
             return got;
@@ -795,44 +815,9 @@ test {
     std.testing.refAllDecls(Client);
 }
 
-/// An allocator that wipes every block before it gives it back to `child`.
-/// `resize` and `remap` succeed only for growth in place, so a block that
-/// has to move or shrink is copied by its caller and the old one freed, and
-/// so wiped, never handed to a realloc that frees it as it is. Blocks come
-/// straight from `child`, so one may be freed through `child` once wiped.
-/// The engine imports only `std`, so it keeps this one of its own.
-const Wiping = struct {
-    child: std.mem.Allocator,
-
-    fn allocator(w: *Wiping) std.mem.Allocator {
-        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const w: *Wiping = @ptrCast(@alignCast(ctx));
-        return w.child.rawAlloc(len, a, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const w: *Wiping = @ptrCast(@alignCast(ctx));
-        // A shrink would give its tail back unwiped.
-        if (new_len < memory.len) return false;
-        return w.child.rawResize(memory, a, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        return if (resize(ctx, memory, a, new_len, ra)) memory.ptr else null;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
-        const w: *Wiping = @ptrCast(@alignCast(ctx));
-        std.crypto.secureZero(u8, @volatileCast(memory));
-        w.child.rawFree(memory, a, ra);
-    }
-};
-
 /// Frees an answer's buffer, wiping its items. Nothing past them ever held a
-/// byte: `readBody` and `SseLines.read` only append, the SSE parser wipes
+/// byte: `readBody` and `SseLines.read` only append, `readBody` wipes what a
+/// failed read copied past the items, the SSE parser wipes
 /// what it cuts, and the budget wipes its spare when it keeps it. So only the
 /// bytes used are wiped, never the room `readBody` reserves past them.
 fn freeWiped(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) void {
@@ -861,11 +846,50 @@ fn takeWiped(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) std.mem.Allocator
 /// never read. `std.http` reads such an answer to its end to keep the
 /// connection, and one without a length runs until the server closes it, so
 /// that read could wait forever; Zig 0.17.0 closed the connection instead.
+/// A connection kept for the next request is wiped of what it holds of `req`.
 fn endRequest(req: *std.http.Client.Request) void {
     if (req.method.requestHasBody() and req.reader.state == .received_head) {
         if (req.connection) |connection| connection.closing = true;
     }
+    const client = req.client;
+    const kept_node: ?*std.DoublyLinkedList.Node = if (req.connection) |connection| &connection.pool_node else null;
     req.deinit();
+    if (kept_node) |node| wipeIfIdle(client, node);
+}
+
+/// A connection kept for the next request holds the last request's head and
+/// body, with their credentials, and the last answer, such as a token
+/// endpoint's, so those bytes are wiped while it waits (`RULES.md` R4.8).
+/// `std.http` reads the rest of the answer and puts the connection back in
+/// the pool inside `deinit`, and another request can take it from there at
+/// once, so the wipe runs after `deinit`, under the pool's lock, and only on
+/// a connection still waiting there. The node is only compared: a connection
+/// closed instead of kept is freed, and is never read. The engine imports
+/// only `std`, so it keeps this copy of `src/core/shared/http_pool.zig`'s.
+fn wipeIfIdle(client: *std.http.Client, kept_node: *std.DoublyLinkedList.Node) void {
+    const pool = &client.connection_pool;
+    pool.mutex.lockUncancelable(client.io);
+    defer pool.mutex.unlock(client.io);
+    var next = pool.free.first;
+    while (next) |node| : (next = node.next) {
+        if (node != kept_node) continue;
+        wipeSpent(@alignCast(@fieldParentPtr("pool_node", node)));
+        return;
+    }
+}
+
+/// Zeroes what an idle connection's plaintext buffers hold that no read or
+/// write needs again: all that its writer sent, and all that its reader
+/// handed out or holds past what it read. Bytes read but not yet handed out
+/// stay for the next read, where `closedByServer` looks, and the buffer
+/// positions do not change. Under TLS these are the buffers before
+/// encryption and after decryption.
+fn wipeSpent(connection: *std.http.Client.Connection) void {
+    const writer = connection.writer();
+    std.crypto.secureZero(u8, writer.buffer[writer.end..]);
+    const reader = connection.reader();
+    std.crypto.secureZero(u8, reader.buffer[0..reader.seek]);
+    std.crypto.secureZero(u8, reader.buffer[reader.end..]);
 }
 
 fn now(io: Io) i64 {
@@ -1264,6 +1288,117 @@ test "a fetch that sends a credential gives back wiped every block that held it,
     try scan.expectWiped();
 }
 
+/// `testing.allocator` that keeps a list of the blocks it handed out and has
+/// not got back, so a test can ask whether a block still held holds `needle`.
+/// Safe to use from the client's tasks. For the engine's tests only.
+const HeldScan = struct {
+    needle: []const u8,
+    lock: std.atomic.Value(bool) = .init(false),
+    blocks: [max_blocks][]u8 = undefined,
+    len: usize = 0,
+
+    const max_blocks = 256;
+
+    fn allocator(s: *HeldScan) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn take(s: *HeldScan) void {
+        while (s.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn give(s: *HeldScan) void {
+        s.lock.store(false, .release);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *HeldScan = @ptrCast(@alignCast(ctx));
+        const p = testing.allocator.rawAlloc(len, a, ra) orelse return null;
+        s.take();
+        defer s.give();
+        // A block the list can't name would go unchecked, so it fails instead.
+        if (s.len == max_blocks) {
+            testing.allocator.rawFree(p[0..len], a, ra);
+            return null;
+        }
+        s.blocks[s.len] = p[0..len];
+        s.len += 1;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *HeldScan = @ptrCast(@alignCast(ctx));
+        s.take();
+        for (s.blocks[0..s.len], 0..) |b, i| if (b.ptr == memory.ptr) {
+            s.blocks[i] = s.blocks[s.len - 1];
+            s.len -= 1;
+            break;
+        };
+        s.give();
+        testing.allocator.rawFree(memory, a, ra);
+    }
+
+    /// How many blocks still held hold `needle`.
+    fn holding(s: *HeldScan) usize {
+        s.take();
+        defer s.give();
+        var count: usize = 0;
+        for (s.blocks[0..s.len]) |b| {
+            if (std.mem.find(u8, b, s.needle) != null) count += 1;
+        }
+        return count;
+    }
+};
+
+/// Answers `count` requests on `server`, one connection each, with `body`.
+fn serveReads(server: *Io.net.Server, count: usize, body: []const u8) !void {
+    for (0..count) |_| try serveRead(server, "200 OK", body);
+}
+
+test "a request's copies of its credential go once it ends, not kept for its slot's next request" {
+    const token = "SECRET_MARK-mcp-token";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    // Each answer closes its connection, so no kept connection holds the request.
+    var serving = try testing.io.concurrent(serveReads, .{ &server, 2, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}" });
+    // The test checks what the client holds; an error the server task returns
+    // once it is cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    var url: [64]u8 = undefined;
+    const mcp_url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()});
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = mcp_url });
+    defer c.deinit();
+
+    try c.send(1, .post, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"note\":\"" ++ token ++ "\"}}", &.{
+        .{ .name = "authorization", .value = "Bearer " ++ token },
+    });
+    while (true) switch (try c.next(test_wait_ms)) {
+        .ended => |e| {
+            try testing.expectEqual(Ending.complete, e.how);
+            break;
+        },
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+
+    try c.fetch(2, .post, mcp_url, "grant_type=refresh_token&refresh_token=" ++ token, "application/x-www-form-urlencoded", &.{
+        .{ .name = "authorization", .value = "Basic " ++ token },
+    });
+    while (true) switch (try c.next(test_wait_ms)) {
+        .fetched => |f| {
+            try testing.expectEqual(@as(u16, 200), f.status);
+            break;
+        },
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
 /// Answers one request after another on `server`, one connection each, with
 /// `bodies` in order as `content_type`.
 fn serveEach(server: *Io.net.Server, content_type: []const u8, bodies: []const []const u8) !void {
@@ -1344,6 +1479,103 @@ test "an event the host never takes, such as one of a cancelled request, is wipe
     const posted: Posted = .{ .event = .{ .key = 1, .status = 200, .data = try gpa.dupe(u8, "{\"echo\":\"" ++ token ++ "\"}"), .event_id = null, .retry_ms = null } };
     posted.free(gpa);
     try scan.expectWiped();
+}
+
+/// Reads one request on `server`, answers it with `answer` as it is, head and
+/// body, and closes the connection.
+fn serveRaw(server: *Io.net.Server, answer: []const u8) !void {
+    const stream = try server.accept(testing.io);
+    defer stream.close(testing.io);
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(testing.io, &in);
+    try readRequest(&r.interface);
+    var out: [1024]u8 = undefined;
+    var w = stream.writer(testing.io, &out);
+    try w.interface.writeAll(answer);
+    try w.interface.flush();
+}
+
+test "a chunked JSON answer cut off before its last chunk gives back wiped the part of it that was read" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const token = "SECRET_MARK-mcp-cut";
+    const chunk = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"echo\":\"Bearer " ++ token ++ "\"";
+    // One whole chunk, then the connection closes where the next chunk's
+    // size should come, so the read fails after it copied the first.
+    const answer = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n", .{chunk.len}) ++ chunk ++ "\r\n";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveRaw, .{ &server, answer });
+    // The test checks what the client read; an error the server task returns
+    // once it is cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    var url: [64]u8 = undefined;
+    var scan: ReleaseScan = .{ .needle = token };
+    {
+        var c: Client = undefined;
+        try c.init(testing.io, scan.allocator(), .{ .url = try std.mem.print(&url, "http://127.0.0.1:{d}/mcp", .{server.socket.address.getPort()}) });
+        defer c.deinit();
+        try c.send(1, .post, "{}", &.{});
+        while (true) switch (try c.next(test_wait_ms)) {
+            .ended => |e| {
+                try testing.expectEqual(Ending.broken, e.how);
+                break;
+            },
+            .message => return error.TestUnexpectedMessage,
+            .timeout => return error.TestTimeout,
+            else => {},
+        };
+    }
+    try scan.expectWiped();
+}
+
+/// `ReleaseScan` that sets `reached` once a block of at least `threshold`
+/// bytes is asked for, such as the first read step of a JSON answer.
+const StepScan = struct {
+    scan: ReleaseScan,
+    threshold: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    reached: std.Io.Event = .unset,
+
+    fn allocator(s: *StepScan) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *StepScan = @ptrCast(@alignCast(ctx));
+        if (len >= s.threshold.load(.acquire)) s.reached.set(testing.io);
+        return s.scan.allocator().rawAlloc(len, a, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *StepScan = @ptrCast(@alignCast(ctx));
+        s.scan.allocator().rawFree(memory, a, ra);
+    }
+};
+
+test "a JSON answer that a cancel ends inside its body gives back wiped the part of it that was read" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const token = "SECRET_MARK-mcp-cancel";
+    var partial: PartialBody = undefined;
+    // The length says more is to come than is sent, so the read waits inside the body.
+    try partial.start("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"echo\":\"Bearer " ++ token ++ "\"");
+    defer partial.stop();
+    var scan: StepScan = .{ .scan = .{ .needle = token } };
+    {
+        var c: Client = undefined;
+        try c.init(testing.io, scan.allocator(), .{ .url = partial.url });
+        defer c.deinit();
+        scan.threshold.store(c.budget.allowance, .release);
+        try c.send(6, .post, "{}", &.{});
+        // The body's first step is allocated right before its read, which
+        // copies the bytes that came with the head before it can see a
+        // cancel, so the cancel lands after they are in the buffer.
+        try waitFor(&scan.reached);
+        c.cancel(6);
+        try expectNoWord(&c, 6);
+    }
+    try scan.scan.expectWiped();
 }
 
 /// Answers one request on `server` with a 202 that has no length, then holds
@@ -2082,6 +2314,78 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));
     }
+}
+
+/// Answers one request after another on one kept connection, with `bodies`
+/// in order as JSON, then holds the connection open, unanswered, until the
+/// client closes it or the test ends.
+fn serveKeptBodies(server: *Io.net.Server, bodies: []const []const u8) !void {
+    const stream = try server.accept(testing.io);
+    defer stream.close(testing.io);
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(testing.io, &in);
+    var out: [1024]u8 = undefined;
+    var w = stream.writer(testing.io, &out);
+    for (bodies) |body| {
+        try readRequest(&r.interface);
+        try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{body.len});
+        try w.interface.writeAll(body);
+        try w.interface.flush();
+    }
+    // This read only holds the connection open, unanswered. It ends with an
+    // error when the client closes the connection or the test ends, and the
+    // test checks the client, not how this read ends.
+    readRequest(&r.interface) catch {};
+}
+
+test "a kept connection waits idle holding none of a token request, its credentials or its answer, and carries the next request" {
+    const token = "SECRET_MARK-mcp-token";
+    const token_answer = "{\"access_token\":\"" ++ token ++ "\",\"token_type\":\"Bearer\"}";
+    const rpc_answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    // One connection only: a request sent on another would get no answer.
+    var serving = try testing.io.concurrent(serveKeptBodies, .{ &server, &[_][]const u8{ token_answer, rpc_answer } });
+    // The test checks what the client got and holds; an error the server task
+    // returns once it is cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+    const port = server.socket.address.getPort();
+    var mcp_url_buffer: [64]u8 = undefined;
+    const mcp_url = try std.mem.print(&mcp_url_buffer, "http://127.0.0.1:{d}/mcp", .{port});
+    var token_url_buffer: [64]u8 = undefined;
+    const token_url = try std.mem.print(&token_url_buffer, "http://127.0.0.1:{d}/token", .{port});
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = mcp_url });
+    defer c.deinit();
+
+    // A token request: its refresh token and client secret go in the body and
+    // the head, and its answer is an access token.
+    try c.fetch(1, .post, token_url, "grant_type=refresh_token&refresh_token=" ++ token, "application/x-www-form-urlencoded", &.{
+        .{ .name = "authorization", .value = "Basic " ++ token },
+    });
+    while (true) switch (try c.next(test_wait_ms)) {
+        .fetched => |f| {
+            try testing.expectEqual(@as(u16, 200), f.status);
+            try testing.expectEqualStrings(token_answer, f.body);
+            break;
+        },
+        .timeout => return error.TestTimeout,
+        else => {},
+    };
+    // The host is done with the answer it read, so only the kept connection
+    // could still hold the token.
+    c.release();
+    try testing.expectEqual(@as(usize, 1), c.http.connection_pool.free_len);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+
+    try c.send(2, .post, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"note\":\"" ++ token ++ "\"}}", &.{
+        .{ .name = "authorization", .value = "Bearer " ++ token },
+    });
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    try testing.expectEqual(@as(usize, 1), c.http.connection_pool.free_len);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 
 test "a URL with a space or control character is refused before it connects, as the server's URL and in a fetch" {

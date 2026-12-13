@@ -295,13 +295,16 @@ test "decodeScalarAlloc leaves other ampersands as they are" {
 
 /// The names of the blocks fx adds to the conversation: the folder rules it
 /// delivers and their reminders (`scoped-rules-reminder`, D93), a changed
-/// runtime context (D94), and the short note an older fx saved for a named
-/// skill's turn (D95). Their writers take the names from here, so every
-/// carried block is escaped.
+/// runtime context (D94), the short note an older fx saved for a named
+/// skill's turn (D95), and a changed rule file's update or whole new copy
+/// (`project-rules-update`, `project-rules`, `global-rules`). Their writers
+/// take the names from here, so every carried block is escaped.
 pub const scoped_rules_tag = "scoped-rules";
 pub const context_update_tag = "fx-context-update";
 pub const skill_used_tag = "fx-skill-used";
-const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag };
+pub const project_rules_tag = "project-rules";
+pub const global_rules_tag = "global-rules";
+const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag, project_rules_tag, global_rules_tag };
 /// What a carried tag starts with in text fx escaped.
 const escaped_open = "&lt;";
 

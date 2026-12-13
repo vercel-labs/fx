@@ -643,7 +643,12 @@ export interface FxEngineTurnResult {
   usage: FxUsage;
 }
 
-/** A steer: resolves to `{ id }` once accepted, and carries the same `id` at once. */
+/**
+ * A steer, which carries its `id` at once. It resolves to `{ id }` once the turn takes it at a boundary, and in a
+ * session with persistence once its acceptance is stored too, or to `{ id, withdrawn: true }` after `withdraw()`. It
+ * rejects with "the turn ended before it took the steer" when the turn ends first, as a cancel or an abort ends it,
+ * so the model never saw it. A steer sent while a tool runs waits for that tool, so don't await it inside the tool.
+ */
 export type FxSteer = Promise<{ id: string; withdrawn?: true }> & { readonly id: string };
 
 /** One engine turn: an async iterable of its events with one consumer. Breaking out of the iterator cancels the turn. */
@@ -653,7 +658,10 @@ export interface FxEngineTurn {
   readonly result: Promise<FxEngineTurnResult>;
   /** Stops the turn. `{ reason: "handoff" }` stores nothing more, so the next agent continues it; it needs persistence. */
   cancel(options?: { reason?: "handoff" }): void;
-  /** Appends guidance at the next safe model boundary. */
+  /**
+   * Appends guidance at the next safe model boundary. While a steer with the same `id` is still open, another rejects
+   * at once with "Invalid or repeated input id", and once the first settles, its id is free again.
+   */
   steer(input: FxSteeringInput, id?: string): FxSteer;
   /** Takes a steer back before the model sees it. */
   withdraw(id: string): Promise<"withdrawn" | "already_placed">;
@@ -1157,7 +1165,7 @@ export declare function encodeXtermKeyEvent(event: FxKeyEventLike): string | nul
 /** Whether this JavaScript runtime provides JavaScript Promise Integration (JSPI). */
 export declare function supportsJspi(): boolean;
 
-/** Sorted, unique chat model IDs, language models and routers, from one bounded Gateway request. */
+/** Sorted, unique chat model IDs, language models, routers, and virtual models, from one bounded Gateway request. */
 export declare function listModels(options: FxListModelsOptions): Promise<string[]>;
 
 /** The version of the WebAssembly SDK API. */

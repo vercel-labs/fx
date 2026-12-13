@@ -388,7 +388,7 @@ fn isPort(digits: []const u8) bool {
 /// another key with no known token shape shows. `at_after` tells whether the
 /// text after `pairs`, the fragment after a query, holds an `@`.
 fn writePairs(writer: *std.Io.Writer, pairs: []const u8, at_after: bool, depth: usize) std.Io.Writer.Error!void {
-    var scan: PairsScan = .{};
+    var scan: PairsScan = .{ .last_at = std.mem.findScalarLast(u8, pairs, '@') orelse 0 };
     var start: usize = 0;
     while (true) {
         const end = segmentEnd(pairs, start, at_after, &scan);
@@ -399,9 +399,11 @@ fn writePairs(writer: *std.Io.Writer, pairs: []const u8, at_after: bool, depth: 
     }
 }
 
-/// What `segmentEnd` found in one query or fragment, kept because it asks
-/// from places that only grow, so each byte is scanned once.
+/// What `segmentEnd` reads in one query or fragment: found once, or kept
+/// because it asks from places that only grow, so each byte is scanned once.
 const PairsScan = struct {
+    /// The last `@`, or 0 when there is none.
+    last_at: usize,
     /// The first `/`, `?` or `#` at or after the last authority start asked.
     authority_end: ?usize = null,
     /// The first `@` at or after the last `&` asked.
@@ -415,10 +417,15 @@ const PairsScan = struct {
 /// the text after them (`at_after`), so it is not in user info, and the
 /// nested text before it reads: the `&` of `https://user:pw&secret?`,
 /// `https://user:1&secret@host` or `https://user:1&secret?@host` does not.
-/// User info can run past a `/`, `?` or `#` to its `@`, as a lax reader
-/// takes it. Then the segment runs to the next `&` after that authority and
-/// that `@`, and the nested URL hides as one. An `@` later in the URL also
-/// takes the segment that far: more hides than must, never less.
+/// User info can run past a `/`, `?` or `#`, and past an `@`, to the last
+/// `@`, as a lax reader takes it. When the nested authority does not read,
+/// the nested URL hides whole, so the segment runs to the next `&` after
+/// the last `@` in `pairs`, or to the end of `pairs` when an `@` is in the
+/// text after them. When it reads, the rest of the segment would show as
+/// its path, so the segment runs only to the next `&` after that authority
+/// and the first `@` after the `&`, and each `&` after it splits by the
+/// keys before it. An `@` later in the URL also takes the segment that far:
+/// more hides than must, never less.
 fn segmentEnd(pairs: []const u8, start: usize, at_after: bool, scan: *PairsScan) usize {
     var end = std.mem.findScalarPos(u8, pairs, start, '&') orelse return pairs.len;
     var search_start = start;
@@ -431,7 +438,17 @@ fn segmentEnd(pairs: []const u8, start: usize, at_after: bool, scan: *PairsScan)
         const nested_start = start + schemeStart(pairs[start..scheme_end]);
         const user_info_after = at_sign < pairs.len or at_after;
         if (!user_info_after and read(pairs[nested_start..end]) == .url) return end;
-        const user_info_end = if (at_sign < pairs.len) @max(authority_end, at_sign) else authority_end;
+        // Up to the `/`, `?` or `#` after it, the nested URL reads as every
+        // longer text with the same authority reads in a query that reads,
+        // which holds no control byte.
+        const hides_whole = user_info_after and authority_end < pairs.len and read(pairs[nested_start .. authority_end + 1]) != .url;
+        if (hides_whole and at_after) return pairs.len;
+        const user_info_end = if (hides_whole)
+            @max(authority_end, scan.last_at)
+        else if (at_sign < pairs.len)
+            @max(authority_end, at_sign)
+        else
+            authority_end;
         end = std.mem.findScalarPos(u8, pairs, user_info_end, '&') orelse return pairs.len;
         search_start = scheme_end + 1;
     }
@@ -930,6 +947,15 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "http://https://host:tok_test_RP7/x", .hidden = &.{"tok_test_RP7"} },
     .{ .input = "http://https://other.com/x;token=tok_test_RP8", .hidden = &.{"tok_test_RP8"} },
     .{ .input = "https://ttps://https://user:tok_test_RP9", .hidden = &.{"tok_test_RP9"} },
+    // The #5114 review's nested user info past a `/`, `?` or `@` (FXC-3596).
+    .{ .input = "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", .hidden = &.{"tok_test_LEAK1"} },
+    .{ .input = "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", .hidden = &.{"tok_test_LEAK2"} },
+    .{ .input = "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", .hidden = &.{"tok_test_LEAK3"} },
+    .{ .input = "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", .hidden = &.{"tok_test_LEAK5"} },
+    .{ .input = "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", .hidden = &.{"tok_test_LEAK6"} },
+    .{ .input = "https://example.com/p#https://user:1234&a@/b&tok_test_LEAK7@other.com/x&q=zig", .hidden = &.{"tok_test_LEAK7"} },
+    .{ .input = "https://example.com/p?next=https://user:pw&tok_test_R1@other.com/x&token=tok_test_R2&e=me@y.com", .hidden = &.{ "tok_test_R1", "tok_test_R2" } },
+    .{ .input = "https://example.com/p?next=https://user:pw&tok_test_R3[@other.com/x&%74oken=tok_test_R4#@other.com/x", .hidden = &.{ "tok_test_R3", "tok_test_R4" } },
 };
 
 test "url_reader display shows no hidden part of any corpus URL" {
@@ -1268,6 +1294,63 @@ test "url_reader hides nested user info that a `&` cuts after a numeric password
     }) |url| try expectDisplay(url, url);
 }
 
+test "url_reader hides nested user info that a `&` cuts, up to an `@` in the fragment or the last `@` after it" {
+    // User info that a `&` cuts can run past a `/` or `?` in the query to an
+    // `@` in the fragment, so the rest of the query hides with it.
+    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x");
+    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x");
+    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x");
+    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=HTTPS://user:1234&a/b&tok_test_LEAK4&q=zig#@other.com/x");
+    // It can also run past an earlier `@` to the last one.
+    try expectDisplay("https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x");
+    try expectDisplay("https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x");
+    try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#https://user:1234&a@/b&tok_test_LEAK7@other.com/x");
+    try expectDisplay("https://example.com/p?next=[redacted]&q=zig", "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK8@other.com/x&q=zig");
+    // A `%40` is no `@`: before the last `@` the nested URL hides as one, and
+    // in the fragment it ends no user info, so the `&` splits as before.
+    try expectDisplay("https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:1234&a%40/b&tok_test_LEAK9@other.com/x");
+    // A nested authority that reads ends the segment after it as before, so
+    // a credential key after it hides its value and does not show as its path.
+    try expectDisplay(
+        "https://example.com/p?next=https://[redacted]@other.com/x&token=[redacted]&e=me@y.com",
+        "https://example.com/p?next=https://user:pw&tok_test_R1@other.com/x&token=tok_test_R2&e=me@y.com",
+    );
+    try expectDisplay(
+        "https://example.com/p?next=https://[redacted]@other.com/x&%74oken=[redacted]#@other.com/x",
+        "https://example.com/p?next=https://user:pw&tok_test_R3[@other.com/x&%74oken=tok_test_R4#@other.com/x",
+    );
+    // With no `&` inside the nested authority, every `&` splits as before.
+    for ([_][]const u8{
+        "https://example.com/p?next=https://user:1234&a/b&q=zig#%40other.com/x",
+        "https://example.com/p?next=https://a.com/x&q=zig#@other.com/x",
+        "https://example.com/p?next=https://a.com/x&email=me@x.com&cc=you@y.com",
+    }) |url| try expectDisplay(url, url);
+}
+
+test "url_reader reads a query of many `@`, `&` and nested URLs in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each piece puts a `&` inside a nested authority, with or without an
+    // `@` after it, in the query or in the fragment. Reading each segment's
+    // text again from its start would cost seconds here; reading it once
+    // costs milliseconds.
+    const max_elapsed_ms = 2000;
+    const piece_count = 5000;
+    for ([_][]const u8{ "&a=https://u:1&x@/b", "&a=https://u:1&x/b", "&a=https://u:x&y/", "@", "&", "&https://u:1&@?" }) |piece| {
+        for ([_][]const u8{ "", "#@" }) |fragment| {
+            var text: std.ArrayList(u8) = .empty;
+            try text.appendSlice(arena, "https://example.com/p?next=https://user:1234&b");
+            for (0..piece_count) |_| try text.appendSlice(arena, piece);
+            try text.appendSlice(arena, fragment);
+            const started = std.Io.Timestamp.now(std.testing.io, .awake);
+            const shown = try displayAlloc(arena, text.items);
+            try std.testing.expectEqualStrings(shown, try displayAlloc(arena, shown));
+            try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < max_elapsed_ms);
+        }
+    }
+}
+
 test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no host name holds, a path that starts with `//`, a `%3B` parameter, or a `&` after a numeric password" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1285,6 +1368,11 @@ test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no h
         "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13",
         "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x",
         "https://a.com:443//user:tok_test_RP1@b.com/y",
+        "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x",
+        "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x",
+        "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x",
+        "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x",
+        "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x",
     }) |url| {
         errdefer std.debug.print("url: {s}\n", .{url});
         // The URL as written never stays as if shown: it is masked as

@@ -1,5 +1,5 @@
 //! The exec of one remote command (V6, V7), the reattach after a quiet close (V8), the stop
-//! on SIGTERM (V10), and the session extension while a command streams (V12). The run thread
+//! on a stop signal (V10), and the session extension while a command streams (V12). The run thread
 //! reads the stream. A watch thread keeps the timers, the stop's kill steps, and the extension,
 //! and it never allocates from the run's arena.
 
@@ -13,6 +13,7 @@ const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const stream = @import("stream.zig");
 const test_server = @import("test_server.zig");
 const transport = @import("transport.zig");
@@ -40,7 +41,7 @@ pub const stop_margin_ms: i64 = 200;
 /// V12: the extension cadence while a command streams (20 minutes).
 pub const extend_every_ms: i64 = 20 * 60 * 1000;
 const poll_ns: u64 = 10 * std.time.ns_per_ms;
-/// The longest detail N23 carries: an HTTP status or an error name.
+/// The longest detail N23 carries: an HTTP status or an error in words.
 const max_extend_detail_bytes: usize = 64;
 /// The longest command id the runner accepts. A longer one is outside bytes (R3.2).
 const max_id_bytes: usize = 256;
@@ -170,7 +171,7 @@ const Seen = struct {
 /// The state the run thread and the watch thread share. The run thread writes the id, and
 /// the watch thread reads it after the acquire load of `id_len`.
 const Shared = struct {
-    /// The stop flag: the runner's cancel, set by SIGTERM (V10).
+    /// The stop flag: the runner's cancel, set by a stop signal (V10).
     stop: *std.atomic.Value(bool),
     /// Cancels the exec, reattach and send reads. The watch sets it; the run thread reads.
     stream_cancel: std.atomic.Value(bool) = .init(false),
@@ -178,10 +179,9 @@ const Shared = struct {
     done: std.atomic.Value(bool) = .init(false),
     id_len: std.atomic.Value(usize) = .init(0),
     id_buf: [max_id_bytes]u8 = undefined,
-    /// Set once the command's exit code has been read, by either connection.
+    /// Set once the command's exit code has been read, by any connection. The stop's kill steps
+    /// end on it (V10).
     exit_seen: std.atomic.Value(bool) = .init(false),
-    /// Set once the exec connection has ended, with or without an exit code.
-    exec_ended: std.atomic.Value(bool) = .init(false),
     /// The extend calls that failed (V12). The run reports them once, after the watch ends.
     extend_failures: std.atomic.Value(usize) = .init(0),
     /// The detail of the first failed extend (N23). Only the watch thread writes it, before the join.
@@ -226,7 +226,9 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
     var stage: StopStage = .none;
     var stage_at: i64 = 0;
     var next_extend: i64 = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
-    while (!shared.done.load(.acquire)) {
+    while (true) {
+        // Read before the stop flag, so a stop that came before the run's end is seen on this pass.
+        const run_over = shared.done.load(.seq_cst);
         const now = io_mod.milliTimestamp();
         if (shared.sent.load(.acquire)) {
             if (sent_at == null) sent_at = now;
@@ -243,7 +245,9 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
             if (!shared.sent.load(.acquire)) {
                 closeSendGate(shared);
             } else switch (stage) {
-                .wait_id => if (shared.knownId()) |id| {
+                .wait_id => if (commandEnded(shared)) {
+                    stage = .cancelled;
+                } else if (shared.knownId()) |id| {
                     sendKill(shared, id, 15, quarter);
                     stage = .end_after_15;
                     stage_at = io_mod.milliTimestamp();
@@ -251,14 +255,14 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
                     shared.stream_cancel.store(true, .seq_cst);
                     stage = .cancelled;
                 },
-                .end_after_15 => if (streamOver(shared)) {
+                .end_after_15 => if (commandEnded(shared)) {
                     stage = .cancelled;
                 } else if (now - stage_at >= quarter) {
                     if (shared.knownId()) |id| sendKill(shared, id, 9, quarter);
                     stage = .end_after_9;
                     stage_at = io_mod.milliTimestamp();
                 },
-                .end_after_9 => if (streamOver(shared)) {
+                .end_after_9 => if (commandEnded(shared)) {
                     stage = .cancelled;
                 } else if (now - stage_at >= quarter) {
                     shared.stream_cancel.store(true, .seq_cst);
@@ -266,19 +270,26 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
                 },
                 .none, .cancelled => {},
             }
-        } else if (shared.knownId() != null and now >= next_extend) {
+        } else if (!run_over and shared.knownId() != null and now >= next_extend) {
             extendOnWatch(shared);
             next_extend = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
         }
+        // Once the run has read its last stream, only a kill 9 still to send after kill 15 keeps the
+        // watch: no id can come then, and the wait after kill 9 is for a stream to bring the exit (V10).
+        if (run_over and stage != .end_after_15) return;
         // No event covers the cadence clock (V12) or the stop flag (V10), so the watch checks both every poll_ns.
         // The sleep is cancelable: a cancel of the watch task ends the loop at once.
         try io.sleep(.{ .nanoseconds = @intCast(poll_ns) }, .real);
     }
 }
 
-/// The stop waits for the command to end (V10): the exit code was read, or the exec stream closed.
-fn streamOver(shared: *const Shared) bool {
-    return shared.exit_seen.load(.seq_cst) or shared.exec_ended.load(.seq_cst);
+/// The stop waits for the command to end (V10), and only its exit code says that. A stream that
+/// closes does not, and neither does a run that stops reading: after a stream closes, the run
+/// reattaches and can wait on logs or the exit code with no deadline, and a reattach can fail. So the
+/// kill steps go on until the exit is seen or the stop budget ends (`tests/tla/runner/RemoteRun.tla`
+/// Kill, StopExitUnconfirmed).
+fn commandEnded(shared: *const Shared) bool {
+    return shared.exit_seen.load(.seq_cst);
 }
 
 /// A stop before the body begins closes the send gate, so the request never goes out. A body
@@ -295,9 +306,9 @@ fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: i64) void {
     while (!stop.load(.seq_cst) and io_mod.milliTimestamp() < deadline) io_mod.sleep(poll_ns);
 }
 
-/// One kill call (V10) on the watch thread. Its own arena and the page allocator, because the
-/// run's arena is not thread-safe. A failed kill is not retried here: the later stop steps
-/// and the stream's end report the outcome.
+/// One kill call (V10) on the watch thread, its connect included, within `total_ms`. Its own arena and
+/// the page allocator, because the run's arena is not thread-safe. A failed kill is not retried here:
+/// the later stop steps and the stream's end report the outcome.
 fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -330,7 +341,8 @@ fn extendOnWatch(shared: *Shared) void {
     defer arena.deinit();
     var never = std.atomic.Value(bool).init(false);
     const status = sandbox.extendTime(arena.allocator(), &never, shared.base, shared.token, shared.trace, shared.team_id, shared.session_id) catch |err| {
-        noteExtendFailure(shared, @errorName(err));
+        var words_buffer: [max_extend_detail_bytes]u8 = undefined;
+        noteExtendFailure(shared, extendErrorWords(&words_buffer, err));
         return;
     };
     // The run thread is blocked in the stream, so it does not touch the record while this writes it (V3).
@@ -342,6 +354,14 @@ fn extendOnWatch(shared: *Shared) void {
         const text = fmt_rt.bufPrint(&detail, "HTTP {d}", .{status}) catch return noteExtendFailure(shared, "HTTP status");
         noteExtendFailure(shared, text);
     }
+}
+
+/// A failed extend call's error in words, in `buffer`. Words longer than the
+/// note's room are cut, as any detail is.
+fn extendErrorWords(buffer: *[max_extend_detail_bytes]u8, err: anyerror) []const u8 {
+    var words = std.Io.Writer.fixed(buffer);
+    error_words.write(&words, @errorName(err)) catch {};
+    return words.buffered();
 }
 
 /// Counts a failed extend and keeps the first one's detail for N23. Only the watch thread
@@ -385,7 +405,7 @@ pub fn runRecovering(ctx: *sandbox.Context, session: *sandbox.Session, request: 
 
 fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
     if (err == error.Refused) return .{ .sandbox_refused = ctx.failure };
-    return .{ .not_sent = @errorName(err) };
+    return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
 }
 
 /// Runs the exec once (V6). `ctx.cancel` is the stop flag (V10). A failed start is an unknown start,
@@ -409,7 +429,7 @@ pub fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sink
     var watch = io.concurrent(watchLoop, .{ &shared, io }) catch return .{ .not_sent = "a task could not start" };
     var seen: Seen = .{};
     const outcome = execOnce(ctx, path, body, &shared, sinks, &seen);
-    shared.done.store(true, .release);
+    shared.done.store(true, .seq_cst);
     watch.await(io) catch {};
     if (shared.extend_failures.load(.seq_cst) > 0) {
         writeExtendNote(sinks.stderr, shared.extend_detail[0..shared.extend_detail_len]);
@@ -439,8 +459,15 @@ fn settle(ctx: *sandbox.Context, shared: *Shared, outcome: Outcome, seen: Seen) 
     return .{ .stopped = seen.code != null };
 }
 
-/// The first pass: send the command and read its stream (V6).
+/// The first pass: send the command and read its stream (V6), then reattach if it ended early (V8).
+/// The ended stream is closed first: its buffers hold its last bytes, which can quote the token (R4.8).
 fn execOnce(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *Shared, sinks: Sinks, seen: *Seen) Outcome {
+    return sendAndRead(ctx, path, body, shared, sinks, seen) orelse reattach(ctx, shared, sinks, seen);
+}
+
+/// Sends the command and reads its stream. Null when the stream ended after the command id and
+/// before its exit code, so the run reattaches.
+fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *Shared, sinks: Sinks, seen: *Seen) ?Outcome {
     var source: std.Io.Reader = .fixed(body);
     const line_stream = stream.open(ctx.alloc, &shared.stream_cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "exec",
@@ -451,7 +478,7 @@ fn execOnce(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *
         .sent = &shared.sent,
         .send_gate = &shared.send_gate,
     }) catch |err| {
-        if (!shared.sent.load(.acquire)) return .{ .not_sent = @errorName(err) };
+        if (!shared.sent.load(.acquire)) return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
         return .{ .unknown = idText(ctx.alloc, shared) };
     };
     defer line_stream.close();
@@ -465,11 +492,12 @@ fn execOnce(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *
     }
     if (line_stream.status != 200) return .{ .unknown = idText(ctx.alloc, shared) };
     _ = readLines(ctx.alloc, line_stream, shared, sinks, seen, .{});
-    shared.exec_ended.store(true, .seq_cst);
     if (seen.code) |code| return exitOutcome(ctx.alloc, shared, code);
     if (shared.knownId() == null) return .{ .unknown = null };
-    if (ctx.cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
-    return reattach(ctx, shared, sinks, seen);
+    // A stop's kill steps go on until the exit is seen, and the reattach can still read it. Only the
+    // cut at the end of the stop budget ends the reading (V10).
+    if (shared.stream_cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
+    return null;
 }
 
 /// The id as the outcome keeps it, copied out of the shared buffer. Out of memory leaves the
@@ -524,11 +552,13 @@ const Attempt = enum { done, gone, failed, pending };
 
 /// Reattach (V8): read the logs, skipping what this run wrote, then wait for the exit code.
 /// Attempts repeat while they connect. Three failed attempts in a row end the run as lost
-/// contact (N4). A sandbox that answers 404 or 410 is gone (N13).
+/// contact (N4). A sandbox that answers 404 or 410 is gone (N13). A stop does not end the
+/// attempts, because the exit they read confirms its kill: only the cut at the end of the stop
+/// budget does (V10).
 fn reattach(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen) Outcome {
     const id = shared.knownId() orelse return .{ .unknown = null };
     var failures: u8 = 0;
-    while (!ctx.cancel.load(.seq_cst)) {
+    while (!shared.stream_cancel.load(.seq_cst)) {
         switch (reattachOnce(ctx, shared, sinks, seen, id)) {
             .done => return exitOutcome(ctx.alloc, shared, seen.code.?),
             .gone => return .gone,
@@ -543,7 +573,13 @@ fn reattach(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen) O
     return .{ .unknown = idText(ctx.alloc, shared) };
 }
 
+/// The logs stream is closed before the wait opens, as in `execOnce`.
 fn reattachOnce(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen, id: []const u8) Attempt {
+    return readLogs(ctx, shared, sinks, seen, id) orelse waitForExit(ctx, shared, seen, id);
+}
+
+/// Reads the logs, skipping what this run wrote. Null when they ended with no exit code, so the run waits for it.
+fn readLogs(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen, id: []const u8) ?Attempt {
     const logs_path = sandbox.commandIdPath(ctx.alloc, ctx.team_id, shared.session_id, id, "logs", "") catch return .failed;
     const logs = stream.open(ctx.alloc, &shared.stream_cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "reattach",
@@ -557,7 +593,7 @@ fn reattachOnce(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *See
     const logs_ended = readLines(ctx.alloc, logs, shared, sinks, seen, seen.written);
     if (!logs_ended) return .failed;
     if (seen.code != null) return .done;
-    return waitForExit(ctx, shared, seen, id);
+    return null;
 }
 
 /// `GET …/cmd/{id}?wait=true` for the exit code (V8). It reads the answer whole, within a bound.
@@ -577,6 +613,7 @@ fn waitForExit(ctx: *sandbox.Context, shared: *Shared, seen: *Seen, id: []const 
     var answer: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer answer.deinit();
     var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         const count = wait.read(&chunk) catch return .failed;
         if (count == 0) break;
@@ -1093,6 +1130,8 @@ test "a request that is not sent in full did not run: not_sent, never a second r
 
     const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
     try testing.expect(std.meta.activeTag(outcome) == .not_sent);
+    // Its detail, which the run's note and the model read, is in words.
+    try error_words.expectNoErrorName(outcome.not_sent);
 }
 
 test "a stop before the request is sent exits 143 and sends nothing (V10)" {
@@ -1165,13 +1204,208 @@ const RunJob = struct {
     limits: Limits,
     grace_ms: i64 = 30_000,
     outcome: ?Outcome = null,
+    /// Set once the run has returned.
+    ended: std.Io.Event = .unset,
 
     fn go(job: *RunJob) void {
         var request = testRequest(&.{});
         request.grace_ms = job.grace_ms;
         job.outcome = run(job.ctx, "sess_1", request, job.sinks, job.limits);
+        job.ended.set(io_mod.getIo());
+    }
+
+    /// True when the run returns within `ms`, so a test can fail a run that hangs instead of hanging.
+    fn endsWithin(job: *RunJob, ms: i64) bool {
+        const deadline = io_mod.milliTimestamp() + ms;
+        while (!job.ended.isSet()) {
+            const left = deadline - io_mod.milliTimestamp();
+            if (left <= 0) return false;
+            // A timeout here can also be a spurious wake, so the loop checks the event and the clock again.
+            job.ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        }
+        return true;
     }
 };
+
+const Stall = enum { logs, wait };
+
+/// The exec stream ends after the id, so the run reattaches. The stop comes while the run waits on a reply
+/// that never comes: the next line of the logs, or the head of the wait answer. The stop must send kill 15,
+/// then kill 9, cut the read, and end the run within the grace (V8, V10, R2.4).
+fn expectStopEndsStalledReattach(stall: Stall) !void {
+    const started = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":null}}\n";
+    const kill_line = "POST /v2/sandboxes/sessions/sess_1/cmd/cmd_7/kill?teamId=team_1 HTTP/1.1";
+    const grace_ms: i64 = 1_000;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const stalled_logs = [_]test_server.Reply{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_hold, .body = "", .cancel = &cancel },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const stalled_wait = [_]test_server.Reply{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_close, .body = "" },
+        .{ .mode = .cancel_then_hold, .cancel = &cancel },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const replies: []const test_server.Reply = switch (stall) {
+        .logs => &stalled_logs,
+        .wait => &stalled_wait,
+    };
+    var server: test_server.Server = .{ .replies = replies, .keep_body = true };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+
+    var job: RunJob = .{ .ctx = &ctx, .sinks = sinks, .limits = test_limits, .grace_ms = grace_ms };
+    // The run is a task this helper owns and awaits (R3.9).
+    var running = try testing.io.concurrent(RunJob.go, .{&job});
+    const in_time = job.endsWithin(grace_ms);
+    // Closing the server drops the held reply, so a run that missed the grace still ends.
+    server.close();
+    running.await(testing.io);
+
+    try testing.expectEqual(true, in_time);
+    try testing.expectEqualDeep(@as(?Outcome, .{ .stopped = false }), job.outcome);
+    try testing.expectEqual(replies.len, server.servedCount());
+    try testing.expect(std.mem.find(u8, server.head(replies.len - 2), kill_line) != null);
+    try testing.expect(std.mem.find(u8, server.head(replies.len - 1), kill_line) != null);
+    try testing.expect(std.mem.find(u8, server.kept[0..server.kept_len], "\"signal\":9") != null);
+}
+
+test "a stop while the reattach reads stalled logs sends kill 15, then 9, cuts the read, and ends within the grace (V8, V10, R2.4)" {
+    try expectStopEndsStalledReattach(.logs);
+}
+
+test "a stop while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and ends within the grace (V8, V10, R2.4)" {
+    try expectStopEndsStalledReattach(.wait);
+}
+
+/// The id line of an exec stream that `quietCloseAfterStop` ends.
+const quiet_close_id_line = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":null}}\n";
+
+/// The exec stream sends the id, then the stop comes and the stream ends quietly at once, before the
+/// watch can have sent a kill, as a close in the watch's poll gap does. The server's second reply
+/// answers every request after the exec: the reattach's and the kills. Runs one exec with a 1 s
+/// grace, a 200 ms quarter, and returns its outcome once the run and its watch have ended.
+fn quietCloseAfterStop(arena: Allocator, server: *test_server.Server, cancel: *std.atomic.Value(bool), state_dir: *io_mod.VerifiedDir) !Outcome {
+    try server.listen();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = execContext(arena, cancel, base, &capture, state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+    var request = testRequest(&.{});
+    request.grace_ms = 1_000;
+    return run(&ctx, "sess_1", request, sinks, test_limits);
+}
+
+/// The kill requests `server` read, of the requests it kept the head of.
+fn killsServed(server: *test_server.Server) usize {
+    var kills: usize = 0;
+    for (0..@min(server.servedCount(), test_server.max_recorded)) |index| {
+        if (std.mem.find(u8, server.head(index), "POST /v2/sandboxes/sessions/sess_1/cmd/cmd_7/kill?teamId=team_1 HTTP/1.1") != null) kills += 1;
+    }
+    return kills;
+}
+
+test "a stop whose exec stream closes before the exit reattaches, and the exit the reattach reads confirms the stop (V8, V10)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var server: test_server.Server = .{
+        .replies = &.{
+            .{ .mode = .lines_then_close, .body = quiet_close_id_line, .cancel = &cancel },
+            // The reattach's logs give the exit of the killed command. A kill gets the same answer.
+            .{ .body = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":143}}\n" },
+        },
+    };
+    defer server.close();
+    const outcome = try quietCloseAfterStop(arena, &server, &cancel, &state_dir);
+    try testing.expectEqualDeep(Outcome{ .stopped = true }, outcome);
+}
+
+test "a stop whose reattach loses contact still sends kill 9 after kill 15, within the grace (V8, V10, N4)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var server: test_server.Server = .{
+        .replies = &.{
+            .{ .mode = .lines_then_close, .body = quiet_close_id_line, .cancel = &cancel },
+            // Logs that hold no line of a command fail each reattach. A kill gets the same answer.
+            .{ .body = "{}" },
+        },
+    };
+    defer server.close();
+    const started_at = io_mod.milliTimestamp();
+    const outcome = try quietCloseAfterStop(arena, &server, &cancel, &state_dir);
+    const elapsed = io_mod.milliTimestamp() - started_at;
+    server.close();
+    try testing.expectEqualDeep(Outcome{ .stopped = false }, outcome);
+    try testing.expectEqual(@as(usize, 2), killsServed(&server));
+    try testing.expect(elapsed < 1_000);
+}
+
+test "a kill whose connect never completes gives up within its share of the stop budget, not the 10 s connect limit (V10, V11)" {
+    stream.connect_hold.begin();
+    defer stream.connect_hold.end();
+    var buffer: [64]u8 = undefined;
+    // Nothing listens here: the hold takes every connect before it reaches the address.
+    const base = try baseFor(&buffer, 9);
+    var stop = std.atomic.Value(bool).init(true);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = stopBudget(1_000),
+        .limits = test_limits,
+    };
+    const quarter = @divFloor(shared.stop_budget_ms, 4);
+    const started_at = io_mod.milliTimestamp();
+    sendKill(&shared, "cmd_7", 15, quarter);
+    const elapsed = io_mod.milliTimestamp() - started_at;
+    if (elapsed >= quarter + 2_000) {
+        std.debug.print("the kill gave up after {d} ms, past its {d} ms share and the slack\n", .{ elapsed, quarter });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(std.mem.find(u8, capture.captured(), "step kill, failed ConnectTimeout") != null);
+}
 
 /// A grace of 200 ms leaves a stop budget of zero (V10), so a stop in these tests takes no time.
 const instant_stop_grace_ms: i64 = 200;
@@ -1261,6 +1495,42 @@ test "a failed extend is one N23 line with its detail, and the run continues (V1
         "fx: could not extend the sandbox time limit: HTTP 500; the run continued\n",
         out_stderr.written(),
     );
+}
+
+test "an extend that fails before any answer keeps its error in words, within the note's room (V12, N23)" {
+    // A port that was just closed refuses the extend's connection.
+    var closed: test_server.Server = .{ .replies = &.{} };
+    try closed.listen();
+    const port = closed.port();
+    closed.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, port);
+    var stop = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = 0,
+        .limits = test_limits,
+    };
+    extendOnWatch(&shared);
+    try testing.expectEqual(@as(usize, 1), shared.extend_failures.load(.seq_cst));
+    const detail = shared.extend_detail[0..shared.extend_detail_len];
+    try testing.expect(detail.len > 0 and detail.len <= max_extend_detail_bytes);
+    try testing.expect(!std.mem.startsWith(u8, detail, "HTTP"));
+    try error_words.expectNoErrorName(detail);
+}
+
+test "an extend error whose words pass the note's room is cut to fit" {
+    var buffer: [max_extend_detail_bytes]u8 = undefined;
+    const words = extendErrorWords(&buffer, error.ThisErrorHasAVeryLongNameWhoseWordsRunWellPastTheSixtyFourBytesANoteHolds);
+    try testing.expectEqual(max_extend_detail_bytes, words.len);
+    try testing.expect(std.mem.startsWith(u8, words, "this error has a very long name"));
+    try testing.expectEqualStrings("the connection was refused", extendErrorWords(&buffer, error.ConnectionRefused));
 }
 
 test "a 410 on the cadence extend marks the record at once, while the stream is still open (V12, V3)" {
@@ -1353,6 +1623,118 @@ test "the stop budget is the grace less 200 ms, and never negative (V10)" {
     try testing.expectEqual(@as(i64, 0), stopBudget(100));
 }
 
+/// Tests only: counts the stream line buffers that are alive at once. Each open stream holds one
+/// `stream.max_log_line_bytes` block, and its close wipes and frees it.
+const LineBufferCount = struct {
+    child: Allocator,
+    live: usize = 0,
+    most: usize = 0,
+    /// Frees of a line buffer while none was alive: a stream closed twice.
+    extra_frees: usize = 0,
+
+    fn allocator(self: *LineBufferCount) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        if (len == stream.max_log_line_bytes) {
+            self.live += 1;
+            self.most = @max(self.most, self.live);
+        }
+        return memory;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        if (memory.len == stream.max_log_line_bytes) {
+            if (self.live == 0) self.extra_frees += 1 else self.live -= 1;
+        }
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "an ended stream is closed once, before the next stream of the run opens (V8, R3.9, R4.8)" {
+    // A stream's line buffer and transfer buffer hold its last bytes, which can quote the token,
+    // so a reattach must not keep the stream before it alive.
+    const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n";
+    const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\"}\n";
+    const logs_with_exit = logs ++ "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0}}\n";
+    const wait_exit = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0}}";
+    const Case = struct { replies: []const test_server.Reply, outcome: Outcome };
+    const cases = [_]Case{
+        // The exec stream ends before the exit, the logs end, and the wait gives the exit.
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started },
+            .{ .mode = .lines_then_close, .body = logs },
+            .{ .body = wait_exit },
+        }, .outcome = .{ .exited = 0 } },
+        // A failed logs call and a failed wait, then logs that give the exit.
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started },
+            .{ .status = "500 Internal Server Error" },
+            .{ .mode = .lines_then_close, .body = logs },
+            .{ .status = "500 Internal Server Error" },
+            .{ .mode = .lines_then_close, .body = logs_with_exit },
+        }, .outcome = .{ .exited = 0 } },
+        // The exec stream gives the exit itself.
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started ++ "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":3}}\n" },
+        }, .outcome = .{ .exited = 3 } },
+        // The sandbox is gone at the exec, and then at the reattach.
+        .{ .replies = &.{.{ .status = "410 Gone" }}, .outcome = .{ .sandbox_refused = .{ .step = "exec", .status = 410, .detail = sandbox.session_ended_detail } } },
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started },
+            .{ .status = "404 Not Found" },
+        }, .outcome = .gone },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        var server: test_server.Server = .{ .replies = case.replies };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var count: LineBufferCount = .{ .child = arena_state.allocator() };
+        var ctx = execContext(count.allocator(), &cancel, base, &capture, &state_dir);
+        var out_stdout: std.Io.Writer.Allocating = .init(arena_state.allocator());
+        var out_stderr: std.Io.Writer.Allocating = .init(arena_state.allocator());
+        const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+
+        const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
+        try testing.expectEqualDeep(case.outcome, outcome);
+        server.close();
+        try testing.expectEqual(case.replies.len, server.servedCount());
+        try testing.expectEqual(@as(usize, 1), count.most);
+        try testing.expectEqual(@as(usize, 0), count.live);
+        try testing.expectEqual(@as(usize, 0), count.extra_frees);
+    }
+}
+
 // --- Wiped reply parses (R4.8) ------------------------------------------------
 // The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
 // decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
@@ -1400,8 +1782,36 @@ test "exec, logs and wait answers that quote the token leave no decoded copy in 
     try scan.expectWiped();
 }
 
+/// Tests only: `child` with every in-place growth refused, so each growth copies and gives its
+/// old block back, as a run arena does once its node is full. Over an arena with room, the last
+/// block grows in place and gives nothing back.
+const MovingGrowth = struct {
+    child: Allocator,
+
+    fn allocator(self: *MovingGrowth) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *MovingGrowth = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *MovingGrowth = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 test "a wait answer that quotes the token plain leaves no copy in the arena (V8, R4.8)" {
     // Only the wait answer quotes the token, and it is read whole, not through the line buffer.
+    // The filler after the token makes the answer's buffer grow after it holds the token, and
+    // `MovingGrowth` makes each growth give a block back, so those blocks must be wiped too.
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1409,12 +1819,13 @@ test "a wait answer that quotes the token plain leaves no copy in the arena (V8,
     defer state_dir.close();
 
     const quoted_plain = "invalid token " ++ transport.test_token;
+    const filler: [10_000]u8 = @splat('x');
     const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n";
     const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\"}\n";
     var server: test_server.Server = .{ .replies = &.{
         .{ .mode = .lines_then_close, .body = started },
         .{ .mode = .lines_then_close, .body = logs },
-        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\"}}" },
+        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}" },
     } };
     try server.listen();
     try server.start();
@@ -1426,7 +1837,8 @@ test "a wait answer that quotes the token plain leaves no copy in the arena (V8,
     var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
     var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
     const arena = arena_state.allocator();
-    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var moving: MovingGrowth = .{ .child = arena };
+    var ctx = execContext(moving.allocator(), &cancel, base, &capture, &state_dir);
     var out_stdout: std.Io.Writer.Allocating = .init(arena);
     var out_stderr: std.Io.Writer.Allocating = .init(arena);
     const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };

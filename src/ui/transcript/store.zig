@@ -29,6 +29,7 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
 const source_preparation = @import("source_preparation.zig");
+const derived = @import("derived/derived.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -311,6 +312,7 @@ fn compactEntriesToRetainedSet(
     var write_index: usize = 0;
     for (self.notebook.entries.items, 0..) |entry, read_index| {
         if (!retained_entry_ids.contains(entry.id())) {
+            derived.noteMoved(&self.notebook, write_index);
             var removed = entry;
             removed.deinit(alloc);
             continue;
@@ -361,6 +363,7 @@ fn retargetCommandOutputDetails(self: anytype, old_entry_id: u32, new_entry_id: 
     if (comptime !hasNotebookField(@TypeOf(self.*), "tool_details")) return;
     for (self.notebook.tool_details.items) |*detail| {
         if (detail.command_output_entry_id == old_entry_id) {
+            derived.noteEntryId(&self.notebook, detail.entry_id);
             detail.command_output_entry_id = new_entry_id;
         }
     }
@@ -399,6 +402,7 @@ fn removePrunedRangeAnchorEntries(
             entry_index += 1;
             continue;
         }
+        derived.noteMoved(&self.notebook, entry_index);
         var removed = self.notebook.entries.orderedRemove(entry_index);
         _ = entry_ids.remove(entry_id);
         removed.deinit(alloc);
@@ -443,6 +447,7 @@ fn pruneOrphanedCommandOutputBlocks(
         if (entry_id) |id| {
             if (!entry_ids.contains(id)) {
                 if (firstExistingCommandOutputSourceEntryId(entry_ids, self.notebook.command_output_blocks.items[i])) |replacement| {
+                    derived.noteEntryId(&self.notebook, replacement);
                     self.notebook.command_output_blocks.items[i].entry_id = replacement;
                     retargetCommandOutputDetails(self, id, replacement);
                     changed = true;
@@ -455,6 +460,7 @@ fn pruneOrphanedCommandOutputBlocks(
             }
         } else {
             if (firstExistingCommandOutputSourceEntryId(entry_ids, self.notebook.command_output_blocks.items[i])) |replacement| {
+                derived.noteEntryId(&self.notebook, replacement);
                 self.notebook.command_output_blocks.items[i].entry_id = replacement;
                 changed = true;
                 i += 1;
@@ -770,14 +776,17 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
     } else if (comptime @hasDecl(@TypeOf(self.*), "closeFullTranscriptState")) {
         self.closeFullTranscriptState();
     }
+    derived.noteAt(&self.notebook, 0);
     for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
     self.notebook.entries.clearRetainingCapacity();
     if (comptime @hasField(@TypeOf(self.*), "transcript_window")) {
         if (self.transcript_window) |*window| window.reset(alloc);
         if (comptime @hasDecl(@TypeOf(self.*), "discardTranscriptArchive")) self.discardTranscriptArchive();
     }
-    // This call frees every entry, so no resumed row is owed any more.
-    if (comptime @hasField(@TypeOf(self.*), "installed_flow_unwritten")) self.installed_flow_unwritten = false;
+    // The notebook now holds a fresh flow, and the terminal holds none of
+    // its rows: the flow is unwritten until its first stable commit, which
+    // owes the rows above its view (`TranscriptRuntime.flow_unwritten`).
+    if (comptime @hasField(@TypeOf(self.*), "flow_unwritten")) self.flow_unwritten = true;
     for (self.notebook.folded_command_blocks.items) |*block| block.deinit(alloc);
     self.notebook.folded_command_blocks.clearRetainingCapacity();
     for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
@@ -859,6 +868,7 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
     try replacement_transcript.appendSlice(alloc, rendered[rendered_start..]);
 
     var old_entries = self.notebook.entries;
+    derived.noteAt(&self.notebook, 0);
     self.notebook.entries = replacement_entries;
     replacement_entries = .empty;
     var old_transcript = self.notebook.transcript;
@@ -898,6 +908,18 @@ pub fn appendPinnedToolStatusAtomic(
     alloc: Allocator,
     text: []const u8,
 ) !u32 {
+    return appendPinnedLineAtomic(self, alloc, text, .tool_status);
+}
+
+/// Appends `text` as a line of `class` that stays live, so it can change in
+/// place wherever later lines put it, until its pin is released
+/// (`settlePinnedLineAtomic`, `releasePinnedLineAtomic`). Returns its entry id.
+pub fn appendPinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    text: []const u8,
+    class: RawEntryClass,
+) !u32 {
     std.debug.assert(text.len > 0);
     try self.assertCanMutateTranscript();
 
@@ -911,7 +933,7 @@ pub fn appendPinnedToolStatusAtomic(
         &shadow,
         alloc,
         owned,
-        .tool_status,
+        class,
     );
     handed_off = true;
     const entry_index = rawEntryIndex(&shadow, entry_id) orelse
@@ -948,6 +970,7 @@ fn appendSemanticNoticeEntry(
     errdefer types.freeSemanticNotice(alloc, owned);
     const entry_id = self.notebook.next_entry_id;
     clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .semantic_notice = .{
         .id = entry_id,
         .created_at_ms = owned.at_ms orelse io_mod.milliTimestamp(),
@@ -1094,6 +1117,7 @@ pub fn replacePinnedSemanticNoticeForTest(self: anytype, alloc: Allocator, entry
     var replaced = shadow.notebook.entries.items[index];
     if (!replaced.semantic_notice.pending_replacement) return error.MissingNoticeReplacementPin;
     const owned = try types.dupeSemanticNotice(alloc, notice);
+    derived.noteAt(&shadow.notebook, index);
     shadow.notebook.entries.items[index] = .{ .semantic_notice = .{
         .id = entry_id,
         .created_at_ms = replaced.semantic_notice.created_at_ms,
@@ -1218,6 +1242,36 @@ pub fn writeRecordedCommandOutputChunkAtomic(
     return entry_id;
 }
 
+// Once the stored replay owns a finished command's tail, its empty rows
+// have no display or block identity. Compact only the mutation shadow so a
+// failed publication leaves the live notebook and its anchors untouched.
+fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
+    const entries = &shadow.notebook.entries;
+    // Page selection counts source positions before filtering hidden rows.
+    // Keep one full page per run so no page can span a previously wider gap.
+    const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
+    var hidden: usize = 0;
+    var kept: usize = 0;
+    for (entries.items, 0..) |*entry, index| {
+        if (entry.* == .raw_bytes and entry.raw_bytes.class == .command_output and
+            entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
+            !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor)
+        {
+            hidden += 1;
+            if (hidden > page_size) {
+                if (kept == index) derived.noteMoved(&shadow.notebook, index);
+                entry.deinit(alloc);
+                continue;
+            }
+        } else hidden = 0;
+        if (kept != index) entries.items[kept] = entry.*;
+        kept += 1;
+    }
+    if (kept == entries.items.len) return false;
+    entries.items.len = kept;
+    return true;
+}
+
 pub fn flushRecordedCommandOutputSummaryAtomic(
     self: anytype,
     alloc: Allocator,
@@ -1241,6 +1295,9 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         lifecycle_id,
         true,
     );
+    const anchor = if (comptime @hasDecl(@TypeOf(self.*), "fullTranscriptAnchorEntryId")) self.fullTranscriptAnchorEntryId() else null;
+    const compacted = compactTrimmedOutput(&shadow, alloc, anchor);
+    if (compacted) try shadow.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildCommandOutputTranscriptCache(
         &shadow,
         alloc,
@@ -1253,7 +1310,7 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         alloc,
         "command output consolidation",
         .preserve_same_epoch,
-        if (retention_changed) null else dirty_entry_id,
+        if (retention_changed or compacted) null else dirty_entry_id,
     );
 }
 
@@ -1384,6 +1441,9 @@ fn replacePinnedToolStatusAtomicInternal(
     );
     const shadow_index = rawEntryIndex(&shadow, entry_id) orelse
         return error.MissingLifecycleTranscriptEntry;
+    if (reposition) {
+        derived.noteMoved(&shadow.notebook, shadow_index);
+    } else noteRawChange(&shadow.notebook, shadow_index, new_bytes, .tool_status);
     const replacement = try alloc.dupe(u8, new_bytes);
     alloc.free(shadow.notebook.entries.items[shadow_index].raw_bytes.bytes);
     shadow.notebook.entries.items[shadow_index].raw_bytes.bytes = replacement;
@@ -1486,6 +1546,7 @@ fn replacePinnedToolStatusesAtomicWithRewriteMode(
         if (!shadow.notebook.entries.items[entry_index].raw_bytes.lifecycle_pinned) {
             return error.MissingLifecycleTranscriptPin;
         }
+        noteRawChange(&shadow.notebook, entry_index, update.bytes, .tool_status);
         const replacement = try alloc.dupe(u8, update.bytes);
         alloc.free(shadow.notebook.entries.items[entry_index].raw_bytes.bytes);
         shadow.notebook.entries.items[entry_index].raw_bytes.bytes = replacement;
@@ -1585,6 +1646,54 @@ pub fn clearLifecyclePinsAtomic(
     );
 }
 
+/// Changes the pinned line `entry_id` to `text` in place, wherever it now
+/// sits, keeps its class, and releases its pin, as one mutation. False, with
+/// nothing changed, when the line is gone or no longer pinned.
+pub fn settlePinnedLineAtomic(
+    self: anytype,
+    alloc: Allocator,
+    entry_id: u32,
+    text: []const u8,
+) !bool {
+    std.debug.assert(text.len > 0);
+    try self.assertCanMutateTranscript();
+    const index = rawEntryIndex(self, entry_id) orelse return false;
+    if (!self.notebook.entries.items[index].raw_bytes.lifecycle_pinned) return false;
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const shadow_index = rawEntryIndex(&shadow, entry_id) orelse
+        return error.MissingLifecycleTranscriptEntry;
+    const raw = &shadow.notebook.entries.items[shadow_index].raw_bytes;
+    noteRawChange(&shadow.notebook, shadow_index, text, raw.class);
+    const replacement = try alloc.dupe(u8, text);
+    alloc.free(raw.bytes);
+    raw.bytes = replacement;
+    raw.lifecycle_pinned = false;
+    const retention_changed = try pruneOrphanedCommandStateAndReport(&shadow, alloc);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "pinned line settle");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationStateFromEntry(
+        self,
+        &shadow,
+        alloc,
+        "pinned_line_settle",
+        .preserve_same_epoch,
+        if (retention_changed) null else entry_id,
+    );
+    return true;
+}
+
+/// Releases the pin of line `entry_id` and leaves its text as it is. False
+/// when the line is gone or no longer pinned.
+pub fn releasePinnedLineAtomic(self: anytype, alloc: Allocator, entry_id: u32) !bool {
+    const index = rawEntryIndex(self, entry_id) orelse return false;
+    if (!self.notebook.entries.items[index].raw_bytes.lifecycle_pinned) return false;
+    try clearLifecyclePinsAtomic(self, alloc, &.{entry_id});
+    return true;
+}
+
 noinline fn rawEntryIndex(self: anytype, entry_id: u32) ?usize {
     for (self.notebook.entries.items, 0..) |entry, index| {
         if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return index;
@@ -1606,6 +1715,7 @@ fn replacePinnedToolStatusFast(
     var replacement_owned = true;
     errdefer if (replacement_owned) alloc.free(replacement);
 
+    noteRawChange(&self.notebook, entry_index, new_bytes, .tool_status);
     const old_bytes = self.notebook.entries.items[entry_index].raw_bytes.bytes;
     self.notebook.entries.items[entry_index].raw_bytes.bytes = replacement;
     defer if (replacement_owned) {
@@ -1663,6 +1773,7 @@ pub fn cloneDetachedPresentationState(self: anytype, alloc: Allocator) !@TypeOf(
     // A detached build can outlive this runtime or become a standalone one,
     // so it keeps its own frozen prefix.
     if (comptime @hasField(@TypeOf(self.*), "frozen_prefix_source")) detached.frozen_prefix_source = null;
+    if (comptime @hasField(@TypeOf(self.*), "derived_source")) detached.derived_source = null;
     return detached;
 }
 
@@ -1689,6 +1800,9 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
     }
     if (comptime @hasDecl(Runtime, "borrowedFrozenPrefix")) {
         shadow.frozen_prefix_source = self.borrowedFrozenPrefix();
+    }
+    if (comptime @hasDecl(Runtime, "borrowedDerived")) {
+        shadow.derived_source = self.borrowedDerived();
     }
 
     shadow.notebook.entries = try cloneEntries(alloc, self.notebook.entries.items);
@@ -1801,6 +1915,10 @@ fn commitMutationStateWithReconciliationSource(
     // A shadow commit swaps only the notebook, so the shown tail is dropped
     // here when the commit appends an entry. Replacements keep it.
     if (shadow.notebook.entries.items.len > self.notebook.entries.items.len) clearAssistantTail(self, alloc);
+    if (comptime hasNotebookField(Runtime, "derived")) {
+        self.notebook.derived.takeNotes(&shadow.notebook.derived);
+        if (!preserves_entry_prefix) derived.noteAt(&self.notebook, 0);
+    }
     std.mem.swap(@TypeOf(self.notebook.entries), &self.notebook.entries, &shadow.notebook.entries);
     std.mem.swap(@TypeOf(self.notebook.tool_details), &self.notebook.tool_details, &shadow.notebook.tool_details);
     std.mem.swap(
@@ -2344,6 +2462,8 @@ pub fn markTrailingTextOperational(self: anytype) OperationalMark {
         else => return .no_trailing_text,
     };
     if (turn.operational) return .unchanged;
+    // An operational reply ends the tool group before it.
+    derived.noteMoved(&self.notebook, count - 1);
     turn.operational = true;
     return .{ .marked = turn.id };
 }
@@ -2355,15 +2475,35 @@ pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
     while (index > 0) {
         index -= 1;
         if (self.notebook.entries.items[index].id() != entry_id) continue;
+        // A hidden entry no longer ends the tool group before it.
+        derived.noteMoved(&self.notebook, index);
         self.notebook.entries.items[index].hideInline();
         return true;
     }
     return false;
 }
 
+/// Notes a raw entry about to show `bytes` as `class`, unless it shows them
+/// already (`derived/derived.zig`).
+fn noteRawChange(notebook: anytype, index: usize, bytes: []const u8, class: RawEntryClass) void {
+    const raw = notebook.entries.items[index].raw_bytes;
+    if (raw.class != class) return derived.noteMoved(notebook, index);
+    if (!std.mem.eql(u8, raw.bytes, bytes)) derived.noteAt(notebook, index);
+}
+
+/// Notes a raw entry of `class` about to go in at `index`.
+fn noteInsert(notebook: anytype, index: usize, class: RawEntryClass) void {
+    if (index == notebook.entries.items.len) return derived.noteAppend(notebook, class);
+    // A turn's end that goes in before the end can reach back over earlier
+    // turns; such an insert is rare.
+    const ends_turn = class == .turn_summary or class == .turn_cancellation;
+    derived.noteMoved(notebook, if (ends_turn) 0 else index);
+}
+
 /// Appends `entry`, which its caller built and hands over, to the notebook a
 /// resumed transcript builds before it installs it.
 pub fn appendBuiltEntry(self: anytype, alloc: Allocator, entry: TranscriptEntry) !void {
+    derived.noteAppend(&self.notebook, derived.rawClass(entry));
     try self.notebook.entries.append(alloc, entry);
 }
 
@@ -2371,6 +2511,7 @@ pub fn appendBuiltEntry(self: anytype, alloc: Allocator, entry: TranscriptEntry)
 /// `built`, a resumed transcript's notebook, and `built` the target's, which
 /// it frees with itself.
 pub fn swapNotebookLists(target: anytype, built: anytype) void {
+    derived.noteAt(&target.notebook, 0);
     std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &built.notebook.entries);
     std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &built.notebook.tool_details);
     std.mem.swap(@TypeOf(target.notebook.command_output_blocks), &target.notebook.command_output_blocks, &built.notebook.command_output_blocks);
@@ -2401,6 +2542,7 @@ pub fn appendRawBytesEntryClassifiedAt(
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, class);
     try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
     return entry_id;
 }
@@ -2424,6 +2566,7 @@ pub fn insertRawBytesEntryClassifiedAfter(
         },
     };
     clearAssistantTail(self, alloc);
+    noteInsert(&self.notebook, anchor_index + 1, class);
     try self.notebook.entries.insert(alloc, anchor_index + 1, entry);
     return entry_id;
 }
@@ -2445,6 +2588,7 @@ pub fn insertRawBytesEntryClassifiedAt(
         },
     };
     clearAssistantTail(self, alloc);
+    noteInsert(&self.notebook, @min(index, self.notebook.entries.items.len), class);
     try self.notebook.entries.insert(alloc, @min(index, self.notebook.entries.items.len), entry);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
@@ -2480,6 +2624,7 @@ pub fn appendRawTranscriptEntryClassified(
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, class);
     try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .bytes = dup, .class = class } });
     entry_owns_dup = true;
     var rollback_entry = true;
@@ -2530,6 +2675,7 @@ pub fn updateRawBytesEntry(
     // Swap the pointer so renderEntriesToBytes sees the new content.
     // The paired errdefer restores the pointer on any later failure so
     // the entry keeps owning `old_bytes` (still alive until commit).
+    noteRawChange(&self.notebook, idx, new_bytes, self.notebook.entries.items[idx].raw_bytes.class);
     const old_bytes = self.notebook.entries.items[idx].raw_bytes.bytes;
     self.notebook.entries.items[idx].raw_bytes.bytes = new_dup;
     errdefer if (!committed) {
@@ -2569,8 +2715,9 @@ pub fn updateRawBytesEntry(
 }
 
 pub fn setRawEntryClass(self: anytype, entry_id: u32, class: RawEntryClass) bool {
-    for (self.notebook.entries.items) |*entry| {
+    for (self.notebook.entries.items, 0..) |*entry, index| {
         if (entry.* == .raw_bytes and entry.raw_bytes.id == entry_id) {
+            if (entry.raw_bytes.class != class) derived.noteMoved(&self.notebook, index);
             entry.raw_bytes.class = class;
             return true;
         }
@@ -2691,6 +2838,7 @@ fn appendUserTurnOwnedWithSkillTokensAndRetention(
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .user_turn = .{
         .id = entry_id,
         .created_at_ms = io_mod.milliTimestamp(),
@@ -2709,6 +2857,7 @@ pub fn appendAssistantTurnEntry(self: anytype, alloc: Allocator) !u32 {
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .assistant_turn = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .segments = .{} } });
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
@@ -2724,6 +2873,7 @@ fn appendAssistantBlockInPlace(
 ) !u32 {
     const entry_id = entry.id();
     clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, derived.rawClass(entry));
     try self.notebook.entries.append(alloc, entry);
     errdefer {
         _ = self.notebook.entries.pop();
@@ -2806,23 +2956,35 @@ pub fn appendQuestionAnswers(self: anytype, alloc: Allocator, answers: []const t
     return appendAssistantBlockAtomic(self, alloc, entry, "question_answers_append", "append_question_answers");
 }
 
+/// The text of the reply with `id`, for its caller to change: it notes the
+/// reply as changed (`derived/derived.zig`).
 pub fn lookupAssistantSegments(self: anytype, id: u32) ?*AssistantTurnSegments {
-    for (self.notebook.entries.items) |*entry| {
+    for (self.notebook.entries.items, 0..) |*entry, index| {
         switch (entry.*) {
-            .assistant_turn => |*e| if (e.id == id) return &e.segments,
+            .assistant_turn => |*e| if (e.id == id) {
+                derived.noteAt(&self.notebook, index);
+                return &e.segments;
+            },
             else => {},
         }
     }
     return null;
 }
 
+/// The text of the last entry when it is a shown reply, for its caller to
+/// add to: it notes the reply as changed (`derived/derived.zig`).
 pub fn tailAssistantSegments(self: anytype) ?*AssistantTurnSegments {
     if (self.notebook.entries.items.len == 0) return null;
-    const last = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
-    return switch (last.*) {
-        .assistant_turn => |*e| if (e.inline_hidden) null else &e.segments,
-        else => null,
-    };
+    const index = self.notebook.entries.items.len - 1;
+    const last = &self.notebook.entries.items[index];
+    switch (last.*) {
+        .assistant_turn => |*e| {
+            if (e.inline_hidden) return null;
+            derived.noteAt(&self.notebook, index);
+            return &e.segments;
+        },
+        else => return null,
+    }
 }
 
 /// Entry id of every tail entry. A committed entry never has it, so a cache
@@ -2895,6 +3057,7 @@ fn appendFrozenTailEntry(
         const count = shadow.notebook.entries.items.len;
         if (count > 0 and std.meta.activeTag(shadow.notebook.entries.items[count - 1]) == .assistant_turn) {
             const trailing = &shadow.notebook.entries.items[count - 1].assistant_turn;
+            derived.noteAt(&shadow.notebook, count - 1);
             try trailing.segments.text.appendSlice(alloc, text);
             return trailing.id;
         }
@@ -2903,6 +3066,7 @@ fn appendFrozenTailEntry(
     errdefer copy.deinit(alloc);
     const id = shadow.notebook.next_entry_id;
     setEntryId(&copy, id);
+    derived.noteAppend(&shadow.notebook, derived.rawClass(copy));
     try shadow.notebook.entries.append(alloc, copy);
     shadow.notebook.next_entry_id +%= 1;
     return id;
@@ -3023,6 +3187,7 @@ fn commitAssistantStreamChunkFast(
     if (tail_segments) |segments| {
         segments.text.appendSliceAssumeCapacity(text);
     } else {
+        derived.noteAppend(&self.notebook, null);
         self.notebook.entries.appendAssumeCapacity(.{ .assistant_turn = .{
             .id = entry_id,
             .created_at_ms = io_mod.milliTimestamp(),
@@ -3290,6 +3455,7 @@ fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, check
         }
     }
     compactEntriesToRetainedSet(&retained, alloc, &previous_ids);
+    derived.noteAt(&retained.notebook, 0);
     for (retained.notebook.entries.items) |*entry| {
         try build_checkpoint.consume(checkpoint, entryRetainedBytes(entry.*));
         // Lifecycle status replaces an existing presentation. Other raw entries
@@ -3399,6 +3565,7 @@ pub fn retintEntriesForTheme(
     var shadow = try cloneMutationState(self, alloc);
     defer shadow.deinit(alloc);
 
+    derived.noteAt(&shadow.notebook, 0);
     for (shadow.notebook.entries.items) |*entry| {
         switch (entry.*) {
             .raw_bytes => |*raw| {
@@ -3580,6 +3747,7 @@ pub fn replaceTrailingTranscriptLineSilent(self: anytype, alloc: Allocator, text
     if (self.notebook.entries.items.len > 0) {
         const tail = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
         if (tail.* == .raw_bytes) {
+            noteRawChange(&self.notebook, self.notebook.entries.items.len - 1, text, tail.raw_bytes.class);
             const old = tail.raw_bytes.bytes;
             const new_bytes = try alloc.dupe(u8, text);
             alloc.free(old);

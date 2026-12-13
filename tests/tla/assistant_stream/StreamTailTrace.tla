@@ -53,6 +53,7 @@ TraceInit ==
     /\ lastRevealCount = 0
     /\ lastRevealQueue = 0
     /\ lastRevealExpired = 0
+    /\ lastRevealRows = 0
     /\ lastBoundaryQueue = 0
     /\ lastBoundaryLen = 0
     /\ idx = 1
