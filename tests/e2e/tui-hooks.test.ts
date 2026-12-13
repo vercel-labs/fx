@@ -1270,7 +1270,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText(`/image ${imagePath}`);
     await session.waitForText("attached image: held-image.png", TIMEOUT);
     await session.sendText("image held prompt");
-    await session.waitForText("┋ [Image #1]image held prompt", 3_000);
+    await session.waitForText("┋ [Image #1] image held prompt", 3_000);
 
     const copy = makeFixture();
     cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
