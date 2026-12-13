@@ -41,7 +41,7 @@ pub const stop_margin_ms: i64 = 200;
 /// V12: the extension cadence while a command streams (20 minutes).
 pub const extend_every_ms: i64 = 20 * 60 * 1000;
 const poll_ns: u64 = 10 * std.time.ns_per_ms;
-/// The longest detail N23 carries: an HTTP status or an error name.
+/// The longest detail N23 carries: an HTTP status or an error in words.
 const max_extend_detail_bytes: usize = 64;
 /// The longest command id the runner accepts. A longer one is outside bytes (R3.2).
 const max_id_bytes: usize = 256;
