@@ -9,8 +9,8 @@ import { describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
+import { dirname, join } from "node:path";
+import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { parseValue } from "../graph.mjs";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
@@ -137,7 +137,7 @@ function releaseDns(path: string) {
 // creation and no event for a write right after it.
 async function waitForFile(path: string, timeoutMs = STEP_TIMEOUT_MS): Promise<void> {
   if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
-    throw new Error(`Timed out after ${timeoutMs} ms waiting for marker ${path}`);
+    throw new Error(`Timed out after ${timeoutMs} ms waiting for marker ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
 }
 

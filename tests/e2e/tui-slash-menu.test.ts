@@ -933,34 +933,14 @@ async function clearRenameComposer(current: TmuxSession): Promise<void> {
 
 describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
-    "a command that needs an argument waits for it when chosen from the slash menu",
+    "a command that needs an argument waits for it when chosen from the slash menu, and /rename runs without one",
     async () => {
       const { stderrPath } = await startRenameMenuSession();
       const s = session!;
 
-      // A prefix, then the menu's own "enter use".
-      await s.sendLiteralText("/ren");
-      await s.waitForText("rename the current session", 5_000);
-      await s.sendKeys("Enter");
-      await s.sendLiteralText("picked from menu");
-      let pane = await s.waitForPane((current) => composerContains(current, "picked from menu"), 5_000);
-      expect(pane).not.toContain("usage: /rename <title>");
-      expect(composerContains(pane, "/rename picked from menu")).toBe(true);
-      await s.sendKeys("Enter");
-      await s.waitForText('renamed to "picked from menu"', 5_000);
-
-      // The whole command name, then Enter.
-      await s.sendLiteralText("/rename");
-      await s.waitForText("rename the current session", 5_000);
-      await s.sendKeys("Enter");
-      await s.sendLiteralText("typed in full");
-      pane = await s.waitForPane((current) => composerContains(current, "typed in full"), 5_000);
-      expect(pane).not.toContain("usage: /rename <title>");
-      expect(composerContains(pane, "/rename typed in full")).toBe(true);
-      await s.sendKeys("Enter");
-      await s.waitForText('renamed to "typed in full"', 5_000);
-
-      // Other commands whose argument is required.
+      let pane = "";
+      // Commands whose argument is required, picked by a prefix and the
+      // menu's own "enter use".
       for (const [typed, command, description, usage] of [
         ["/ima", "/image", "attach an image by path", "usage: /image <path>"],
         ["/she", "/shell", "reload shell startup files", "usage: /shell reload"],
@@ -983,13 +963,22 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.sendKeys("Escape");
       await s.waitForPane((current) => hasEmptyComposer(current) && !current.includes("Configured rules"), 5_000);
 
-      // An empty title sent on purpose still says how to use the command.
-      await s.sendLiteralText("/rename ");
-      await s.waitForText("rename the current session", 5_000);
-      await s.sendKeys("Enter");
-      await s.waitForText("usage: /rename <title>", 5_000);
+      // /rename's title is optional: picked from the menu, typed in full, or
+      // sent with a space after it, it runs at once and asks the title model
+      // to name the chat, which has nothing to name yet.
+      for (const [typed, notices] of [["/ren", 1], ["/rename", 2], ["/rename ", 3]] as const) {
+        await s.sendLiteralText(typed);
+        await s.waitForText("name it again from recent messages", 5_000);
+        await s.sendKeys("Enter");
+        pane = await s.waitForPane(
+          (current) => current.split("nothing to name yet: send a message first").length - 1 === notices && hasEmptyComposer(current),
+          5_000,
+        );
+        expect(pane).not.toContain("usage: /rename");
+      }
 
       expect(gateway!.requests).toHaveLength(0);
+      expect(gateway!.titleRequests).toHaveLength(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
@@ -1636,9 +1625,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await s.captureFullScrollback()).not.toContain('""quoted');
       expect(await s.paneTitle()).toBe("quoted title");
 
-      // Quotes with nothing inside are an empty title, not text to replace.
+      // Quotes with nothing inside are no title: Enter uses the /rename the
+      // open menu shows, which finds no message to name, and the title stays.
       await s.sendText('/rename ""');
-      await s.waitForText("usage: /rename <title>", 5_000);
+      await s.waitForText("nothing to name yet: send a message first", 5_000);
       expect(await s.paneTitle()).toBe("quoted title");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
@@ -5381,6 +5371,63 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  // The check picks the start model on its own, which is no choice of the
+  // person's, so a key save that lands after it still makes the key active.
+  test(
+    "a key save that lands after the Token Pass check picked the start model still makes the key active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-start-model-token-pass-key";
+      const savedKey = "fake-saved-during-check-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const creditsHeld = creditsGate();
+      const saveCheckHeld = creditsGate();
+      let saveCheckStarted = false;
+      // With a credits URL set, the saved key's own check goes there too, so
+      // each key's request waits for its own gate.
+      gateway = startFakeGateway([fakeGatewayFinalText("SAVED_KEY_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url, request) => {
+          const saved = request.headers.get("authorization") === `Bearer ${savedKey}`;
+          if (saved && url.pathname === "/coding-agent/v1/credits") saveCheckStarted = true;
+          return tokenPassCredits(() => true, saved ? saveCheckHeld.wait : creditsHeld.wait)(url);
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_DISABLE_KEYCHAIN: "1" },
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/provider vercel api-key new");
+      await session.waitForText("Paste or type a key", 10_000);
+      await session.sendLiteralText(savedKey);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => saveCheckStarted, 10_000);
+
+      // The Token Pass check answers while the key's own check waits.
+      creditsHeld.open();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText("Token Pass is active, so fx uses deepseek/deepseek-v4.1-flash. Change it with /model.", 10_000);
+      saveCheckHeld.open();
+      await session.waitForText("Saved the API key to profile file", 10_000);
+      await session.sendText("Use the saved key.");
+      await session.waitForReplyAndTurnEnd("SAVED_KEY_REPLY", 10_000);
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${savedKey}`);
+      const output = await session.captureFullScrollback();
+      expect(output).toContain("Saved the API key to profile file and made it active.");
+      expect(output).not.toContain(savedKey);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

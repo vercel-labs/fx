@@ -9,7 +9,6 @@ const worker_runtime = @import("../../worker_runtime.zig");
 const session_runtime = @import("../../../session/session.zig");
 const continuation = @import("../../../continuation/continuation.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
-const result_store = @import("../../../session/result_store.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const image_attachments = @import("../../../images/image_attachments.zig");
 const io_mod = @import("../../../shared/io.zig");
@@ -20,6 +19,7 @@ const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
 const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
+const tool_result_limits = @import("../../../tooling/tool_result_limits.zig");
 const workspace_access = @import("../../../workspace/workspace_access.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
@@ -6231,7 +6231,7 @@ test "bounded provider-executed results preserve raw typed status" {
     try failure.appendNTimes(
         alloc,
         'x',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     try failure.appendSlice(alloc, "\"}}}");
 
@@ -6241,7 +6241,7 @@ test "bounded provider-executed results preserve raw typed status" {
     try success.appendNTimes(
         alloc,
         'y',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     try success.appendSlice(alloc, "\"}");
 
@@ -8817,8 +8817,8 @@ test "a question's answers stored behind a preview are marked for the review onl
     const invalid = "(ask_user_question: invalid arguments; provide {questions})";
     const stored: types.ToolResultMemory = .{
         .output_handle = "answers-1",
-        .output_bytes = result_store.large_result_threshold_bytes + 128,
-        .stored_output_bytes = result_store.large_result_threshold_bytes + 128,
+        .output_bytes = tool_result_limits.default_max_tool_result_bytes + 128,
+        .stored_output_bytes = tool_result_limits.default_max_tool_result_bytes + 128,
         .truncated = true,
     };
     // Fx keeps a short result whole but still saves it with a handle.
@@ -8827,26 +8827,35 @@ test "a question's answers stored behind a preview are marked for the review onl
         .output_bytes = answered.len,
         .stored_output_bytes = answered.len,
     };
+    const uncut_nosave: types.ToolResultMemory = .{
+        .output_bytes = answered.len,
+        .stored_output_bytes = answered.len,
+        .truncated = false,
+        .user_answer_text = answered,
+    };
+    const ExpectedKind = ?std.meta.Tag(types.UserAnswerSource);
     const cases = [_]struct {
         call: ToolCall,
         output: []const u8,
         memory: ?types.ToolResultMemory = null,
         status: ?types.PersistedToolStatus = null,
-        stored_answer: bool,
+        expected: ExpectedKind,
     }{
-        .{ .call = direct, .output = preview, .memory = stored, .stored_answer = true },
-        .{ .call = carried, .output = preview, .memory = stored, .stored_answer = true },
-        .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .stored_answer = false },
-        .{ .call = read, .output = preview, .memory = stored, .stored_answer = false },
-        .{ .call = direct, .output = answered, .memory = kept_whole, .stored_answer = false },
-        .{ .call = direct, .output = answered, .stored_answer = false },
-        .{ .call = direct, .output = ask_user_question.cancel_sentinel, .stored_answer = false },
-        .{ .call = carried, .output = invalid, .stored_answer = false },
+        .{ .call = direct, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = carried, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .expected = null },
+        .{ .call = read, .output = preview, .memory = stored, .expected = null },
+        .{ .call = direct, .output = answered, .memory = kept_whole, .expected = .text },
+        .{ .call = direct, .output = preview, .memory = uncut_nosave, .expected = .text },
+        .{ .call = direct, .output = answered, .expected = .text },
+        .{ .call = direct, .output = ask_user_question.cancel_sentinel, .expected = null },
+        .{ .call = carried, .output = invalid, .expected = null },
     };
     for (cases) |case| {
         try runtime_tool_batch.appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, case.call, case.output, case.memory, .{ .status = case.status });
         const message = suffix.items[suffix.items.len - 1];
-        try std.testing.expectEqual(case.stored_answer, message.stored_user_answer);
+        const actual: ExpectedKind = if (message.user_answer_source) |src| std.meta.activeTag(src) else null;
+        try std.testing.expectEqual(case.expected, actual);
     }
 }
 

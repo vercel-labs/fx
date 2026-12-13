@@ -864,6 +864,49 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// What `source`'s run, apart from its session, holds of the provider,
+        /// model, effort, and fast modes: the launch's flags and process
+        /// overrides, the person's pair choice, and the workspace defaults. An
+        /// in-place fork keeps them, since its agent stays, and
+        /// `restoreResumedAgentState` lays them over the fork's saved
+        /// preferences. A fork that opens in an instance of its own takes them
+        /// here first, in place of the launch's, so both forks run the same
+        /// provider, model, effort, and fast modes (`forkBeforeSelectedPrompt`).
+        pub fn carryForkRunChoices(app: *App, source: *AppAgent, fork: *AppAgent) !void {
+            const from = &source.session_persistence;
+            const to = &fork.session_persistence;
+            if (from.workspace_preferences) |preferences| try replacePreferences(app.alloc, &to.workspace_preferences, preferences);
+            const model = if (from.process_model_override) |value| try app.alloc.dupe(u8, value) else null;
+            errdefer if (model) |value| app.alloc.free(value);
+            const launch_pair = try dupeProviderModel(app.alloc, from.launch_choices.pair);
+            errdefer if (launch_pair) |pair| app.alloc.free(pair.model);
+            const pending_pair = try dupeProviderModel(app.alloc, from.launch_pair_choice);
+
+            if (to.process_model_override) |old| app.alloc.free(old);
+            to.process_model_override = model;
+            to.process_provider_override = from.process_provider_override;
+            to.process_effort_override = from.process_effort_override;
+            to.process_fast_override = from.process_fast_override;
+            to.process_ultrafast_override = from.process_ultrafast_override;
+            to.fast_mode_model_bound = from.fast_mode_model_bound;
+            if (to.launch_choices.pair) |old| app.alloc.free(old.model);
+            to.launch_choices = from.launch_choices;
+            to.launch_choices.pair = launch_pair;
+            // The startup notes borrow the flags' text and are shown once, as
+            // in `adoptLaunchChoices`.
+            to.launch_choices.provider_not_kept = null;
+            to.launch_choices.model_not_kept = null;
+            if (to.launch_pair_choice) |old| app.alloc.free(old.model);
+            to.launch_pair_choice = pending_pair;
+            to.launch_effort_choice = from.launch_effort_choice;
+            to.chose_pair = from.chose_pair;
+        }
+
+        fn dupeProviderModel(alloc: Allocator, value: ?session_codec.ProviderModel) !?session_codec.ProviderModel {
+            const pair = value orelse return null;
+            return .{ .provider = pair.provider, .model = try alloc.dupe(u8, pair.model) };
+        }
+
         /// Gives an instance launched after the first, at launch and after each
         /// `/new`, the model the launch chose with `--model`, `--provider`, or
         /// `FX_MODEL`, which the first instance takes through the app's
@@ -1351,11 +1394,20 @@ pub fn Runtime(comptime App: type) type {
             try resetSessionWithBackgroundPolicy(app, agent, .stop_forget);
         }
 
+        /// Resuming or replacing a session is a choice of conversation: a key
+        /// save started before it only stores its key, so it never moves the
+        /// new conversation to another provider, even one on the same
+        /// provider and credential (`vercel-labs/fx/100`).
+        fn noteConversationChoice(app: *App) void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+        }
+
         fn resetSessionWithBackgroundPolicy(
             app: *App,
             agent: *AppAgent,
             background_policy: BackgroundSessionPolicy,
         ) !void {
+            noteConversationChoice(app);
             // A busy agent's switch waits for its turn, blocked in `prepareLiveSessionTransition` or deferred, and
             // its subagents wait with it.
             _ = takeSwitchHolds(app, agent);
@@ -1688,7 +1740,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Says how many prompts that had not started were not sent, how many queued prompts the switch's
         /// subagents had, and what became of the root agent's queued prompts, which the switch had cleared from
-        /// the queue before it failed. The worker never had the first, so no session log keeps them. Each
+        /// the queue before it failed. The worker never had the first, and the switch withdrew their records. Each
         /// sentence follows from where the root's prompts are kept, relative to the session the person is in
         /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
         /// withdrawal was not written comes back when this session is reopened; where the switch had closed
@@ -2028,6 +2080,7 @@ pub fn Runtime(comptime App: type) type {
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
             if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
+            if (comptime @hasField(AppAgent, "closing_cancel_notice")) agent.closing_cancel_notice = null;
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -2969,8 +3022,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// Forks the session before the fork menu's selected prompt, with
         /// `copies` of its subagents (D97), and switches to the fork, which
-        /// opens before the source closes (D58). Returns that prompt's text
-        /// for the composer; caller owns it.
+        /// opens before the source closes (D58), or, while the source's turn
+        /// waits for a sign-in, shows it in an instance of its own and keeps
+        /// the source and that turn (`opensForksInInstances`). Returns
+        /// that prompt's text for the composer; caller owns it.
         fn forkBeforeSelectedPrompt(app: *App, agent: *AppAgent, copies: []const session_adapter.Session.ChildCopy) ![]u8 {
             const menu = &agent.session_persistence.fork_menu;
             const points = menu.points;
@@ -3004,6 +3059,19 @@ pub fn Runtime(comptime App: type) type {
             });
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
+            if (comptime opensForksInInstances()) {
+                if (app.agentWaitsForSignIn(agent)) {
+                    if (comptime turn_capture.supported) {
+                        if (agent.session_persistence.workspace_capture) agent.session_persistence.startForkCaptureCopy(app.alloc, fork.store.home, source_id, fork, copies);
+                    }
+                    const fork_id = try app.alloc.dupe(u8, fork.id());
+                    defer app.alloc.free(fork_id);
+                    fork_owned = false;
+                    fork.close();
+                    try app.openForkInInstance(agent, fork_id, source_id);
+                    return prompt;
+                }
+            }
             try app.prepareLiveSessionResume(agent);
             errdefer noteSwitchLosses(app, agent);
             fork_owned = false;
@@ -3020,6 +3088,25 @@ pub fn Runtime(comptime App: type) type {
             noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             return prompt;
+        }
+
+        /// A `/fork` while `agent`'s turn waits for a sign-in leaves that turn
+        /// to go on in its own session, which the sign-in continues
+        /// (`continueRequestsWaitingForSignIn` in `app_auth_runtime.zig`):
+        /// the fork opens in an instance of its own, on screen. Every other
+        /// fork switches `agent` to it in place. An app that opens no
+        /// instances, such as a test app, always forks in place.
+        fn opensForksInInstances() bool {
+            return @hasDecl(App, "openForkInInstance") and @hasDecl(App, "agentWaitsForSignIn");
+        }
+
+        /// Opens fork `fork_id` of `source_id` in `agent`, a new instance's,
+        /// with the fork's notice, as an in-place fork shows it.
+        pub fn resumeForkById(app: *App, agent: *AppAgent, fork_id: []const u8, source_id: []const u8) !void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return error.SessionPersistenceUnavailable;
+            const v2_store = agent.session_persistence.v2_store orelse return error.SessionPersistenceUnavailable;
+            const v2 = try session_adapter.Session.resumeSession(app.alloc, v2_store, .{ .id = fork_id }, app.workspace_root, .app);
+            try installResumedV2Session(app, agent, v2, .{ .fork = source_id });
         }
 
         /// Makes `v2` the open session, taking ownership, and restores the app
@@ -3073,8 +3160,8 @@ pub fn Runtime(comptime App: type) type {
         fn resumeHandoffPending(app: *const App) bool {
             if (comptime !@hasField(App, "shell")) return false;
             const Shell = @TypeOf(app.shell);
-            if (comptime @hasField(Shell, "installed_flow_unwritten")) {
-                if (app.shell.installed_flow_unwritten) return true;
+            if (comptime @hasField(Shell, "flow_unwritten")) {
+                if (app.shell.flow_unwritten) return true;
             }
             if (comptime @hasDecl(Shell, "transcriptCommitDiagnostic")) {
                 if (app.shell.transcriptCommitDiagnostic().state == .recovering) return true;
@@ -3512,15 +3599,17 @@ pub fn Runtime(comptime App: type) type {
                 stop,
             );
             defer checkpoint.deinit(app.alloc);
+            const stopped_base = try session_codec.continuationBase(app.alloc, &entry.execution);
             // An answer that waited in the control dir answers the question the stop left open.
             const resumed_answer = if (comptime @hasDecl(App, "takeResumedAskAnswer")) app.takeResumedAskAnswer(agent, &checkpoint.execution) else null;
             const v2 = agent.session_persistence.v2;
             // The log's stopped turn answers that call as one that may have
             // partly run (D28), and a continuation that extends it would keep
             // that answer. An empty base writes the turn in full instead, the
-            // copy format, which replaces the stopped turn on replay.
+            // copy format, which replaces the stopped turn on replay. So does
+            // one whose open question the turn asks again (D116).
             const no_base: types.ExecutionMemory = .{};
-            const base = if (resumed_answer != null) &no_base else &entry.execution;
+            const base = if (resumed_answer != null) &no_base else stopped_base;
             if (v2) |v2_session| v2_session.setContinuesYielded(base, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
                 if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);
@@ -3636,6 +3725,7 @@ pub fn Runtime(comptime App: type) type {
         /// `resume_model` is the model a session that saved none runs with
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
+            noteConversationChoice(app);
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -4154,7 +4244,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn appendHistoryTurn(app: *App, agent: *AppAgent, turn: types.HistoryTurn) !void {
-            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, 0, false);
+            _ = try appendHistoryTurnWithPendingPresentation(app, agent, turn, .strict, null, .{}, false);
         }
 
         /// Tells the agent's worker that a finished turn is committed, or
@@ -4220,7 +4310,7 @@ pub fn Runtime(comptime App: type) type {
                 turn,
                 .finished_prompt,
                 finished.snapshot_file_ownership,
-                finished.capture_turn,
+                .{ .capture = finished.capture_turn, .host = finished.turn_id },
                 defer_save_notice,
             );
             // No failure is a saved end, or one a close held back, whose
@@ -4385,31 +4475,37 @@ pub fn Runtime(comptime App: type) type {
             finished_prompt,
         };
 
+        /// What a commit names of its turn: the workspace capture token, 0
+        /// for none, and the turn's id, 0 for the turn whose writes come
+        /// now. The loop can commit a turn after the next one began, so it
+        /// names the turn (`Session.commitTurnOf`).
+        const CommitIds = struct { capture: u64 = 0, host: u64 = 0 };
+
         fn appendHistoryTurnWithPendingPresentation(
             app: *App,
             agent: *AppAgent,
             turn: types.HistoryTurn,
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
-            /// The turn's workspace capture token from its finished prompt
-            /// (`types.FinishedPrompt.capture_turn`); 0 commits no captures.
-            capture_turn: u64,
+            /// The turn's workspace capture token from its finished prompt,
+            /// and its turn id (`types.FinishedPrompt.capture_turn`, `turn_id`).
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             if (comptime !agents.hasAgentField(App, "session_persistence")) {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             }
             const interrupted = switch (turn) {
                 .interrupted => |entry| entry,
-                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice),
+                else => return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice),
             };
             var pending = agent.session_persistence.pending_cancelled_command orelse {
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             };
             agent.session_persistence.pending_cancelled_command = null;
             const call = interrupted.tool_call orelse {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             };
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -4420,7 +4516,7 @@ pub fn Runtime(comptime App: type) type {
                 !std.mem.eql(u8, call.id, pending.lifecycle_id.call_id))
             {
                 pending.discard(app.alloc);
-                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+                return appendHistoryTurnWithOutcome(app, agent, turn, mode, snapshot_file_ownership, ids, defer_save_notice);
             }
             defer pending.discard(app.alloc);
 
@@ -4438,7 +4534,7 @@ pub fn Runtime(comptime App: type) type {
                     .{ .interrupted = enriched_interrupted },
                     mode,
                     snapshot_file_ownership,
-                    capture_turn,
+                    ids,
                     defer_save_notice,
                 );
             }
@@ -4448,7 +4544,7 @@ pub fn Runtime(comptime App: type) type {
                 .command_artifact_handle = pending.command_artifact_handle,
             };
             const enriched: types.HistoryTurn = .{ .interrupted = enriched_interrupted };
-            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, capture_turn, defer_save_notice);
+            return appendHistoryTurnWithOutcome(app, agent, enriched, mode, snapshot_file_ownership, ids, defer_save_notice);
         }
 
         fn ensurePendingCancelledCommand(
@@ -4512,7 +4608,7 @@ pub fn Runtime(comptime App: type) type {
             turn: types.HistoryTurn,
             mode: AppendHistoryMode,
             snapshot_file_ownership: ?types.SnapshotFileOwnership,
-            capture_turn: u64,
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             var prepared = try (if (comptime @hasDecl(@TypeOf(agent.session), "prepareHistoryEntry"))
@@ -4539,7 +4635,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
+                const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, ids, defer_save_notice);
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -4572,25 +4668,23 @@ pub fn Runtime(comptime App: type) type {
             v2: *session_adapter.Session,
             prepared: *types.HistoryTurn,
             mode: AppendHistoryMode,
-            capture_turn: u64,
+            ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
             const failure: anyerror = saved: {
-                v2.prepareTurn(prepared) catch |err| break :saved err;
+                v2.prepareTurnOf(ids.host, prepared) catch |err| break :saved err;
                 const captures = &agent.session_persistence.turn_capture;
                 // The token the turn's finished prompt carried, never one
                 // asked of `captures`: a turn the UI commits late must not
                 // take a later turn's captures (D98). The session writes
                 // none when it no longer holds this token's.
-                const capture_token: ?session_adapter.Session.CaptureTurn = if (capture_turn != 0) @fromBackingInt(capture_turn) else null;
+                const capture_token: ?session_adapter.Session.CaptureTurn = if (ids.capture != 0) @fromBackingInt(ids.capture) else null;
                 if (comptime turn_capture.supported) {
                     if (agent.session_persistence.workspace_capture) debug_trace.logf("workspace", "event=workspace_capture_commit session={s} held={} thread={d}", .{ v2.id(), capture_token != null, std.Thread.getCurrentId() });
                 }
-                const committed = if (capture_token) |token|
-                    v2.commitTurnWithCaptures(prepared.*, agent.session.languageSnapshot(), token)
-                else
-                    v2.commitTurn(prepared.*, agent.session.languageSnapshot());
-                committed catch |err| break :saved err;
+                // The turn it commits, which may end after the next turn
+                // began (`Session.commitTurnOf`).
+                v2.commitTurnOf(ids.host, prepared.*, agent.session.languageSnapshot(), capture_token) catch |err| break :saved err;
                 captures.committed(capture_token);
                 return null;
             };
@@ -4994,7 +5088,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Drops C0 and DEL bytes before the cached title reaches the statusline.
         /// Derived titles come from untrusted prompt text and display sidecars;
-        /// `/rename` input is already rejected by `validateSessionTitle`.
+        /// `/rename` input is already rejected by `session_display_metadata.validateTitle`.
         fn appendTitleWithoutControlBytes(app: *App, agent: *AppAgent, title: []const u8) !void {
             var start: usize = 0;
             for (title, 0..) |byte, index| {
@@ -5111,13 +5205,38 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
-            // The app holds one sign-in for all its instances, so a title
-            // goes out only with a sign-in that `agent`'s provider takes (R4.8).
-            const credential = app.auth.gatewayCredential() orelse return;
+            switch (spawnTitleTask(app, agent, session_id, title_model.?, excerpt, .first_prompt)) {
+                .spawned => |task| agent.session_persistence.title_generation.start(task),
+                .no_sign_in => return,
+                .failed => |err| agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err),
+            }
+        }
+
+        const TitleSpawn = union(enum) {
+            spawned: *session_title_generation.Task,
+            /// The app holds no sign-in, or one that `agent`'s provider does
+            /// not take.
+            no_sign_in,
+            failed: anyerror,
+        };
+
+        /// Starts one background title request for `agent`'s session. The app
+        /// holds one sign-in for all its instances, so the request goes out
+        /// only with a sign-in that `agent`'s provider takes (R4.8), and with
+        /// the session's AI Gateway routing.
+        fn spawnTitleTask(
+            app: *App,
+            agent: *AppAgent,
+            session_id: []const u8,
+            title_model: []const u8,
+            excerpt: []const u8,
+            source: session_title_generation.Source,
+        ) TitleSpawn {
+            const credential = app.auth.gatewayCredential() orelse return .no_sign_in;
             const provider = provider_runtime.providerOf(app, agent);
             if (!model_provider.authorizesCredential(provider, credential.source)) {
                 debug_trace.logf("session", "event=title_generation_skipped reason=sign_in_not_for_provider provider={t} source={t} session={s}", .{ provider, credential.source, session_id });
-                return;
+                return .no_sign_in;
             }
 
             const routing: model_capabilities.GatewayRouting = if (comptime agents.hasAgentField(App, "worker")) routing: {
@@ -5126,8 +5245,9 @@ pub fn Runtime(comptime App: type) type {
             } else .{};
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
-                .model = title_model.?,
+                .model = title_model,
                 .prompt_excerpt = excerpt,
+                .source = source,
                 .api_key = credential.api_key,
                 .gateway_team = credential.gateway_team,
                 .account_id = app.auth.accountId(),
@@ -5135,17 +5255,57 @@ pub fn Runtime(comptime App: type) type {
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
                 .gateway_routing = routing,
-            }) catch |err| {
-                agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err);
-                return;
-            };
+            }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
                 debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
-                agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err);
                 task.destroy();
-                return;
+                return .{ .failed = err };
             };
-            agent.session_persistence.title_generation.start(task);
+            return .{ .spawned = task };
+        }
+
+        /// What a bare `/rename` did.
+        pub const TitleRenameStart = union(enum) {
+            started,
+            already_running,
+            /// The chat holds no message with text yet.
+            nothing_to_name,
+            no_session,
+            /// Why fx cannot ask the title model, for a notice.
+            unavailable: []const u8,
+            /// The request could not start.
+            failed: anyerror,
+        };
+
+        /// Asks the title model, in the background, to name `agent`'s session
+        /// again from its newest messages. `pollSessionTitleGeneration`
+        /// applies the answer. The `session_titles` setting turns off only the
+        /// automatic first title: here the person asks for one.
+        pub fn startTitleRename(app: *App, agent: *AppAgent) !TitleRenameStart {
+            const unavailable_here: TitleRenameStart = .{ .unavailable = "fx can't ask a model for a title here" };
+            if (comptime host_target.is_wasm) return unavailable_here;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return unavailable_here;
+            if (comptime !agents.hasAgentField(App, "session")) return unavailable_here;
+            if (comptime !@hasField(App, "auth")) return unavailable_here;
+            if (comptime !@hasDecl(App, "agentStreamProvider")) return unavailable_here;
+            if (comptime !@hasDecl(App, "sessionTitleModel")) return unavailable_here;
+            if (comptime !provider_runtime.supported(App)) return unavailable_here;
+
+            if (agent.session_persistence.title_generation.rename_task != null) return .already_running;
+            const excerpt = try session_title_generation.recentMessagesExcerpt(app.alloc, agent.session.agent.history.items) orelse return .nothing_to_name;
+            defer app.alloc.free(excerpt);
+            const session_id = activeSessionId(agent) orelse return .no_session;
+            const title_model = titleModelFor(app, agent, app.sessionTitleModel(agent)) orelse
+                return .{ .unavailable = "this provider has no title model" };
+            return switch (spawnTitleTask(app, agent, session_id, title_model, excerpt, .recent_messages)) {
+                .spawned => |task| started: {
+                    agent.session_persistence.title_generation.startRename(task);
+                    debug_trace.logf("session", "event=title_rename_started session={s}", .{session_id});
+                    break :started .started;
+                },
+                .no_sign_in => .{ .unavailable = "the title model needs a sign-in that this provider takes" },
+                .failed => |err| .{ .failed = err },
+            };
         }
 
         /// The provider's title model, or a Token Pass model when the team
@@ -5158,9 +5318,106 @@ pub fn Runtime(comptime App: type) type {
             return token_pass_team.modelForSideCall(.title, provider_runtime.modelOf(app, agent), default_model);
         }
 
-        /// Applies a finished background title generation on the main loop.
-        /// Returns true when the session title changed.
+        /// Applies `agent`'s finished title requests on the main loop: the one a
+        /// bare `/rename` asked for and the session's first. Returns true when
+        /// the session title changed.
         pub fn pollSessionTitleGeneration(app: *App, agent: *AppAgent) !bool {
+            const renamed = try applyTitleRename(app, agent);
+            const generated = try applyGeneratedTitle(app, agent);
+            return renamed or generated;
+        }
+
+        /// Saves the title a bare `/rename` asked for as the person's own, so a
+        /// generated first title never replaces it, or keeps the old title and
+        /// says why.
+        fn applyTitleRename(app: *App, agent: *AppAgent) !bool {
+            if (comptime host_target.is_wasm) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            if (comptime !agents.hasAgentField(App, "session_title")) return false;
+            const task = agent.session_persistence.title_generation.takeCompletedRename() orelse return false;
+            defer task.destroy();
+            const title = task.takeTitle() orelse {
+                debug_trace.logf("session", "event=title_rename_apply result=unavailable session={s}", .{task.session_id});
+                try writeTitleRenameKept(app, agent, task.failure_reason orelse .spawn_failed, task.failure_detail);
+                return false;
+            };
+            defer std.heap.c_allocator.free(title);
+            const active_id = activeSessionId(agent) orelse "";
+            if (!std.mem.eql(u8, active_id, task.session_id)) {
+                debug_trace.logf("session", "event=title_rename_apply result=dropped reason=session_changed session={s}", .{task.session_id});
+                return false;
+            }
+            renameActiveSession(app, agent, title) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => {
+                    try writeTitleRenameKept(app, agent, .unsanitizable, "");
+                    return false;
+                },
+                error.NoActiveSession => {
+                    try writeTitleRenameKept(app, agent, .no_active_session, "");
+                    return false;
+                },
+                else => {
+                    // The title is set for this process; only the save failed.
+                    debug_trace.logf("session", "event=title_rename_apply result=unsaved session={s} err={s}", .{ task.session_id, @errorName(err) });
+                    const notice = try app.alloc.print("renamed for this process but not saved ({s})", .{@errorName(err)});
+                    defer app.alloc.free(notice);
+                    try writeTitleRenameNotice(app, agent, .warning, notice);
+                    return true;
+                },
+            };
+            debug_trace.logf("session", "event=title_rename_apply result=installed session={s}", .{task.session_id});
+            const notice = try app.alloc.print("renamed to \"{s}\"", .{cachedSessionTitle(agent) orelse title});
+            defer app.alloc.free(notice);
+            try writeTitleRenameNotice(app, agent, .neutral, notice);
+            return true;
+        }
+
+        /// `kept "<title>": <why> (<detail>)`, for a bare `/rename` that gave no
+        /// new title.
+        fn writeTitleRenameKept(app: *App, agent: *AppAgent, reason: session_title_generation.FailureReason, detail: []const u8) !void {
+            try writeTitleRenameKeptText(app, agent, session_title_generation.failureText(reason), detail);
+        }
+
+        fn writeTitleRenameKeptText(app: *App, agent: *AppAgent, why: []const u8, detail: []const u8) !void {
+            var notice: std.Io.Writer.Allocating = .init(app.alloc);
+            defer notice.deinit();
+            if (cachedSessionTitle(agent)) |current| {
+                try notice.writer.print("kept \"{s}\": {s}", .{ current, why });
+            } else {
+                try notice.writer.print("kept the current title: {s}", .{why});
+            }
+            if (detail.len > 0) try notice.writer.print(" ({s})", .{detail});
+            try writeTitleRenameNotice(app, agent, .warning, notice.written());
+        }
+
+        /// Says what a bare `/rename` did as it starts, so the person sees at
+        /// once that fx is working on it (R2.1).
+        pub fn announceTitleRenameStart(app: *App, agent: *AppAgent, start: TitleRenameStart) !void {
+            switch (start) {
+                .started => try writeTitleRenameNotice(app, agent, .neutral, "naming the session from its recent messages…"),
+                .already_running => try writeTitleRenameNotice(app, agent, .neutral, "already naming the session"),
+                .nothing_to_name => try writeTitleRenameNotice(app, agent, .neutral, "nothing to name yet: send a message first"),
+                .no_session => try writeTitleRenameNotice(app, agent, .@"error", "no active session to rename"),
+                .unavailable => |why| try writeTitleRenameKeptText(app, agent, why, ""),
+                .failed => |err| try writeTitleRenameKept(app, agent, .spawn_failed, @errorName(err)),
+            }
+        }
+
+        /// A `/rename` result shows on the screen of the agent it renamed; on
+        /// another screen it would read as that agent's.
+        fn writeTitleRenameNotice(app: *App, agent: *AppAgent, tone: types.NoticeTone, body: []const u8) !void {
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            if (agents.screenAgentOf(app) != agent) {
+                debug_trace.logf("session", "event=title_rename_notice_skipped reason=agent_not_on_screen", .{});
+                return;
+            }
+            try app.writeDomainNotice(.{ .topic = "session", .tone = tone, .body = body }, true);
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+        }
+
+        /// Applies a finished background first-title generation.
+        fn applyGeneratedTitle(app: *App, agent: *AppAgent) !bool {
             if (comptime host_target.is_wasm) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (comptime !agents.hasAgentField(App, "session_title")) return false;
@@ -5220,44 +5477,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub const RenameError = error{
-            EmptyTitle,
-            TitleTooLong,
-            InvalidTitle,
-            MultilineTitle,
-            NoActiveSession,
-        };
-
-        /// Validates a user-supplied session title. Returns the trimmed slice,
-        /// without one pair of quotes wrapped around the whole title, which
-        /// borrows from `raw`.
-        pub fn validateSessionTitle(raw: []const u8) RenameError![]const u8 {
-            const title = std.mem.trim(u8, withoutWrappingQuotes(std.mem.trim(u8, raw, " \t\r\n")), " \t");
-            if (title.len == 0) return error.EmptyTitle;
-            if (title.len > session_display_metadata.max_title_bytes) return error.TitleTooLong;
-            if (!std.unicode.utf8ValidateSlice(title)) return error.InvalidTitle;
-            if (std.mem.findAny(u8, title, "\r\n") != null) return error.MultilineTitle;
-            for (title) |byte| {
-                if (byte < 0x20 or byte == 0x7f) return error.InvalidTitle;
-            }
-            return title;
-        }
-
-        /// `"deploy fix"` names the session `deploy fix`; a quote that only
-        /// opens, or one inside the title, stays.
-        fn withoutWrappingQuotes(text: []const u8) []const u8 {
-            if (text.len < 2) return text;
-            const quote = text[0];
-            if (quote != '"' and quote != '\'') return text;
-            if (text[text.len - 1] != quote) return text;
-            const inner = text[1 .. text.len - 1];
-            if (std.mem.findScalar(u8, inner, quote) != null) return text;
-            return inner;
-        }
+        pub const RenameError = session_display_metadata.TitleError || error{NoActiveSession};
 
         /// Renames the active session in memory and in session metadata.
         pub fn renameActiveSession(app: *App, agent: *AppAgent, raw: []const u8) !void {
-            const title = try validateSessionTitle(raw);
+            const title = try session_display_metadata.validateTitle(raw);
             if (comptime !agents.hasAgentField(App, "session_persistence")) return error.NoActiveSession;
             const v2 = agent.session_persistence.v2 orelse return error.NoActiveSession;
 
@@ -7034,13 +7258,14 @@ pub fn Runtime(comptime App: type) type {
                     try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
-            // A failed MCP call's line says why, as it did live
-            // (`tool_presentation.mcpFailureCause`).
+            // A failed MCP call's line says why, as it did live: read from
+            // the full stored copy by handle when truncated, falling back to
+            // the saved preview only when no full copy is available.
             const action_detail = if (outcome_decision) |decision|
                 decision.detail
             else if (!deferred and permission_denial_reason == null and result.status == .failure and
                 try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json) != null)
-                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.display_output orelse result.output)
+                try historicalMcpFailureCause(agent, action_arena.allocator(), result)
             else
                 null;
             const formatted_action = if (action_detail) |detail|
@@ -7407,6 +7632,36 @@ pub fn Runtime(comptime App: type) type {
             };
             defer app.alloc.free(output);
             return writeSavedCommandOutput(sink, output);
+        }
+
+        fn historicalMcpFailureCause(
+            agent: *AppAgent,
+            arena: Allocator,
+            result: types.PersistedToolResult,
+        ) !?[]const u8 {
+            if (result.truncated) {
+                if (result.output_handle) |handle| {
+                    if (agent.session_persistence.v2 != null and
+                        result.stored_output_bytes > 0 and
+                        result.stored_output_bytes <= result_store.stored_text_max_bytes)
+                    {
+                        if (activeChildCapability(agent) catch null) |capability| {
+                            if (result_store.readForReplayManaged(
+                                arena,
+                                capability,
+                                handle,
+                                result.stored_output_bytes,
+                            ) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => null,
+                            }) |full_stored| {
+                                return tool_presentation.mcpFailureCause(arena, full_stored);
+                            }
+                        }
+                    }
+                }
+            }
+            return tool_presentation.mcpFailureCause(arena, result.display_output orelse result.output);
         }
 
         fn writeUnreportedToolStatus(
@@ -8218,11 +8473,13 @@ pub fn Runtime(comptime App: type) type {
             // environment value, such as `FX_ULTRAFAST`, win here for this
             // launch only.
             const effective_effort = agent.session_persistence.process_effort_override orelse preferences.effort;
-            const effective_fast_mode = agent.session_persistence.process_fast_override orelse preferences.fast_mode;
-            const effective_ultrafast_mode = resolveUltrafastMode(
-                preferences.ultrafast_mode,
+            // Fast and ultrafast never run together (`restoredSpeeds`).
+            const speeds = preferences.restoredSpeeds(
+                agent.session_persistence.process_fast_override,
                 agent.session_persistence.process_ultrafast_override,
             );
+            const effective_fast_mode = speeds.fast_mode;
+            const effective_ultrafast_mode = speeds.ultrafast_mode;
             agent.effort = effective_effort;
             app.fast_mode = effective_fast_mode;
             agent.session_persistence.fast_mode_model_bound = if (agent.session_persistence.process_fast_override != null)
@@ -8416,10 +8673,6 @@ fn takeLaunchChoices(alloc: Allocator, preferences: *session_codec.DurableSessio
         preferences.* = next;
         preferences.model = owned;
     } else preferences.* = next;
-}
-
-fn resolveUltrafastMode(preference: bool, process_override: ?bool) bool {
-    return process_override orelse preference;
 }
 
 fn restoredFastModeModelBound(
@@ -12160,6 +12413,48 @@ test "upgrade notice body identifies stable notes and dev changes" {
     }
 }
 
+test "an upgrade notice underlines its notes link and nothing after it, on every row the notice wraps to" {
+    // From #5865's deep review (FXC-4189): the notes label is the notice
+    // body that fx builds with styles inside a link, its own underline on
+    // and off (`update_notes.Destination.writeHyperlinkLabel`).
+    const alloc = std.testing.allocator;
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const vt_emulator = @import("../terminal/engine.zig");
+    const upgrades = [_]struct { upgrade: UpgradeNotice, label: []const u8 }{
+        .{ .upgrade = .{ .version = "9.9.9", .channel = .stable, .previous_revision = "", .revision = "" }, .label = "notes" },
+        .{ .upgrade = .{ .version = "9.9.9", .channel = .dev, .previous_revision = "", .revision = "abcdef0123456789abcdef0123456789abcdef01" }, .label = "changes" },
+    };
+    const styles = [_]transcript_blocks.Styles{
+        .{},
+        .{ .system_notice_text_style = "\x1b[38;5;250m", .notice_information_style = "\x1b[36m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" },
+    };
+    for (upgrades) |case| for (styles) |style| for ([_]u16{ 12, 16, 24, 31, 33, 40, 80 }) |cols| {
+        errdefer std.debug.print("{s} at {d} columns\n", .{ case.label, cols });
+        var body: std.Io.Writer.Allocating = .init(alloc);
+        defer body.deinit();
+        try writeUpgradeNoticeBody(&body.writer, case.upgrade);
+        const notice = try transcript_blocks.renderSemanticNotice(alloc, .{ .topic = "", .tone = .information, .body = body.writer.buffered() }, style, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        const fed = try std.mem.replaceOwned(u8, alloc, notice, "\n", "\r\n");
+        defer alloc.free(fed);
+        const rows: u16 = @intCast(std.mem.count(u8, notice, "\n") + 2);
+        var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        // The linked cells spell the label, every one underlined, and no
+        // other cell is underlined.
+        var linked: std.ArrayList(u8) = .empty;
+        defer linked.deinit(alloc);
+        for (1..@as(usize, rows) + 1) |row| for (1..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            try std.testing.expectEqual(cell.style.hyperlink_id != 0, cell.style.flags.underline);
+            if (cell.style.hyperlink_id != 0) try linked.append(alloc, @intCast(cell.codepoint));
+        };
+        try std.testing.expectEqualStrings(case.label, linked.items);
+    };
+}
+
 test "execution replay projects answered questions as a semantic card and retains detail" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
@@ -15362,75 +15657,6 @@ test "new session releases the old writer and replaces the subagent host" {
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
 }
 
-test "validateSessionTitle accepts printable text and rejects malformed input" {
-    const V = Runtime(TestApp).validateSessionTitle;
-    try std.testing.expectEqualStrings("hello world", try V("  hello world \n"));
-    try std.testing.expectEqualStrings("héllo ✓", try V("héllo ✓"));
-    try std.testing.expectError(error.EmptyTitle, V("   "));
-    try std.testing.expectError(error.InvalidTitle, V("bad\ttitle"));
-    try std.testing.expectError(error.InvalidTitle, V("bad\x07title"));
-    try std.testing.expectError(error.MultilineTitle, V("line one\nline two"));
-    try std.testing.expectEqualStrings("quoted title", try V("\"quoted title\""));
-    try std.testing.expectEqualStrings("single", try V("'single'"));
-    try std.testing.expectEqualStrings("padded", try V("\" padded \""));
-    try std.testing.expectEqualStrings("\"unbalanced", try V("\"unbalanced"));
-    try std.testing.expectEqualStrings("\"a\" and \"b\"", try V("\"a\" and \"b\""));
-    try std.testing.expectError(error.EmptyTitle, V("\"\""));
-
-    const long = text_utils.repeat("x", session_display_metadata.max_title_bytes + 1);
-    try std.testing.expectError(error.TitleTooLong, V(long));
-}
-
-test "session titles keep their rules on fuzzed input" {
-    try std.testing.fuzz({}, fuzzSessionTitle, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "  hello world \n",
-            "\"quoted title\"",
-            "'single quoted'",
-            "\"\"",
-            "\"unbalanced",
-            "\"a\" and \"b\"",
-            "\" padded \"",
-            "line one\nline two",
-            "bad\ttitle",
-            "héllo ✓",
-            "\xff\xfe",
-        }) ++ @import("fuzz_corpus").session_title.*),
-    });
-}
-
-test "every saved input of the session_title fuzz target starts with the length of the bytes it holds, within its buffer" {
-    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_title, session_title_buffer_bytes);
-}
-
-/// The most bytes of an input that `fuzzSessionTitle` reads. A saved input past it
-/// reads as empty.
-const session_title_buffer_bytes = 512;
-
-fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
-    var bytes: [session_title_buffer_bytes]u8 = undefined;
-    const raw = bytes[0..@intCast(smith.slice(&bytes))];
-    const title = Runtime(TestApp).validateSessionTitle(raw) catch |err| switch (err) {
-        error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => return,
-        error.NoActiveSession => return error.TestUnexpectedResult,
-    };
-    // The title borrows from the input.
-    try std.testing.expect(@intFromPtr(title.ptr) >= @intFromPtr(raw.ptr));
-    try std.testing.expect(@intFromPtr(title.ptr) - @intFromPtr(raw.ptr) + title.len <= raw.len);
-    try std.testing.expect(title.len > 0 and title.len <= session_display_metadata.max_title_bytes);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(title));
-    try std.testing.expectEqual(title.len, std.mem.trim(u8, title, " \t\r\n").len);
-    for (title) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
-    // Either the trimmed input, or the trimmed text inside one pair of quotes.
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (!std.mem.eql(u8, trimmed, title)) {
-        try std.testing.expect(trimmed.len >= 2);
-        try std.testing.expect(trimmed[0] == '"' or trimmed[0] == '\'');
-        try std.testing.expectEqual(trimmed[0], trimmed[trimmed.len - 1]);
-        try std.testing.expectEqualStrings(std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t"), title);
-    }
-}
-
 test "renameActiveSession requires an active session" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15622,6 +15848,93 @@ fn awaitTitleTask(app: *TitleGenerationFakeApp) !void {
         waited_ms += 10;
         _ = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(app, app.agent());
     }
+}
+
+/// Waits for the `/rename` request's thread to end, then applies it.
+fn awaitTitleRename(app: *TitleGenerationFakeApp) !void {
+    const task = app.agent().session_persistence.title_generation.rename_task orelse return error.TestExpectedRenameTask;
+    task.join();
+    _ = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.title_generation.rename_task == null);
+}
+
+test "a bare /rename names the session again from its recent messages and keeps that title" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const R = Runtime(TitleGenerationFakeApp);
+
+    try std.testing.expectEqual(R.TitleRenameStart.nothing_to_name, try R.startTitleRename(&app, app.agent()));
+    try initTitleTestSession(&app, alloc, paths.workspace);
+    try std.testing.expectEqual(R.TitleRenameStart.nothing_to_name, try R.startTitleRename(&app, app.agent()));
+
+    const first: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("https://example.slack.com/archives/C1/p1") },
+        .assistant = @constCast("The thread asks for a release checklist."),
+        .execution = .{},
+    } };
+    try app.agent().session.appendHistoryEntry(alloc, first);
+    try app.agent().session_persistence.v2.?.commitTurn(first, session_runtime.ConversationLanguage.literal("en"));
+    try R.ensureCachedSessionTitle(&app, app.agent());
+
+    app.stream_content = "Release checklist";
+    try std.testing.expectEqual(R.TitleRenameStart.started, try R.startTitleRename(&app, app.agent()));
+    try std.testing.expectEqual(R.TitleRenameStart.already_running, try R.startTitleRename(&app, app.agent()));
+    try awaitTitleRename(&app);
+    try std.testing.expectEqualStrings("Release checklist", R.cachedSessionTitle(app.agent()).?);
+    // The title is the person's own now: a generated first title never replaces it.
+    try std.testing.expect(!try app.agent().session_persistence.v2.?.installGeneratedTitle(app.agent().session.agent.history.items, "Slack thread"));
+    var saved = try reopenSaved(&app);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqualStrings("Release checklist", saved.title.?);
+}
+
+test "a bare /rename that gets no title keeps the old one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const R = Runtime(TitleGenerationFakeApp);
+    try initTitleTestSession(&app, alloc, paths.workspace);
+    const first: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("slack thread") },
+        .assistant = @constCast("ok"),
+        .execution = .{},
+    } };
+    try app.agent().session.appendHistoryEntry(alloc, first);
+    try R.renameActiveSession(&app, app.agent(), "slack thread");
+
+    app.stream_error = error.ConnectionRefused;
+    try std.testing.expectEqual(R.TitleRenameStart.started, try R.startTitleRename(&app, app.agent()));
+    try awaitTitleRename(&app);
+    try std.testing.expectEqualStrings("slack thread", R.cachedSessionTitle(app.agent()).?);
+
+    // A title the person types while one is asked for wins.
+    app.stream_error = null;
+    app.stream_content = "Late model title";
+    try std.testing.expectEqual(R.TitleRenameStart.started, try R.startTitleRename(&app, app.agent()));
+    try R.renameActiveSession(&app, app.agent(), "Typed title");
+    app.agent().session_persistence.title_generation.dropRename("person_named");
+    try std.testing.expect(app.agent().session_persistence.title_generation.rename_task == null);
+    _ = try R.pollSessionTitleGeneration(&app, app.agent());
+    try std.testing.expectEqualStrings("Typed title", R.cachedSessionTitle(app.agent()).?);
 }
 
 test "session title generation installs the model title for a fresh session" {
@@ -17541,7 +17854,7 @@ test "eb03: restore result is held while recovering and applied on first poll af
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
     // The first frame's commit ends the unwritten state; next poll applies it at once.
-    app.shell.installed_flow_unwritten = false;
+    app.shell.flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);
@@ -18541,7 +18854,7 @@ test "a turn end that a close held back is no save failure: a waiting switch sti
     app.agent().session_persistence.pending_live_session_policy = .carry_forward;
     try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig }) == .committed);
     var prepared: types.HistoryTurn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } };
-    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, 0, true);
+    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, .{}, true);
     // A deferred notice goes to the turn's presentation, as the pacer
     // carries it.
     if (failure) |held| try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = held }) == .committed);
@@ -18681,9 +18994,9 @@ test "a cancelled turn's end that the session saves keeps its cancel, and anothe
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // An earlier turn's finish saves nothing about turn 41's cancel.
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });
-    try std.testing.expect(app.agent().cancel_notice.?.end == .waiting);
+    try std.testing.expect(!app.agent().worker.turnFinal(41));
     try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 41 });
-    try std.testing.expect(app.agent().cancel_notice.?.end == .saved);
+    try std.testing.expect(app.agent().worker.turnFinal(41));
 }
 
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {
@@ -19222,4 +19535,63 @@ test "a bare --resume's prompt restarts with the words that the launch named no 
         "the launch named no session, so its first prompt was not sent",
         try launchPromptRestartReason(&app, "picked"),
     );
+}
+
+test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy by handle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try (&app).agent().session_persistence.v2.?.beginTurn();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const filler = try arena.alloc(u8, 20 * 1024);
+    @memset(filler, 'y');
+    const full_reply = try arena.print(
+        "MCP protocol error -32602: Invalid arguments: [{{\"code\":\"invalid_type\",\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"message\":\"{s}\"}}]",
+        .{filler},
+    );
+    const capability = try Runtime(TestApp).activeChildCapability((&app).agent());
+    const prepared = try result_store.prepareManaged(arena, capability, "call-mcp-20k", "mcp_fixture_echo", full_reply.len, full_reply, 16 * 1024);
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.memory.preview.?.len <= result_store.summary_preview_bytes);
+    const restored_preview_block = try result_store.formatStoredResultOutput(
+        arena,
+        prepared.memory.output_handle.?,
+        prepared.memory.preview.?,
+        full_reply.len,
+    );
+    const persisted: types.PersistedToolResult = .{
+        .tool_call_id = @constCast("call-mcp-20k"),
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .status = .failure,
+        .output = restored_preview_block,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .output_bytes = full_reply.len,
+        .stored_output_bytes = full_reply.len,
+        .truncated = true,
+    };
+    const detail = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, persisted)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", detail);
+
+    // Without a stored handle (old session with preview only), fall back without fabricating text.
+    var no_handle = persisted;
+    no_handle.output_handle = null;
+    const fallback = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, no_handle)).?;
+    try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
 }

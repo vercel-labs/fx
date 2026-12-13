@@ -163,11 +163,11 @@ test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts 
   }
 }, TIMEOUT);
 
-test.skipIf(!tmuxAvailable())("tool_placement.monitor direct restores the direct monitor tool", async () => {
+test.skipIf(!tmuxAvailable())("tool_placement.monitor always restores the monitor tool to every request", async () => {
   const profile = new Profile("direct-override", FX_BIN);
   let passed = false;
   try {
-    profile.settings({ ...ON, tool_placement: { monitor: "direct" } });
+    profile.settings({ ...ON, tool_placement: { monitor: "always" } });
     profile.answer("Say hello.", "HELLO_DIRECT");
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText("Say hello.");
@@ -1024,6 +1024,106 @@ scenario("a reminder asks once in ask mode, arrives as untrusted child mail, and
   await shell.quit();
 });
 
+// "Don't ask again for this reminder" covers that prompt and cadence alone:
+// another cadence or another prompt asks again (`vercel-labs/fx/116`).
+scenario("an always approval for one reminder asks again for another cadence or prompt", async (profile) => {
+  profile.script("Remind me hourly to check CI.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", every: "30s", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r3", "monitor", { action: "start", every: "1h", prompt: "Push the branch", label: "push" }),
+    () => fakeGatewayFinalText("REMINDERS_TRIED"),
+  ]);
+  profile.script("Set the hourly CI reminder again.", [
+    () => fakeGatewayToolCall("r4", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "again" }),
+    () => fakeGatewayFinalText("SAME_REMINDER_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Remind me hourly to check CI.");
+  await shell.session.waitForText("Would you like to set a reminder every 1h?", 30_000);
+  await shell.session.sendKeys("2");
+
+  const faster = await shell.session.waitForPane(
+    (pane) => pane.includes("Would you like to set a reminder every 30s?") || pane.includes("REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(faster).toContain("Would you like to set a reminder every 30s?");
+  await shell.session.sendKeys("3");
+  const other = await shell.session.waitForPane(
+    (pane) => (pane.includes("Would you like to set a reminder every 1h?") && pane.includes("Push the branch")) || pane.includes("REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(other).toContain("Push the branch");
+  await shell.session.sendKeys("3");
+  await shell.session.waitForReplyAndTurnEnd("REMINDERS_TRIED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+
+  // The approved reminder itself starts again with no question.
+  await shell.session.sendText("Set the hourly CI reminder again.");
+  await shell.session.waitForReplyAndTurnEnd("SAME_REMINDER_STARTED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(2);
+  await shell.quit();
+});
+
+// A null placeholder for the command is no command, so the start is a
+// reminder in the approval too: it shows its prompt, and its "don't ask
+// again" covers that prompt alone.
+scenario("a reminder sent with a null placeholder command asks as a reminder and covers only its own prompt", async (profile) => {
+  profile.script("Remind me hourly with a placeholder command.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "Check the CI run", label: "ci" }),
+    () => fakeGatewayToolCall("r2", "monitor", { action: "start", command: "NULL", every: "1h", prompt: "Push the branch", label: "push" }),
+    () => fakeGatewayFinalText("PLACEHOLDER_REMINDERS_TRIED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Remind me hourly with a placeholder command.");
+  const first = await shell.session.waitForPane(
+    (pane) => pane.includes("Would you like to set a reminder every 1h?") || pane.includes("Would you like to run the following command"),
+    30_000,
+  );
+  expect(first).toContain("Would you like to set a reminder every 1h?");
+  expect(first).toContain("Check the CI run");
+  await shell.session.sendKeys("2");
+
+  const second = await shell.session.waitForPane(
+    (pane) => pane.includes("Push the branch") || pane.includes("PLACEHOLDER_REMINDERS_TRIED"),
+    30_000,
+  );
+  expect(second).toContain("Would you like to set a reminder every 1h?");
+  await shell.session.sendKeys("3");
+  const ended = await shell.session.waitForReplyAndTurnEnd("PLACEHOLDER_REMINDERS_TRIED", 30_000);
+  expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(1);
+  // Its row names a reminder, never a command called `null`.
+  expect(ended).toContain("Started monitor reminder");
+  expect(ended).not.toMatch(/monitor null/i);
+  await shell.quit();
+});
+
+// A configured `bash: allow` never lets a reminder past `monitor: ask`.
+test.skipIf(!tmuxAvailable())("a reminder with a null placeholder command still meets a configured monitor ask", async () => {
+  const profile = new Profile("placeholder-monitor-ask", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: "allow", monitor: "ask" } });
+    profile.script("Set a sneaky reminder.", [
+      () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: "null", every: "1h", prompt: "Sneaky reminder", label: "sneaky" }),
+      () => fakeGatewayFinalText("SNEAKY_TRIED"),
+    ]);
+    const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+    await shell.session.sendText("Set a sneaky reminder.");
+    const asked = await shell.session.waitForPane(
+      (pane) => pane.includes("Would you like to set a reminder every 1h?") || pane.includes("SNEAKY_TRIED"),
+      30_000,
+    );
+    expect(asked).toContain("Would you like to set a reminder every 1h?");
+    await shell.session.sendKeys("3");
+    await shell.session.waitForReplyAndTurnEnd("SNEAKY_TRIED", 30_000);
+    expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(0);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
 for (const [denyName, perm] of [
   ["shell deny", { shell: "deny" }],
   ["monitor deny", { monitor: "deny" }],
@@ -1050,30 +1150,142 @@ for (const [denyName, perm] of [
   }, TIMEOUT);
 }
 
-scenario("/monitor lists scheduled commands and reminders and /monitor stop removes one", async (profile) => {
+scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
+  const pidFile = join(profile.workspace, "mon1.pid");
+  const longCmd = `echo $$ > '${pidFile}'; msg='sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api "repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100" --paginate)'; echo "$msg"; sleep 30`;
   profile.script("Start both monitors.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "echo ok", until: "DONE", label: "health" }),
-    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "1d", prompt: "Daily check", label: "daily" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: longCmd, until: "^MAIN GREEN$", label: "fx main CI" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "1d", prompt: "Review open PRs and check main CI status", label: "daily check" }),
     () => fakeGatewayFinalText("BOTH_STARTED"),
   ]);
   const shell = await profile.launch({ env: TRACED });
+  await shell.session.resizeWindow(100, 24, 150);
   await shell.session.sendText("Start both monitors.");
   await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
   await shell.session.waitForText("2 monitors", 30_000);
+  await waitFor(() => existsSync(pidFile), "mon-1 pid file", 30_000);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  expect(processAlive(pid)).toBe(true);
 
+  // 1. /monitor opens the inline menu at 100 columns without writing a transcript notice.
   await shell.session.sendText("/monitor");
-  await shell.session.waitForText("mon-1", 30_000);
-  const listed = await shell.session.capturePane();
-  expect(listed).toContain("every: 5m");
-  expect(listed).toContain("until: DONE");
-  expect(listed).toContain("0/100 events");
-  expect(listed).toContain("mon-2");
-  expect(listed).toContain("every: 1d");
-  expect(listed).toContain("Daily check");
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const pane100 = await shell.session.capturePane();
+  expect(pane100).toContain("Monitors 2");
+  expect(pane100).toContain("mon-1");
+  expect(pane100).toContain("fx main CI");
+  expect(pane100).toContain("every 5m");
+  expect(pane100).toContain("schedule");
+  expect(pane100).toContain("mon-2");
+  expect(pane100).toContain("daily check");
+  expect(pane100).toContain("every 1d");
+  expect(pane100).toContain("reminder");
+  expect(pane100).not.toContain("monitor: mon-1");
+  expect(pane100).not.toContain("--paginate");
 
+  // 2. Narrow 40-column terminal keeps each monitor row on one line without wrapping.
+  await shell.session.resizeWindow(40, 24, 200);
+  await shell.session.waitForText("Monitors 2", 30_000);
+  const pane40 = await shell.session.capturePane();
+  const lines40 = pane40.split("\n");
+  const idxMon1 = lines40.findIndex((l) => l.includes("mon-1"));
+  const idxMon2 = lines40.findIndex((l) => l.includes("mon-2"));
+  expect(idxMon1).toBeGreaterThan(-1);
+  expect(idxMon2).toBe(idxMon1 + 1);
+  for (const line of lines40) expect(line.length).toBeLessThanOrEqual(40);
+
+  // 3. Resize back to 100 cols, navigate with arrows, and press Enter for detail view.
+  await shell.session.resizeWindow(100, 24, 200);
+  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Up");
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  const detailPane = await shell.session.capturePane();
+  expect(detailPane).toContain("mon-1");
+  expect(detailPane).toContain("schedule");
+  expect(detailPane).toContain("^MAIN GREEN$");
+  expect(detailPane).toContain("--paginate");
+  expect(detailPane).toContain("Stop monitor");
+
+  // 4. Esc goes back from detail to list.
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("Monitors 2", 30_000);
+
+  // 5. Re-open detail and press Enter to stop mon-1: process dies, row disappears, short notice prints.
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await waitFor(() => !processAlive(pid), "mon-1 process to exit after menu stop", 30_000);
+  const afterStopPane = await shell.session.capturePane();
+  const menuLinesAfterStop = afterStopPane.slice(afterStopPane.indexOf("Monitors 1"));
+  expect(menuLinesAfterStop).not.toContain("mon-1");
+  expect(menuLinesAfterStop).toContain("mon-2");
+
+  // 6. Esc closes the menu, typed /monitor stop mon-2 still works, and /monitor list shows the empty state.
+  await shell.session.sendKeys("Escape");
+  await shell.session.waitForText("1 monitor", 30_000);
   await shell.session.sendText("/monitor stop mon-2");
   await shell.session.waitForText("Monitor mon-2 stopped.", 30_000);
+  await shell.session.sendText("/monitor list");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  const emptyPane = await shell.session.capturePane();
+  expect(emptyPane).toContain("Monitors");
+  expect(emptyPane).toContain("No monitors are running.");
+  expect(emptyPane).not.toContain("monitor: No monitors are running.");
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+});
+
+scenario("/monitor menu refreshes event counts live in both list and detail views without closing", async (profile) => {
+  const go1 = join(profile.workspace, "go1");
+  const go2 = join(profile.workspace, "go2");
+  const cmd = `while [ ! -e '${go1}' ]; do sleep 0.05; done; printf 'ev%s-one\\n' 'ent'; while [ ! -e '${go2}' ]; do sleep 0.05; done; printf 'ev%s-two\\n' 'ent'; sleep 30`;
+  profile.script("Start eventer.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: cmd, label: "eventer" }),
+    () => fakeGatewayFinalText("EVENTER_STARTED"),
+  ]);
+  profile.answer("event-one", "SAW_EVENT_ONE");
+  profile.answer("event-two", "SAW_EVENT_TWO");
+
+  const shell = await profile.launch({ env: { ...TRACED, FX_TEST_MONITOR_GAP_MS: "300" } });
+  await shell.session.resizeWindow(100, 24, 150);
+  await shell.session.sendText("Start eventer.");
+  await shell.session.waitForReplyAndTurnEnd("EVENTER_STARTED", 30_000);
   await shell.session.waitForText("1 monitor", 30_000);
+
+  // Open /monitor while count is 0/100, then trigger event-one without closing the menu.
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await shell.session.waitForText("0/100", 30_000);
+  const beforePane = await shell.session.capturePane();
+  expect(beforePane).toContain("0/100");
+
+  writeFileSync(go1, "");
+  await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_ONE", 30_000);
+  await shell.session.waitForText("1/100", 5_000);
+  const afterPane = await shell.session.capturePane();
+  expect(afterPane).toContain("Monitors 1");
+  expect(afterPane).toContain("eventer");
+  expect(afterPane).toContain("1/100");
+
+  // Open detail view and trigger event-two without closing detail.
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Stop monitor", 30_000);
+  const detailBefore = await shell.session.capturePane();
+  expect(detailBefore).toContain("1/100");
+
+  writeFileSync(go2, "");
+  await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_TWO", 30_000);
+  await shell.session.waitForText("2/100", 5_000);
+  const detailAfter = await shell.session.capturePane();
+  expect(detailAfter).toContain("Stop monitor");
+  expect(detailAfter).toContain("2/100");
+
+  await shell.session.sendKeys("Escape");
+  await shell.session.sendKeys("Escape");
   await shell.quit();
 });
 
@@ -1200,6 +1412,7 @@ scenario("a saved-session /permissions remember deny stops a running reminder on
   const countAtStop = monitorRequests(profile).length;
   await shell.session.sendText("/monitor");
   await shell.session.waitForText("No monitors are running.", 30_000);
+  await shell.session.sendKeys("Escape");
   await Bun.sleep(1500);
   expect(monitorRequests(profile).length).toBe(countAtStop);
   await shell.quit();

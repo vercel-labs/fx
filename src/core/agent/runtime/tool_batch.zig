@@ -116,6 +116,7 @@ pub fn appendToolResultContent(
             }
         }
     }
+    const answer_source = try types.userAnswerSource(arena, tool_call.name, result_status, content, result_memory);
     try within_turn_suffix.append(arena, .{
         .role = .tool,
         .content = content,
@@ -126,7 +127,7 @@ pub fn appendToolResultContent(
         .tool_result_created_at_ms = io_mod.milliTimestamp(),
         // `tool_call` is the call that ran, which a toolbox run carries.
         .user_answer = try types.isUserAnswer(arena, tool_call.name, result_status, content),
-        .stored_user_answer = types.isStoredUserAnswer(tool_call.name, result_status, result_memory),
+        .user_answer_source = answer_source,
     });
     if (accounting.record_completion) {
         try runtime_interruption.recordCompletedToolName(arena, completed_tool_names, tool_call.name);

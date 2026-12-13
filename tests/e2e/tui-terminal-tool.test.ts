@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
 import {
@@ -25,6 +25,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
+import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -248,12 +249,9 @@ function ttyRun(id: string, command: string, extra: Record<string, unknown> = {}
 }
 
 async function waitForFile(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
+  if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
+    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 test.skipIf(!tmuxAvailable())(
@@ -384,7 +382,7 @@ test.skipIf(!tmuxAvailable())(
     const row = async (prefix: string) =>
       (await session.capturePaneGrid()).map((line) => line.trimEnd()).find((line) => line.startsWith(prefix));
     await session.waitForText("CHECK_SHELL>", TIMEOUT);
-    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}; echo "CHECK_EXIT=$?"`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the script and check on it.");
 
@@ -406,7 +404,10 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd("CHECK_VERB_DONE", TIMEOUT);
     await session.waitForText("● Waited for python3 · 2 calls", TIMEOUT);
     await session.sendText("/quit");
-    await session.waitForText("CHECK_SHELL>", TIMEOUT);
+    // The prompt is on screen from the launch line, and that line shows `"CHECK_EXIT=$?"` from the start, so only the
+    // shell's line with a number shows that fx has exited.
+    const checkExit = /CHECK_EXIT=(\d+)/;
+    expect((await session.waitForText(checkExit, TIMEOUT)).match(checkExit)?.[1]).toBe("0");
 
     // The resumed row says the same.
     const fxSessionIds = rootSessionIds(fixture.home);
@@ -1046,12 +1047,15 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(session);
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
-    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}`);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${fixture.stderrPath}; echo "RESUME_EXIT=$?"`);
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Run and observe the session.");
     await session.waitForReplyAndTurnEnd("RESUME_WIDTH_DONE", TIMEOUT);
     await session.sendText("/quit");
-    await session.waitForText("RESUME_SHELL>", TIMEOUT);
+    // The prompt is on screen from the launch line, and that line shows `"RESUME_EXIT=$?"` from the start, so only the
+    // shell's line with a number shows that fx has exited.
+    const resumeExit = /RESUME_EXIT=(\d+)/;
+    expect((await session.waitForText(resumeExit, TIMEOUT)).match(resumeExit)?.[1]).toBe("0");
 
     const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);

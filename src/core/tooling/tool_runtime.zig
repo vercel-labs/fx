@@ -237,6 +237,7 @@ pub const Context = struct {
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
+    mcp_alias_owned_by: ?tool_mcp_runtime.AliasOwnedByFn = null,
     mcp_tool_name: ?tool_mcp_runtime.ToolNameFn = null,
     mcp_permission: ?tool_mcp_runtime.PermissionFn = null,
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
@@ -2029,6 +2030,7 @@ const DispatchMetadata = struct {
     tool_result_memory: ?types.ToolResultMemory = null,
     command_result_json: ?[]const u8 = null,
     display_output: ?[]u8 = null,
+    status_detail: ?[]u8 = null,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -2038,6 +2040,7 @@ const DispatchMetadata = struct {
         ctx.tool_result_memory_sink = &self.tool_result_memory;
         ctx.command_result_json_sink = &self.command_result_json;
         ctx.display_output_sink = &self.display_output;
+        ctx.status_detail_sink = &self.status_detail;
     }
 };
 
@@ -2064,6 +2067,7 @@ fn toolExecutionResultFromDispatch(
         },
         .failure => .{
             .status = .failure,
+            .status_detail = metadata.status_detail,
             .model_output = result.body,
             .display_output = result.display_output orelse metadata.display_output,
             .inner_usage = metadata.inner_usage,
@@ -2843,10 +2847,18 @@ fn semanticFailureTexts(texts: model_context_encoding.ModelAndDisplay) ToolExecu
     return .{ .status = .failure, .model_output = texts.model, .display_output = texts.display };
 }
 
+/// Whether `name` is the current alias of a tool of `server` on a list this
+/// context's catalog has loaded now (`tool_mcp_runtime.aliasOwnedBy`), for
+/// the hooks of a turn.
+pub fn mcpAliasOwnedBy(ctx: Context, name: []const u8, server: []const u8) bool {
+    return tool_mcp_runtime.aliasOwnedBy(mcpRuntimeCapabilities(ctx), name, server);
+}
+
 fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
     return .{
         .context = ctx.mcp_ctx,
         .has_tool = ctx.mcp_has_tool,
+        .alias_owned_by = ctx.mcp_alias_owned_by,
         .tool_name = ctx.mcp_tool_name,
         .permission = ctx.mcp_permission,
         .validate_tool = ctx.mcp_validate_tool,
@@ -10407,9 +10419,9 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
 
         fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.grants.append(self.alloc, .{
-                .tool_name = try self.alloc.dupe(u8, tool_name),
-                .target_path = try self.alloc.dupe(u8, target_path),
+            try types.appendPermissionGrantCopy(self.alloc, &self.grants, .{
+                .tool_name = @constCast(tool_name),
+                .target_path = @constCast(target_path),
                 .shell_epoch = shell_epoch,
             });
         }

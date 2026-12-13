@@ -17,8 +17,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -339,12 +340,9 @@ async function waitForReadyAndAdoptedFileIndex(
 }
 
 async function waitForFile(path: string): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < TIMEOUT) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
+  if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
+    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 function traceGenerationNumbers(trace: string, fact: string): number[] {

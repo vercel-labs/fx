@@ -169,6 +169,35 @@ pub fn teardownCanceledSince(count: u32, limit_ms: i64) bool {
     }
 }
 
+/// Test only: how many cancels a `submit` caught while it waited for the owner to end a request.
+var submit_cancels: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteSubmitCancel() void {
+    _ = submit_cancels.fetchAdd(1, .acq_rel);
+    io_mod.getIo().futexWake(u32, &submit_cancels.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cancels a `submit` caught while it waited for the owner, for `submitCanceledSince`.
+pub fn submitCancels() u32 {
+    if (!builtin.is_test) @compileError("submitCancels is for tests");
+    return submit_cancels.load(.acquire);
+}
+
+/// Test only: waits until a `submit` caught a cancel while it waited for the owner after `submitCancels` was
+/// `count`, at most `limit_ms`; whether one did.
+pub fn submitCanceledSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = submit_cancels.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io_mod.getIo().futexWaitTimeout(u32, &submit_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
+}
+
 pub const State = enum {
     idle,
     connecting,
@@ -680,8 +709,11 @@ pub const Runtime = struct {
     /// Lives until `deinit`: every server list a reload makes stays, since
     /// other threads may still read the one they had. Only the list and its
     /// changed strings are kept; the rest of a config goes once the engine
-    /// copied it.
+    /// copied it. Over `arena_wiping`: the engine configs kept here hold a
+    /// server's headers and client secret.
     arena: std.heap.ArenaAllocator,
+    /// `gpa`, wiping each block of `arena` before it goes back (`RULES.md` R4.8).
+    arena_wiping: secret.Wiping,
     /// Replaced by `reload` on the owner thread under `mutex`; other threads
     /// read it under `mutex` (`servers`).
     resolved: config.Resolved,
@@ -1060,7 +1092,8 @@ pub const Runtime = struct {
             .gpa = gpa,
             .io = io,
             .options = options,
-            .arena = .init(gpa),
+            .arena = undefined,
+            .arena_wiping = .init(gpa),
             .resolved = undefined,
             .engine = undefined,
             .flags = &.{},
@@ -1068,6 +1101,7 @@ pub const Runtime = struct {
             .tools_epochs = &.{},
             .snapshot_arena = .init(gpa),
         };
+        r.arena = .init(r.arena_wiping.allocator());
         errdefer r.arena.deinit();
         errdefer r.snapshot_arena.deinit();
         const arena = r.arena.allocator();
@@ -1079,7 +1113,10 @@ pub const Runtime = struct {
                 .backend = store.backend,
             } },
         };
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const resolved = try config.resolve(scratch.allocator(), configs, inherited, r.options.workspace_root, io_mod.homeDir());
         const n = resolved.servers.len;
@@ -1467,8 +1504,17 @@ pub const Runtime = struct {
         var cancel_tried = false;
         var cancel_sent = false;
         var hung_up = false;
+        // Only the owner ends the request, so a cancel of the caller's task does not end this wait; it stays
+        // requested for the caller once the request ended. A timeout only goes back to the check.
+        var canceled = false;
         while (!req.done.isSet()) {
-            req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+            req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
             if (req.asker) |asker| {
                 r.askWaiting(req, if (hung_up) null else asker) catch {
                     hung_up = true;
@@ -1485,6 +1531,7 @@ pub const Runtime = struct {
                 };
             }
         }
+        if (canceled) io.recancel();
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
         if (req.progress) |sink| r.reportProgress(req, sink);
@@ -2735,7 +2782,10 @@ pub const Runtime = struct {
         mod_pins: ModPinsArg,
         mods_root: ModsRootArg,
     ) !Reloaded {
-        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(r.gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const s = scratch.allocator();
         const next = try config.resolve(s, configs, inherited, r.options.workspace_root, io_mod.homeDir());
@@ -3698,11 +3748,11 @@ pub const Runtime = struct {
     /// `signOut` revokes. Returns it, owned, or null when nothing was kept.
     fn keepHeldSignOut(r: *Runtime, i: usize) !?KeptSignOut {
         const s = r.resolved.servers[i];
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential holds its tokens and client secret, and the writer
+        // gives back each block it grows out of, so every block is wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (!try r.engine.writeSignOutCredential(s.name, &out.writer)) return null;
         return r.keepSignOut(out.written(), s.url.?);
     }
@@ -3711,7 +3761,9 @@ pub const Runtime = struct {
     /// its revocation is sent. Returns it, owned, or null when it revokes
     /// nothing or wasn't kept; the debug trace says why.
     fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?KeptSignOut {
-        var arena: std.heap.ArenaAllocator = .init(r.gpa);
+        // The tokens decode into the arena, so its blocks are wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const found = kept_sign_outs.tokensOf(arena.allocator(), saved, url) catch |err| {
             debug_trace.logf("mcp", "MCP sign-out not kept err={s}", .{@errorName(err)});
@@ -5539,6 +5591,35 @@ test "the /mcp menu's rows pair each status with its own server's target, and a 
     try testing.expectEqualStrings(b_url, after[0].target orelse return error.TestExpectedTarget);
 }
 
+test "a token from the environment that a server's header carries is wiped from every block the runtime gives back" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The token reaches the runtime only through the map the test hands in,
+    // never through fx's own environment.
+    try f.inherited.put("WIPE_CHECK_MCP_TOKEN", "SECRET_MARK-env-token");
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "web",
+        .transport = .http,
+        .url = "https://web.example.invalid/mcp",
+        .bearer_token_env = @constCast("WIPE_CHECK_MCP_TOKEN"),
+    }};
+    var options = f.options();
+    // With sharing on, the runtime keeps a copy of the engine configs too.
+    options.share = .{ .fx_home = f.home, .spawn_owner = false };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var r: Runtime = undefined;
+        try r.startOwner(scan.allocator(), testing.io, &configs, &f.inherited, options, false);
+        defer r.deinit();
+        // A reload resolves the configs again.
+        _ = try r.applyReload(&configs, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    }
+    try scan.expectWiped();
+}
+
 test "a reload that removes a server takes it out of the statuses in the same step, before it says the sign-in it ended" {
     sign_in_events.reset();
     defer sign_in_events.reset();
@@ -6662,6 +6743,56 @@ test "a logout cancelled while it is still queued ends with Cancelled and change
     const a = arena.allocator();
     try testing.expectEqualStrings("{\"access\":\"w1\"}", (try store.lookup(a, key)).?);
     try testing.expectEqual(@as(?[]u8, null), try keptSignOutsRecord(a, f.home));
+}
+
+test "keeping the held sign-out gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_held_sign_out";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    // No revocation endpoint, so nothing is kept: only the writer and the decode run.
+    try testing.expect(try r.keepHeldSignOut(0) == null);
+    try scan.expectWiped();
+}
+
+test "keeping a sign-out gives back no block of its decode that still holds a token" {
+    const needle = "SECRET_MARK_mcp_kept_sign_out";
+    // `\u0053` is `S`: an escaped token is decoded into the arena, and a plain one is not.
+    const saved = "{\"access\":\"\\u0053" ++ needle[1..] ++ "\",\"refresh\":\"\\u0053" ++ needle[1..] ++ "_refresh\",\"revocation_endpoint\":null,\"client_id\":\"c1\",\"client_secret\":\"\\u0053" ++ needle[1..] ++ "_client\",\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try testing.expect(r.keepSignOut(saved, "https://a.example.invalid/mcp") == null);
+    try scan.expectWiped();
 }
 
 test "a logout whose revocation wait is cancelled stays signed out, and its revocation stays kept to send again" {
@@ -8340,4 +8471,46 @@ test "reload releases old pin and runs store cleanup detached without waiting on
         try testing.io.sleep(.fromMilliseconds(50), .awake);
     }
     try testing.expect(cleaned);
+}
+
+test "a cancel of a task that waits on the owner for its request stays requested once the request ends" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const Caller = struct {
+        /// Whether the task's cancel is still requested once its call ended.
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) bool {
+            var a: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer a.deinit();
+            // The fake server never answers a call that mentions "slow": only the call's own cancel ends it.
+            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", flag, null) catch {};
+            testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    const Ender = struct {
+        /// Ends the call once the caller's wait caught the task's cancel, or after a limit so the test ends; whether
+        /// it caught one.
+        fn run(flag: *std.atomic.Value(bool), cancels: u32) bool {
+            const caught = submitCanceledSince(cancels, 10_000);
+            flag.store(true, .release);
+            return caught;
+        }
+    };
+    const cancels = submitCancels();
+    var calling = try testing.io.concurrent(Caller.run, .{ &r, &cancel });
+    var ending = testing.io.concurrent(Ender.run, .{ &cancel, cancels }) catch |err| {
+        cancel.store(true, .release);
+        _ = calling.cancel(testing.io);
+        return err;
+    };
+    const still_requested = calling.cancel(testing.io);
+    try testing.expect(ending.await(testing.io));
+    try testing.expect(still_requested);
 }

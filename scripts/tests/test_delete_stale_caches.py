@@ -183,7 +183,9 @@ class RuleTests(unittest.TestCase):
 
     def test_a_prefix_or_suffix_that_could_match_too_much_is_refused(self) -> None:
         self.assertIsNone(stale.argument_problem(PREFIX, KEEP))
-        for prefix, suffix in (("", KEEP), ("binary-size-base-v1-x86_64-linux", KEEP), ("b-", KEEP), (PREFIX, ""), (PREFIX, "-e")):
+        # The shortest prefix taken is 7 characters, which is zig-v1-.
+        self.assertIsNone(stale.argument_problem("zig-v1-", KEEP))
+        for prefix, suffix in (("", KEEP), ("binary-size-base-v1-x86_64-linux", KEEP), ("b-", KEEP), ("zig-v-", KEEP), (PREFIX, ""), (PREFIX, "-e")):
             with self.subTest(prefix=prefix, suffix=suffix):
                 self.assertIsNotNone(stale.argument_problem(prefix, suffix))
 

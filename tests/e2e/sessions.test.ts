@@ -47,8 +47,9 @@ import {
   ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, logLinesWithCopies, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -6209,6 +6210,12 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   // The child answers only once main has saved the turn that sent its
   // message, so its report starts main's next turn instead of joining that one.
   const hold = holdChildAnswer(fixture.home);
+  // Main's saved turns when it sent the message, and when the child answered it.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // Main's turn that sent the message ends only once the child has asked
+  // about it, as in the test above.
+  const childAsked = Promise.withResolvers<void>();
   const gateway = startDynamicFakeGateway(async (body) => {
     // The model that can see answers the vision tool's request, which lists
     // the images it is given (`vision_executor.zig` writeUserPrompt).
@@ -6218,8 +6225,10 @@ test("fx ask: a turn a subagent's report started can look at the session's image
     // The first turn has main look at the image its model can't see.
     if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
     if (isChildRequest(body)) {
+      childAsked.resolve();
       const refused = await hold.wait();
       if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(fixture.home));
       return fakeGatewayFinalText("QV_CHILD_REPORT");
     }
     // The child's report starts main's next turn, which looks at the image.
@@ -6234,8 +6243,11 @@ test("fx ask: a turn a subagent's report started can look at the session's image
       return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
     }
     if (!body.includes('"delegate"')) {
+      committedAtMessage.push(committedRootTurns(fixture.home));
+      hold.mark();
       return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QV_TASK" } });
     }
+    await childAsked.promise;
     return fakeGatewayFinalText("QV_PARENT_OK");
   }, {
     models: [
@@ -6247,11 +6259,15 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   try {
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
-    hold.mark();
     const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
     hold.check();
     expect(result.code).toBe(0);
     expect(looked).toBe(true);
+    // The answer went out only after main had saved the turn that sent the
+    // message.
+    expect(committedAtMessage.length).toBe(1);
+    expect(committedAtAnswer.length).toBe(1);
+    expect(committedAtAnswer[0]).toBeGreaterThan(committedAtMessage[0]!);
     // The report started a turn of its own: main had saved its first turn
     // when the report's request came (see the test above).
     expect(committedAtReport).toBeGreaterThanOrEqual(1);
@@ -9120,7 +9136,7 @@ test("a named child whose log is damaged fails that message, and the parent turn
     // The message is sent; the child fails as it opens its log, and the
     // failure reaches the parent as a report that starts its next turn.
     expect(JSON.parse(again.stdout).output).toContain("PARENT_AFTER_CHILD_FAILED");
-    expect(JSON.parse(again.stdout).tool_calls).toEqual([{ name: "subagent", status: "success" }]);
+    expect(withoutCallDetails(JSON.parse(again.stdout).tool_calls)).toEqual([{ name: "subagent", status: "success" }]);
     const lines = childLines(fixture.home, id);
     expect(lines.map((line) => [line.kind, line.outcome ?? null])).toEqual([
       ["child_spawned", null], ["child_finished", "ok"], ["child_spawned", null], ["child_finished", "failed"],
@@ -10029,6 +10045,24 @@ function expectLogKept(faulted: Buffer, after: Buffer, exit: GridExit, fault: Gr
   expect(added, label).toEqual(exit.startsWith("crashed") ? ["turn_interrupted", "closed"] : ["closed"]);
 }
 
+/// The case's log after its entries. On a real full disk, a resume's
+/// continued turn can open its log turn and then fail to save; the prompt's
+/// turn never continues another turn's log turn, so it closes that one as
+/// superseded and writes the continuation again (F5 in
+/// `tests/tla/turn_cancel/design/DESIGN.md`). Such a log turn holds only its
+/// continuation marker, and the next one starts with it, so no content goes.
+/// Every other case supersedes nothing.
+function gridLogLines(c: GridCase, fault: GridFault, label: string): LogLine[] {
+  if (fault !== "full-disk" || !REAL_FULL_DISK) return logLines(c.fixture.home, c.id);
+  const lines = logLinesWithCopies(c.fixture.home, c.id) as (LogLine & { turn?: number })[];
+  const itemsOf = (turn: number | undefined) => lines.filter((line) => line.turn === turn && line.kind === "item").map((line) => line.type);
+  for (const superseded of lines.filter((line) => line.type === "superseded")) {
+    expect(itemsOf(superseded.turn), `${label}: superseded turn ${superseded.turn}`).toEqual(["turn_continued", "superseded"]);
+    expect(itemsOf(superseded.turn! + 1)[0], `${label}: the turn after superseded turn ${superseded.turn}`).toBe("turn_continued");
+  }
+  return lines;
+}
+
 let gridTokens = 0;
 
 /// One exit through one entry under every fault.
@@ -10131,10 +10165,11 @@ async function gridRow(exit: GridExit, entry: GridEntry) {
           const tail = readFileSync(c.log).subarray(-160);
           expect(tail.at(-1), `${label}: the log ends in ${JSON.stringify(tail.toString("utf8"))}`).toBe(0x0a);
           expectWholeLog(c.fixture, c.id);
-          const reasons = logLines(c.fixture.home, c.id).filter((line) => line.kind === "turn_interrupted").map((line) => line.reason);
+          const lines = gridLogLines(c, fault, label);
+          const reasons = lines.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason);
           if (exit === "cancelled") expect(reasons, label).toContain("cancel");
           if (exit === "crashed" || exit === "crashed-mid-tool") expect(reasons, label).toContain("crash");
-          expect(logLines(c.fixture.home, c.id).map((line) => line.kind).at(-1), label).toBe("closed");
+          expect(lines.map((line) => line.kind).at(-1), label).toBe("closed");
         }
       } catch (error) {
         keepGridEvidence(c, error);

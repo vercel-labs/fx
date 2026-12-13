@@ -4,6 +4,7 @@ const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const types = @import("../../shared/types.zig");
 const image_data = @import("../../images/image_data.zig");
+const tool_image_display = @import("../../images/tool_image_display.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/result_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
@@ -1050,6 +1051,14 @@ pub fn prepareToolExecutionOutput(
         skill_prepared.memory.truncated = false;
         break :blk skill_prepared;
     };
+    if (execution.status == .success and std.mem.eql(u8, tool_call.name, types.user_question_tool_name)) {
+        const clean_answer = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
+        if (try types.isUserAnswer(arena, tool_call.name, .success, clean_answer)) {
+            prepared.memory.user_answer_text = clean_answer;
+        } else {
+            arena.free(clean_answer);
+        }
+    }
     if (execution.status == .failure and !prepared.memory.truncated) {
         if (execution.display_output) |display| {
             const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
@@ -1117,6 +1126,7 @@ pub fn prepareCapturedToolModelOutput(
             .memory = memory,
         };
     }
+    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes);
     const required_command_replay = if (capture) |candidate|
         candidate.policy() == .required
     else
@@ -1130,7 +1140,7 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.name,
                 raw_output.len,
                 try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                max_tool_result_bytes,
+                effective_cap,
             );
         }
         if (config.tool_result_dir) |dir| {
@@ -1141,15 +1151,20 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.name,
                 raw_output.len,
                 try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                max_tool_result_bytes,
+                effective_cap,
             );
         }
     }
     const model_output_budget = if (required_command_replay)
-        max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
+        effective_cap -| command_replay_store.model_handle_notice_reserve_bytes
+    else if (types.isMcpToolName(tool_call.name))
+        // Unsaved MCP results are already JSON-enveloped and capped once by
+        // `mcp/tool_result.extract`; avoid cutting that JSON envelope a second
+        // time until PR 4 moves unsaved MCP capping to 16 KiB head+tail.
+        max_tool_result_bytes
     else
-        max_tool_result_bytes;
-    const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
+        effective_cap;
+    const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
         arena,
         tool_call.name,
         raw_output,
@@ -1169,6 +1184,9 @@ pub fn prepareCapturedToolModelOutput(
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
+    // A host whose terminal draws images shows them whether or not the
+    // session saves them.
+    if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
     const capability = config.session_child_capability orelse return;
     const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1323,6 +1341,37 @@ test "retaining tool results leaves original images in history" {
     try std.testing.expectEqualStrings("source <path>frame.png</path>", prepared.model_output);
 }
 
+test "a host that draws images gets a view of each tool image, saved session or not; another host gets none" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    var display: tool_image_display.Store = .{ .alloc = alloc, .dir_path = try alloc.print("{s}/images", .{root}), .terminal_draws = .init(true) };
+    defer display.deinit();
+
+    const images = [_]types.ToolImage{try testEncodedToolImage(arena, try tool_image_display.testPng(arena, 1200, 675, 16), "image/png")};
+    const call = toolCall("call_preview", "mcp_design_preview", "{}");
+
+    var plain = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, testImageConfig(&cancel), tool_result_limits.min_configured_tool_result_bytes, call, &plain);
+    try std.testing.expectEqual(@as(usize, 0), plain.memory.tool_image_views.len);
+
+    var config = testImageConfig(&cancel);
+    config.tool_image_display = &display;
+    var shown = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
+    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, call, &shown);
+    try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_image_views.len);
+    try std.testing.expectEqual(@as(u32, 1200), shown.memory.tool_image_views[0].width_px);
+    try std.testing.expectEqual(@as(u32, 675), shown.memory.tool_image_views[0].height_px);
+    // What the model reads does not change with the host.
+    try std.testing.expectEqualStrings(plain.model_output, shown.model_output);
+    try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_images.len);
+}
+
 test "request image notices remain bounded without mutating retained text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1401,6 +1450,9 @@ pub fn applyToolResultMemory(
     prepared.command_placement = source_memory.command_placement;
     if (source_memory.display_output) |display| {
         if (prepared.display_output == null) prepared.display_output = display;
+    }
+    if (source_memory.user_answer_text) |answer_text| {
+        if (prepared.user_answer_text == null) prepared.user_answer_text = answer_text;
     }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
@@ -2069,7 +2121,7 @@ test "required terminal exec stores large output only as replay" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var cancel = std.atomic.Value(bool).init(false);
-    const body = try arena.alloc(u8, result_store.large_result_threshold_bytes + 1024);
+    const body = try arena.alloc(u8, tool_result_limits.default_max_tool_result_bytes + 1024);
     @memset(body, 'x');
     const raw_output = try arena.print(
         "exit_code=0\n<stdout>\n{s}\n</stdout>\n",
@@ -2409,7 +2461,7 @@ test "common execution memory does not mark stored read previews as full" {
     try raw.appendNTimes(
         alloc,
         'x',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     var cancel_flag = std.atomic.Value(bool).init(false);
     const prepared = try prepareToolModelOutput(
@@ -2520,7 +2572,7 @@ test "large result storage persists secret-bearing output verbatim in preview an
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
     try raw.appendSlice(alloc, "api_key=super-secret-value" ++ "\n");
-    try raw.appendNTimes(alloc, 'x', result_store.large_result_threshold_bytes + 64);
+    try raw.appendNTimes(alloc, 'x', tool_result_limits.default_max_tool_result_bytes + 64);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     const prepared = try prepareToolModelOutput(arena, .{
@@ -3155,4 +3207,64 @@ test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteeri
     try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
     try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
     try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
+}
+
+test "saved and unsaved views match across per-tool caps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var saved_cfg = testImageConfig(&cancel);
+    saved_cfg.tool_result_dir = result_dir;
+    const unsaved_cfg = testImageConfig(&cancel);
+
+    // 24 KiB read_file: inline whole and identical across saved and --no-save.
+    const body_24k = "HEAD_24K\n" ++ text_utils.repeat("a", 24 * 1024) ++ "\nTAIL_24K";
+    const read_call: ToolCall = .{ .id = "call_read", .name = "read_file", .arguments_json = "{}" };
+    const saved_24 = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, read_call, body_24k);
+    const unsaved_24 = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, read_call, body_24k);
+    try std.testing.expect(!saved_24.memory.truncated);
+    try std.testing.expect(!unsaved_24.memory.truncated);
+    try std.testing.expectEqualStrings(unsaved_24.model_output, saved_24.model_output);
+    try std.testing.expect(saved_24.memory.output_handle != null);
+
+    // 210 KiB read_file at 128 KiB cap: head+tail > 120 KiB and <= 128 KiB in both saved and --no-save.
+    const body_210k = "HEAD_210K\n" ++ text_utils.repeat("b", 210 * 1024) ++ "\nTAIL_210K";
+    const saved_210 = try prepareToolModelOutput(arena, saved_cfg, 128 * 1024, read_call, body_210k);
+    const unsaved_210 = try prepareToolModelOutput(arena, unsaved_cfg, 128 * 1024, read_call, body_210k);
+    try std.testing.expect(saved_210.memory.truncated and unsaved_210.memory.truncated);
+    try std.testing.expect(saved_210.model_output.len > 120 * 1024 and saved_210.model_output.len <= 128 * 1024);
+    try std.testing.expect(unsaved_210.model_output.len > 120 * 1024 and unsaved_210.model_output.len <= 128 * 1024);
+    try std.testing.expect(std.mem.find(u8, saved_210.model_output, "HEAD_210K") != null);
+    try std.testing.expect(std.mem.find(u8, saved_210.model_output, "TAIL_210K") != null);
+    try std.testing.expect(std.mem.find(u8, unsaved_210.model_output, "HEAD_210K") != null);
+    try std.testing.expect(std.mem.find(u8, unsaved_210.model_output, "TAIL_210K") != null);
+
+    // 100 KiB shell: capped at 16 KiB head+tail in both saved and --no-save.
+    const body_100k = "HEAD_100K\n" ++ text_utils.repeat("c", 100 * 1024) ++ "\nTAIL_100K";
+    const sh_call: ToolCall = .{ .id = "call_sh", .name = "shell", .arguments_json = "{}" };
+    const s_sh = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, sh_call, body_100k);
+    const u_sh = try prepareToolModelOutput(arena, unsaved_cfg, 64 * 1024, sh_call, body_100k);
+    try std.testing.expect(s_sh.memory.truncated and u_sh.memory.truncated);
+    try std.testing.expect(s_sh.model_output.len <= 16 * 1024 and s_sh.model_output.len > 12 * 1024);
+    try std.testing.expect(u_sh.model_output.len <= 16 * 1024 and u_sh.model_output.len > 12 * 1024);
+    try std.testing.expect(std.mem.find(u8, s_sh.model_output, "HEAD_100K") != null);
+    try std.testing.expect(std.mem.find(u8, s_sh.model_output, "TAIL_100K") != null);
+    try std.testing.expect(std.mem.find(u8, u_sh.model_output, "HEAD_100K") != null);
+    try std.testing.expect(std.mem.find(u8, u_sh.model_output, "TAIL_100K") != null);
+    try std.testing.expect(s_sh.memory.output_handle != null);
+
+    // 100 KiB saved mcp_*: capped at 16 KiB head+tail with a handle.
+    const mcp_call: ToolCall = .{ .id = "call_mcp", .name = "mcp_fixture_dump", .arguments_json = "{}" };
+    const s_mcp = try prepareToolModelOutput(arena, saved_cfg, 64 * 1024, mcp_call, body_100k);
+    try std.testing.expect(s_mcp.memory.truncated);
+    try std.testing.expect(s_mcp.model_output.len <= 16 * 1024 and s_mcp.model_output.len > 12 * 1024);
+    try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "HEAD_100K") != null);
+    try std.testing.expect(std.mem.find(u8, s_mcp.model_output, "TAIL_100K") != null);
+    try std.testing.expect(s_mcp.memory.output_handle != null);
 }
