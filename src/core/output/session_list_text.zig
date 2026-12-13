@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
 const Allocator = std.mem.Allocator;
 const display_width = @import("../shared/display_width.zig");
 const local_time = @import("../shared/local_time.zig");
@@ -385,7 +386,7 @@ fn writeSkipped(writer: *std.Io.Writer, arena: Allocator, color: bool, skipped: 
     if (skipped == 0) return;
     try writePainted(writer, color, .yellow, &.{try fmt_rt.allocPrint(
         arena,
-        "Skipped {d} unreadable saved session{s}; run `fx doctor` for recovery guidance",
+        "Skipped {d} unreadable saved session{s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
         .{ skipped, plural(skipped) },
     )});
     try writer.writeByte('\n');
@@ -568,7 +569,7 @@ test "a saved list shows title, turns, age, and id in columns, and says how to p
             "More              fx sessions --cursor v1:2:old000000000\n" ++
             "Read a session    fx session <session id> --tail 5\n" ++
             "Running now       fx sessions --live\n" ++
-            "Skipped 1 unreadable saved session; run `fx doctor` for recovery guidance\n",
+            "Skipped 1 unreadable saved session; run `fx doctor sessions` for recovery guidance\n",
         text,
     );
 
@@ -586,7 +587,7 @@ test "an empty saved list says so, and names unreadable sessions" {
     defer testing.allocator.free(unreadable);
     try testing.expectEqualStrings(
         "No readable saved sessions in all workspaces.\n" ++
-            "Skipped 2 unreadable saved sessions; run `fx doctor` for recovery guidance\n",
+            "Skipped 2 unreadable saved sessions; run `fx doctor sessions` for recovery guidance\n",
         unreadable,
     );
 }

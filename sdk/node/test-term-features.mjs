@@ -113,6 +113,14 @@ runtime.write("\x0f");
 await waitFor(() => terminal.buffer.active.type === "normal", "full transcript close");
 
 await command("/login", "Vercel sign-in failed. The current credential is unchanged.");
+for (const text of ["/provider ", "/login "]) {
+  runtime.write(text);
+  await waitFor(() => grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} typed`);
+  await flush();
+  assert.ok(!grid().includes("no matching providers"), `${text.trimEnd()} opened an empty provider column:\n${grid()}`);
+  runtime.write("\x7f".repeat(text.length));
+  await waitFor(() => !grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} erased`);
+}
 await command("/resume", "Session resume is owned by the embedding SDK");
 await command("/mcp list", "MCP servers are unavailable in this host");
 await command("/skills list", "Skills are unavailable in this host");
@@ -202,7 +210,7 @@ async function runUltrafastTerminal(scenario) {
   async function prompt(text) {
     const count = posts.length + 1;
     runtime.write(`${text}\r`);
-    await waitFor(() => grid().includes(`ultra answer ${count}`) && !grid().includes("Thinking"), "completed reply");
+    await waitFor(() => grid().includes(`ultra answer ${count}`) && !grid().includes("Working") && !grid().includes("Thinking"), "completed reply");
     assert.equal(posts.length, count);
     return posts.at(-1);
   }
@@ -391,7 +399,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
   async function prompt(text) {
     const count = posts.length + 1;
     runtime.write(`${text}\r`);
-    await waitFor(() => posts.length === count && grid().includes(`${scenario} fast answer ${count}`) && !grid().includes("Thinking"), "completed reply");
+    await waitFor(() => posts.length === count && grid().includes(`${scenario} fast answer ${count}`) && !grid().includes("Working") && !grid().includes("Thinking"), "completed reply");
     assert.equal(posts.length, count);
     assert.ok(JSON.stringify(posts.at(-1).prompt).includes(text), "the reply must belong to the submitted prompt");
     return posts.at(-1);

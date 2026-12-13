@@ -91,13 +91,13 @@ test "composer skill binding owns canonical mutation and transient cleanup" {
     _ = fixture.edit.beginSelection(0);
     _ = fixture.edit.extendSelection("rev".len);
     try fixture.seedHistoryBothDirections(alloc);
-    fixture.picker.slash_completion_index = 4;
-    fixture.picker.slash_completion_window_start = 2;
+    fixture.picker.draft.slash_completion_index = 4;
+    fixture.picker.draft.slash_completion_window_start = 2;
     fixture.picker.dismissInlinePicker(&fixture.edit, .file);
     try fixture.picker.highlightModel(alloc, "a/model");
-    fixture.picker.model_completion_window_start = 3;
-    fixture.picker.file_completion_index = 6;
-    fixture.picker.file_completion_window_start = 4;
+    fixture.picker.draft.model_completion_window_start = 3;
+    fixture.picker.draft.file_completion_index = 6;
+    fixture.picker.draft.file_completion_window_start = 4;
     fixture.vertical_navigation.preferred_column = 7;
     fixture.input_limit_rejection = input_limit_rejection.begin(
         .{},
@@ -128,13 +128,13 @@ test "composer skill binding owns canonical mutation and transient cleanup" {
     try std.testing.expect(fixture.history.peekUndo() == null);
     try std.testing.expect(fixture.history.peekRedo() == null);
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical_navigation.preferredColumn());
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.slash_completion_window_start);
     try std.testing.expect(!fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.picker.modelHighlight() == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_completion_window_start);
-    try std.testing.expectEqual(@as(usize, 6), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 4), fixture.picker.file_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.model_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 6), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 4), fixture.picker.draft.file_completion_window_start);
     try std.testing.expect(fixture.input_limit_rejection.owner == null);
 }
 
@@ -149,7 +149,7 @@ fn checkAllocationFailureIsAtomic(
     try fixture.edit.setText(alloc, "review tail");
     _ = fixture.edit.setCursor("review".len);
     try fixture.seedHistoryBothDirections(alloc);
-    fixture.picker.slash_completion_index = 4;
+    fixture.picker.draft.slash_completion_index = 4;
     try fixture.picker.highlightModel(alloc, "a/model");
     fixture.vertical_navigation.preferred_column = 6;
     fixture.input_limit_rejection = input_limit_rejection.begin(
@@ -175,7 +175,7 @@ fn checkAllocationFailureIsAtomic(
         try std.testing.expectEqual(@as(usize, 0), fixture.entities.skill_tokens.items.len);
         try std.testing.expect(fixture.history.peekUndo() != null);
         try std.testing.expect(fixture.history.peekRedo() != null);
-        try std.testing.expectEqual(@as(usize, 4), fixture.picker.slash_completion_index);
+        try std.testing.expectEqual(@as(usize, 4), fixture.picker.draft.slash_completion_index);
         try std.testing.expect(fixture.picker.modelHighlight() != null);
         try std.testing.expectEqual(@as(?usize, 6), fixture.vertical_navigation.preferredColumn());
         try std.testing.expectEqual(.composer, fixture.input_limit_rejection.owner.?);
@@ -188,7 +188,7 @@ fn checkAllocationFailureIsAtomic(
     try std.testing.expectEqual(@as(usize, 1), fixture.entities.skill_tokens.items.len);
     try std.testing.expect(fixture.history.peekUndo() == null);
     try std.testing.expect(fixture.history.peekRedo() == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.slash_completion_index);
     try std.testing.expect(fixture.picker.modelHighlight() == null);
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical_navigation.preferredColumn());
     try std.testing.expect(fixture.input_limit_rejection.owner == null);

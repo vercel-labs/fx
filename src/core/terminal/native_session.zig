@@ -15,6 +15,7 @@ const process_provider_mod = @import(
 );
 const process_tree = @import("../execution/process_tree.zig");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -59,6 +60,14 @@ const ioctl_set_window_size: c_int = switch (builtin.target.os.tag) {
     .linux => @intCast(std.os.linux.T.IOCSWINSZ),
     else => 0,
 };
+const ioctl_get_pty_number: c_int = if (builtin.target.os.tag == .linux)
+    @bitCast(@as(u32, std.os.linux.T.IOCGPTN))
+else
+    0;
+const ioctl_set_pty_lock: c_int = if (builtin.target.os.tag == .linux)
+    @bitCast(@as(u32, std.os.linux.T.IOCSPTLCK))
+else
+    0;
 
 const control_frame_len: usize = 5;
 const ControlKind = enum(u8) {
@@ -1882,6 +1891,13 @@ const Session = struct {
             .handle = pty.slave,
             .flags = .{ .nonblocking = false },
         };
+        // The launcher and the shell it starts take this environment. The
+        // user's startup files run in that shell before the bootstrap, so it
+        // never gets the `fx mcp call` access an outer fx's command gave this
+        // fx (`child_env.removeBridgeNames`).
+        var environment = try io_mod.cloneEnvironMap(self.alloc);
+        defer environment.deinit();
+        child_env.removeBridgeNames(&environment);
         // The launcher makes its own session; the door lists it as a
         // terminal's launcher until `reapLauncher` or `deinit` collects it.
         // No signal from fx reaches it: a close ends the terminal by its own
@@ -1889,6 +1905,7 @@ const Session = struct {
         // (`tests/tla/recovery/HeadlessClose.tla` StopsByKind).
         const spawned = try process_group.spawn(io_mod.getIo(), .{
             .argv = &helper_argv,
+            .environ_map = &environment,
             .stdin = .pipe,
             .stdout = .{ .file = slave_file },
             .stderr = .pipe,
@@ -2244,6 +2261,20 @@ const Session = struct {
         return self.launcher_target;
     }
 
+    /// Whether `pid` still names the launcher this host started: the host
+    /// keeps its entry, and the kernel keeps the child for the host, so the
+    /// pid can name no other process until the host collects it. The entry
+    /// alone does not say so, since the kernel collects an exited child itself
+    /// while SIGCHLD is ignored and leaves the entry holding a freed pid.
+    fn holdsUncollectedLauncher(self: *Session, pid: std.posix.pid_t) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        const launcher = self.launcher orelse return false;
+        const held = launcher.id orelse return false;
+        return held == pid and process_tree.childHeldUntilCollected(pid);
+    }
+
     /// Kills what is left in the launcher's session: a process the shell
     /// started after `recordProcessTreeForExit` read the tree, or one that
     /// outlived the shell, which holds the PTY open and keeps the backend from
@@ -2257,6 +2288,17 @@ const Session = struct {
     /// A launcher that has exited but is not collected yet still counts, and
     /// the host keeps it that way while its session has a process, so this
     /// finds it however early the PTY's output ended (`awaitLauncherEnd`).
+    /// A launcher that the identity lookup no longer finds still counts while
+    /// the kernel keeps it for this host, since its pid is reserved for it
+    /// until the host collects it (`holdsUncollectedLauncher`;
+    /// `tests/tla/terminal/TerminalLifecycle.tla` `ExitKill`,
+    /// NoHolderAfterCleanExit). macOS hides a session leader from the identity
+    /// lookup as soon as it begins to exit, but shows it as exited only at the
+    /// end of its exit, which first waits for the terminal's output to drain
+    /// and then ends the PTY's output, so the close can get here in between
+    /// (the test `closing owned terminals for exit ends an orphaned late child
+    /// while macOS holds its launcher in its exit` in
+    /// `src/core/terminal/client.zig`).
     /// A launcher whose identity cannot be read, or names another process,
     /// leaves the session alone, and the trace says why. A launcher that is
     /// gone and collected left nothing to end, so it says nothing.
@@ -2264,7 +2306,8 @@ const Session = struct {
         const target = self.launcherTarget() orelse return;
         const launcher_is_ours = switch (self.signalTargetMatch(target)) {
             .matched => true,
-            .missing => process_tree.exitedUncollectedSince(target.pid, target.token),
+            .missing => self.holdsUncollectedLauncher(target.pid) or
+                process_tree.exitedUncollectedSince(target.pid, target.token),
             .mismatched => return self.traceExitSweepSkipped("launcher_identity_mismatched"),
             .unavailable => return self.traceExitSweepSkipped("launcher_identity_unavailable"),
         };
@@ -2309,6 +2352,7 @@ const Session = struct {
     /// `LauncherHeldWhileSessionHasMembers`).
     fn awaitLauncherEnd(self: *Session) void {
         const pid = (self.launcher orelse return).id orelse return;
+        self.launcherEvent(.exiting, pid);
         const end = process_tree.waitUntilExitedUncollected(pid) catch |err| {
             // Not known to have ended, so nothing may collect it: `deinit` ends it.
             debug_trace.logf(
@@ -4058,6 +4102,37 @@ extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
 extern "c" fn tcsetpgrp(fd: c_int, pgrp: std.c.pid_t) c_int;
 
+fn formatLinuxPtsPath(buf: *[32]u8, pty_number: c_uint) [*:0]const u8 {
+    const prefix = "/dev/pts/";
+    @memcpy(buf[0..prefix.len], prefix);
+    var digits: [16]u8 = undefined;
+    var value: u32 = pty_number;
+    var digit_count: usize = 0;
+    while (true) {
+        digits[digit_count] = @intCast('0' + (value % 10));
+        digit_count += 1;
+        value /= 10;
+        if (value == 0) break;
+    }
+    for (0..digit_count) |index| {
+        buf[prefix.len + index] = digits[digit_count - 1 - index];
+    }
+    buf[prefix.len + digit_count] = 0;
+    return @ptrCast(buf);
+}
+
+fn unlockAndResolveLinuxPts(master: std.posix.fd_t, path_buf: *[32]u8) ![:0]const u8 {
+    var unlock: c_int = 0;
+    if (std.c.ioctl(master, ioctl_set_pty_lock, &unlock) != 0) {
+        return error.PtyUnavailable;
+    }
+    var pty_number: c_uint = 0;
+    if (std.c.ioctl(master, ioctl_get_pty_number, &pty_number) != 0) {
+        return error.PtyUnavailable;
+    }
+    return std.mem.span(formatLinuxPtsPath(path_buf, pty_number));
+}
+
 fn openPty() !Pty {
     if (!isSupported()) return error.TerminalHostUnsupported;
     const master_flags = std.posix.O{
@@ -4066,6 +4141,30 @@ fn openPty() !Pty {
         .CLOEXEC = true,
         .NONBLOCK = true,
     };
+    if (comptime builtin.target.os.tag == .linux) {
+        // Use Linux's devpts ioctls directly so static musl builds avoid
+        // musl's pty.c -> snprintf -> vfprintf + soft-float f128 pull-in.
+        const master = std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            "/dev/ptmx",
+            master_flags,
+            0,
+        ) catch return error.PtyUnavailable;
+        errdefer closeFd(master);
+        var path_buf: [32]u8 = undefined;
+        const slave_name = try unlockAndResolveLinuxPts(master, &path_buf);
+        const slave = try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            slave_name.ptr,
+            .{
+                .ACCMODE = .RDWR,
+                .NOCTTY = true,
+                .CLOEXEC = true,
+            },
+            0,
+        );
+        return .{ .master = master, .slave = slave };
+    }
     const master = posix_openpt(@bitCast(master_flags));
     if (master < 0) return error.PtyUnavailable;
     errdefer closeFd(master);
@@ -4086,6 +4185,54 @@ fn openPty() !Pty {
     return .{ .master = master, .slave = slave };
 }
 
+test "formatLinuxPtsPath formats unsigned PTY numbers as /dev/pts/N" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("/dev/pts/0", std.mem.span(formatLinuxPtsPath(&buf, 0)));
+    try std.testing.expectEqualStrings("/dev/pts/1", std.mem.span(formatLinuxPtsPath(&buf, 1)));
+    try std.testing.expectEqualStrings("/dev/pts/42", std.mem.span(formatLinuxPtsPath(&buf, 42)));
+    try std.testing.expectEqualStrings("/dev/pts/1048575", std.mem.span(formatLinuxPtsPath(&buf, 1048575)));
+    try std.testing.expectEqualStrings("/dev/pts/4294967295", std.mem.span(formatLinuxPtsPath(&buf, std.math.maxInt(u32))));
+}
+
+test "openPty unlocks a working PTY with CLOEXEC and matches Linux TIOCGPTN" {
+    if (comptime !isSupported()) return;
+    const pty = try openPty();
+    defer closeFd(pty.master);
+    defer closeFd(pty.slave);
+
+    const master_fd_flags = std.posix.system.fcntl(pty.master, std.posix.F.GETFD, @as(usize, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(master_fd_flags));
+    try std.testing.expect((@as(usize, @intCast(master_fd_flags)) & std.posix.FD_CLOEXEC) != 0);
+
+    const slave_fd_flags = std.posix.system.fcntl(pty.slave, std.posix.F.GETFD, @as(usize, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(slave_fd_flags));
+    try std.testing.expect((@as(usize, @intCast(slave_fd_flags)) & std.posix.FD_CLOEXEC) != 0);
+
+    if (comptime builtin.target.os.tag == .linux) {
+        var path_buf: [32]u8 = undefined;
+        const resolved = try unlockAndResolveLinuxPts(pty.master, &path_buf);
+        const libc_name = ptsname(pty.master) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(std.mem.span(libc_name), resolved);
+        try std.testing.expectError(error.PtyUnavailable, unlockAndResolveLinuxPts(-1, &path_buf));
+    }
+
+    const payload = "pty-ping\n";
+    const expected = "pty-ping\r\n";
+    const slave_file: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    try slave_file.writeStreamingAll(std.testing.io, payload);
+    var read_buf: [32]u8 = undefined;
+    var received: usize = 0;
+    while (received < expected.len) {
+        const n = std.posix.read(pty.master, read_buf[received..]) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
+        if (n == 0) break;
+        received += n;
+    }
+    try std.testing.expectEqualStrings(expected, read_buf[0..received]);
+}
+
 test "PTY output drains use a nonblocking master" {
     if (comptime !isSupported()) return;
     const pty = try openPty();
@@ -4103,7 +4250,9 @@ test "PTY output drains use a nonblocking master" {
     try std.testing.expect(flags & nonblocking != 0);
 }
 
-fn resizeFd(fd: std.posix.fd_t, dimensions: contracts.Dimensions) !void {
+/// Sets the window size of the terminal `fd`; its kernel signals the
+/// terminal's foreground process group.
+pub fn resizeFd(fd: std.posix.fd_t, dimensions: contracts.Dimensions) !void {
     var size = std.posix.winsize{
         .row = dimensions.rows,
         .col = dimensions.columns,
@@ -4396,6 +4545,10 @@ pub var test_before_session_end: if (builtin.is_test) ?*const fn (session_id: []
 pub const LauncherEvent = enum {
     /// It started and its identity is recorded.
     started,
+    /// Its control channel ended, so it is exiting. It may not be an exited
+    /// process yet: macOS shows a session leader as exited only at the end of
+    /// its exit.
+    exiting,
     /// It ended, and the host keeps it uncollected because its session may
     /// still hold a process.
     kept,
@@ -6425,6 +6578,168 @@ test "the exit close ends a launcher's session only while the launcher is the pr
     fds[0].revents = 0;
     try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+test "the exit close ends the session of a launcher it has not collected while the identity lookup misses it" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-held");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    // As in the test above: a session leader with one member, which is the
+    // last holder of the pipe the test reads and leaves once the leader is gone.
+    const script =
+        \\import os, signal, sys
+        \\os.setsid()
+        \\life_r, life_w = os.pipe()
+        \\member = os.fork()
+        \\if member == 0:
+        \\    os.close(life_w)
+        \\    signal.alarm(30)
+        \\    os.read(life_r, 1)
+        \\    os._exit(0)
+        \\sys.stdout.write("%d\n" % member); sys.stdout.flush()
+        \\os.close(1)
+        \\signal.alarm(30); signal.pause()
+    ;
+    var leader = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer leader.kill(io);
+    const reports = leader.stdout.?.handle;
+    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var line: [32]u8 = undefined;
+    _ = try std.posix.read(reports, &line);
+
+    // The host started this launcher and has not collected it, but the lookup
+    // no longer finds it and it is not an exited process yet: what macOS shows
+    // while a session leader exits.
+    session.launcher = leader;
+    defer session.launcher = null;
+    session.launcher_target = .{
+        .pid = leader.id.?,
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+    LauncherIdentity.answer = .missing;
+
+    session.endLauncherSession();
+    fds[0].revents = 0;
+    if (try std.posix.poll(&fds, 15_000) == 0) {
+        std.debug.print("the exit close left the held launcher's session member running\n", .{});
+        return error.TestSessionNotEnded;
+    }
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports, &line));
+}
+
+test "the exit close leaves another program's session alone when the launcher's pid is no longer the host's child" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-freed");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    // What the launcher's pid can name after the kernel collected the
+    // launcher itself, as it does while SIGCHLD is ignored: a session leader
+    // of another program, with one member. Its starter exits at once, so it
+    // is no child of this process. As in the tests above, the member is the
+    // last holder of the pipe the test reads and leaves once the leader is
+    // gone.
+    const script =
+        \\import os, signal, sys
+        \\if os.fork() == 0:
+        \\    os.setsid()
+        \\    life_r, life_w = os.pipe()
+        \\    member = os.fork()
+        \\    if member == 0:
+        \\        os.close(life_w)
+        \\        signal.alarm(30)
+        \\        os.read(life_r, 1)
+        \\        os._exit(0)
+        \\    sys.stdout.write("%d\n" % os.getpid()); sys.stdout.flush()
+        \\    os.close(1)
+        \\    signal.alarm(30); signal.pause()
+        \\    os._exit(0)
+        \\os._exit(0)
+    ;
+    var starter = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer starter.kill(io);
+    const reports = starter.stdout.?.handle;
+    var fds = [_]std.posix.pollfd{.{ .fd = reports, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var line: [32]u8 = undefined;
+    const line_len = try std.posix.read(reports, &line);
+    const leader = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, line[0..line_len], "\n"), 10);
+    // Cleanup: the leader may have ended already; its own alarm ends it anyway.
+    defer std.posix.kill(leader, std.posix.SIG.KILL) catch {};
+
+    // The host's entry still holds the pid it started its launcher at.
+    var stale = starter;
+    stale.id = leader;
+    session.launcher = stale;
+    defer session.launcher = null;
+    session.launcher_target = .{
+        .pid = leader,
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+
+    // The lookup misses the launcher, or it already finds the other program.
+    for ([_]process_identity.TokenMatch{ .missing, .mismatched }) |answer| {
+        LauncherIdentity.answer = answer;
+        session.endLauncherSession();
+        fds[0].revents = 0;
+        if (try std.posix.poll(&fds, 200) != 0) {
+            std.debug.print("the exit close ended a member of another program's session when the lookup said {s}\n", .{@tagName(answer)});
+            return error.TestWrongSessionEnded;
+        }
+    }
 }
 
 test "the exit close traces why it did not end a launcher's session" {

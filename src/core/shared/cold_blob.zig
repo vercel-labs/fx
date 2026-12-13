@@ -101,8 +101,6 @@ pub const review_policy = LazyBlob(
     cold_blobs.review_policy_raw_len,
 );
 
-pub const review_policy_marker_index: usize = cold_blobs.review_policy_marker_index;
-
 pub const bring_back = LazyBlob(
     "bring_back",
     cold_blobs.bring_back_compressed,

@@ -266,9 +266,10 @@ export async function waitForRootTurnCommitted(home: string, after = 0, timeoutM
 export function holdChildAnswer(home: string, waitMs?: number) {
   let committedBefore = 0;
   // A wait that fails is kept and answered with an error response, so fx sees
-  // a failed request and `runFx` ends it normally; the test throws the kept
-  // error after the run. Thrown out of the gateway's handler, it would fail
-  // the test at once and leave fx running.
+  // a failed request and the run ends; the test throws the kept error after
+  // it. Thrown out of the gateway's handler, it would fail the test at once
+  // and leave fx running. The status is 400, which fx does not send again: it
+  // sends a 500 again until `runFx`'s bound ends the run.
   let failed: unknown;
   return {
     /// Before the message that starts a child: it waits for a turn past the
@@ -286,11 +287,67 @@ export function holdChildAnswer(home: string, waitMs?: number) {
           failed = error;
         }
       }
-      return new Response("the parent's turn was not saved", { status: 500 });
+      return new Response("the parent's turn was not saved", { status: 400 });
     },
     /// After the run: throws a wait that failed.
     check() {
       if (failed !== undefined) throw failed;
+    },
+  };
+}
+
+/// `holdChildAnswer` for a test whose child's report must start main's next
+/// turn, with the checks that show the hold held (#5609, #5681). Main's turn
+/// that sent a message ends only once the child has asked to answer it, so
+/// an answer that does not wait for that turn's save always comes too early,
+/// not only when main happens to be slow; and `check` fails unless each
+/// answer went out after main had saved the turn that sent its message.
+export function holdChildAnswerInOrder(home: string, waitMs?: number) {
+  const hold = holdChildAnswer(home, waitMs);
+  // Main's saved turns when it sent each message, and when each answer went out.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // One for each answer, in the order the child asks to give them.
+  const asked: { promise: Promise<void>; resolve: () => void }[] = [];
+  const askedFor = (index: number) => (asked[index] ??= Promise.withResolvers<void>());
+  let answers = 0;
+  return {
+    /// In main's request that sends a child a message.
+    message() {
+      committedAtMessage.push(committedRootTurns(home));
+      hold.mark();
+    },
+    /// In the child's request that gives its answer: undefined once main has
+    /// saved the turn that sent the message, an error response when it never does.
+    async answer(): Promise<Response | undefined> {
+      askedFor(answers++).resolve();
+      const refused = await hold.wait();
+      if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(home));
+      return undefined;
+    },
+    /// In the last request of main's turn that sent messages: waits until the
+    /// child has asked to answer each message sent so far.
+    async childAsked(): Promise<void> {
+      if (committedAtMessage.length > 0) await askedFor(committedAtMessage.length - 1).promise;
+    },
+    /// Throws a wait that failed, for a `finally` that must name a failed
+    /// hold rather than the pane timeout it leads to.
+    checkWait() {
+      hold.check();
+    },
+    /// After a run: throws a wait that failed, and fails unless `messages`
+    /// messages went out so far, each answered after main had saved the turn
+    /// that sent it.
+    check(messages: number) {
+      hold.check();
+      if (committedAtMessage.length !== messages || committedAtAnswer.length !== messages) {
+        throw new Error(`${committedAtMessage.length} messages and ${committedAtAnswer.length} answers went out, not ${messages} of each`);
+      }
+      committedAtAnswer.forEach((answered, index) => {
+        const sent = committedAtMessage[index]!;
+        if (answered <= sent) throw new Error(`answer ${index + 1} went out with ${answered} saved turns, before main saved the turn that sent its message (${sent} then)`);
+      });
     },
   };
 }
@@ -399,4 +456,36 @@ const SLOW_CONVERSION_NOTICE = "fx ask: Converting this session from the previou
 /// slow-conversion notice it may start with.
 export function withoutConversionNotice(stderr: string): string {
   return stderr.startsWith(SLOW_CONVERSION_NOTICE) ? stderr.slice(SLOW_CONVERSION_NOTICE.length) : stderr;
+}
+
+/// The session log's open accepted inputs: each `input_accepted` text with neither an `input_delivered` nor an
+/// `input_withdrawn` line for its id, in log order.
+export function openAcceptedTexts(home: string, id: string): string[] {
+  const lines = parseCompleteJsonlLines<{ kind: string; id?: number; text?: string }>(
+    readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"),
+  );
+  const settled = new Set(lines.filter((line) => line.kind === "input_delivered" || line.kind === "input_withdrawn").map((line) => line.id));
+  return lines.filter((line) => line.kind === "input_accepted" && !settled.has(line.id)).map((line) => line.text ?? "");
+}
+
+/// How many `input_accepted`, `input_delivered`, and `input_withdrawn` lines the session log holds for each accepted text.
+export function acceptedLineCounts(home: string, id: string): Record<string, { accepted: number; delivered: number; withdrawn: number }> {
+  const lines = parseCompleteJsonlLines<{ kind: string; id?: number; text?: string }>(
+    readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"),
+  );
+  const textOf = new Map<number | undefined, string>();
+  const counts: Record<string, { accepted: number; delivered: number; withdrawn: number }> = {};
+  for (const line of lines) {
+    if (line.kind === "input_accepted") {
+      const text = line.text ?? "";
+      textOf.set(line.id, text);
+      counts[text] ??= { accepted: 0, delivered: 0, withdrawn: 0 };
+      counts[text].accepted += 1;
+    } else if (line.kind === "input_delivered" || line.kind === "input_withdrawn") {
+      const text = textOf.get(line.id);
+      if (text === undefined) continue;
+      counts[text]![line.kind === "input_delivered" ? "delivered" : "withdrawn"] += 1;
+    }
+  }
+  return counts;
 }

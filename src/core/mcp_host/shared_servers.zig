@@ -13,8 +13,10 @@ const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const owner_client = @import("owner_client.zig");
 const owner_wire = @import("owner_wire.zig");
+const owner_heal = @import("owner_heal.zig");
 const share_key = @import("share_key.zig");
 const json_decode = @import("../shared/json_decode.zig");
 
@@ -81,6 +83,12 @@ pub const Slot = struct {
     /// The owner sent a tool list fx accepted at least once, so `tools_store` holds a list the server sent.
     tools_known: bool = false,
     needing: bool = false,
+    /// The runtime needs the tools and no connection is open yet: the need
+    /// goes once the connect task ends, and the slot shows connecting until then.
+    want_need: bool = false,
+    /// The server was ready, or listing, when the owner went away: the heal
+    /// registers it and needs its tools again, with no call.
+    relist: bool = false,
     /// The owner refused this key, so the session runs the server itself and
     /// never registers it again.
     refused: bool = false,
@@ -99,6 +107,9 @@ pub const Shared = struct {
     pending: collections.List(engine.Event) = .empty,
     arena: std.heap.ArenaAllocator,
     disconnected: bool = false,
+    /// The join after an owner went away, while one waits or runs; null once
+    /// joined, or once it gave up until the next need or call.
+    heal: ?owner_heal.Heal = null,
     /// Keys the owner refused, as their server names, owned here: the runtime
     /// takes each one and runs that server in the session.
     refused: collections.List([]u8) = .empty,
@@ -193,6 +204,18 @@ pub const Shared = struct {
         for (s.calls.values()) |*v| if (v.* > i) {
             v.* -= 1;
         };
+        s.endHealUnlessWanted();
+    }
+
+    /// A heal exists only while a slot waits for it (`relist`): once the last
+    /// one is gone, removed or handed to the session, no owner is joined or
+    /// started for the servers left (`tests/tla/mcp_host/SharedServers.tla`
+    /// HealOnlyForRelist).
+    fn endHealUnlessWanted(s: *Shared) void {
+        if (s.heal == null) return;
+        for (s.slots.items) |slot| if (slot.relist) return;
+        s.heal = null;
+        debug_trace.logf("mcp", "shared owner rejoin stopped reason=no server waits to list again", .{});
     }
 
     fn index(s: *const Shared, name: []const u8) ?usize {
@@ -212,24 +235,41 @@ pub const Shared = struct {
         return &s.slots.items[i];
     }
 
-    /// Connects and registers the server, on the caller's thread.
+    /// Connects and registers the server, on the caller's thread: a call
+    /// waits for a connect task that runs, with the deadline it has left
+    /// (`tests/tla/mcp_host/SharedServers.tla` Connect).
     fn ensure(s: *Shared, name: []const u8) Error!*Slot {
         const i = s.index(name) orelse return error.SharingUnavailable;
-        const slot = &s.slots.items[i];
-        if (slot.refused) return error.SharingUnavailable;
+        if (s.slots.items[i].refused) return error.SharingUnavailable;
         // A connection that closed since the last `take` is taken in first: its
         // calls end, every slot registers again, and the register below goes to
         // the next owner rather than a connection that is gone.
         s.handleDisconnect();
-        if (slot.registered and !s.disconnected) return slot;
-        s.client.ensureReady(owner_start_wait_ms) catch |err| switch (err) {
+        if (s.slots.items[i].registered and s.linked()) return &s.slots.items[i];
+        const joined = s.client.ensureReady(owner_start_wait_ms);
+        s.afterConnect(if (joined) .connected else |_| .unavailable);
+        joined catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf("mcp", "shared server unavailable server={s} reason={s}", .{ name, @errorName(err) });
                 return error.SharingUnavailable;
             },
         };
-        s.disconnected = false;
+        // The connect may have handed this slot back to the session.
+        const slot = s.slotOf(name) orelse return error.SharingUnavailable;
+        if (slot.refused) return error.SharingUnavailable;
+        if (!slot.registered) try s.register(slot);
+        return slot;
+    }
+
+    /// Whether a connection this adapter took in is open. Never reads the
+    /// client's stream while its connect task runs.
+    fn linked(s: *Shared) bool {
+        return !s.client.isConnecting() and !s.disconnected and s.client.stream != null and !s.client.isClosed();
+    }
+
+    /// Registers the server on the open connection.
+    fn register(s: *Shared, slot: *Slot) Error!void {
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
         const config = try wireConfig(arena.allocator(), slot.config);
@@ -243,16 +283,104 @@ pub const Shared = struct {
             else => return error.SharingUnavailable,
         };
         slot.registered = true;
-        return slot;
     }
 
-    pub fn needTools(s: *Shared, name: []const u8) Error!void {
-        const slot = try s.ensure(name);
+    fn sendNeed(s: *Shared, slot: *Slot) Error!void {
         slot.needing = true;
         s.client.send(.{ .need = .{ .key = slot.key } }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SharingUnavailable,
         };
+    }
+
+    /// Needs the server's tools. With no connection it never waits: the
+    /// connect runs as a task, the slot shows connecting, and the need goes
+    /// when the task ends (`take`), so the runtime keeps serving every other
+    /// request meanwhile (`RULES.md` R2.1).
+    pub fn needTools(s: *Shared, name: []const u8) Error!void {
+        const slot = s.slotOf(name) orelse return error.SharingUnavailable;
+        if (slot.refused) return error.SharingUnavailable;
+        s.handleDisconnect();
+        if (s.linked()) {
+            if (!slot.registered) try s.register(slot);
+            return s.sendNeed(slot);
+        }
+        slot.want_need = true;
+        slot.phase = .connecting;
+        s.client.startConnect(owner_start_wait_ms);
+        // A process that could start no task connected here already.
+        s.driveConnect();
+    }
+
+    /// Takes the connect task's outcome once it ended, and starts the heal's
+    /// next try when it is due.
+    fn driveConnect(s: *Shared) void {
+        if (s.client.takeConnect()) |outcome| s.afterConnect(outcome);
+        s.endHealUnlessWanted();
+        const heal = s.heal orelse return;
+        if (s.client.isConnecting() or !heal.due(s.nowMs())) return;
+        s.heal = heal.tried();
+        debug_trace.logf("mcp", "shared owner rejoin try={d}", .{heal.failures + 1});
+        s.client.startConnect(owner_start_wait_ms);
+        if (s.client.takeConnect()) |outcome| s.afterConnect(outcome);
+    }
+
+    /// A connect ended. Joined: every slot that waits registers and needs its
+    /// tools. Not joined: a slot the runtime needs runs in the session
+    /// (`refused`), and a heal waits for its next try or gives up, leaving its
+    /// slots idle until the next need or call.
+    fn afterConnect(s: *Shared, outcome: owner_client.ConnectOutcome) void {
+        switch (outcome) {
+            .connected => {
+                s.disconnected = false;
+                s.heal = null;
+                for (s.slots.items) |*slot| {
+                    if (!slot.want_need and !slot.relist) continue;
+                    slot.want_need = false;
+                    slot.relist = false;
+                    // A waiting slot shows connecting until the owner's frames
+                    // say where the server is.
+                    s.joinSlot(slot);
+                }
+            },
+            .unavailable => {
+                if (s.heal) |heal| {
+                    const next = heal.failed(s.nowMs());
+                    s.heal = if (next.due_ms == null) null else next;
+                    if (s.heal == null) debug_trace.logf("mcp", "shared owner rejoin stopped reason=no owner after {d} tries", .{heal.failures + 1});
+                }
+                for (s.slots.items) |*slot| {
+                    if (s.heal == null) slot.relist = false;
+                    if (!slot.want_need) continue;
+                    slot.want_need = false;
+                    slot.phase = .idle;
+                    s.refuseToSession(slot);
+                }
+                s.endHealUnlessWanted();
+            },
+        }
+    }
+
+    /// Registers a slot that waited for the connection and sends its need.
+    /// One that cannot register runs in the session.
+    fn joinSlot(s: *Shared, slot: *Slot) void {
+        if (!slot.registered) s.register(slot) catch |err| {
+            debug_trace.logf("mcp", "shared server not registered server={s} err={s}", .{ slot.name, @errorName(err) });
+            return s.refuseToSession(slot);
+        };
+        s.sendNeed(slot) catch |err| {
+            debug_trace.logf("mcp", "shared server need not sent server={s} err={s}", .{ slot.name, @errorName(err) });
+        };
+    }
+
+    fn nowMs(s: *const Shared) i64 {
+        return std.Io.Clock.awake.now(s.io).toMilliseconds();
+    }
+
+    /// How long until the heal's next try, for the runtime's wait.
+    pub fn waitMs(s: *const Shared) ?i64 {
+        const heal = s.heal orelse return null;
+        return heal.waitMs(s.nowMs());
     }
 
     /// The server must list again after a new login: the owner's `need` asks
@@ -369,6 +497,7 @@ pub const Shared = struct {
             defer frames.deinit(s.gpa);
             if (frames.items.len == 0) {
                 s.handleDisconnect();
+                s.driveConnect();
                 if (s.pending.items.len > 0) continue;
                 return null;
             }
@@ -384,11 +513,26 @@ pub const Shared = struct {
     /// run, and each listing in flight failed. Both `take` and `ensure` run
     /// it, so a server asked for before the next `take` never leaves another
     /// slot's call waiting on a connection that is gone.
+    ///
+    /// No slot shows ready after the loss: each shows idle, with the tools it
+    /// had, and a slot that was ready or listing joins the next owner on its
+    /// own, with no call (`tests/tla/mcp_host/SharedServers.tla`
+    /// NoReadyAfterLoss, HealsWithoutCall).
     fn handleDisconnect(s: *Shared) void {
-        if (!s.client.isClosed() or s.disconnected) return;
+        if (s.client.isConnecting() or !s.client.isClosed() or s.disconnected) return;
         s.disconnected = true;
-        for (s.slots.items) |*slot| slot.registered = false;
+        // An owner that died is this session's child until it is waited for;
+        // one not yet exited is reaped on a later pass of the runtime.
+        process_group.reapOutliving();
+        var heals = false;
+        for (s.slots.items) |*slot| {
+            if (slot.phase == .ready or slot.needing) slot.relist = true;
+            heals = heals or slot.relist;
+            slot.registered = false;
+            slot.phase = .idle;
+        }
         s.buildSlackEvents();
+        if (heals) s.heal = owner_heal.Heal.start(s.nowMs());
         // The lost calls are the runtime's to end: it hears now, not at its
         // next timer.
         s.options.wake.wake(s.options.wake.context);
@@ -640,21 +784,30 @@ pub const Shared = struct {
                     debug_trace.logf("mcp", "shared refusal dropped reason=unknown key", .{});
                     return;
                 };
-                const slot = &s.slots.items[i];
-                slot.refused = true;
-                slot.registered = false;
-                slot.needing = false;
-                slot.tools_pending = false;
-                const name = s.gpa.dupe(u8, slot.name) catch |err| {
-                    debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
-                    return;
-                };
-                s.refused.append(s.gpa, name) catch |err| {
-                    s.gpa.free(name);
-                    debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
-                };
+                s.refuseToSession(&s.slots.items[i]);
             },
+            // Only `fx mcp list` peeks, on a connection of its own.
+            .peeked => debug_trace.logf("mcp", "shared server frame dropped kind=peeked reason=not asked", .{}),
         }
+    }
+
+    /// The server stops sharing: the runtime takes its name from `refused`
+    /// and runs it in the session from then on.
+    fn refuseToSession(s: *Shared, slot: *Slot) void {
+        slot.refused = true;
+        slot.registered = false;
+        slot.needing = false;
+        slot.tools_pending = false;
+        // The session lists it from now on: no heal waits for it.
+        slot.relist = false;
+        const name = s.gpa.dupe(u8, slot.name) catch |err| {
+            debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
+            return;
+        };
+        s.refused.append(s.gpa, name) catch |err| {
+            s.gpa.free(name);
+            debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
+        };
     }
 
     fn indexByKey(s: *Shared, key: share_key.Key) ?usize {
@@ -755,7 +908,7 @@ fn serveOnThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic
 }
 
 fn waitForSocket(alloc: Allocator, home: []const u8) ![]u8 {
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
         const address = std.Io.net.UnixAddress.init(path) catch return error.NameTooLong;
@@ -1220,7 +1373,7 @@ test "a refused call ends as never run, and the other calls stay in flight" {
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     var stop: std.Io.Event = .unset;
     const thread = try std.Thread.spawn(.{}, welcomingOwner, .{ testing.io, path, &stop });
@@ -1278,6 +1431,69 @@ test "a refused call ends as never run, and the other calls stay in flight" {
     stop.set(testing.io);
     thread.join();
     joined = true;
+}
+
+/// A session whose owner went away while server `a` was ready and `b` had
+/// never started: its reader saw the connection end, and the session took
+/// the loss in, so `a` waits to list again and a heal waits to rejoin.
+fn lostWithOneReady(alloc: Allocator, home: []const u8, woken: *u8) !Shared {
+    var shared = try sharedFor(alloc, home, woken);
+    errdefer shared.deinit();
+    const argv = [_][]const u8{"/bin/true"};
+    try shared.add("a", .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } });
+    try shared.add("b", .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } } });
+    shared.slots.items[0].phase = .ready;
+    shared.client.closed = true;
+    shared.handleDisconnect();
+    try testing.expect(shared.slots.items[0].relist);
+    try testing.expect(!shared.slots.items[1].relist);
+    try testing.expect(shared.heal != null);
+    return shared;
+}
+
+test "removing the last server that waits to list again ends the heal, so no owner is joined for the rest" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "heal-remove");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try lostWithOneReady(alloc, home, &woken);
+    defer shared.deinit();
+    // A config reload drops `a`; `b` stays, but it never waited to list.
+    shared.remove("a");
+    try testing.expectEqual(@as(?owner_heal.Heal, null), shared.heal);
+    try testing.expectEqual(@as(?i64, null), shared.waitMs());
+    shared.driveConnect();
+    try testing.expect(!shared.client.isConnecting());
+}
+
+test "a server handed to the session after a failed rejoin ends the heal once no other server waits for it" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "heal-refuse");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try lostWithOneReady(alloc, home, &woken);
+    defer shared.deinit();
+    // A call needs `a` while the heal's try runs, and the try finds no
+    // owner: `a` runs in the session from now on, as the runtime's
+    // `runHere` takes it from the refused list and removes its slot.
+    shared.heal = shared.heal.?.tried();
+    shared.slots.items[0].want_need = true;
+    shared.afterConnect(.unavailable);
+    const refused = shared.nextRefused() orelse return error.NotHandedToSession;
+    defer alloc.free(refused);
+    try testing.expectEqualStrings("a", refused);
+    try testing.expectEqual(@as(?owner_heal.Heal, null), shared.heal);
+    shared.remove("a");
+    try testing.expectEqual(@as(?owner_heal.Heal, null), shared.heal);
+    try testing.expectEqual(@as(?i64, null), shared.waitMs());
+    shared.driveConnect();
+    try testing.expect(!shared.client.isConnecting());
 }
 
 test "an fx home whose socket path is too long cannot share" {

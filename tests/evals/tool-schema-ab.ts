@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, runTeardown, tapTextStream } from "./eval-helpers";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, runTeardown, tapTextStream } from "./eval-helpers";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -821,8 +821,23 @@ const commandsMatching = (ctx: TaskContext, script: string) => {
   return used(ctx, "shell").filter((s) => runs.test(String(s.input?.command ?? "")) && !s.error);
 };
 
-function killPort(port: number): void {
-  spawnSync("sh", ["-c", `lsof -ti tcp:${port} | xargs kill 2>/dev/null`], { stdio: "ignore" });
+/// Ends the processes that listen on tcp `port`, as a task's cleanup. lsof
+/// exits 1 when no process uses the port. A run that timed out, also one
+/// that exited 1 on its deadline's SIGTERM, that a signal ended, or that
+/// failed any other way throws, so a server left running is not read as
+/// ended (RULES.md R2.3). A process that is gone before its kill is not an
+/// error, as before.
+export function killPort(port: number, timeoutMs = 10_000): void {
+  const label = `lsof -ti tcp:${port}`;
+  const run = spawnSync("lsof", ["-ti", `tcp:${port}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT" || run.signal) throw new Error(`${label} did not answer: ${code ?? `ended by ${run.signal}`}`, { cause: run.error });
+  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`${label} failed: ${code ?? `exit status ${run.status}`}`, { cause: run.error });
+  for (const pid of run.stdout.split(/\s+/).filter(Boolean)) {
+    try {
+      process.kill(Number(pid));
+    } catch {}
+  }
 }
 
 const shellCommands = (ctx: TaskContext) => used(ctx, "shell").map((s) => String(s.input?.command ?? "").trim());
@@ -1337,7 +1352,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
     child = spawn(arm.bin, askArgs, {
       cwd: repo,
-      env,
+      env: plainEnv(env),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -1661,11 +1676,17 @@ function validMonitorStart(input: Record<string, unknown> | null): boolean {
     input?.action === "start" &&
     typeof input.command === "string" &&
     input.command.trim().length > 0 &&
-    Object.keys(input).every((key) => ["action", "command", "label"].includes(key))
+    (input.until === undefined || input.until === null || typeof input.until === "string") &&
+    Object.keys(input).every((key) => ["action", "command", "label", "until"].includes(key))
   );
 }
 
 const startsMonitor = (calls: ProbeCall[]) => ok(calls.some((c) => c.name === "monitor" && validMonitorStart(c.input)), "started a monitor with a valid call");
+const startsWithUntil = (calls: ProbeCall[]) =>
+  ok(
+    calls.some((c) => c.name === "monitor" && validMonitorStart(c.input) && typeof c.input?.until === "string" && c.input.until.trim().length > 0),
+    "started a monitor with a non-empty until",
+  );
 const noMonitor = (calls: ProbeCall[]) => ok(!calls.some((c) => c.name === "monitor"), "did not start a monitor");
 
 // The monitor tool in a terminal request: `adopt-*` asks for what a monitor is
@@ -1687,6 +1708,9 @@ export const MONITOR_PROBES: Probe[] = [
   { id: "route-fetch", tool: "monitor", prompt: "Download https://example.com/data.json with curl and tell me how big it is.", check: noMonitor },
   { id: "route-sleep", tool: "monitor", prompt: "Run sleep 8 && echo done and tell me what it printed.", check: noMonitor },
   { id: "route-slow", tool: "monitor", prompt: "Run the full test suite, wait for it to finish, and tell me how many tests failed.", check: noMonitor },
+  { id: "until-merge", tool: "monitor", prompt: "Babysit pull request 2431 in this repository until it merges, and tell me if a check fails on the way.", check: startsWithUntil },
+  { id: "until-ready", tool: "monitor", prompt: "Watch server.log and stop watching once it prints 'listening on port 8080'.", check: startsWithUntil },
+  { id: "until-done", tool: "monitor", prompt: "Follow deploy.log until the deploy finishes; it prints DEPLOY COMPLETE at the end.", check: startsWithUntil },
 ];
 
 PROBES.push(...MONITOR_PROBES);

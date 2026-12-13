@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onlySessionId } from "./saved-sessions";
+import { processAlive } from "./process-alive";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { stdoutFrames } from "./render-lab/tape";
 
@@ -38,6 +39,24 @@ function finish(reason: "stop" | "tool-calls", input: number, output: number, ge
 
 function textReply(text: string, input: number, output: number, gen: string): Response {
   return fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: text }, finish("stop", input, output, gen)]);
+}
+
+/// A reply AI Gateway routed to `slug`, as its finish names it.
+function routedReply(text: string, slug: string, provider: string, gen: string): Response {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 7 }, outputTokens: { total: 2 } },
+      providerMetadata: { gateway: { generationId: gen, routing: { canonicalSlug: slug, finalProvider: provider } } },
+    },
+  ]);
+}
+
+/// The status line: the last row of the pane that holds text.
+function statusLine(pane: string): string {
+  return pane.split("\n").filter((row) => row.trim() !== "").at(-1) ?? "";
 }
 
 function shellStep(text: string, id: string, command: string, input: number, output: number, gen: string): Response {
@@ -82,6 +101,28 @@ function stalledReply(text: string): Response {
   );
 }
 
+/// A reply that streams only reasoning and then stays open until the client
+/// goes, so it shows no text.
+function stalledReasoning(text: string): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const event of [
+          { type: "reasoning-start", id: "reasoning_1" },
+          { type: "reasoning-delta", id: "reasoning_1", delta: text },
+        ]) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+      },
+      cancel() {
+        clearInterval(timer);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
 function serverError(): Response {
   return new Response(JSON.stringify({ error: { message: "upstream broke" } }), {
     status: 500,
@@ -96,13 +137,16 @@ function rateLimited(): Response {
   });
 }
 
-function setup(responses: (Response | ((body: string) => Response | Promise<Response>))[]) {
+function setup(
+  responses: (Response | ((body: string) => Response | Promise<Response>))[],
+  options: Parameters<typeof startFakeGateway>[1] = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  const gateway = startFakeGateway(responses);
+  const gateway = startFakeGateway(responses, options);
   const env: Record<string, string | undefined> = {
     HOME: home,
     TERM: "xterm-256color",
@@ -324,14 +368,16 @@ describe("Ctrl+O full detail", () => {
       expectInOrder(live, [
         ["┃ Try the blocked route"],
         ["Blocked by the content filter · retrying (try 2)"],
-        [`    gateway · ${MODEL} · content filter · no gen ID returned`],
+        [`    gateway · ${MODEL} · content filter`],
         ["Connection lost · retrying (try 3)"],
-        [`    gateway · ${MODEL} · interrupted · no gen ID returned`],
+        [`    gateway · ${MODEL} · interrupted`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
         ["Turn ·"],
       ]);
       expect(live.filter((row) => row.includes("recovered on try"))).toHaveLength(1);
+      // A call with no gen ID leaves it out.
+      expect(live.filter((row) => row.includes("gen ID"))).toEqual([]);
       expect(live.some((row) => row.includes("Error ·"))).toBe(false);
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
@@ -357,7 +403,7 @@ describe("Ctrl+O full detail", () => {
       textReply("Answered after the crash.", 40, 3, genId(10)),
     ]);
     const retryRow = /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/;
-    const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s · no gen ID returned`;
+    const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s`;
     let session: Session | undefined;
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
@@ -387,6 +433,37 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a message sent while a rate-limited request waits goes with that request's next try, after its wait", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "3" },
+    });
+    const env = setup([limited, textReply("Answered with the message.", 90, 4, genId(12))]);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Try the limited route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_DURING_WAIT");
+      await session.waitForPane((pane) => pane.includes("Answered with the message.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      // One wait, one resend: the message went with fx's own try 2, after
+      // the gateway's wait, not as a new request at once.
+      expect(env.gateway.requests).toHaveLength(2);
+      expect(env.gateway.requests[0]!.body).not.toContain("STEER_DURING_WAIT");
+      expect(env.gateway.requests[1]!.body.split("STEER_DURING_WAIT")).toHaveLength(2);
+      const rows = await fullDetail(session);
+      expectInOrder(rows, [
+        ["┃ Try the limited route"],
+        ["Rate limited · retrying (try 2)"],
+        ["Answered with the message."],
+        [MODEL, "recovered on try 2", genId(12)],
+      ]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("Esc in a retry's wait shows the failed call as an error above the turn's end, live and after a resume", async () => {
     const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
       status: 503,
@@ -399,14 +476,51 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      // The person stopped a wait for the gateway, not fx's work, so the
+      // turn's end asks nothing.
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("What can fx do differently?");
       const live = await fullDetail(session);
       expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"]]);
       expect(live.some((row) => row.includes("retrying (try"))).toBe(false);
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(await session.captureFullScrollback()).not.toContain("What can fx do differently?");
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Esc after a retry started answering asks what fx can do differently, live and after a resume", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "1" },
+    });
+    // The resend answers with reasoning only, so it shows no text, and then
+    // waits: the model is working when the person stops it.
+    const env = setup([limited, () => stalledReasoning("THINKING_ABOUT_IT")]);
+    const cancelRows = (screen: string) => screen.split("\n").filter((row) => row.includes("▪ Cancelled")).map((row) => row.trim());
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Retry, then think");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      // The resend's first event clears the retry status.
+      await session.waitForPane((pane) => env.gateway.requests.length === 2 && !pane.includes("Rate limited"), TIMEOUT);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const live = cancelRows(await session.captureFullScrollback());
+      expect(live).toEqual(["▪ Cancelled · What can fx do differently?"]);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(cancelRows(await session.captureFullScrollback())).toEqual(live);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -427,7 +541,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("press Esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
       expectInOrder(live, [
@@ -463,7 +577,7 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText(/^skills\s/m, TIMEOUT);
@@ -479,7 +593,7 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
-  test.skipIf(!tmuxAvailable())("a call with no gen ID says so, and a step with only tools shows its call line alone before them", async () => {
+  test.skipIf(!tmuxAvailable())("a call with no gen ID leaves it out, and a step with only tools shows its call line alone before them", async () => {
     const env = setup([toolOnlyStep("run_1", "printf quiet", genId(5)), anonymousReply("Answered without an ID.")]);
     let session: Session | undefined;
     try {
@@ -492,9 +606,13 @@ describe("Ctrl+O full detail", () => {
         [MODEL, "in 50", "out 6", genId(5)],
         ["Ran", "printf quiet"],
         ["Answered without an ID."],
-        [MODEL, "in 7", "out 2", "no gen ID"],
+        [MODEL, "in 7", "out 2"],
         ["Turn ·"],
       ]);
+      // The call line ends at its tokens: nothing stands for the missing ID.
+      expect(rows.filter((row) => row.includes(MODEL) && row.includes("in 7"))).toHaveLength(1);
+      expect(rows.find((row) => row.includes(MODEL) && row.includes("in 7"))).toMatch(/ · out 2$/);
+      expect(rows.filter((row) => row.includes("gen ID"))).toEqual([]);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -502,20 +620,21 @@ describe("Ctrl+O full detail", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("a detail row cut before a word too long for any row ends at its last word", async () => {
-    const env = setup([anonymousReply("Answered without an ID.")]);
+    const env = setup([textReply("Answered with an ID.", 7, 2, genId(11))]);
     const tapePath = join(env.home, "detail.fxtape");
     let session: Session | undefined;
     try {
       // With color the detail rows are gray, so fx writes their spaces too;
       // without it, a space at a row's end is never written on any build.
       session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
-      await ask(session, "Answer without an ID", "Answered without an ID.");
-      // At 11 columns a detail row has 7 columns after its 4-column indent.
-      // "gen ID " fills them, and "returned" is longer than any row, so the
-      // row must end at "ID", not in the space before the long word.
-      await session.resizeWindow(11, 70);
+      await ask(session, "Answer with an ID", "Answered with an ID.");
+      // At 12 columns a detail row has 8 columns after its 4-column indent.
+      // The call line's "out 2 · " fills them, and its gen ID is longer than
+      // any row, so the row must end at the "·", not in the space before the
+      // long word.
+      await session.resizeWindow(12, 70);
       await session.sendHexBytes(["0f"]);
-      await session.waitForPane((pane) => pane.includes("gen ID") && pane.includes("returne"), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("out 2 ·") && pane.includes("gen_01JC"), TIMEOUT);
       await session.sendHexBytes(["1b"]);
       await session.resizeWindow(120, 70);
       await session.waitForComposer(TIMEOUT);
@@ -524,9 +643,9 @@ describe("Ctrl+O full detail", () => {
 
       // The tape is whole only after fx exits. fx draws the row from its
       // indent, with spaces or a move to column 5, and each time the byte
-      // after "gen ID" starts an escape, not a space.
+      // after "out 2 ·" starts an escape, not a space.
       const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
-      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)gen ID(.)/gs)].map((match) => match[1]);
+      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)out 2 ·(.)/gs)].map((match) => match[1]);
       expect(after.length).toBeGreaterThan(0);
       expect(after.filter((next) => next !== "\x1b")).toEqual([]);
     } finally {
@@ -545,6 +664,41 @@ describe("Ctrl+O full detail", () => {
       expectNoClutter(rows);
       expectInOrder(rows, [["┃ Try the broken route"], ["Gateway error · retrying (try 2)"], ["gateway", MODEL], ["Second try worked."], [MODEL, "in 30", "out 3", "recovered on try 2", genId(8)]]);
       expect(rows.some((row) => row.includes("Error ·"))).toBe(false);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a reply to an AI Gateway alias names the model it was routed to, live and after a resume, and /new forgets it", async () => {
+    const env = setup([
+      routedReply("Routed to GPT.", "openai/gpt-5", "openai", genId(21)),
+      routedReply("Routed to Sonnet.", "anthropic/claude-sonnet-4.5", "anthropic", genId(22)),
+      routedReply("Routed again.", "openai/gpt-5", "openai", genId(23)),
+    ], { models: [{ id: "router/coding", type: "router", tags: ["tool-use"] }] });
+    const routerEnv = { ...env.env, FX_MODEL: "router/coding" };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, routerEnv);
+      expect(statusLine(await session.capturePane())).not.toContain("→");
+      await ask(session, "Route the first", "Routed to GPT.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      // The router moves to another model: the status line follows the latest turn.
+      await ask(session, "Route the second", "Routed to Sonnet.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → sonnet 4.5"), TIMEOUT);
+      const routed = [["coding → gpt-5 via openai", genId(21)], ["coding → claude-sonnet-4.5 via anthropic", genId(22)]];
+      expectInOrder(await fullDetail(session), routed);
+
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, routerEnv);
+      expectInOrder(await fullDetail(session), routed);
+      await session.sendHexBytes(["1b"]);
+      await session.waitForComposer(TIMEOUT);
+      await ask(session, "Route once more", "Routed again.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      // A new session has no reply yet, so it names no routed model.
+      await session.sendText("/new");
+      await session.waitForPane((pane) => !pane.includes("Routed again.") && /\bcoding\b/.test(statusLine(pane)) && !statusLine(pane).includes("→"), TIMEOUT);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -646,6 +800,55 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a message sent while a configured provider's request waits survives a kill and goes with the resumed request", async () => {
+    let sends = 0;
+    const reply = (body: any) => {
+      sends += 1;
+      if (sends === 1) {
+        return new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "20" },
+        });
+      }
+      const chunks = [
+        { id: "chatcmpl-KILL1", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "RESUMED_WITH_THE_MESSAGE" }, finish_reason: null }] },
+        { id: "chatcmpl-KILL1", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      ];
+      return new Response(chunks.map((value) => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    const f = createConfiguredProviderFixture(reply);
+    // How many times the session's saved files hold `text`.
+    const savedCopies = (text: string) =>
+      readdirSync(join(f.home, ".fx", "sessions"), { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .reduce((count, entry) => count + readFileSync(join(entry.parentPath, entry.name), "utf8").split(text).length - 1, 0);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), f.workspace, f.env);
+      await session.sendText("Try the limited local route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_BEFORE_KILL");
+      // The message joins the waiting request, and the turn is saved with it:
+      // the queued input is one copy, and the turn's save is another.
+      await session.waitForPane(() => savedCopies("STEER_BEFORE_KILL") >= 2, TIMEOUT);
+      expect(f.requests).toHaveLength(1);
+      const pid = session.processPid();
+      process.kill(pid, "SIGKILL");
+      await session.waitForPane(() => !processAlive(pid), TIMEOUT);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
+      await session.waitForText("RESUMED_WITH_THE_MESSAGE", TIMEOUT);
+      const resent = JSON.stringify(f.requests[f.requests.length - 1]!.body);
+      expect(resent.split("STEER_BEFORE_KILL")).toHaveLength(2);
+      expect(await session.captureFullScrollback()).not.toContain("was not delivered");
+    } finally {
+      await session?.kill();
+      f.close();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a configured chat-completions provider's response id is the call's ID, live and after a resume", async () => {
     // The chunk id a chat-completions provider streams names the response.
     const reply = (body: any) => {
@@ -712,4 +915,52 @@ describe("Ctrl+O full detail", () => {
       env.cleanup();
     }
   }, 180_000);
+
+  test.skipIf(!tmuxAvailable())("calls whose arguments nest 300 levels deep open in Ctrl+O, live and after a resume, without a crash", async () => {
+    // Past the 256 levels std.json can write back. The arguments stream in as
+    // text, as a provider sends them, since an event that nests this deep is
+    // refused before it is read.
+    const nested = `${'{"a":'.repeat(300)}1${"}".repeat(300)}`;
+    const calls = [
+      { id: "deep_read", name: "read_file", input: `{"path":"a.txt","deep":${nested}}` },
+      { id: "deep_run", name: "toolbox", input: `{"run":"edit_file","arguments":${nested}}` },
+    ];
+    const deepStep = fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: "Calling with deep arguments." },
+      ...calls.flatMap((call) => [
+        { type: "tool-input-start", id: call.id, toolName: call.name },
+        { type: "tool-input-delta", id: call.id, delta: call.input },
+        { type: "tool-input-end", id: call.id },
+        { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input },
+      ]),
+      finish("tool-calls", 40, 8, genId(50)),
+    ]);
+    const env = setup([deepStep, textReply("DEEP_ARGUMENTS_DONE", 60, 4, genId(51))]);
+    const order = [["┃ Call with deep arguments"], ["Calling with deep arguments."], ["DEEP_ARGUMENTS_DONE"], ["Turn ·"]];
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await ask(session, "Call with deep arguments", "DEEP_ARGUMENTS_DONE");
+      const live = await fullDetail(session);
+      expectNoClutter(live);
+      expectInOrder(live, order);
+      // Each call's rows keep the text that streamed in, shown as text.
+      expectInOrder(live, [
+        ["Calling with deep arguments."],
+        ["arguments:"],
+        ['{"path":"a.txt","deep":{"a":{"a":'],
+        ["arguments:"],
+        ['{"run":"edit_file","arguments":{"a":{"a":'],
+        ["DEEP_ARGUMENTS_DONE"],
+      ]);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      const resumed = await fullDetail(session);
+      expectNoClutter(resumed);
+      expectInOrder(resumed, order);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
 });

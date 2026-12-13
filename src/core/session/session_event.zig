@@ -228,11 +228,15 @@ pub const ConversationToolResult = struct {
     /// Never in the piece either: a v2 session saves it as a
     /// `tool_display_output` item right after it when it differs from output.
     display_output: ?[]const u8 = null,
+    /// Never in the piece either: a v2 session saves it as a
+    /// `tool_result_view_cap` item right after a truncated `tool_result` whose
+    /// live model view exceeded the 4 KiB saved preview (RULES R3.5).
+    view_cap_bytes: ?usize = null,
 
     /// The fields only their own items carry. The piece never holds one, and
     /// a piece that does is refused as any unknown field, so a name in it
     /// cannot skip its item's checks (`OpenedRecord.validTarget`).
-    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output" };
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output", "view_cap_bytes" };
 
     fn isItemField(comptime name: []const u8) bool {
         return isNamed(&item_fields, name);
@@ -292,6 +296,10 @@ pub const ConversationInterruption = struct {
     /// (D102).
     cancelled_wait_call_id: ?[]const u8 = null,
     cancelled_wait_subagents: ?[]const u8 = null,
+    /// What the turn's "Cancelled" line asked. The piece never holds it: a
+    /// v2 session saves `none` as a `cancel_question` item right before the
+    /// piece, which older fx versions skip.
+    cancel_question: types.CancelQuestion = .ask,
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -499,7 +507,7 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     }
     if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
     if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
 }
@@ -831,6 +839,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_command_call_id = cancelledCommandWithoutOutput(entry),
                 .cancelled_wait_call_id = cancelledWaitCall(entry),
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
+                .cancel_question = entry.cancel_question,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,
@@ -957,6 +966,7 @@ pub fn appendExecutionConversationEvents(
                     if (!std.mem.eql(u8, d, result.output)) d else null
                 else
                     null,
+                .view_cap_bytes = if (result.truncated) result.view_cap_bytes else null,
             } });
         }
         const completed_steps = step_index + 1;

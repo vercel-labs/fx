@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fxChildEnv } from "./eval-helpers";
+import { fxChildEnv, plainEnv } from "./eval-helpers";
 
 const FX = resolve("zig-out/bin/fx");
 const API = "https://api.vercel.com";
@@ -164,7 +164,7 @@ mkdirSync(stateDir, { recursive: true });
 
 async function runOnce(args: string[], stopAfterMs?: number, env: Record<string, string | undefined> = childEnv) {
   const started = Date.now();
-  const child = Bun.spawn([FX, ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([FX, ...args], { cwd: root, env: plainEnv(env), stdout: "pipe", stderr: "pipe" });
   const timer = stopAfterMs === undefined ? undefined : setTimeout(() => child.kill("SIGTERM"), stopAfterMs);
   const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),

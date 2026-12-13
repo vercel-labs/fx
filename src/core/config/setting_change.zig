@@ -16,6 +16,9 @@ pub const PickedModel = struct {
     model: []const u8,
     fast_mode: bool,
     ultrafast_mode: bool,
+    /// The model list was not read, so the pick's effort stands as typed
+    /// though no levels are known (`model_capabilities.effortVerdict`).
+    effort_stands: bool = false,
 };
 
 /// A setting change: which setting, the hook fields it presents (`source`, `old_value`, `new_value`, and the key, which

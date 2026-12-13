@@ -22,7 +22,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTextStream } from "./eval-helpers";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, tapTextStream } from "./eval-helpers";
 
 export const DEFAULT_UPSTREAM = "https://ai-gateway.vercel.sh";
 export const DEFAULT_FLUSH_TIMEOUT_MS = DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
@@ -329,7 +329,7 @@ function runAsk(
   opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number },
 ): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolve) => {
-    const child = spawn(binary, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(binary, args, { cwd: opts.cwd, env: plainEnv(opts.env), stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
     child.stderr.resume();

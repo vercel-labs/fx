@@ -11,6 +11,7 @@ const bounded_process = @import("../shared/bounded_process.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
 pub const max_output_bytes: usize = 16 * 1024;
 pub const max_stderr_bytes: usize = 4 * 1024;
@@ -558,7 +559,8 @@ fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A
-/// child that was killed but that no parent has reaped yet counts as gone.
+/// child that was killed but that no parent has reaped yet, or that its
+/// parent is reaping now, counts as gone (`process_tree.linuxStateHasExited`).
 fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
     const io = std.testing.io;
     const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
@@ -574,7 +576,7 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
         defer alloc.free(ps.stdout);
         defer alloc.free(ps.stderr);
         const stat = std.mem.trim(u8, ps.stdout, " \n");
-        if (stat.len == 0 or stat[0] == 'Z') return;
+        if (stat.len == 0 or process_tree.linuxStateHasExited(stat[0])) return;
         if (io_mod.milliTimestamp() >= deadline_ms) return error.TestUnexpectedResult;
         // A killed process gives no signal to a process that is not its
         // parent, so this polls `ps` until it is gone.

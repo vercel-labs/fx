@@ -40,6 +40,8 @@ pub const CliModelCatalogResult = union(enum) {
         /// metadata; empty otherwise. The caller frees them with `model_catalog.freeModelCatalog`.
         entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty,
         provenance: model_catalog.Provenance,
+        /// A built-in list cannot confirm the credential or live model access.
+        built_in: bool = false,
         /// Owned text for one line on stderr, such as why part of the list is
         /// missing, or null. The caller frees it.
         notice: ?[]u8 = null,
@@ -179,6 +181,11 @@ pub const CapabilityResolver = struct {
     /// ACP reader, wakes for it. The owner keeps the file open until `deinit`
     /// has joined every load; `snapshot` leaves it out.
     load_ended_fd: ?std.posix.fd_t = null,
+    /// Held by `adopt` while it replaces the catalog, and by a reader on
+    /// another thread for as long as it reads, such as ACP's reply to a mode
+    /// change while a turn runs (`lockAdoption`). The thread that adopts
+    /// reads without it.
+    adoption_mutex: std.Io.Mutex = .init,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
         if (self.pending_load) |load| load.discard(alloc);
@@ -193,8 +200,12 @@ pub const CapabilityResolver = struct {
     /// A copy of this resolver that a reader owns: it shares no memory with
     /// this one, so an adoption or refresh here leaves the copy as it was.
     /// A load in flight is not copied. The copy loads for itself if it is
-    /// asked before anything loaded. Free it with `deinit`.
-    pub fn snapshot(self: *const CapabilityResolver, alloc: Allocator) Allocator.Error!CapabilityResolver {
+    /// asked before anything loaded. Free it with `deinit`. A subagent's
+    /// thread takes it while its parent's turn may adopt, so it copies under
+    /// `lockAdoption`.
+    pub fn snapshot(self: *CapabilityResolver, alloc: Allocator) Allocator.Error!CapabilityResolver {
+        self.lockAdoption();
+        defer self.unlockAdoption();
         return .{
             .catalog = try model_catalog.cloneModelCatalog(alloc, self.catalog.items),
             .state = self.state,
@@ -203,6 +214,17 @@ pub const CapabilityResolver = struct {
             .provider_id = self.provider_id,
             .last_failure = self.last_failure,
         };
+    }
+
+    /// Holds off `adopt` while the caller, on a thread other than the one
+    /// that loads, reads the catalog and what it borrows from it. Call
+    /// `unlockAdoption` when the reads end. Never hold it across a load.
+    pub fn lockAdoption(self: *CapabilityResolver) void {
+        self.adoption_mutex.lockUncancelable(io_mod.getIo());
+    }
+
+    pub fn unlockAdoption(self: *CapabilityResolver) void {
+        self.adoption_mutex.unlock(io_mod.getIo());
     }
 
     /// Why the catalog is down, or null while it has entries or has not been
@@ -223,7 +245,7 @@ pub const CapabilityResolver = struct {
         const now = model_catalog.clockMs();
         const requested = model_catalog.AccessMetadata.init(input.access);
         if (!self.loadDue(provider, requested, now)) return;
-        self.leaveLoadForOtherAccess(provider, input.access);
+        self.leaveLoadForOtherAccess(alloc, provider, input.access);
 
         try self.adopt(alloc, provider, requested, now, model_catalog.fetchWithPublicFallback(provider, alloc, input));
     }
@@ -274,6 +296,8 @@ pub const CapabilityResolver = struct {
         attempt_ms: i64,
         result: model_catalog.FetchResult,
     ) model_capabilities.ResolveError!void {
+        self.lockAdoption();
+        defer self.unlockAdoption();
         const access_changed = self.accessChanged(provider, requested);
         const loaded = switch (result) {
             .loaded => |loaded| loaded,
@@ -338,7 +362,7 @@ pub const CapabilityResolver = struct {
         if (comptime builtin.single_threaded) return;
         if (!provider.reports_connection) return;
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
-        self.leaveLoadForOtherAccess(provider, input.access);
+        self.leaveLoadForOtherAccess(alloc, provider, input.access);
         if (self.pending_load != null) return;
         self.pending_load = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
@@ -367,6 +391,7 @@ pub const CapabilityResolver = struct {
         provider: model_catalog.Provider,
         access: credentials.CatalogAccess,
     ) bool {
+        self.freeEndedAbandonedLoads(alloc);
         const load = self.pending_load orelse return false;
         if (!load.finished.load(.acquire) or !load.serves(provider, access)) return false;
         self.pending_load = null;
@@ -422,9 +447,8 @@ pub const CapabilityResolver = struct {
         wait_ms: i64,
     ) model_capabilities.ResolveError!void {
         if (comptime builtin.single_threaded) return self.refreshIfDue(alloc, provider, input);
-        self.leaveLoadForOtherAccess(provider, input.access);
+        self.leaveLoadForOtherAccess(alloc, provider, input.access);
         if (!provider.reports_connection) return self.refreshIfDue(alloc, provider, input);
-        self.freeEndedAbandonedLoads(alloc);
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         const load = self.pending_load orelse started: {
             const started = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
@@ -462,8 +486,10 @@ pub const CapabilityResolver = struct {
     /// Leaves a pending load started for another provider or access, such as
     /// by `startLoad`: it would answer for the wrong catalog. Every call that
     /// loads or adopts a catalog leaves it first, also for a provider that
-    /// loads on the caller's thread.
-    fn leaveLoadForOtherAccess(self: *CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) void {
+    /// loads on the caller's thread. It also frees the loads left before that
+    /// have ended, so a long-lived server does not keep each until `deinit`.
+    fn leaveLoadForOtherAccess(self: *CapabilityResolver, alloc: Allocator, provider: model_catalog.Provider, access: credentials.CatalogAccess) void {
+        defer self.freeEndedAbandonedLoads(alloc);
         const pending = self.pending_load orelse return;
         if (pending.serves(provider, access)) return;
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
@@ -526,18 +552,16 @@ pub const CapabilityResolver = struct {
             );
             return fallback;
         }
-        for (self.catalog.items) |entry| {
-            if (std.mem.eql(u8, entry.id, model)) {
-                debug_trace.logf(
-                    "gateway",
-                    "model catalog lookup outcome=ready_hit model={s}",
-                    .{model},
-                );
-                return model_capabilities.mergeCapabilities(
-                    fallback,
-                    model_catalog_metadata.fromCatalogEntry(entry),
-                );
-            }
+        if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+            debug_trace.logf(
+                "gateway",
+                "model catalog lookup outcome=ready_hit model={s}",
+                .{model},
+            );
+            return model_capabilities.mergeCapabilities(
+                fallback,
+                model_catalog_metadata.fromCatalogEntry(entry.*),
+            );
         }
         debug_trace.logf(
             "gateway",
@@ -553,13 +577,11 @@ pub const CapabilityResolver = struct {
         fallback: model_capabilities.Capabilities,
     ) model_capabilities.Capabilities {
         if (self.state == .ready) {
-            for (self.catalog.items) |entry| {
-                if (std.mem.eql(u8, entry.id, model)) {
-                    return model_capabilities.mergeCapabilities(
-                        fallback,
-                        model_catalog_metadata.fromCatalogEntry(entry),
-                    );
-                }
+            if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+                return model_capabilities.mergeCapabilities(
+                    fallback,
+                    model_catalog_metadata.fromCatalogEntry(entry.*),
+                );
             }
         }
         return fallback;
@@ -568,6 +590,13 @@ pub const CapabilityResolver = struct {
     pub fn catalogEntries(self: *const CapabilityResolver) ?[]const model_catalog.ModelCatalogEntry {
         if (self.state != .ready) return null;
         return self.catalog.items;
+    }
+
+    /// Borrows the listed id that represents this selection, including aliases.
+    pub fn listedModelId(self: *const CapabilityResolver, model: []const u8) ?[]const u8 {
+        const entries = self.catalogEntries() orelse return null;
+        const entry = model_catalog.findEntry(entries, model) orelse return null;
+        return entry.id;
     }
 
     /// Whether the catalog answered, so it can name the models it lists and
@@ -584,7 +613,9 @@ pub const CapabilityResolver = struct {
         access: credentials.CatalogAccess,
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
     ) void {
-        self.leaveLoadForOtherAccess(provider, access);
+        self.leaveLoadForOtherAccess(alloc, provider, access);
+        self.lockAdoption();
+        defer self.unlockAdoption();
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
@@ -628,6 +659,16 @@ const test_load_wait_limit_ms: i64 = 3_000;
 /// keeps a catalog that is never released from hanging the thread that joins
 /// its load.
 const gated_catalog_hold_limit_ms: i64 = 2 * test_load_wait_limit_ms;
+
+/// Whether `load` is still on `resolver`'s list of loads left for other
+/// access. Compares addresses only, so `load` may be freed.
+fn abandonedHoldsForTest(resolver: *const CapabilityResolver, load: *const CatalogLoad) bool {
+    var link = resolver.abandoned_loads;
+    while (link) |left| : (link = left.next) {
+        if (left == load) return true;
+    }
+    return false;
+}
 
 /// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
 /// whether it ended.
@@ -1468,6 +1509,64 @@ test "a catalog load writes to its owner's wake file when it ends, and is taken 
     try std.testing.expect(copy.load_ended_fd == null);
 }
 
+test "early catalog loads left for other access are freed once they end, not kept until deinit" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const inputs = [_]model_catalog.FetchInput{
+        .{ .endpoint = "/v1/models" },
+        .{ .endpoint = "/v1/models", .access = .host_managed },
+    };
+
+    // Each early load for the other access leaves the one before it, which
+    // ends at its cancel.
+    for (0..6) |round| {
+        resolver.startLoad(alloc, gated.provider(), inputs[round % 2]);
+        if (resolver.abandoned_loads) |left| try std.testing.expect(loadEndedForTest(left));
+    }
+    // Taking a load frees the ended ones too.
+    _ = resolver.adoptEndedLoad(alloc, gated.provider(), inputs[1].access);
+    var ended: usize = 0;
+    var link = resolver.abandoned_loads;
+    while (link) |load| : (link = load.next) {
+        if (load.finished.load(.acquire)) ended += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), ended);
+    gated.released.store(true, .seq_cst);
+}
+
+test "a catalog that loads on the caller's thread, or one the owner hands in, frees the early loads left before that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    defer gated.released.store(true, .seq_cst);
+    var ready = FakeCatalog{ .outcome = .ready };
+    const inline_provider: model_catalog.Provider = .{ .context = &ready, .fetch_fn = FakeCatalog.fetch };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const inputs = [_]model_catalog.FetchInput{
+        .{ .endpoint = "/v1/models" },
+        .{ .endpoint = "/v1/models", .access = .host_managed },
+    };
+
+    // The second early load leaves the first, which ends at its cancel.
+    resolver.startLoad(alloc, gated.provider(), inputs[0]);
+    resolver.startLoad(alloc, gated.provider(), inputs[1]);
+    const first = resolver.abandoned_loads.?;
+    try std.testing.expect(loadEndedForTest(first));
+    // A load on the caller's thread leaves the second and frees the first.
+    try resolver.refreshIfDue(alloc, inline_provider, inputs[0]);
+    try std.testing.expect(!abandonedHoldsForTest(&resolver, first));
+    const second = resolver.abandoned_loads.?;
+    try std.testing.expect(loadEndedForTest(second));
+    // A catalog the owner hands in frees the second.
+    var owned: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    resolver.adoptOwnedCatalog(alloc, inline_provider, inputs[1].access, &owned);
+    try std.testing.expect(resolver.abandoned_loads == null);
+}
+
 test "an early catalog load for other access is left by the next early load, which starts its own" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -1703,4 +1802,55 @@ test "a catalog refresh after one given up on starts its own load and frees the 
     try std.testing.expect(resolver.abandoned_loads.?.next == null);
     try std.testing.expectEqual(@as(usize, 3), gated.calls.load(.seq_cst));
     try std.testing.expectEqualStrings("provider/model", resolver.catalogEntries().?[0].id);
+}
+
+test "CapabilityResolver matches provider-owned model aliases across resolve, available, listedModelId, and snapshot" {
+    const types = @import("../shared/types.zig");
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        fn fetch(_: ?*anyopaque, a: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            const id = try a.dupe(u8, "canonical-lite");
+            errdefer a.free(id);
+            const model_type = try a.dupe(u8, "language");
+            errdefer a.free(model_type);
+            var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+            errdefer efforts.deinit(a);
+            try efforts.append(a, types.ReasoningEffort.literal("minimal"));
+            try entries.append(a, .{
+                .id = id,
+                .alternate_id = "lite-latest",
+                .model_type = model_type,
+                .has_reasoning = true,
+                .reasoning_efforts = efforts,
+                .context_window = 1_048_576,
+            });
+            return .{ .catalog = entries };
+        }
+    };
+
+    const provider = model_catalog.Provider{
+        .fetch_fn = Fake.fetch,
+        .provider_id = .google,
+    };
+
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    const resolved = try resolver.resolve(alloc, provider, .{ .endpoint = "" }, "lite-latest", .{});
+    try std.testing.expectEqual(@as(?u32, 1_048_576), resolved.context_window);
+    try std.testing.expectEqual(@as(usize, 1), resolved.reasoning_efforts.len);
+    try std.testing.expectEqualStrings("canonical-lite", resolver.listedModelId("canonical-lite").?);
+    try std.testing.expectEqualStrings("canonical-lite", resolver.listedModelId("lite-latest").?);
+    try std.testing.expect(resolver.listedModelId("unlisted-model") == null);
+
+    const available_caps = resolver.available("lite-latest", .{});
+    try std.testing.expectEqual(@as(?u32, 1_048_576), available_caps.context_window);
+
+    var snap = try resolver.snapshot(alloc);
+    defer snap.deinit(alloc);
+    try std.testing.expectEqualStrings("canonical-lite", snap.listedModelId("lite-latest").?);
+    try std.testing.expect(snap.listedModelId("unlisted-model") == null);
+    try std.testing.expectEqual(@as(?u32, 1_048_576), snap.available("lite-latest", .{}).context_window);
 }
