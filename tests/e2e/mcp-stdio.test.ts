@@ -36,6 +36,7 @@ import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { bunSpawnFx } from "./fx-spawn";
+import { PtySession } from "./pty-session";
 import { catalogMenuShown } from "./tui-render-assertions";
 
 const MODEL = "openai/gpt-5";
@@ -1871,6 +1872,194 @@ describe("modern MCP stdio compatibility", () => {
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
     }, 30_000);
   }
+
+  /** The Kitty graphics query fx sends a terminal that names itself kitty or Ghostty, and the answer that says it
+   * draws images. */
+  const IMAGE_QUERY = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+  const IMAGE_QUERY_OK = "\x1b_Gi=31;OK\x1b\\";
+  const IMAGE_TRANSMIT = /\x1b_Ga=T,U=1,q=2,f=100,t=f,i=(\d+),c=(\d+),r=(\d+);([A-Za-z0-9+/=]+)\x1b\\/g;
+
+  type ImageTerminal = { term: string; program: string; answers: boolean };
+  const GHOSTTY: ImageTerminal = { term: "xterm-ghostty", program: "ghostty", answers: true };
+
+  /** Starts fx on a PTY that acts as `terminal`, with `experimental.inline_tool_images` as `experiment` says, and
+   * runs one turn whose MCP call returns `png`. The fake terminal answers fx's image query only when
+   * `terminal.answers`. */
+  async function runImageTurn(opts: { label: string; experiment: boolean; terminal: ImageTerminal; png: Buffer; tempDir?: string }) {
+    const root = createRoot(opts.label, MODERN_FIXTURE, { mode: "image_result", image: opts.png });
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify(opts.experiment ? { experimental: { inline_tool_images: true } } : {}),
+    );
+    const turnGateway = startFakeGateway([
+      fakeGatewayToolCall("image_select", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("image_call", "toolbox", { run: TOOL_NAME, arguments: { text: "screenshot" } }),
+      fakeGatewayFinalText("Image result observed."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    const ptyDir = join(root.root, "pty");
+    const tempDir = opts.tempDir ?? join(root.root, "tmp");
+    mkdirSync(ptyDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    const env = Object.fromEntries(
+      Object.entries({
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        // No tmux here: a multiplexer takes the image for itself, so fx draws none inside one.
+        TERM: opts.terminal.term,
+        TERM_PROGRAM: opts.terminal.program,
+        TMPDIR: tempDir,
+        FX_SOUND: "0",
+        ...fixtureEnv(root, turnGateway),
+      }).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
+    const pty = await PtySession.launch({ bin: FX_BIN, cwd: root.workspace, dir: ptyDir, cols: 120, rows: 40, env });
+    try {
+      expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), 20_000)).toBe(true);
+      // A terminal that draws images answers the query, as kitty and Ghostty do.
+      if (opts.terminal.answers && pty.output().includes(IMAGE_QUERY)) pty.write(IMAGE_QUERY_OK);
+      pty.write("Get an image from the fixture\r");
+      expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), 30_000)).toBe(true);
+      // The turn's last frame follows its done report.
+      expect(await pty.waitForQuietOutput(500, 10_000)).toBe(true);
+    } catch (error) {
+      await pty.dispose();
+      throw error;
+    }
+    const imageFolders = () => readdirSync(tempDir).filter((name) => name.startsWith("fx-images-"));
+    return { root, pty, tempDir, imageFolders };
+  }
+
+  const inlineImageCases = [
+    { name: "shows an MCP image under its call once experimental.inline_tool_images is on", experiment: true, terminal: GHOSTTY, drawn: true },
+    { name: "shows no MCP image while experimental.inline_tool_images is off", experiment: false, terminal: GHOSTTY, drawn: false },
+    { name: "shows no MCP image, with the experiment on, when it is not one that draws them", experiment: true, terminal: { term: "xterm-256color", program: "Apple_Terminal", answers: false }, drawn: false },
+    // Alacritty started from a Ghostty shell keeps TERM_PROGRAM=ghostty, and never answers the query.
+    { name: "shows no MCP image when it names Ghostty but does not answer the image query", experiment: true, terminal: { term: "alacritty", program: "ghostty", answers: false }, drawn: false },
+  ];
+  for (const imageCase of inlineImageCases) {
+    test.skipIf(process.platform === "win32")(
+      `a terminal ${imageCase.name}`,
+      async () => {
+        const png = solidPng(300, 200);
+        const { root, pty, tempDir, imageFolders } = await runImageTurn({ label: "inline-image", experiment: imageCase.experiment, terminal: imageCase.terminal, png });
+        try {
+          const out = pty.output();
+          const transmits = [...out.matchAll(IMAGE_TRANSMIT)];
+          // fx asks only a terminal that names itself kitty or Ghostty, and only with the experiment on.
+          const asks = imageCase.experiment && imageCase.terminal.program === "ghostty";
+          expect(out.includes(IMAGE_QUERY)).toBe(asks);
+          if (!imageCase.drawn) {
+            expect(transmits).toEqual([]);
+            expect(out).not.toContain("\u{10EEEE}");
+            expect(imageFolders()).toEqual([]);
+          } else {
+            // The terminal gets the image once, by the name of a private file that holds the tool's own bytes.
+            expect(transmits).toHaveLength(1);
+            const [, id, cols, rows, encodedPath] = transmits[0]!;
+            expect([cols, rows]).toEqual(["30", "10"]);
+            const imagePath = Buffer.from(encodedPath!, "base64").toString("utf8");
+            expect(dirname(imagePath)).toBe(join(realpathSync(tempDir), imageFolders()[0]!));
+            expect(readFileSync(imagePath).equals(png)).toBe(true);
+            expect(statSync(imagePath).mode & 0o777).toBe(0o600);
+            expect(statSync(dirname(imagePath)).mode & 0o777).toBe(0o700);
+
+            // The transcript shows it as rows of placeholder cells in the image's color, after the escape: ten
+            // rows of thirty cells, each row with its own mark, so the terminal draws each row of the image once.
+            const imageId = Number(id);
+            const color = `\x1b[38;2;${imageId >> 16};${(imageId >> 8) & 0xff};${imageId & 0xff}m`;
+            const painted = out.slice(out.indexOf(transmits[0]![0]));
+            const rowMarks = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F", "\u0346", "\u034A"];
+            for (const mark of rowMarks) {
+              expect(painted).toContain(`${color}${`\u{10EEEE}${mark}`.repeat(30)}\x1b[0m`);
+            }
+            expect(painted).not.toContain("\u{10EEEE}\u034B");
+            // The terminal's answer never reaches the composer.
+            expect(painted).not.toContain("Gi=31");
+
+            // Ctrl+O draws on the alternate screen, which has none of the main screen's images: the terminal
+            // gets the image again, then the same cells.
+            const beforeFull = out.length;
+            pty.write("\x0f");
+            expect(await pty.waitForOutput((now) => now.includes("pgup/pgdn scroll"), 10_000)).toBe(true);
+            expect(await pty.waitForQuietOutput(500, 10_000)).toBe(true);
+            const full = pty.output().slice(beforeFull);
+            expect(full.split(transmits[0]![0]).length - 1).toBe(1);
+            expect(full.indexOf(`${color}${`\u{10EEEE}\u0305`.repeat(30)}`)).toBeGreaterThan(full.indexOf(transmits[0]![0]));
+            pty.write("\x1b");
+            expect(await pty.waitForOutput((now) => now.slice(beforeFull).includes("\x1b[?1049l"), 10_000)).toBe(true);
+            expect(await pty.waitForQuietOutput(500, 10_000)).toBe(true);
+          }
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(20_000)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+          // The exit removes the folder it made.
+          expect(imageFolders()).toEqual([]);
+        } finally {
+          await pty.dispose();
+        }
+        await expectFixtureProcessesExited(readWire(root.wireLogPath));
+      },
+      90_000,
+    );
+  }
+
+  // A close by the window or by a signal removes the images too, not only /quit.
+  const imageCloseCases = [
+    { name: "the terminal hangs up", close: (pty: PtySession) => pty.hangUp() },
+    // kitty and Ghostty send SIGHUP when their window closes.
+    { name: "fx gets SIGHUP", close: (pty: PtySession) => process.kill(pty.pid, "SIGHUP") },
+    { name: "fx gets SIGTERM", close: (pty: PtySession) => process.kill(pty.pid, "SIGTERM") },
+  ];
+  for (const closeCase of imageCloseCases) {
+    test.skipIf(process.platform === "win32")(
+      `tool images leave no file behind when ${closeCase.name}`,
+      async () => {
+        const { pty, imageFolders } = await runImageTurn({ label: "inline-image-close", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200) });
+        try {
+          expect(imageFolders()).toHaveLength(1);
+          closeCase.close(pty);
+          expect(await pty.waitForExit(20_000)).not.toBeNull();
+          expect(imageFolders()).toEqual([]);
+        } finally {
+          await pty.dispose();
+        }
+      },
+      90_000,
+    );
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
+    async () => {
+      const shared = realpathSync(mkdtempSync(join("/tmp", "fx-images-shared-")));
+      cleanupRoots.push(shared);
+      const killed = await runImageTurn({ label: "inline-image-killed", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200), tempDir: shared });
+      const killedFolders = killed.imageFolders();
+      expect(killedFolders).toHaveLength(1);
+      process.kill(killed.pty.pid, "SIGKILL");
+      expect(await killed.pty.waitForExit(20_000)).toEqual({ code: null, signal: "SIGKILL" });
+      // SIGKILL runs nothing: the folder stays.
+      expect(killed.imageFolders()).toEqual(killedFolders);
+      await killed.pty.dispose();
+
+      const running = await runImageTurn({ label: "inline-image-running", experiment: true, terminal: GHOSTTY, png: solidPng(200, 100), tempDir: shared });
+      const next = await runImageTurn({ label: "inline-image-next", experiment: true, terminal: GHOSTTY, png: solidPng(100, 100), tempDir: shared });
+      try {
+        const left = next.imageFolders();
+        expect(left).toHaveLength(2);
+        expect(left).not.toContain(killedFolders[0]!);
+        next.pty.write("/quit\r");
+        running.pty.write("/quit\r");
+        expect(await next.pty.waitForExit(20_000)).toEqual({ code: 0, signal: null });
+        expect(await running.pty.waitForExit(20_000)).toEqual({ code: 0, signal: null });
+        expect(next.imageFolders()).toEqual([]);
+      } finally {
+        await next.pty.dispose();
+        await running.pty.dispose();
+      }
+    },
+    120_000,
+  );
 
   test("MCP images within request limits reach the model unchanged without a downscale notice", async () => {
     const original = solidPng(3420, 2224);

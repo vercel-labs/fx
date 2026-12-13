@@ -843,10 +843,11 @@ pub const SlashPresentationCategory = enum {
     }
 };
 
-/// What `/compact` does, as the slash command menu says it. ACP clients and
-/// `fx status --json` show it with a capital letter
+/// What `/compact` and `/rename` do, as the slash command menu says it. ACP
+/// clients and `fx status --json` show them with a capital letter
 /// (`output_contracts.StatusSnapshot.native_acp_commands`).
 pub const compact_description = "summarize context into a fresh window";
+pub const rename_description = "rename the session, or name it again from recent messages";
 
 pub const SlashSpec = struct {
     kind: SlashKind,

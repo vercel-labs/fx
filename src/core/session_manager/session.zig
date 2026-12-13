@@ -2415,9 +2415,10 @@ const Forked = struct {
 const ForkError = OpenError || error{InvalidForkPoint};
 
 /// A new root session whose lines 2..S are the source's, unchanged, where
-/// S ends a turn (D5). The source is read without its lock and never
-/// changed; a damaged source forks up to its last good turn. Every source
-/// blob is hard-linked (D6), so the fork stays whole if the source goes.
+/// S ends a turn (D5), and whose saved permissions are the source's newest
+/// (D116). The source is read without its lock and never changed; a
+/// damaged source forks up to its last good turn. Every source blob is
+/// hard-linked (D6), so the fork stays whole if the source goes.
 fn openFork(env: *const Env, options: ForkOptions) ForkError!*Session {
     const forked = try openForkWithChildren(env, options, &.{});
     env.gpa.free(forked.copies);
@@ -2524,6 +2525,17 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
             .data = child.finish_data,
         } }, point.seq) catch |err| return forkError(err);
     }
+    // Then the source's saved permissions as they stand now, when it saved
+    // them after S: a rule the person saved or revoked holds in the fork as
+    // it does in the source (D116). Each session writes its own from here.
+    if (try newestPermissionsAfter(env, src, point.end, end, point.seq + 1)) |newest| {
+        defer gpa.free(newest);
+        const unchanged = if (session.state.permissions) |at_point| std.mem.eql(u8, at_point, newest) else false;
+        if (!unchanged) {
+            seq += 1;
+            session.frameFolded(seq, created, .{ .set = .{ .key = .permissions, .value = newest } }, point.seq) catch |err| return forkError(err);
+        }
+    }
     const blobs = s.openDir(src_dir, "blobs") catch |err| switch (err) {
         error.NotFound => null,
         else => |io_err| return storage.ioFault(io_err),
@@ -2535,6 +2547,38 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
     session.written_seq.store(session.env.s.io, seq);
     session.setSyncFile(live.log.file, seq);
     return .{ .session = session, .copies = copies };
+}
+
+/// The value of the newest `permissions` setting in the source's lines from
+/// `from`, whose first seq is `first_seq`, to `end`; null when they hold
+/// none. Reading stops at the first damaged line, as `findForkPoint` does.
+/// The caller owns the value.
+fn newestPermissionsAfter(env: *const Env, src: storage.File, from: u64, end: u64, first_seq: u64) ForkError!?[]u8 {
+    const gpa = env.gpa;
+    var reader = log_mod.ForwardReader.init(gpa, env.s, src, from, end, first_seq);
+    defer reader.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var newest: ?[]u8 = null;
+    errdefer if (newest) |value| gpa.free(value);
+    while (true) {
+        const line = (reader.next() catch |err| switch (err) {
+            error.Corrupt => break,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |io_err| return storage.ioFault(io_err),
+        }) orelse break;
+        if (line.header.kind != .set) continue;
+        _ = arena.reset(.retain_capacity);
+        const body = schema.parseBody(arena.allocator(), .set, line.body()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadBody => break,
+        };
+        if (body.set.key != .permissions) continue;
+        const value = try gpa.dupe(u8, body.set.value);
+        if (newest) |older| gpa.free(older);
+        newest = value;
+    }
+    return newest;
 }
 
 /// Closes and deletes a copy a failed fork made, which no session names.
@@ -5489,6 +5533,64 @@ const session_tests = struct {
         try closeAndDestroy(zero);
         try expectKinds(&t, zero_id, &.{ .session_created, .closed });
         try testing.expectError(error.NotFound, session_mod.openFork(&t.env, .{ .source = "missing", .at = .last_good, .workspace = "/w", .host = .app }));
+    }
+
+    test "a fork takes the saved permissions its source has when it forks, and each keeps its own after (D116)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const at_point = "{\"rules\":\"at the fork point\"}";
+        const newest = "{\"rules\":\"newest\"}";
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .{ .set = .{ .key = .permissions, .value = at_point } }, .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{.{ .set = .{ .key = .permissions, .value = newest } }});
+
+        const f = try session_mod.openFork(&t.env, .{ .source = s.id(), .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        {
+            var state = try f.stateCopy(gpa);
+            defer state.deinit(gpa);
+            try testing.expectEqual(@as(u64, 1), state.committed);
+            try testing.expectEqualStrings(newest, state.permissions.?);
+        }
+        // From here each session writes only its own log.
+        _ = try s.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"rules\":\"saved in the source later\"}" } }});
+        _ = try f.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"rules\":\"revoked in the fork\"}" } }});
+        const source_id = try gpa.dupe(u8, s.id());
+        defer gpa.free(source_id);
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(s);
+        try closeAndDestroy(f);
+
+        const source = try resumeRoot(&t, source_id);
+        var source_state = try source.stateCopy(gpa);
+        defer source_state.deinit(gpa);
+        try closeAndDestroy(source);
+        try testing.expectEqualStrings("{\"rules\":\"saved in the source later\"}", source_state.permissions.?);
+        const fork = try resumeRoot(&t, fork_id);
+        var fork_state = try fork.stateCopy(gpa);
+        defer fork_state.deinit(gpa);
+        try closeAndDestroy(fork);
+        try testing.expectEqualStrings("{\"rules\":\"revoked in the fork\"}", fork_state.permissions.?);
+    }
+
+    test "a fork whose source saved no permissions after its fork point writes no line for them (D116)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .{ .set = .{ .key = .permissions, .value = "{\"rules\":\"kept\"}" } }, .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const source_id = try gpa.dupe(u8, s.id());
+        defer gpa.free(source_id);
+        try closeAndDestroy(s);
+
+        const f = try session_mod.openFork(&t.env, .{ .source = source_id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        try expectKinds(&t, fork_id, &.{ .session_created, .set, .turn_started, .item, .turn_committed, .closed });
     }
 
     test "recover: a damaged source forks up to its last good turn, untouched" {

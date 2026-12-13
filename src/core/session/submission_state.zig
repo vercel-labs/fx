@@ -30,6 +30,10 @@ pub const PendingPromptDraft = struct {
     prompt: []u8,
     images: []types.ImageAttachment,
     skill_display_spans: []worker_runtime.SkillDisplaySpan,
+    /// The id of the prompt's `input_accepted` line in the session log, written when the prompt left the composer
+    /// (`WorkerRuntime.acceptUserInput`), or null when the session keeps no log. The draft holds it until the
+    /// worker takes the prompt with it, and withdraws it if the prompt leaves first.
+    input_id: ?u64 = null,
 
     pub fn deinit(self: PendingPromptDraft, alloc: std.mem.Allocator) void {
         alloc.free(self.prompt);

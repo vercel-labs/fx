@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("clipboard_protocol.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const image_protocol = @import("image_protocol.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const mode_rearm = @import("mode_rearm.zig");
 const theme_protocol = @import("theme_protocol.zig");
@@ -52,6 +53,9 @@ pub const FeedResult = union(enum) {
     clipboard_packet,
     /// The terminal answered the clipboard protocol's mode query.
     clipboard_mode: clipboard_protocol.ModeSupport,
+    /// The terminal answered the image query (`image_protocol.query`):
+    /// true when it draws images.
+    image_support: bool,
 };
 
 pub const QueryRequest = enum {
@@ -111,6 +115,10 @@ pub const Monitor = struct {
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
     clipboard_reply_expected: bool = false,
+    /// The image query waits for its answer (`expectImageReply`). A
+    /// terminal that does not draw images never answers, so this can stay
+    /// set; it only makes Alt+_ wait out the reply's idle timeout.
+    image_reply_expected: bool = false,
     /// The candidate is a clipboard reply start that `poll` drops, not types,
     /// when it stalls.
     candidate_holds_clipboard: bool = false,
@@ -303,6 +311,12 @@ pub const Monitor = struct {
         };
     }
 
+    /// The image query went out (`image_protocol.query`): its answer is
+    /// taken until it comes.
+    pub fn expectImageReply(self: *Monitor) void {
+        self.image_reply_expected = true;
+    }
+
     pub fn expectClipboardReply(self: *Monitor, expected: bool) void {
         self.clipboard_reply_expected = expected;
     }
@@ -363,6 +377,24 @@ pub const Monitor = struct {
                 },
             }
         }
+
+        // While the image query waits for its answer, a graphics reply is
+        // the terminal's, never a key. Otherwise Alt+_ stays a key at once.
+        if (self.image_reply_expected) switch (image_protocol.classifyReply(candidate)) {
+            .none => {},
+            .pending => return .pending,
+            .other => {
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                return .consumed;
+            },
+            .supported, .unsupported => |reply| {
+                self.candidate_len = 0;
+                self.candidate_deadline_ms = 0;
+                self.image_reply_expected = false;
+                return .{ .image_support = reply == .supported };
+            },
+        };
 
         switch (theme_protocol.classifyPrimaryDeviceAttributes(candidate)) {
             .pending => return .pending,
@@ -563,6 +595,9 @@ pub const Monitor = struct {
                     return;
                 }
                 self.theme_dirty = false;
+                // The reply reads the terminal's own background, so it also
+                // ends a read a switch during a hold left to the loop.
+                self.read_held = false;
                 self.notification_light = null;
                 self.unanswered_light = null;
                 self.settled_update = update;
@@ -586,12 +621,13 @@ pub const Monitor = struct {
         self.unanswered_light = null;
         const light = self.notification_light orelse {
             if (unanswered) |guess| {
-                if (self.scheme_request_held) {
+                if (self.scheme_request_held or self.read_held) {
                     // The report the held request asks for can still answer,
-                    // so the guess waits for the read the loop does once it
-                    // sends that request (`tests/tla/theme/ThemeReads.tla`
-                    // GuessLast).
-                    debug_trace.logf("theme", "theme_guess_held reason=scheme_request_held", .{});
+                    // and so can the read a held switch left to the loop, so
+                    // the guess waits for that read: the loop does it once it
+                    // sends the request, also when it sent it before this
+                    // deadline (`tests/tla/theme/ThemeReads.tla` GuessLast).
+                    debug_trace.logf("theme", "theme_guess_held reason={s}", .{if (self.scheme_request_held) "scheme_request_held" else "read_held"});
                     self.unanswered_light = guess;
                     return;
                 }
@@ -857,6 +893,25 @@ test "a report of the reply's mode that comes before the reply leaves one query 
     try std.testing.expect(!monitor.theme_dirty);
 }
 
+test "a reply that a report of its mode came before also ends the read a paste left to the loop" {
+    // From #5740's deep review (follow-up 2): a read was out when a switch
+    // during a paste left its read to the loop, and a report of the reply's
+    // mode came first. The reply settled and cleared the mark, but the
+    // switch's read stayed owed, with nothing left to start it.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, false, 1));
+    for (light_response ++ "\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb != null);
+    try std.testing.expect(monitor.takeQueryRequest(3) == null);
+    try std.testing.expect(monitor.query_state == .idle);
+    try std.testing.expect(!monitor.theme_dirty);
+    try std.testing.expect(!monitor.read_held);
+}
+
 test "a report of the other mode that comes while a read waits wins over the read's reply" {
     // From #5329's deep review: a second switch out of a pin, while the
     // first read waited, cleared the report's mark, so the read's stale
@@ -946,6 +1001,39 @@ test "a read's deadline after the loop sent a held switch's request still leaves
     try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(2));
     monitor.poll(background_response_timeout_ms);
     try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(background_response_timeout_ms + 1));
+}
+
+test "a read's deadline after the loop sent a held switch's request keeps the switch's guess until that read ends" {
+    // From #5740's deep review (B1): the earlier read's deadline came after
+    // the loop sent the held request, while the switch's read was still owed
+    // to the loop, and settled COLORFGBG's dark guess before that read could
+    // find a light terminal.
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+        try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(false, false, 1));
+        monitor.holdSchemeRequest();
+        try std.testing.expect(monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(2));
+        monitor.poll(background_response_timeout_ms);
+        try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+        // The loop reads for the held switch.
+        const read_ms = background_response_timeout_ms + 1;
+        try std.testing.expectEqual(@as(?QueryRequest, .response_fence), monitor.takeQueryRequest(read_ms));
+        for (response_fence) |byte| _ = monitor.feed(byte, read_ms);
+        try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(read_ms).?);
+        try std.testing.expectEqual(@as(?ThemeUpdate, null), monitor.takeSettledUpdate());
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, read_ms);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, the guess settles at that read's own deadline.
+            monitor.poll(read_ms + background_response_timeout_ms);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        }
+    }
 }
 
 test "a monitor that is not started asks nothing when fx gives its background back" {
@@ -1294,7 +1382,7 @@ test "theme monitor settles the notification after a background query timeout" {
     for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
         try std.testing.expect(switch (monitor.feed(byte, background_response_timeout_ms + 1)) {
             .pending, .consumed => true,
-            .forward, .clipboard_packet, .clipboard_mode => false,
+            .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
         });
     }
     try std.testing.expect(monitor.takeSettledUpdate() == null);
@@ -1329,7 +1417,7 @@ test "theme monitor consumes OSC 11 long after query timeout without forwarding"
     for ("\x1b]11;rgb:0000/0000/0000\x07") |byte| {
         try std.testing.expect(switch (monitor.feed(byte, late_ms)) {
             .pending, .consumed => true,
-            .forward, .clipboard_packet, .clipboard_mode => false,
+            .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
         });
     }
     try std.testing.expect(monitor.takeSettledUpdate() == null);
@@ -1379,7 +1467,7 @@ test "theme monitor forwards malformed primary device attributes" {
             forwarded_len += bytes.len;
         },
         .pending => {},
-        .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
 
     try std.testing.expectEqualStrings("\x1b[?;c", forwarded[0..forwarded_len]);
@@ -1494,13 +1582,13 @@ test "theme monitor forwards a full malformed OSC candidate without dropping its
     for (candidate) |byte| {
         try std.testing.expect(switch (monitor.feed(byte, 1)) {
             .pending => true,
-            .consumed, .forward, .clipboard_packet, .clipboard_mode => false,
+            .consumed, .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
         });
     }
 
     const forwarded = switch (monitor.feed('y', 1)) {
         .forward => |bytes| bytes,
-        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqual(@as(usize, max_candidate_bytes + 1), forwarded.slice().len);
     try std.testing.expectEqual(@as(u8, 'y'), forwarded.slice()[max_candidate_bytes]);
@@ -1564,6 +1652,122 @@ test "theme monitor settles a rearm answer for an unchanged theme" {
     try std.testing.expect(monitor.takeQueryRequest(6) == null);
 }
 
+test "theme monitor takes the terminal's image reply, so none of it is typed" {
+    var monitor = Monitor{};
+    monitor.start();
+    // Before the query, Alt+_ is a key at once.
+    try std.testing.expect(monitor.feed(0x1b, 0) == .pending);
+    switch (monitor.feed('_', 0)) {
+        .forward => |forwarded| try std.testing.expectEqualStrings("\x1b_", forwarded.slice()),
+        else => return error.TestExpectedForward,
+    }
+    monitor.expectImageReply();
+
+    const ok = "\x1b_Gi=31;OK\x1b\\";
+    for (ok[0 .. ok.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    try std.testing.expectEqual(FeedResult{ .image_support = true }, monitor.feed(ok[ok.len - 1], 0));
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    // The answer came: Alt+_ is a key at once again.
+    try std.testing.expect(monitor.feed(0x1b, 1) == .pending);
+    try std.testing.expect(monitor.feed('_', 1) == .forward);
+
+    // While a query waits, an error answer and a reply to something else
+    // are taken too, and Alt+_ followed by a key is still typed.
+    monitor.expectImageReply();
+    const other = "\x1b_Gi=9;OK\x1b\\";
+    for (other[0 .. other.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 2) == .pending);
+    try std.testing.expect(monitor.feed(other[other.len - 1], 2) == .consumed);
+    try std.testing.expect(monitor.feed(0x1b, 3) == .pending);
+    try std.testing.expect(monitor.feed('_', 3) == .pending);
+    switch (monitor.feed('x', 3)) {
+        .forward => |forwarded| try std.testing.expectEqualStrings("\x1b_x", forwarded.slice()),
+        else => return error.TestExpectedForward,
+    }
+    const refused = "\x1b_Gi=31;ENOTSUPPORTED:no\x1b\\";
+    for (refused[0 .. refused.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 4) == .pending);
+    try std.testing.expectEqual(FeedResult{ .image_support = false }, monitor.feed(refused[refused.len - 1], 4));
+}
+
+test "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input" {
+    try std.testing.fuzz({}, fuzzImageReplies, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b_Gi=31;OK\x1b\\hello",
+            "\x1b_Gi=31;EINVAL:bad\x1b\\",
+            "\x1b_Gi=9;OK\x1b\\\x1b_Gi=31;OK\x1b\\",
+            "\x1b_\x00x\x1b_Gi=3\x001;OK\x1b\\",
+            "\x1b_Gi=31;OK\x1b\x1b\\\x1b[?62;22c\x1b]11;rgb:0000/0000/0000\x1b\\",
+            "abc\x1b_Gi=31,p=1;OK\x1b\\def",
+        }) ++ @import("fuzz_corpus").terminal_image_reply.*),
+    });
+}
+
+test "every saved input of the terminal_image_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_image_reply, terminal_image_reply_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzImageReplies` reads.
+const terminal_image_reply_buffer_bytes = 1024;
+
+/// Terminal input while the image query waits for its answer, routed as the
+/// input loop routes it: each byte the monitor defers is handed on before
+/// the next. A NUL stands for a pause past every reply's idle timeout.
+fn fuzzImageReplies(_: void, smith: *std.testing.Smith) !void {
+    var input: [terminal_image_reply_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.expectImageReply();
+    var handed: [terminal_image_reply_buffer_bytes + max_candidate_bytes + 1]u8 = undefined;
+    var handed_len: usize = 0;
+    var fed: [terminal_image_reply_buffer_bytes]u8 = undefined;
+    var fed_len: usize = 0;
+    var now_ms: i64 = 0;
+    for (input[0..len]) |byte| {
+        if (byte == 0) {
+            now_ms += response_idle_timeout_ms + 1;
+            monitor.poll(now_ms);
+            while (monitor.takeDeferredByte()) |deferred| {
+                _ = monitor.consumeDeferredInputDispatch();
+                handed[handed_len] = deferred;
+                handed_len += 1;
+            }
+            continue;
+        }
+        now_ms += 1;
+        fed[fed_len] = byte;
+        fed_len += 1;
+        switch (monitor.feed(byte, now_ms)) {
+            .forward => |forwarded| {
+                @memcpy(handed[handed_len..][0..forwarded.len], forwarded.slice());
+                handed_len += forwarded.len;
+            },
+            // An answer comes only at the end of a whole graphics reply.
+            .image_support => {
+                const so_far = fed[0..fed_len];
+                try std.testing.expect(std.mem.endsWith(u8, so_far, "\x1b\\"));
+                const start = std.mem.findLast(u8, so_far[0 .. so_far.len - 2], "\x1b_G").?;
+                try std.testing.expect(std.mem.find(u8, so_far[start + 3 .. so_far.len - 2], "\x1b") == null);
+            },
+            .pending, .consumed, .clipboard_packet, .clipboard_mode => {},
+        }
+    }
+    // A long pause leaves no byte held.
+    now_ms += background_response_timeout_ms + response_idle_timeout_ms + 1;
+    monitor.poll(now_ms);
+    while (monitor.takeDeferredByte()) |deferred| {
+        _ = monitor.consumeDeferredInputDispatch();
+        handed[handed_len] = deferred;
+        handed_len += 1;
+    }
+    try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+    // Text with no escape is typed as it came.
+    if (std.mem.findScalar(u8, fed[0..fed_len], 0x1b) == null) {
+        try std.testing.expectEqualSlices(u8, fed[0..fed_len], handed[0..handed_len]);
+    }
+}
+
 test "theme monitor hands clipboard replies to the clipboard reader" {
     var monitor = Monitor{};
     monitor.start();
@@ -1605,7 +1809,7 @@ test "theme monitor keeps forwarding OSC 52 and fencing beside clipboard replies
             forwarded_len += bytes.len;
         },
         .pending => {},
-        .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqualStrings(osc52, forwarded[0..forwarded_len]);
 }
@@ -1641,7 +1845,7 @@ test "theme monitor drops a broken clipboard reply start and reads the next byte
     for ("\x1b]55") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
     const forwarded = switch (monitor.feed('a', 1)) {
         .forward => |bytes| bytes,
-        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqualStrings("a", forwarded.slice());
     try std.testing.expect(!monitor.hasPendingInput());
@@ -1676,7 +1880,7 @@ test "theme monitor passes an Escape key right before a clipboard reply on once"
     // key, and the other starts the reply.
     const forwarded = switch (monitor.feed(0x1b, 10)) {
         .forward => |bytes| bytes,
-        .pending, .consumed, .clipboard_packet, .clipboard_mode => return error.TestExpectedForward,
+        .pending, .consumed, .clipboard_packet, .clipboard_mode, .image_support => return error.TestExpectedForward,
     };
     try std.testing.expectEqualStrings("\x1b", forwarded.slice());
     for ("]5522") |byte| try std.testing.expect(monitor.feed(byte, 10) == .pending);

@@ -9302,7 +9302,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       // Long absolute paths, which the row once cut before the file names.
       const folder = join(workspace, "notes", "command-line-shape-reference-material", "skills", "fx-cli-shape");
       mkdirSync(join(folder, "references"), { recursive: true });
@@ -9388,7 +9388,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       const notes = join(workspace, "notes", "reference-notes.md");
       // Large enough that fx saves the read behind a handle, with each word
       // on one line, so each search's result is short.
@@ -9527,7 +9527,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // refuses the first one's address before it sends anything.
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
+        JSON.stringify({ max_tool_result_bytes: 16 * 1024, permission: { web_fetch: { "domain:agentclientprotocol.com": "deny" } } }),
       );
       const refusedUrl = "http://127.0.0.1/protocol/v1/prompt-turn";
       const deniedUrl = "https://agentclientprotocol.com/protocol/v1/slash-commands";
@@ -9762,7 +9762,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       const notes = join(workspace, "notes", "reference-notes.md");
       // Large enough that fx saves the read behind a handle.
       writeFileSync(notes, `${Array.from({ length: 3000 }, (_, index) => `note ${String(index).padStart(5, "0")} of the reference text for the cancelled search rows`).join("\n")}\n`);
