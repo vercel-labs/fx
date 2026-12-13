@@ -27,6 +27,7 @@ const input_visual_layout = @import("../input/visual_layout.zig");
 const render_engine = @import("../render_engine.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_io = @import("io.zig");
+const inline_images = @import("../terminal/inline_images.zig");
 const transcript_painter = @import("painter.zig");
 const source_preparation = @import("source_preparation.zig");
 const screen_proof = @import("screen_proof.zig");
@@ -1433,7 +1434,8 @@ fn lifecycleFallbackLine(
 /// What a late end gives a row that keeps its cancelled end: only the
 /// stored output that Ctrl+O opens. Every other part of the end, such as
 /// its notice, exit status, or what it started or reopened, would change
-/// what the row shows.
+/// what the row shows. Its images are such a part: a row that shows a
+/// cancelled end shows none.
 fn storedOutputOnly(memory: ?types.ToolResultMemory) ?types.ToolResultMemory {
     const value = memory orelse return null;
     return .{
@@ -2923,7 +2925,7 @@ test "an installed resume flow serves frames from the cache until its entries ch
     );
     try installed.ensureLineIndex(alloc);
     runtime.adoptInstalledFlowSource(alloc, installed);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
 
     {
         var source = try runtime.cachedTranscriptSource(alloc);
@@ -2939,7 +2941,7 @@ test "an installed resume flow serves frames from the cache until its entries ch
     defer source.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, source.bytes, "installed flow") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "later row") != null);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
 }
 
 test "an installed resume flow prepared at another width still owes every row" {
@@ -2956,7 +2958,7 @@ test "an installed resume flow prepared at another width still owes every row" {
     );
     runtime.layout.cols = 40;
     runtime.adoptInstalledFlowSource(alloc, installed);
-    try std.testing.expect(runtime.installed_flow_unwritten);
+    try std.testing.expect(runtime.flow_unwritten);
 
     var source = try runtime.cachedTranscriptSource(alloc);
     defer source.deinit(alloc);
@@ -5992,7 +5994,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "publication_projection_invalid",
     "transcript_band_dirty",
     "has_painted_transcript",
-    "installed_flow_unwritten",
+    "flow_unwritten",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -6088,6 +6090,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "shadow_vt",
     "shadow_vt_alloc",
     "terminal_owed",
+    "inline_images",
     "screen_paint_cut",
     "detached_commit_alloc",
     "ui_observer",
@@ -6334,13 +6337,15 @@ pub const TranscriptRuntime = struct {
     /// shell rows before the renderer has had a chance to respect
     /// `viewport_top_row`.
     has_painted_transcript: bool = false,
-    /// A resumed flow is installed (startup, the picker, a session switch,
-    /// the relaunch after an update) and none of it is on this terminal yet:
-    /// startup has written nothing, and a switch's reset cleared the screen
-    /// and its scrollback. Its first frame paints the live view and owes
-    /// every row above it; later frames write those rows a slice at a time
-    /// (`tests/tla/flow_ledger/FlowLedger.tla` SessionSwitch).
-    installed_flow_unwritten: bool = false,
+    /// No row of the flow is on this terminal yet: the viewport just started
+    /// on it (`initViewportWithReservedRows`, at launch), or a resumed flow
+    /// was installed (startup, the picker, a session switch, the relaunch
+    /// after an update), since a switch's reset cleared the screen and its
+    /// scrollback. The flow's first frame paints the live view and owes every
+    /// row above it; later frames write those rows a slice at a time
+    /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
+    /// SessionSwitch).
+    flow_unwritten: bool = false,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
@@ -6380,6 +6385,8 @@ pub const TranscriptRuntime = struct {
     /// Bytes the terminal must get before any other byte, such as the rest
     /// of a cut frame's cleanup a busy terminal did not take.
     terminal_owed: transcript_io.OwedBytes = .{},
+    /// The tool images the transcript shows, for the terminal to draw.
+    inline_images: inline_images.Screen = .{},
     /// The first bytes of a full-screen paint a busy terminal cut, up to the
     /// last row it took whole; empty when no cut paint waits
     /// (`writeScreenFrame`).
@@ -6459,6 +6466,7 @@ pub const TranscriptRuntime = struct {
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
         self.terminal_owed.deinit();
+        self.inline_images.deinit(alloc);
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -6649,14 +6657,14 @@ pub const TranscriptRuntime = struct {
         self.staged_assistant_tails.clearRetainingCapacity();
     }
 
-    /// None of the installed flow is on this terminal yet: fx just started,
-    /// a reset clears the terminal, or the terminal took only part of the
-    /// flow's first frame, which writes no history row. Its rows reach the
-    /// terminal with the first stable commit, which ends the fact; a stable
-    /// anchor without a reset means they are there, so nothing is owed for
-    /// them.
-    fn installedFlowStartsUnwritten(self: *const TranscriptRuntime) bool {
-        if (!self.installed_flow_unwritten) return false;
+    /// None of the flow is on this terminal yet: fx just started, a resumed
+    /// flow was installed, a reset clears the terminal, or the terminal took
+    /// only part of the flow's first frame, which writes no history row. Its
+    /// rows reach the terminal with the first stable commit, which ends the
+    /// fact; a stable anchor without a reset means they are there, so nothing
+    /// is owed for them.
+    fn flowStartsUnwritten(self: *const TranscriptRuntime) bool {
+        if (!self.flow_unwritten) return false;
         return self.terminal_reset_pending or self.transcript_commit_state != .stable;
     }
 
@@ -7739,7 +7747,108 @@ pub const TranscriptRuntime = struct {
             if (keeps_cancelled_row) null else check_found_command_ended,
             &owned_resolved_path,
         );
+        self.showToolImages(alloc, record.entry_id, kept_memory);
         return null;
+    }
+
+    /// What comes before each row of a call's images: they line up with the
+    /// assistant's text, under the call's row.
+    const tool_image_indent = "  ";
+
+    /// Shows the images a call returned under its row, as rows of
+    /// placeholder cells the terminal draws them over (`inline_images`).
+    /// A call has views only on a terminal that draws them. An image wider
+    /// than the screen is left out. The call's row is already shown, so a
+    /// failure here is traced and leaves the call as any other terminal
+    /// shows it.
+    fn showToolImages(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        tool_entry_id: u32,
+        result_memory: ?types.ToolResultMemory,
+    ) void {
+        const memory = result_memory orelse return;
+        if (memory.tool_image_views.len == 0) return;
+        const shown = self.insertToolImageRows(alloc, tool_entry_id, memory.tool_image_views) catch |err| {
+            debug_trace.logf("ui_activity", "tool images not shown images={d} err={t}", .{ memory.tool_image_views.len, err });
+            return;
+        };
+        if (!shown) debug_trace.logf("ui_activity", "tool images not shown images={d}: none fits or the call's row is gone", .{memory.tool_image_views.len});
+    }
+
+    /// Whether it added the rows of `views` after the entry `tool_entry_id`.
+    fn insertToolImageRows(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        tool_entry_id: u32,
+        views: []const types.ToolImageView,
+    ) Allocator.Error!bool {
+        // Before any image is kept for the terminal: one whose rows have no
+        // place would be sent and never shown.
+        const row_shown = for (self.notebook.entries.items) |entry| {
+            if (entry == .raw_bytes and entry.raw_bytes.id == tool_entry_id) break true;
+        } else false;
+        if (!row_shown) return false;
+        var rows: std.Io.Writer.Allocating = .init(alloc);
+        defer rows.deinit();
+        for (views) |view| {
+            if (tool_image_indent.len + inline_images.placementFor(view).cols > self.layout.cols) continue;
+            const placement = try self.inline_images.show(alloc, view);
+            // Writing to memory fails only when memory runs out.
+            inline_images.writePlaceholderRows(&rows.writer, tool_image_indent, placement) catch return error.OutOfMemory;
+        }
+        if (rows.written().len == 0) return false;
+        const bytes = try rows.toOwnedSlice();
+        const inserted = self.insertRawBytesEntryClassifiedAfter(alloc, tool_entry_id, bytes, .unknown_raw) catch |err| {
+            alloc.free(bytes);
+            return err;
+        };
+        if (inserted == null) alloc.free(bytes);
+        return inserted != null;
+    }
+
+    /// The screen fx draws on changed: the terminal keeps each screen's
+    /// images apart, so it is owed them again.
+    pub fn screenChanged(self: *TranscriptRuntime) void {
+        self.forgetScreenPaintCut(.alternate_screen_owner_change);
+        self.inline_images.screenChanged();
+    }
+
+    /// Gives the terminal the images it is owed, before the frame whose
+    /// cells show them. Each goes whole or not at all, as a control write
+    /// does. Nothing goes while the terminal is owed other bytes or a frame
+    /// is cut, so an image never comes between a cut frame and its cleanup
+    /// (`terminal_diff` cutCleanup): it stays owed for a later frame.
+    fn writeOwedImages(self: *TranscriptRuntime, metrics: *Metrics) void {
+        if (!self.inline_images.hasOwed()) return;
+        if (self.terminal_owed.frame_cut_open or self.terminal_owed.hasOwed()) return;
+        var buf: [inline_images.max_transmit_bytes]u8 = undefined;
+        for (self.inline_images.images.items) |*image| {
+            if (!image.owed) continue;
+            var writer: std.Io.Writer = .fixed(&buf);
+            inline_images.writeTransmit(&writer, image.path, image.placement) catch {
+                // A name longer than any file's: the terminal could not open it.
+                debug_trace.logf("terminal", "image not sent: its file name is {d} bytes", .{image.path.len});
+                image.owed = false;
+                continue;
+            };
+            const result = transcript_io.writeControlBytes(self, metrics, .event, writer.buffered()) catch |err| {
+                debug_trace.logf("terminal", "image write failed bytes={d} err={t}", .{ writer.buffered().len, err });
+                return;
+            };
+            switch (result) {
+                .written => image.owed = false,
+                // The terminal is busy: the rest wait for a later frame.
+                .owed => {
+                    image.owed = false;
+                    return;
+                },
+                .dropped => {
+                    debug_trace.logf("terminal", "image write dropped bytes={d} owed_total={d}: the queue is full", .{ writer.buffered().len, self.terminal_owed.len });
+                    return;
+                },
+            }
+        }
     }
 
     /// Sets how the call of the tool detail at `entry_id` ended, as its row
@@ -9233,7 +9342,7 @@ pub const TranscriptRuntime = struct {
     pub fn transcriptWindowScreenCleared(self: *TranscriptRuntime, alloc: Allocator) !void {
         const window = if (self.transcript_window) |*value| value else return;
         if (window.pending_drops.items.len == 0) return;
-        if (self.installed_flow_unwritten) {
+        if (self.flow_unwritten) {
             debug_trace.logf("transcript_window", "screen cleared: keeping held drops entries={d} reason=resumed_flow_unwritten", .{window.pending_drops.items.len});
             return;
         }
@@ -9269,7 +9378,7 @@ pub const TranscriptRuntime = struct {
         // A resumed flow with none of its rows written yet owes all of them;
         // after its first frame the history offset says which rows are
         // written.
-        if (self.installed_flow_unwritten) return .all;
+        if (self.flow_unwritten) return .all;
         const history = switch (self.transcript_commit_state) {
             .invalid => return .none,
             .stable => |anchor| anchor.history_visual_offset,
@@ -10152,6 +10261,8 @@ pub const TranscriptRuntime = struct {
         if (self.history_slice_bytes == null) {
             self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
         }
+        // A viewport that starts on this terminal has written none of the flow.
+        self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
     }
 
@@ -10181,7 +10292,9 @@ pub const TranscriptRuntime = struct {
         self.render_requests.clearPendingInvalidations();
         self.footer_viewport.has_frame = false;
         self.footer_viewport.clearExternalInvalidation();
-        try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
+        // A reset replays the whole flow itself, so it does not start the
+        // viewport afresh (`flow_unwritten`).
+        try transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, 1, min_body_rows);
     }
 
     fn footerCloseStrandsTranscript(
@@ -12360,7 +12473,7 @@ pub const TranscriptRuntime = struct {
                 );
             },
         };
-        if (self.installedFlowStartsUnwritten()) {
+        if (self.flowStartsUnwritten()) {
             target.history_visual_offset = 0;
             target.history_catchup_pending = target.visual_offset > 0;
             target.normal_buffer_recovery_pending = false;
@@ -13621,7 +13734,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        if (plan.reset_terminal and !self.installedFlowStartsUnwritten()) {
+        if (plan.reset_terminal and !self.flowStartsUnwritten()) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
             // it does not say how far the replay moves down (FXC-3766).
@@ -14034,8 +14147,8 @@ pub const TranscriptRuntime = struct {
             transition.retention_identity = .{};
 
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
-            if (self.installed_flow_unwritten) {
-                self.installed_flow_unwritten = false;
+            if (self.flow_unwritten) {
+                self.flow_unwritten = false;
                 debug_trace.logf(
                     "session",
                     "resumed history owed rows={d} viewport={d}",
@@ -14371,6 +14484,13 @@ pub const TranscriptRuntime = struct {
             try self.syncTranscriptWindow(alloc);
             return;
         }
+        try self.writeCancelledBelow(alloc, metrics);
+    }
+
+    /// Writes "Cancelled" below the transcript's last line, and replaces no
+    /// line: for an earlier turn's cancel, whose "Cancelling…" line a later
+    /// turn's lines follow, and whose question that line already asked.
+    pub fn writeCancelledBelow(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
         const below = try lifecycleTerminalLineAsking(alloc, .cancelled, "Cancelled", false);
         defer alloc.free(below);
         try transcript_writer.writeTranscriptClassified(self, alloc, metrics, below, true, .turn_cancellation);
@@ -14645,6 +14765,8 @@ pub const TranscriptRuntime = struct {
     /// written from its first byte. A hang-up or another write error is
     /// returned.
     pub fn writeScreenFrame(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, bytes: []const u8) !ScreenWrite {
+        // The approval screen can show the transcript, and its images with it.
+        self.writeOwedImages(metrics);
         const resume_at = screenPaintResumeOffset(self.screen_paint_cut.items, bytes);
         // A paint that does not start with the kept bytes is of a changed
         // screen: the kept start of the old one is dropped here, however
@@ -14822,6 +14944,7 @@ pub const TranscriptRuntime = struct {
 
     fn writeFrameSink(ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
         const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        self.writeOwedImages(metrics);
         return transcript_io.writeFrameBytes(self, metrics, bytes);
     }
 
@@ -14919,13 +15042,13 @@ pub const TranscriptRuntime = struct {
     /// Takes ownership of the source a resume projection prepared for the
     /// entries it installed, so the first frames paint from it instead of
     /// preparing the whole history again, and records that none of that flow
-    /// is on this terminal yet (`installed_flow_unwritten`).
+    /// is on this terminal yet (`flow_unwritten`).
     pub fn adoptInstalledFlowSource(
         self: *TranscriptRuntime,
         alloc: Allocator,
         installed: TranscriptPreparationSource,
     ) void {
-        self.installed_flow_unwritten = true;
+        self.flow_unwritten = true;
         if (installed.cols != self.layout.cols) {
             var source = installed;
             source.deinit(alloc);
@@ -17162,7 +17285,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
     defer runtime.deinit(alloc);
     runtime.bindDetachedCommitAllocator(alloc);
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     var transition = TranscriptTransition{
         .history_settle_pending = false,
         .resize_reflow_rows = 0,
@@ -17206,7 +17329,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
         testFrameCommitResult(0, .committed),
     );
     debug_trace.shutdown();
-    try std.testing.expect(!runtime.installed_flow_unwritten);
+    try std.testing.expect(!runtime.flow_unwritten);
 
     var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer trace_file.close(std.testing.io);
@@ -18500,19 +18623,10 @@ fn initStableHistoryReplayForTest(runtime: *TranscriptRuntime, alloc: Allocator)
     try paintFlowIntoShadowForTest(runtime, history_replay_committed_flow, runtime.committed_frame_layout.transcript_area);
 }
 
-test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
-    // The anchor's publication defers its invalidation, so the anchor stays
-    // and owes its history: a frame with no reset replays it from there. A
-    // frame that resets the terminal writes the whole flow itself, so it
-    // gets no base from the anchor, as from a receipt.
-    const alloc = std.testing.allocator;
-    var runtime: TranscriptRuntime = undefined;
-    try initStableHistoryReplayForTest(&runtime, alloc);
-    defer runtime.deinit(alloc);
-    runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
-    runtime.invalidateTranscriptAnchor("test");
-    try std.testing.expectEqual(.stable, runtime.transcriptCommitDiagnostic().state);
-
+/// A frame with no reset replays the history the commit state owes, and a
+/// frame that resets the terminal writes the whole flow itself, so it gets
+/// no base at all.
+fn expectResetGetsNoAppendBase(runtime: *TranscriptRuntime, alloc: Allocator) !void {
     var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, history_replay_target_flow));
     defer source.deinit(alloc);
     var metrics: Metrics = .{};
@@ -18534,6 +18648,53 @@ test "a frame that resets the terminal gets no append base from a stable anchor 
             try std.testing.expect(replay.history_replay != null);
         }
     }
+}
+
+test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
+    // The anchor's publication defers its invalidation, so the anchor stays
+    // and owes its history.
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = undefined;
+    try initStableHistoryReplayForTest(&runtime, alloc);
+    defer runtime.deinit(alloc);
+    runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+    runtime.invalidateTranscriptAnchor("test");
+    try std.testing.expectEqual(.stable, runtime.transcriptCommitDiagnostic().state);
+    try expectResetGetsNoAppendBase(&runtime, alloc);
+}
+
+test "a frame that resets the terminal gets no append base from a recovery receipt that holds a publication and owes history" {
+    // The receipt's publication lets it replay its history on a screen of
+    // the size it committed at; only the reset rule at the top of
+    // `resolveTransitionAppendBase` keeps a reset frame from that replay.
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = undefined;
+    try initStableHistoryReplayForTest(&runtime, alloc);
+    defer runtime.deinit(alloc);
+    runtime.transcript_commit_state.deinit(alloc);
+    runtime.transcript_commit_state = .{ .recovering = .{
+        .accepted_visual_offset = 0,
+        .accepted_history_visual_offset = 0,
+        .attempt_total_visual_rows = 4,
+        .materialized_visual_offset = 0,
+        .materialized_visual_rows = 4,
+        .materialized_flow_len = history_replay_committed_flow.len,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .attempt_cols = 40,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .flow = try alloc.dupe(u8, history_replay_committed_flow),
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = true,
+        .history_behind_live_view = false,
+    } };
+    runtime.transcript_commit_state.recovering.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+    try std.testing.expectEqual(.recovering, runtime.transcriptCommitDiagnostic().state);
+    try expectResetGetsNoAppendBase(&runtime, alloc);
 }
 
 test "history replay starts at committed source top and follows resize eligibility" {
@@ -18745,10 +18906,12 @@ fn recoveringAppendBaseForShown(shown: []const u8) !?TranscriptRuntime.Transitio
 }
 
 /// The text of the screen row an append base starts on, as the shadow holds
-/// it, and the text of the first row the append writes there.
+/// it, the text of the first row the append writes there, and whether the
+/// shadow row's cells, style included, are the cells that row writes.
 const RewrittenRowForTest = struct {
     shown: std.ArrayList(u8) = .empty,
     written: []const u8 = "",
+    same_cells: bool = false,
 
     fn deinit(self: *RewrittenRowForTest) void {
         self.shown.deinit(std.testing.allocator);
@@ -18764,7 +18927,7 @@ fn recoveringAppendBaseForShownWith(
     const alloc = std.testing.allocator;
     const committed_flow =
         "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n" ++
-        "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08\n";
+        recovering_rows_5_to_8 ++ "\n";
     const target_flow = committed_flow ++
         "recover-row-09\nrecover-row-10\nrecover-row-11\nrecover-row-12\n";
     const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
@@ -18860,13 +19023,24 @@ fn recoveringAppendBaseForShownWith(
         const shadow = runtime.shadow_vt orelse return error.TestExpectedShadowVt;
         try shadow.rowTextTrimmed(resolved.cursor_row, &row.shown);
         const rest = source.bytes[resolved.flow_len..];
-        row.written = try alloc.dupe(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len]);
+        const first_row = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
+        var written = try vt_emulator.Grid.init(alloc, shadow.cols, 1);
+        defer written.deinit();
+        try written.feed(first_row);
+        row.same_cells = vt_emulator.Grid.rowsMatchAt(shadow.*, resolved.cursor_row, written, 1);
+        var written_text: std.ArrayList(u8) = .empty;
+        defer written_text.deinit(alloc);
+        try written.rowTextTrimmed(1, &written_text);
+        row.written = try written_text.toOwnedSlice(alloc);
     };
     return base;
 }
 
 const recovering_rows_1_to_4 =
     "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n";
+/// Row 8 is bold, so a row compare sees its style.
+const recovering_rows_5_to_8 =
+    "recover-row-05\nrecover-row-06\nrecover-row-07\n\x1b[1mrecover-row-08\x1b[22m";
 
 test "a recovery whose proven rows reach the screen's last row starts its append at that row" {
     // With no footer the area's last row is the screen's: the row under the
@@ -18875,7 +19049,7 @@ test "a recovery whose proven rows reach the screen's last row starts its append
     var rewritten: RewrittenRowForTest = .{};
     defer rewritten.deinit();
     const resumed = (try recoveringAppendBaseForShownWith(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8,
         .none,
         &rewritten,
     )) orelse return error.TestExpectedRecoveringAppendBase;
@@ -18887,17 +19061,18 @@ test "a recovery whose proven rows reach the screen's last row starts its append
     // The append writes the last row again with the cells it holds.
     try std.testing.expectEqualStrings("recover-row-08", rewritten.shown.items);
     try std.testing.expectEqualStrings(rewritten.shown.items, rewritten.written);
+    try std.testing.expect(rewritten.same_cells);
 }
 
 test "a recovery appends under the rows the shadow proves from its progress" {
     // The area shows rows 5 to 8, the receipt's progress: the append starts
     // under them.
     const resumed = (try recoveringAppendBaseForShown(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8,
     )) orelse return error.TestExpectedRecoveringAppendBase;
     try std.testing.expectEqual(@as(u32, 4), resumed.visual_offset);
     try std.testing.expectEqual(@as(u16, 4), resumed.visual_rows);
-    try std.testing.expectEqual(@as(usize, 2 * recovering_rows_1_to_4.len), resumed.flow_len);
+    try std.testing.expectEqual(recovering_rows_1_to_4.len + recovering_rows_5_to_8.len + 1, resumed.flow_len);
     try std.testing.expectEqual(@as(u16, 5), resumed.cursor_row);
     try std.testing.expect(resumed.history_replay == null);
 }
@@ -18918,7 +19093,7 @@ test "a recovery whose area shows other rows than its progress appends every row
     // One row before the progress, then one row after it.
     try expectRecoveryAppendsFromAreaTop(recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07");
     try expectRecoveryAppendsFromAreaTop(
-        recovering_rows_1_to_4 ++ "recover-row-05\nrecover-row-06\nrecover-row-07\nrecover-row-08\nrecover-row-09",
+        recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\nrecover-row-09",
     );
 }
 
@@ -19477,6 +19652,236 @@ fn testScreenWire(alloc: Allocator, file: std.Io.File) ![]u8 {
     errdefer alloc.free(bytes);
     _ = try file.readPositionalAll(std.testing.io, bytes, 0);
     return bytes;
+}
+
+fn toolImagesTestRuntime(file: std.Io.File, cols: u16) TranscriptRuntime {
+    return .{
+        .stdout_file = file,
+        .layout = .{ .rows = 24, .cols = cols, .content_bottom = 21, .divider_top_row = 22, .input_row = 23, .divider_bottom_row = 24, .hint_row = 22 },
+    };
+}
+
+/// Runs one MCP call that ends with `views`, and returns its row's entry id.
+fn endCallWithImages(shell: *TranscriptRuntime, alloc: Allocator, call_id: []const u8, views: []const types.ToolImageView) !u32 {
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = call_id };
+    _ = try shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "mcp_design_preview",
+        .activity_kind = .mcp,
+    } });
+    const entry_id = shell.toolActivityRecord(id).?.entry_id;
+    _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Used Design to preview" },
+        .result_memory = .{ .tool_image_views = views },
+    } });
+    return entry_id;
+}
+
+test "a call's images show as rows of placeholder cells under its row, and reach the terminal once, before the frame that shows them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tool-images.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(file, 80);
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const views = [_]types.ToolImageView{.{ .path = "/tmp/fx-images-test/a.png", .width_px = 300, .height_px = 200 }};
+    const placement = inline_images.placementFor(views[0]);
+    const tool_entry = try endCallWithImages(&shell, alloc, "preview", &views);
+
+    const rows = shell.notebook.entries.items[entryIndex(&shell, tool_entry).? + 1].raw_bytes.bytes;
+    try std.testing.expectEqual(@as(usize, placement.rows), std.mem.count(u8, rows, "\n"));
+    try std.testing.expectEqual(@as(usize, placement.rows) * placement.cols, std.mem.count(u8, rows, "\u{10EEEE}"));
+    try std.testing.expect(std.mem.startsWith(u8, rows, "\x1b[0m" ++ TranscriptRuntime.tool_image_indent ++ "\x1b[38;2;"));
+
+    try std.testing.expect(shell.inline_images.hasOwed());
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "FIRST_FRAME");
+    try std.testing.expect(!shell.inline_images.hasOwed());
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "SECOND_FRAME");
+    {
+        const wire = try testScreenWire(alloc, file);
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.startsWith(u8, wire, "\x1b_Ga=T,U=1,q=2,f=100,t=f,i="));
+        try std.testing.expect(std.mem.endsWith(u8, wire, "\x1b\\FIRST_FRAMESECOND_FRAME"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "\x1b_G"));
+    }
+
+    // Another screen is owed the image again. While the terminal is busy
+    // and owed other bytes, the image waits: it goes whole, once the
+    // terminal took what it was owed, before the next frame.
+    shell.screenChanged();
+    try std.testing.expect(shell.inline_images.hasOwed());
+    tty.budget = 0;
+    shell.writeProgramStatus(&metrics, "\x1b]7501;state=idle:app=fx\x1b\\");
+    try std.testing.expect(shell.terminal_owed.hasOwed());
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "");
+    try std.testing.expect(shell.inline_images.hasOwed());
+    tty.budget = std.math.maxInt(usize);
+    try shell.drainOwedBytes(&metrics);
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "THIRD_FRAME");
+    try std.testing.expect(!shell.inline_images.hasOwed());
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, wire, "\x1b_G"));
+    try std.testing.expect(std.mem.endsWith(u8, wire, "\x1b\\THIRD_FRAME"));
+    // Each escape went out whole: every start has its end before the next.
+    var rest: []const u8 = wire;
+    while (std.mem.find(u8, rest, "\x1b_G")) |start| {
+        const end = std.mem.find(u8, rest[start..], "\x1b\\").?;
+        try std.testing.expect(std.mem.find(u8, rest[start + 3 .. start + end], "\x1b") == null);
+        rest = rest[start + end + 2 ..];
+    }
+}
+
+test "a call with several images shows each that fits, in order, and one image shown twice is owed once" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(sink, 40);
+    defer shell.deinit(alloc);
+
+    const views = [_]types.ToolImageView{
+        .{ .path = "/tmp/fx-images-test/small.png", .width_px = 100, .height_px = 40 },
+        // 60 cells: wider than this screen.
+        .{ .path = "/tmp/fx-images-test/wide.png", .width_px = 600, .height_px = 40 },
+        .{ .path = "/tmp/fx-images-test/tall.png", .width_px = 100, .height_px = 80 },
+    };
+    const small = inline_images.placementFor(views[0]);
+    const tall = inline_images.placementFor(views[2]);
+    const tool_entry = try endCallWithImages(&shell, alloc, "three", &views);
+    const rows = shell.notebook.entries.items[entryIndex(&shell, tool_entry).? + 1].raw_bytes.bytes;
+    try std.testing.expectEqual(@as(usize, small.rows) + tall.rows, std.mem.count(u8, rows, "\n"));
+    var small_color_buf: [32]u8 = undefined;
+    var tall_color_buf: [32]u8 = undefined;
+    const small_color = try std.mem.print(&small_color_buf, "\x1b[38;2;{d};{d};{d}m", .{ (small.id >> 16) & 0xff, (small.id >> 8) & 0xff, small.id & 0xff });
+    const tall_color = try std.mem.print(&tall_color_buf, "\x1b[38;2;{d};{d};{d}m", .{ (tall.id >> 16) & 0xff, (tall.id >> 8) & 0xff, tall.id & 0xff });
+    try std.testing.expect(std.mem.find(u8, rows, small_color).? < std.mem.find(u8, rows, tall_color).?);
+    try std.testing.expectEqual(@as(usize, 2), shell.inline_images.images.items.len);
+
+    // The same image from a later call adds its rows and no second copy for the terminal.
+    _ = try endCallWithImages(&shell, alloc, "again", views[0..1]);
+    try std.testing.expectEqual(@as(usize, 2), shell.inline_images.images.items.len);
+}
+
+test "images of a call whose row is gone add no entry and leak nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(sink, 80);
+    defer shell.deinit(alloc);
+
+    const views = [_]types.ToolImageView{.{ .path = "/tmp/fx-images-test/a.png", .width_px = 300, .height_px = 200 }};
+    const entries_before = shell.notebook.entries.items.len;
+    try std.testing.expect(!try shell.insertToolImageRows(alloc, 9_999, &views));
+    try std.testing.expectEqual(entries_before, shell.notebook.entries.items.len);
+    // Nothing is kept for the terminal either, so it is sent no image that no row shows.
+    try std.testing.expectEqual(@as(usize, 0), shell.inline_images.images.items.len);
+}
+
+test "a full-screen paint is given the owed images first, as a frame is" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tool-images-screen.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(file, 80);
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const views = [_]types.ToolImageView{.{ .path = "/tmp/fx-images-test/a.png", .width_px = 300, .height_px = 200 }};
+    _ = try endCallWithImages(&shell, alloc, "preview", &views);
+    shell.screenChanged();
+    const paint = try testScreenPaint(alloc, "approval ");
+    defer alloc.free(paint);
+    try std.testing.expectEqual(TranscriptRuntime.ScreenWrite.complete, try shell.writeScreenFrame(alloc, &metrics, paint));
+    try std.testing.expect(!shell.inline_images.hasOwed());
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "\x1b_Ga=T,U=1,q=2,f=100,t=f,i="));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "\x1b_G"));
+    try std.testing.expect(std.mem.endsWith(u8, wire, paint));
+}
+
+test "an owed image waits while a frame is cut, so it never comes before the frame's cleanup" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tool-images-cut.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(file, 80);
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const views = [_]types.ToolImageView{.{ .path = "/tmp/fx-images-test/a.png", .width_px = 300, .height_px = 200 }};
+    _ = try endCallWithImages(&shell, alloc, "preview", &views);
+    shell.terminal_owed.frame_cut_open = true;
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "CLEANUP");
+    try std.testing.expect(shell.inline_images.hasOwed());
+    shell.terminal_owed.frame_cut_open = false;
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "NEXT_FRAME");
+    try std.testing.expect(!shell.inline_images.hasOwed());
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "CLEANUP\x1b_G"));
+    try std.testing.expect(std.mem.endsWith(u8, wire, "\x1b\\NEXT_FRAME"));
+}
+
+test "an image whose file name is too long for an escape is dropped, not sent in part" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tool-images-long.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(file, 80);
+    defer shell.deinit(alloc);
+    var tty = transcript_io.TestTty{ .file = file };
+    shell.test_tty = &tty;
+    var metrics: Metrics = .{};
+
+    const long_path = try alloc.alloc(u8, std.Io.Dir.max_path_bytes + 64);
+    defer alloc.free(long_path);
+    @memset(long_path, 'a');
+    _ = try shell.inline_images.show(alloc, .{ .path = long_path, .width_px = 30, .height_px = 20 });
+    _ = TranscriptRuntime.writeFrameSink(&shell, &metrics, "FRAME");
+    try std.testing.expect(!shell.inline_images.hasOwed());
+    const wire = try testScreenWire(alloc, file);
+    defer alloc.free(wire);
+    try std.testing.expectEqualStrings("FRAME", wire);
+}
+
+test "a row that keeps its cancelled end shows no image of a late end" {
+    const alloc = std.testing.allocator;
+    const views = [_]types.ToolImageView{.{ .path = "/tmp/fx-images-test/a.png", .width_px = 300, .height_px = 200 }};
+    const kept = storedOutputOnly(.{ .output_handle = "result-1", .tool_image_views = &views }).?;
+    try std.testing.expectEqual(@as(usize, 0), kept.tool_image_views.len);
+    try std.testing.expectEqualStrings("result-1", kept.output_handle.?);
+    _ = alloc;
+}
+
+test "a call with no images, or with one wider than the screen, adds no row and owes the terminal nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var shell = toolImagesTestRuntime(sink, 20);
+    defer shell.deinit(alloc);
+
+    const plain = try endCallWithImages(&shell, alloc, "plain", &.{});
+    try std.testing.expectEqual(shell.notebook.entries.items.len - 1, entryIndex(&shell, plain).?);
+
+    const views = [_]types.ToolImageView{.{ .path = "/tmp/fx-images-test/wide.png", .width_px = 300, .height_px = 200 }};
+    const wide = try endCallWithImages(&shell, alloc, "wide", &views);
+    try std.testing.expectEqual(shell.notebook.entries.items.len - 1, entryIndex(&shell, wide).?);
+    try std.testing.expectEqual(@as(usize, 0), shell.inline_images.images.items.len);
 }
 
 test "a screen paint a busy terminal cuts goes on after the rows it took, and starts again when the screen changed" {

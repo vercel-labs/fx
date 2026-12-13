@@ -292,6 +292,76 @@ test "markdown quote and list rows hold no zero-width characters that start thei
     };
 }
 
+// FXC-4053: when a quote's rail or a list's marker is wider than the row, it
+// wraps, and its text starts on a later row at the gutter. The blanks and
+// marks that start the text were found from the column after the whole
+// marker, past the row, so they kept a row of only blanks and a mark. They
+// go now with the row break, as they do where the marker fits.
+test "markdown rows after a quote rail or a list marker that wraps hold no row of only blanks and marks" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without: []const u8 };
+    for ([_]Case{
+        .{ .text = "> > \t \u{301}abc", .without = "> > abc" },
+        .{ .text = "> > \t\t \u{301}\u{302}abc", .without = "> > abc" },
+        .{ .text = "> > \t\u{200b} \u{301}abc", .without = "> > abc" },
+        .{ .text = "> \t \u{301}abc", .without = "> abc" },
+        .{ .text = "- \t \u{301}abc", .without = "- abc" },
+    }) |case| for (3..7) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
+        const rows = try renderRows(alloc, case.text, cols, .{});
+        defer alloc.free(rows);
+        const want = try renderRows(alloc, case.without, cols, .{});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, rows);
+    };
+    // A line of only a mark: at 3 and 5 columns the rail's last space ends
+    // its row, and the mark goes with that break, so no row draws it.
+    for ([_]u16{ 3, 5 }) |cols| {
+        const rows = try renderRows(alloc, "> > \u{301}", cols, .{});
+        defer alloc.free(rows);
+        errdefer std.debug.print("{d} columns: rows {f}\n", .{ cols, std.zig.fmtString(rows) });
+        try std.testing.expect(std.mem.find(u8, rows, "\u{301}") == null);
+    }
+}
+
+// From #5857's deep review (FXC-4188): when the marker wraps, the blanks and
+// marks that start its text go where that text starts, and a mark that only
+// a tab comes before goes with the tab (FXC-4024). Without that rule, as in
+// #5857's own tree, `\t\u0301abc` drew its mark on the gutter or on the tab's
+// blank cells and took a row of its own.
+test "markdown rows after a marker that wraps draw no mark that only a tab comes before" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without: []const u8 };
+    for ([_]Case{
+        .{ .text = "> > \t{mark}abc", .without = "> > abc" },
+        .{ .text = "> \t{mark}abc", .without = "> abc" },
+        .{ .text = "- \t{mark}abc", .without = "- abc" },
+        .{ .text = "- x\n  - \t{mark}abc", .without = "- x\n  - abc" },
+        .{ .text = "1. \t{mark}abc", .without = "1. abc" },
+        .{ .text = "1234. \t{mark}abc", .without = "1234. abc" },
+        .{ .text = "- [ ] \t{mark}abc", .without = "- [ ] abc" },
+        .{ .text = "- [x] \t{mark}abc", .without = "- [x] abc" },
+        .{ .text = "a[^1]\n\n[^1]: x\n\n    \t{mark}abc", .without = "a[^1]\n\n[^1]: x\n\n    abc" },
+        // FXC-4053's own row: a space after the tab.
+        .{ .text = "> > \t {mark}abc", .without = "> > abc" },
+    }) |case| for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
+        const text = try std.mem.replaceOwned(u8, alloc, case.text, "{mark}", mark);
+        defer alloc.free(text);
+        for (1..9) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), cols });
+            const rows = try renderRows(alloc, text, cols, .{});
+            defer alloc.free(rows);
+            errdefer std.debug.print("rows {f}\n", .{std.zig.fmtString(rows)});
+            try assistant_wrap.expectNoMarkOnRowBlanks(rows, cols);
+            const without = try renderRows(alloc, case.without, cols, .{});
+            defer alloc.free(without);
+            try std.testing.expect(std.mem.count(u8, rows, "\n") <= std.mem.count(u8, without, "\n"));
+        }
+    };
+}
+
 // From #5687's deep review (FXC-4045, B-1): a link whose text is only a
 // mark, after a space, opened again on the next row over the plain text
 // there, and no row closed it.
@@ -308,6 +378,32 @@ test "markdown rows open no link whose text is only a zero-width character" {
         try std.testing.expect(std.mem.find(u8, rows, "https://example.com/zw") == null);
         try std.testing.expect(std.mem.find(u8, rows, "bbbbbb") != null);
     };
+}
+
+// From #5687's gate (FXC-4024, F2): a tab that starts a quote's or a list
+// item's text drew blank cells, and the mark after it stayed on them. The
+// tab draws no cell of the text's own, so the mark goes with it, and the
+// rows are those of the text without both.
+test "markdown quote and list rows drop a tab and the mark after it that start their text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, without: []const u8 };
+    for ([_]Case{
+        .{ .text = "> > \t\u{301}abc", .without = "> > abc" },
+        .{ .text = "> \t\u{301}abc", .without = "> abc" },
+        .{ .text = "- \t\u{301}abc", .without = "- abc" },
+    }) |case| for (4..21) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
+        const rows = try renderRows(alloc, case.text, cols, .{});
+        defer alloc.free(rows);
+        const want = try renderRows(alloc, case.without, cols, .{});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, rows);
+    };
+    // A space before the mark is the text's own, so the mark stays on it.
+    const kept = try renderRows(alloc, "> > \t \u{301}abc", 20, .{});
+    defer alloc.free(kept);
+    try std.testing.expect(std.mem.endsWith(u8, kept, "\x1b[22m   \u{301}abc"));
 }
 
 test "markdown document rows each close the styles and links they open" {

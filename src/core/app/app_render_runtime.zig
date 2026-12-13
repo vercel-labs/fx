@@ -298,6 +298,15 @@ fn buildPendingCardProjection(
 }
 
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+/// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
+/// shows there whichever kind it is.
+fn statusNoteText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "status_note")) return "";
+    const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
+    return app.status_note.textBefore(io_mod.milliTimestamp(), mcp_said_ms);
+}
+
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "hook_job")) {
@@ -1238,6 +1247,8 @@ pub fn Runtime(comptime App: type) type {
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
+                .status_note = statusNoteText(app),
+                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -2268,6 +2279,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
@@ -7821,7 +7834,7 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.installed_flow_unwritten);
+        try std.testing.expect(app.shell.flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
@@ -7914,7 +7927,7 @@ const ResumeGrowth = enum {
 
 /// The resumed flow's first frame committed and no history row is owed.
 fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
-    return !app.shell.installed_flow_unwritten and
+    return !app.shell.flow_unwritten and
         !app.shell.historyCatchupPending() and
         app.shell.transcriptCommitDiagnostic().state == .stable;
 }

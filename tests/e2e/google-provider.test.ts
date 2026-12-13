@@ -136,6 +136,15 @@ function thoughtAndToolCallResponse(params: {
   ]);
 }
 
+/** The first 4-byte piece of `key` that `text` holds, or null when it holds none. */
+function pieceOfKey(text: string, key: string): string | null {
+  for (let at = 0; at + 4 <= key.length; at++) {
+    const piece = key.slice(at, at + 4);
+    if (text.includes(piece)) return piece;
+  }
+  return null;
+}
+
 function isTitleGenerationRequest(body: any): boolean {
   return (
     body?.model === TITLE_MODEL &&
@@ -617,6 +626,50 @@ describe("Google provider (Gemini API key)", () => {
     expect(f.requests).toHaveLength(1);
     expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). ${"*".repeat(7)}`);
     expect(combined).not.toContain(TEST_API_KEY.slice(0, 4));
+  }, TIMEOUT);
+
+  test("a refusal that quotes a key with a trailing space JSON-escaped shows none of the key's bytes", async () => {
+    // The escape hides the key from the mask of the raw body; the parse
+    // decodes it, trailing space and all, and the message is masked before
+    // its trim takes that space.
+    const key = "AIza-hostile-key-0123456789abcdef ";
+    const f = createGeminiFixture(() =>
+      new Response(`{"error":{"code":403,"message":"refused \\u0041Iza-hostile-key-0123456789abcdef ","status":"PERMISSION_DENIED"}}`, {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: { ...f.env, GEMINI_API_KEY: key }, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). refused ${"*".repeat(key.length)}`);
+    expect(pieceOfKey(combined, key), combined).toBeNull();
+  }, TIMEOUT);
+
+  test("a daily-limit reply that quotes a key with a space shows none of the key's bytes", async () => {
+    // fx reads a model name out of the message, which ends at a space, so it
+    // would cut such a key in half; the body is masked first.
+    const key = "AIza-hostile kqx-0123456789abcdef";
+    const f = createGeminiFixture(() =>
+      Response.json({ error: { message: `You've reached today's limit for ${key}` } }, { status: 429 }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger daily limit"],
+      { cwd: f.workspace, env: { ...f.env, GEMINI_API_KEY: key }, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain("Daily limit reached");
+    expect(pieceOfKey(combined, key), combined).toBeNull();
   }, TIMEOUT);
 
   test("stream closing before interaction.completed fails without returning partial text as a final answer", async () => {

@@ -184,12 +184,23 @@ async function waitForAck(ctrl: Controller, sessionId: string, dir: string, id: 
   });
 }
 
-async function waitForWaitJson(ctrl: Controller, sessionId: string, dir: string): Promise<ControlWait> {
+/// The signed wait.json, once `ready` holds for it. With `ready`, a wait.json
+/// an earlier launch signed with its own key reads as not there yet.
+async function waitForWaitJson(
+  ctrl: Controller,
+  sessionId: string,
+  dir: string,
+  ready?: (wait: ControlWait) => boolean,
+): Promise<ControlWait> {
   const waitPath = join(dir, "wait.json");
   return waitFor("wait.json", () => {
     if (!existsSync(waitPath)) return null;
     const wait = ctrl.open<ControlWait>("wait", sessionId, readFileSync(waitPath, "utf8"));
-    if (!wait) throw new Error("wait.json is not signed by fx");
+    if (!wait) {
+      if (ready) return null;
+      throw new Error("wait.json is not signed by fx");
+    }
+    if (ready && !ready(wait)) return null;
     return wait;
   });
 }
@@ -834,6 +845,96 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(results[0].status).toBe("success");
       expect(results[0].output).toContain("CLEAN_BLUE_7731");
       expect(results[0].output).toContain("CLEAN_TWO_7731");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "after a quit with an ask open and no answer waiting, the resumed fx asks it again in a new wait.json, and a live answer by its wait_id continues the turn once",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-a-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const callId = "ctrl_ask_again_1";
+      let answeredRequests = 0;
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("AGAIN_GREEN_6610") && body.includes("AGAIN_THREE_6610")) {
+          answeredRequests += 1;
+          return fakeGatewayFinalText("CONTROL_ASK_AGAIN_OK");
+        }
+        if (body.includes("Ask two, then quit")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [
+              { question: "AGAIN which color?", options: [{ label: "Red" }, { label: "AGAIN_GREEN_6610" }] },
+              { question: "AGAIN how many?", options: [{ label: "One" }, { label: "AGAIN_THREE_6610" }] },
+            ],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask two, then quit" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      dropCommand(first, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      const asked = gateway.requests.length;
+
+      // Nothing waits in inbox/, so the resumed turn asks again, live.
+      const second = new Controller(root, "second");
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      // Each launch numbers its waits from the start, so the new key's
+      // signature tells the new wait.json from the old one.
+      const newWait = await waitForWaitJson(second, sessionId, dir, () => true);
+      expect(newWait.questions).toEqual(oldWait.questions);
+      expect(gateway.requests.length).toBe(asked);
+      dropCommand(second, sessionId, dir, "cmd-live-answer", {
+        op: "answer_question",
+        wait_id: newWait.wait_id,
+        answers: ["AGAIN_GREEN_6610", "AGAIN_THREE_6610"],
+      });
+      expect((await waitForAck(second, sessionId, dir, "cmd-live-answer")).status).toBe("applied");
+      await active!.waitForReplyAndTurnEnd("CONTROL_ASK_AGAIN_OK", TIMEOUT);
+      expect(answeredRequests).toBe(1);
+      expect(gateway.requests.slice(asked).map((request) => request.body).join("")).not.toContain("may have partly run");
+
+      dropCommand(second, sessionId, dir, "cmd-quit-2", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(second, sessionId, dir, "cmd-quit-2")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+      const results = savedToolResults((await savedSession(home, sessionId)).history).filter(
+        (result) => result.tool_call_id === callId,
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0].status).toBe("success");
+      expect(results[0].output).toContain("AGAIN_GREEN_6610");
     },
     TIMEOUT * 4,
   );

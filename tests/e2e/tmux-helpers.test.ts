@@ -751,6 +751,66 @@ test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, 
   expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
 });
 
+/// The names fx reads that the harness passes from this process on purpose,
+/// each with its reason. Every other FX_ name fx reads is on
+/// `DEFAULT_UNSET_ENV_KEYS`, so a developer's shell cannot change a test.
+const PASSED_FX_ENV_KEYS = new Map<string, string>([
+  ["FX_SOUND", "fxChildEnv and TmuxSession set it to 0 themselves"],
+  ["FX_DISABLE_KEYCHAIN", "TmuxSession sets it to 1 itself, and mcp-auth.test.ts sets it for every fx it starts"],
+  ...MIRRORED_ENV_KEYS.map((key) => [key, "a pane takes it from this process (MIRRORED_ENV_KEYS)"] as const),
+]);
+
+/// FX_ names that only fx's unit tests read, from an environment each test
+/// builds itself.
+const UNIT_ONLY_FX_ENV_KEYS = new Set<string>([
+  "FX_IO_LIVE_ENV_0",
+  "FX_IO_LIVE_ENV_199",
+  "FX_IO_LIVE_ENV_MISSING",
+  "FX_IO_TEST",
+  "FX_SECRET_SCAN_KEYCHAIN_BYTES",
+  "FX_SECRET_SCAN_KEYCHAIN_FIRST",
+  "FX_SECRET_SCAN_KEYCHAIN_SECOND",
+]);
+
+// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
+// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
+// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
+// would fail every test that expects an empty stderr.
+test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
+  const src = join(REPO_ROOT, "src");
+  const reads = new Set<string>();
+  // A read names its variable in a call to a function such as `getenv`,
+  // `getenvAbsolutePath`, `envOverrideText`, or `rawEnvValue`, or in a
+  // constant such as `strict_env` that such a call takes.
+  const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
+  const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".zig")) continue;
+    const text = readFileSync(join(src, file), "utf8");
+    if (!text.includes('"FX_')) continue;
+    // Each read is on one line, so only the lines that name an FX_ variable
+    // are matched, which keeps the scan fast on a loaded runner.
+    for (const line of text.split("\n")) {
+      if (!line.includes('"FX_')) continue;
+      for (const match of line.matchAll(call)) reads.add(match[1]!);
+      for (const match of line.matchAll(constant)) reads.add(match[1]!);
+    }
+  }
+  // A read by `getenv`, by another reader with the name after its first
+  // argument, and through a constant.
+  expect(reads).toContain("FX_SYNC_UPDATES");
+  expect(reads).toContain("FX_TRACE_SCOPES");
+  expect(reads).toContain("FX_GATEWAY_BASE_URL");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  const passed = (name: string) => PASSED_FX_ENV_KEYS.has(name) || UNIT_ONLY_FX_ENV_KEYS.has(name);
+  // The FX_TEST_ switches have their own test below.
+  expect([...reads].filter((name) => !name.startsWith("FX_TEST_") && !unset.has(name) && !passed(name)).sort()).toEqual([]);
+  // A name passed on purpose is not also unset, and each is one fx reads.
+  expect([...PASSED_FX_ENV_KEYS.keys(), ...UNIT_ONLY_FX_ENV_KEYS].filter((name) => unset.has(name) || !reads.has(name)).sort()).toEqual([]);
+  // It reads every file under src/, which on a loaded runner can pass Bun's
+  // 5 s default.
+}, 30_000);
+
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
   const switches = new Set<string>();
