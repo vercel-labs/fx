@@ -15,7 +15,7 @@ import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondi
 import { waitForNewTraceReport } from "./trace-report";
 import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
-import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { pidWrittenTo, processAlive, stopProcess } from "./process-alive";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -2499,7 +2499,7 @@ describe("custom connection command auth", () => {
       const helperGone = await waitForCondition(() => !processAlive(helperPid!), 3000);
       expect(helperGone).toBe(true);
     } finally {
-      if (helperPid !== null && processAlive(helperPid)) signalProcess(helperPid, "SIGKILL");
+      if (helperPid !== null) stopProcess(helperPid);
       f.close();
     }
   }, 25000);

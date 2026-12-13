@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive } from "./process-alive";
+import { processAlive, processGroupOf } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -2787,7 +2787,7 @@ async function fxProcessGroup(pane: number): Promise<number> {
         rethrowUnlessNothingFound(error, `ps -o comm= -p ${pid}`);
       }
       if (name.split("/").pop() === "fx") {
-        return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim());
+        return processGroupOf(pid);
       }
       try {
         children = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });

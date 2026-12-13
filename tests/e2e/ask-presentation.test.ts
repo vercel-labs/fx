@@ -20,6 +20,7 @@ import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } f
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { pidWrittenTo, signalProcess } from "./process-alive";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -318,7 +319,7 @@ describe("fx ask gives back the colors its theme set", () => {
       // The request proves the gateway's address reached fx itself.
       expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile), TIMEOUT)).toBe(true);
       await wireHas(THEME_BACKGROUND);
-      process.kill(Number(readFileSync(pidFile, "utf8").trim()), signal);
+      signalProcess(await pidWrittenTo(pidFile), signal);
       await session.waitForText(`__FX_EXIT_${status}__`, TIMEOUT);
       const written = await wireHas(`__FX_EXIT_${status}__`);
       const set = written.lastIndexOf(THEME_BACKGROUND);
@@ -386,10 +387,10 @@ describe("fx ask gives back the colors its theme set", () => {
       await session.sendText("n");
       // The request after the answer proves the prompt ended in fx itself.
       expect(await waitForCondition(() => gateway.requests.length === 2, TIMEOUT)).toBe(true);
-      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      const pid = await pidWrittenTo(pidFile);
       let end: string;
       if (stop === "SIGTERM") {
-        process.kill(pid, "SIGTERM");
+        signalProcess(pid, "SIGTERM");
         end = "__FX_EXIT_143__";
       } else {
         await session.sendKeys("C-z");
@@ -401,7 +402,7 @@ describe("fx ask gives back the colors its theme set", () => {
       expect(prompt).toBeGreaterThan(before.indexOf(THEME_BACKGROUND));
       expect(before.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(prompt);
       expect(before.lastIndexOf(FOREGROUND_RESET)).toBeGreaterThan(prompt);
-      if (stop === "Ctrl+Z") process.kill(pid, "SIGKILL");
+      if (stop === "Ctrl+Z") signalProcess(pid, "SIGKILL");
     },
     TIMEOUT,
   );
@@ -425,7 +426,7 @@ describe("fx ask gives back the colors its theme set", () => {
       await session.sendKeys("C-z");
       // kill(2) makes the signal pending before it returns, so fx takes it
       // before it can read the reply.
-      process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGTSTP");
+      signalProcess(await pidWrittenTo(pidFile), "SIGTSTP");
       release!();
       const exited = () => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1"));
       expect(await waitForCondition(exited, TIMEOUT)).toBe(true);
@@ -473,7 +474,7 @@ describe("fx ask gives back the colors its theme set", () => {
       // session, so the stop goes to fx by its pid. kill(2) makes the signal
       // pending before it returns, so fx takes it before it can read the
       // reply, whose output restarts the presentation after the suspend.
-      process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTSTP");
+      signalProcess(await pidWrittenTo(pidFile), "SIGTSTP");
       release!();
       const restart = "presentation restarts below the shell after a suspend";
       expect(await waitForCondition(() => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1")), TIMEOUT)).toBe(true);
@@ -4083,8 +4084,8 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     const serverPid = Number(session.run(["display-message", "-p", "#{pid}"], { encoding: "utf8" }).trim());
     const trace = () => (existsSync(files.trace) ? readFileSync(files.trace, "utf8") : "");
     const fxPid = async () => {
-      const state = await waitForFileState(files.pid, (value) => value !== null && value.trim() !== "", { timeoutMs: TIMEOUT, describe: "fx ask's pid" });
-      return Number(state!.trim());
+      // The shell's `echo $$` writes the pid in more than one write.
+      return pidWrittenTo(files.pid, { timeoutMs: TIMEOUT });
     };
     return { session, serverPid, files, trace, fxPid, held };
   }
@@ -4259,7 +4260,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     try {
       // The terminal driver sends a Ctrl+C as SIGINT; the stopped terminal
       // cannot read the key itself.
-      process.kill(ask.pid, "SIGINT");
+      signalProcess(ask.pid, "SIGINT");
       expect(await waitForCondition(() => ended(ask.pid), 5_000)).toBe(true);
       const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", { timeoutMs: 5_000, describe: "fx ask's exit status" });
       expect(exit?.trim()).toBe("130");
@@ -4297,7 +4298,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
       const pid = await ask.fxPid();
       // The terminal driver sends a Ctrl+Z as SIGTSTP to the foreground job.
-      process.kill(pid, "SIGTSTP");
+      signalProcess(pid, "SIGTSTP");
       expect(await waitForCondition(() => processState(pid).startsWith("T"), 5_000)).toBe(true);
       process.kill(ask.serverPid, "SIGCONT");
       stopped = false;

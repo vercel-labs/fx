@@ -1,12 +1,12 @@
 // Tests for the process helpers the E2E tests share (`process-alive.ts`): the
 // pids a test may signal, and the wait for a pid that a shell writes to a file
 // (FXC-4311).
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pidWrittenTo, processAlive, signalableProcessId, signalProcess } from "./process-alive";
+import { pidWrittenTo, processAlive, signalableProcessId, signalProcess, stopProcess } from "./process-alive";
 
 const folders: string[] = [];
 const timers: ReturnType<typeof setTimeout>[] = [];
@@ -14,7 +14,7 @@ const children: number[] = [];
 
 afterEach(() => {
   for (const timer of timers.splice(0)) clearTimeout(timer);
-  for (const pid of children.splice(0)) if (processAlive(pid)) signalProcess(pid, "SIGKILL");
+  for (const pid of children.splice(0)) stopProcess(pid);
   for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
 });
 
@@ -123,5 +123,58 @@ describe("pidWrittenTo", () => {
     const path = join(tempFolder(), "a-folder");
     mkdirSync(path);
     await expect(pidWrittenTo(path, { timeoutMs: 1_000 })).rejects.toThrow("EISDIR");
+  });
+});
+
+// FXC-4339: the test's own process group came from `ps` with no check, so a
+// `ps` that printed nothing gave group 0, and the refusal of the test's own
+// group refused nothing.
+test("signalableProcessId throws when ps names no process group for the test", () => {
+  const folder = tempFolder();
+  mkdirSync(join(folder, "bin"));
+  // A ps that succeeds and prints nothing.
+  writeFileSync(join(folder, "bin", "ps"), "#!/bin/sh\nexit 0\n");
+  chmodSync(join(folder, "bin", "ps"), 0o755);
+  const helpers = join(import.meta.dir, "process-alive.ts");
+  const probe = `import { signalableProcessId } from ${JSON.stringify(helpers)};
+try { console.log("answered " + signalableProcessId(2)); } catch (error) { console.log("threw " + (error as Error).message); }`;
+  const run = Bun.spawnSync([process.execPath, "-e", probe], {
+    env: { PATH: `${join(folder, "bin")}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+    timeout: 10_000,
+  });
+  expect(run.stdout.toString().trim()).toMatch(/^threw ps named no process group for \d+: ""$/);
+});
+
+// FXC-4339: a cleanup that checked a process and then sent it SIGKILL threw
+// ESRCH when the process ended in between, and skipped the rest of the
+// cleanup. The spy stands in for kill(2), so no signal leaves this process.
+describe("stopProcess", () => {
+  test("passes ESRCH from a process that ended after the check, and throws any other error", () => {
+    const pid = sleepingChild();
+    for (const [code, throws] of [["ESRCH", false], ["EPERM", true]] as const) {
+      const kill = spyOn(process, "kill").mockImplementation(((target: number, signal?: string | number) => {
+        if (signal === undefined || signal === 0) return true;
+        throw Object.assign(new Error(`kill ${target} ${String(signal)}: ${code}`), { code });
+      }) as typeof process.kill);
+      try {
+        if (throws) expect(() => stopProcess(pid)).toThrow(code);
+        else expect(() => stopProcess(pid)).not.toThrow();
+        expect(kill.mock.calls.map(([target, signal]) => [target, signal])).toEqual([[pid, 0], [pid, "SIGKILL"]]);
+      } finally {
+        kill.mockRestore();
+      }
+    }
+  });
+
+  test("leaves a process that has ended alone", async () => {
+    const child = spawn("true", { stdio: "ignore" });
+    await new Promise((resolve) => child.once("exit", resolve));
+    const kill = spyOn(process, "kill");
+    try {
+      stopProcess(child.pid!);
+      expect(kill.mock.calls.map(([, signal]) => signal)).toEqual([0]);
+    } finally {
+      kill.mockRestore();
+    }
   });
 });

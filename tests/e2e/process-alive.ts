@@ -36,8 +36,19 @@ let testGroup: number | undefined;
 
 // The process group of this test process, which kill(2) reaches through pid 0.
 function testProcessGroup(): number {
-  testGroup ??= Number(execFileSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8", timeout: 10_000 }).trim());
+  testGroup ??= processGroupOf(process.pid);
   return testGroup;
+}
+
+// The process group of `pid`, as `ps` names it. A `ps` that fails, runs out
+// of time, or names no group throws: its empty output would read as group 0
+// or NaN, and `signalableProcessId` would then refuse no group at all
+// (FXC-4339).
+export function processGroupOf(pid: number): number {
+  const output = execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 });
+  const group = Number(output.trim());
+  if (!Number.isSafeInteger(group) || group <= 0) throw new Error(`ps named no process group for ${pid}: ${JSON.stringify(output)}`);
+  return group;
 }
 
 // The highest pid kill(2) takes: a pid_t is a signed 32-bit integer.
@@ -57,6 +68,19 @@ export function signalableProcessId(pid: number): boolean {
 export function signalProcess(pid: number, signal: NodeJS.Signals): void {
   if (!signalableProcessId(pid)) throw new Error(`refusing to signal ${pid}: not one process of the test's`);
   process.kill(pid, signal);
+}
+
+// Sends SIGKILL to `pid`, a process the test started, if it still runs, for
+// the test's cleanup. A process that ends between the check and the signal
+// is gone, as the cleanup wants, so kill(2)'s ESRCH then passes; any other
+// error throws (FXC-4339).
+export function stopProcess(pid: number): void {
+  if (!processAlive(pid)) return;
+  try {
+    signalProcess(pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
 }
 
 // The pid that a shell's `echo $$ > path` wrote. The shell creates the file
