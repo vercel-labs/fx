@@ -2211,19 +2211,25 @@ test.skipIf(!tmuxAvailable())(
     const failedRows = (lines: string[]) => lines.filter((line) => /^[├└] Exited 1 /.test(line));
     expect(failedRows(paneLines(pane))).toEqual(want);
     // None of the output's escapes reaches the terminal, not even as bytes
-    // the terminal would hide.
-    const noOutputEscapes = (recorded: string) => {
-      const bytes = readFileSync(recorded).toString("latin1");
-      for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) expect(bytes).not.toContain(escape);
+    // the terminal would hide. The tape has a frame header between two
+    // writes, so fx's writes are searched joined, and the whole file too
+    // (FXC-4196).
+    const noOutputEscapes = async (recorded: string) => {
+      const written = (await writtenBytes(recorded, TIMEOUT)).toString("latin1");
+      const file = readFileSync(recorded).toString("latin1");
+      for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) {
+        expect(written).not.toContain(escape);
+        expect(file).not.toContain(escape);
+      }
     };
-    noOutputEscapes(tape!);
+    await noOutputEscapes(tape!);
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines } = await resumeStory(root, gateway, finalText, resumedTape, { ready: /^ {2}Ran 3 commands /m });
     expect(failedRows(lines)).toEqual(want);
-    noOutputEscapes(resumedTape);
+    await noOutputEscapes(resumedTape);
   },
   TIMEOUT * 3,
 );
