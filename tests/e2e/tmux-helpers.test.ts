@@ -75,6 +75,21 @@ import { directTmuxCalls } from "./tmux-call-scan";
 import { waitForCondition } from "./fixtures/shared-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
+
+/// Kills `sessions`, then the test's own tmux server `socketName`, which goes
+/// also when a kill throws, so a failing kill leaves no server behind (R3.9,
+/// FXC-4338). A server that is gone already fails kill-server, which leaves
+/// nothing to stop. A caller puts the rest of its cleanup in a finally around
+/// this call, so it runs too.
+async function stopSessionsAndServer(socketName: string, ...sessions: (TmuxSession | null | undefined)[]): Promise<void> {
+  try {
+    for (const session of sessions) await session?.kill();
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+  }
+}
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
   "FX_TEST_SKIP_ONBOARDING",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
@@ -143,11 +158,7 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     expect(keeper.isAlive()).toBe(true);
     expect(ended.paneStatus()).toEqual({ dead: true, status: 3 });
   } finally {
-    await ended.kill();
-    await keeper.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, ended, keeper);
   }
 });
 
@@ -176,11 +187,7 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
     expect(running.isAlive()).toBe(false);
     expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
   } finally {
-    await running.kill();
-    await ended.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, running, ended);
   }
 });
 
@@ -210,10 +217,7 @@ tmuxTest("killLiveTmuxSessions still kills a running session when only list-sess
     expect(running.isAlive()).toBe(false);
   } finally {
     running["run"] = run;
-    await running.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, running);
   }
 });
 
@@ -268,10 +272,7 @@ tmuxTest("killLiveTmuxSessions still kills a running session when list-sessions 
       expect(running.isAlive()).toBe(false);
     } finally {
       running["run"] = run;
-      await running.kill();
-      try {
-        tmux(["kill-server"], { stdio: "pipe", server: socketName });
-      } catch {}
+      await stopSessionsAndServer(socketName, running);
     }
   }
 });
@@ -557,11 +558,7 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
     await second.kill();
     expect(() => second.remainOnExitFormat()).toThrow(/no server running|error connecting/);
   } finally {
-    await second.kill();
-    await first.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, second, first);
   }
 });
 
@@ -818,18 +815,15 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     expect(sessionEnvironment).not.toContain("AI_GATEWAY_API_KEY=");
     expect(sessionEnvironment).not.toContain(explicitCredential);
   } finally {
-    await session?.kill();
     try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
-    for (const [key, value] of originalValues) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      for (const [key, value] of originalValues) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
     }
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -849,13 +843,13 @@ tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests 
     const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
     expect(global.trim()).toBe("FX_SOUND=0");
   } finally {
-    await session?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
-    } catch {}
-    for (const [key, value] of Object.entries(original)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
   }
 });
@@ -1259,12 +1253,12 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     expect({ replied, captureHeld: existsSync(captureHeld) }).toEqual({ replied: true, captureHeld: false });
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
-    await session?.kill();
-    gateway.stop();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }, HELD_ENV_TEST_TIMEOUT_MS);
 
@@ -1310,13 +1304,13 @@ tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized u
     // A process the harness spawns itself drops it too.
     expect(fxChildEnv({}).FX_SYNC_UPDATES).toBeUndefined();
   } finally {
-    await session?.kill();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    if (original === undefined) delete process.env.FX_SYNC_UPDATES;
-    else process.env.FX_SYNC_UPDATES = original;
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      if (original === undefined) delete process.env.FX_SYNC_UPDATES;
+      else process.env.FX_SYNC_UPDATES = original;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1374,17 +1368,13 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
       FX_RECORD: null,
     });
   } finally {
-    await second?.kill();
-    await first?.kill();
     try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
-    if (originalRecord === undefined) delete process.env.FX_RECORD;
-    else process.env.FX_RECORD = originalRecord;
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, second, first);
+    } finally {
+      if (originalRecord === undefined) delete process.env.FX_RECORD;
+      else process.env.FX_RECORD = originalRecord;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1472,14 +1462,7 @@ tmuxTest("minimum history lines survive a fresh tmux server restart", async () =
     });
     expect(session.historyLimit()).toBe(100_000);
   } finally {
-    await session?.kill();
-    await first?.kill();
-    try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
+    await stopSessionsAndServer(socketName, session, first);
   }
 });
 
@@ -1516,13 +1499,14 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
     tmux(["-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"], { server: referenceSocket });
     expect(serverState(socketName, session.name)).toEqual(serverState(referenceSocket, "reference"));
   } finally {
-    await session?.kill();
-    for (const socket of [socketName, referenceSocket]) {
+    try {
+      await stopSessionsAndServer(socketName, session);
+    } finally {
       try {
-        tmux(["kill-server"], { stdio: "pipe", server: socket });
+        tmux(["kill-server"], { stdio: "pipe", server: referenceSocket });
       } catch {}
+      rmSync(home, { recursive: true, force: true });
     }
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -1570,16 +1554,13 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
     const explicit = join(root, "test-profile");
     expect(await paneFxHome("explicit", { FX_HOME: explicit })).toBe(explicit);
   } finally {
-    for (const session of sessions) await session.kill();
     try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
-    if (previous === undefined) delete process.env.FX_HOME;
-    else process.env.FX_HOME = previous;
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, ...sessions);
+    } finally {
+      if (previous === undefined) delete process.env.FX_HOME;
+      else process.env.FX_HOME = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2466,11 +2447,11 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
       readFileSync(join(tmpdir(), `${explicit.name}.launch.sh`), "utf8"),
     );
   } finally {
-    for (const session of sessions) await session.kill();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    rmSync(home, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, ...sessions);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2890,21 +2871,17 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     });
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
+    // The seed session keeps the server up for 60 s, so it goes also when
+    // the kill fails, and the folder goes also then.
     try {
-      await session?.kill();
+      await stopSessionsAndServer(socketName, session);
     } finally {
-      // The seed session keeps the server up for 60 s, so it goes also when
-      // the kill fails. A server that is gone already fails this command,
-      // which leaves nothing to stop.
       try {
-        tmux(["kill-server"], { stdio: "pipe", server: socketName });
-      } catch {}
-    }
-    try {
-      if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
-      if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
+        if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+        if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     }
   }
 });
@@ -3406,8 +3383,8 @@ tmuxTest("a TmuxSession never reaches the tmux server that TMUX names", async ()
     else process.env.TMUX = savedTmux;
     if (savedPane === undefined) delete process.env.TMUX_PANE;
     else process.env.TMUX_PANE = savedPane;
-    await session?.kill();
-    tmuxStatus(["kill-server"], { server: standIn, stdio: "pipe" });
+    // The session is on the test's shared server; the stand-in goes after it.
+    await stopSessionsAndServer(standIn, session);
   }
 });
 
