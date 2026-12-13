@@ -219,9 +219,12 @@ class ChildProcessTests(Scratch):
         self.assertEqual("bad \ufffd byte\n", named.stderr)
 
     def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
-        # As `subprocess.run` refuses it.
+        # As `subprocess.run` refuses it. The refusal stops the child with
+        # SIGTERM, before the SIGKILL after the grace (FXC-4305).
+        began = time.monotonic()
         with self.assertRaises(TypeError), default_sigterm():
             child_process.run(["cat"], timeout_s=10, input="in")
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_a_feed_to_a_child_with_no_stdin_pipe_says_so_for_text_and_bytes(self) -> None:
         # The #4559 gate (N3): a str gave a TypeError about text mode.
@@ -299,9 +302,12 @@ class ChildProcessTests(Scratch):
         self.assertTrue(gone(pid), "the grandchild still runs")
 
     def test_the_output_before_a_time_limit_is_kept(self) -> None:
+        began = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired) as late, default_sigterm():
             child_process.run(["sh", "-c", "echo early; exec sleep 20"], timeout_s=0.5, text=True)
         self.assertEqual("early\n", late.exception.output)
+        # SIGTERM stopped the child, not the SIGKILL after the grace (FXC-4305).
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_sigterm_and_sighup_stop_the_child_and_end_the_script_as_they_would(self) -> None:
         for signum in (signal.SIGTERM, signal.SIGHUP):
@@ -386,10 +392,13 @@ class ChildProcessTests(Scratch):
             str(fifo),
         )
         pid = self.watch(read_pid(fifo))
+        began = time.monotonic()
         script.send_signal(signal.SIGTERM)
         output, _ = script.communicate(timeout=END_SECONDS)
         self.assertEqual((0, "pipeline cancelled by SIGTERM\n"), (script.returncode, output))
         self.assertTrue(gone(pid), "the child still runs")
+        # SIGTERM stopped the child, not the SIGKILL after the grace (FXC-4305).
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_run_refuses_a_time_limit_that_is_not_some_seconds(self) -> None:
         for limit in (None, 0, -1, float("nan"), float("inf")):
@@ -536,6 +545,7 @@ class OneOwnerTests(Scratch):
                 late.append(signal.Signals(signum).name)
             killpg(pgid, signum)
 
+        began = time.monotonic()
         with mock.patch.object(child_process.os, "killpg", checked), default_sigterm():
             child_process.run(["true"], timeout_s=10)
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -544,6 +554,8 @@ class OneOwnerTests(Scratch):
                 child.stop()
                 child.stop()
         self.assertEqual([], late)
+        # SIGTERM stopped the sleep, not the SIGKILL after the grace (FXC-4305).
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
 
 class SignalTests(Scratch):
