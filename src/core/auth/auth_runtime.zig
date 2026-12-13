@@ -1013,19 +1013,19 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
                 if (err == error.StoredKeyUnsupportedForKeychain) return .store_unsupported_for_keychain;
                 return .store_failed;
             };
+            // While the gateway endpoint is set, usable or not, every Gateway
+            // source loads as its key, so the saved key waits until the
+            // setting is removed and nothing is read back.
+            if (gateway_endpoint.isSet()) return .saved_while_endpoint_set;
             const loaded = deps.loader(deps.ctx, alloc, .stored_key) catch |err| {
                 debug_trace.logf("auth", "api key save failed step=reload err={s}", .{@errorName(err)});
                 return .reload_failed;
             };
             const credential = loaded orelse return .reload_failed;
             if (credential.source != .stored_key) {
-                // While the gateway endpoint is set, every Gateway source
-                // loads as its key, so the saved key waits until the setting
-                // is removed.
-                const endpoint_in_use = credential.source == credentials.gateway_endpoint_source and gateway_endpoint.isSet();
                 var wrong = credential;
                 wrong.deinit(alloc);
-                return if (endpoint_in_use) .saved_while_endpoint_set else .reload_failed;
+                return .reload_failed;
             }
             return .{ .loaded = credential };
         },
@@ -4314,7 +4314,13 @@ pub const Runtime = struct {
             .store_unsupported_for_keychain => .store_unsupported_for_keychain,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
-            .saved_while_endpoint_set => .saved_while_endpoint_set,
+            .saved_while_endpoint_set => blk: {
+                if (!current) {
+                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    break :blk .{ .saved = .{ .adopted = false } };
+                }
+                break :blk .saved_while_endpoint_set;
+            },
             .gemini_store_unsupported_for_keychain => .gemini_store_unsupported_for_keychain,
             .gemini_store_failed => .gemini_store_failed,
             .gemini_reload_failed => .gemini_reload_failed,
@@ -7063,6 +7069,69 @@ test "an API key saved while the gateway endpoint is set is kept for when the se
 
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
     try std.testing.expectEqualStrings("saved_while_endpoint_set", @tagName(outcome));
+}
+
+/// Loads nothing, as `loadRuntimeCredentialSource` does while the gateway
+/// endpoint's key file or setting cannot be used, and counts its calls.
+const UnusableEndpointLoader = struct {
+    var calls: usize = 0;
+
+    fn load(_: ?*anyopaque, _: Allocator, _: credentials.Source) !?credentials.Credential {
+        calls += 1;
+        return null;
+    }
+};
+
+test "an API key saved while the gateway endpoint cannot be used is still kept for when the setting is removed" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    // A setting whose key file other users can read, and a setting fx cannot use at all.
+    for ([_]bool{ true, false }) |usable_setting| {
+        if (usable_setting) {
+            gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+        } else {
+            gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointBaseUrlInvalid };
+        }
+        UnusableEndpointLoader.calls = 0;
+        var fixture: ApiKeySaveFixture = .{};
+
+        var outcome = performApiKeySave(alloc, "vck_saved_for_later", .{
+            .ctx = @ptrCast(&fixture),
+            .validator = fixture.validator(),
+            .store = ApiKeySaveFixture.store,
+            .loader = UnusableEndpointLoader.load,
+        });
+        defer outcome.deinit(alloc);
+
+        try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+        try std.testing.expectEqualStrings("saved_while_endpoint_set", @tagName(outcome));
+        try std.testing.expectEqual(@as(usize, 0), UnusableEndpointLoader.calls);
+    }
+}
+
+test "a key saved while the gateway endpoint is set, after a newer choice, stores the key and chooses nothing" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var fixture: ApiKeySaveFixture = .{};
+    var runtime = Runtime.init(fixture.validator(), oauth_transport.unavailable_provider, fixture.secretStore());
+    defer runtime.deinit(alloc);
+
+    try enterTestApiKey(&runtime, alloc, "vck_saved_for_later");
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySaveWithDeps(alloc, .{
+        .ctx = @ptrCast(&fixture),
+        .validator = fixture.validator(),
+        .store = ApiKeySaveFixture.store,
+        .loader = EndpointLoadFixture.load,
+    }));
+    runtime.api_key_save_ticket = .{ .asked = .{ .choice_generation = 7, .routing_stamp = 3 }, .switch_provider = true };
+
+    const result = while (true) {
+        if (runtime.takeApiKeySaveResult(alloc, .{ .choice_generation = 8, .routing_stamp = 3 })) |value| break value;
+    };
+
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
+    try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
 }
 
 test "switch credential stage includes the active source and pops to its root action" {
