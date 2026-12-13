@@ -8113,6 +8113,75 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     try std.testing.expect(unboxed_fallback.?.style.fg.eql(.{ .indexed = 245 }));
 }
 
+// FXC-4333: `applySequence` reads SGR framing through `isCompleteSgr`
+// (#6083), which takes the 3-byte ESC[m that the old 4-byte guard refused.
+// ESC[m names no foreground, so it leaves the one a code row carries.
+test "CodeStyle keeps its foreground through ESC[m, cut escapes, and other sequences" {
+    const dim = "\x1b[38;5;245m";
+    const Case = struct { sequence: []const u8, foreground: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .sequence = "\x1b[m", .foreground = dim },
+        .{ .sequence = "\x1b[0m", .foreground = null },
+        .{ .sequence = "\x1b[39m", .foreground = null },
+        .{ .sequence = "\x1b[38;5;196m", .foreground = "\x1b[38;5;196m" },
+        .{ .sequence = "\x1b[38;2;1;2;3m", .foreground = "\x1b[38;2;1;2;3m" },
+        .{ .sequence = "\x1b[38:5:196m", .foreground = "\x1b[38:5:196m" },
+        .{ .sequence = "\x1b[1;38;5;196m", .foreground = "\x1b[1;38;5;196m" },
+        .{ .sequence = "\x1b", .foreground = dim },
+        .{ .sequence = "\x1b[", .foreground = dim },
+        .{ .sequence = "\x1b[38", .foreground = dim },
+        .{ .sequence = "\x1b]8;;https://fx.sh\x1b\\", .foreground = dim },
+        .{ .sequence = "\x1b[?25l", .foreground = dim },
+    };
+    for (cases) |case| {
+        var style: CodeStyle = .{ .foreground = dim };
+        style.applySequence(case.sequence);
+        if (case.foreground) |expected| {
+            try std.testing.expectEqualStrings(expected, style.foreground orelse "");
+        } else {
+            try std.testing.expect(style.foreground == null);
+        }
+    }
+    var plain: CodeStyle = .{};
+    plain.applySequence("\x1b[m");
+    try std.testing.expect(plain.foreground == null);
+}
+
+test "renderCodeBlockForTranscript carries a foreground past ESC[m onto wrapped rows, ruled and unboxed" {
+    const alloc = std.testing.allocator;
+    const Case = struct { stop: []const u8, last: vt_emulator.Color };
+    const cases = [_]Case{
+        .{ .stop = "\x1b[m", .last = .{ .indexed = 196 } },
+        .{ .stop = "\x1b[0m", .last = .default },
+        .{ .stop = "\x1b[39m", .last = .default },
+    };
+    const language = try alloc.dupe(u8, "plain");
+    defer alloc.free(language);
+    for (cases) |case| for ([_]u16{ 6, 1 }) |cols| {
+        const code = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;196mab", case.stop, "cdefghijklmnopqrstuvwxyZ" });
+        defer alloc.free(code);
+        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, cols);
+        defer alloc.free(rendered);
+        var grid = try vt_emulator.Grid.init(alloc, cols, 80);
+        defer grid.deinit();
+        try grid.feed(rendered);
+
+        // The code's last letter is on a wrapped row, which starts with the
+        // foreground the row before it ended with.
+        var last: ?vt_emulator.Cell = null;
+        var row: u16 = 1;
+        while (row <= 80) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = grid.cellAt(row, col).?;
+                if (cell.codepoint == 'Z') last = cell;
+            }
+        }
+        try std.testing.expect(last != null);
+        try std.testing.expect(last.?.style.fg.eql(case.last));
+    };
+}
+
 fn appendUserTestEntry(entries: *std.ArrayList(TranscriptEntry), alloc: Allocator, id: u32, text: []const u8) !void {
     const text_dup = try alloc.dupe(u8, text);
     errdefer alloc.free(text_dup);
