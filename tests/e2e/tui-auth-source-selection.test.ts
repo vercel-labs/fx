@@ -14200,8 +14200,13 @@ tmuxTest("a provider switch while the model list loads ends the load without wai
   // stalled endpoint does.
   let releaseCatalog!: () => void;
   const catalogReleased = new Promise<void>((resolve) => (releaseCatalog = resolve));
+  let noteCatalogAsked!: () => void;
+  const catalogAsked = new Promise<void>((resolve) => (noteCatalogAsked = resolve));
   gateway = startFakeGateway([], {
-    models: () => catalogReleased.then(() => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }]),
+    models: () => {
+      noteCatalogAsked();
+      return catalogReleased.then(() => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }]);
+    },
   });
   chatgptOauth = startFakeChatGptOAuth();
   writeSeededChatGptLogin(home, chatgptOauth.accessToken);
@@ -14214,11 +14219,7 @@ tmuxTest("a provider switch while the model list loads ends the load without wai
     });
     await session.waitForComposer(TIMEOUT);
     await waitForTrace(tracePath, "model catalog load begin");
-    const asked = Date.now();
-    while (gateway.modelRequests.length === 0) {
-      if (Date.now() - asked > TIMEOUT) throw new Error("Timed out waiting for the held model list request");
-      await Bun.sleep(25);
-    }
+    await catalogAsked;
 
     // The switch cancels the running load on the input loop
     // (`resetForProviderChange`); the strict input loop guard ends fx on a
