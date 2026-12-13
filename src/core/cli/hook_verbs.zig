@@ -320,6 +320,9 @@ fn hookRow(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, index: u
 /// result that outlives `loaded`.
 fn appendMatcherProblems(arena: Allocator, loaded: *const hooks_host.loader.Snapshot, problems: *std.ArrayList(output_contracts.HookProblem), copy: bool) !void {
     for (loaded.hooks, 0..) |hook, index| {
+        // Only a tool event's matcher tests tool names; another event's, such as
+        // SessionStart's, tests a source or a reason, where these words mean nothing.
+        if (hook.event.capabilities().match != .tool_name) continue;
         for (hook.matcher.spelledNames()) |name| {
             if (!control_names.isRetired(name)) continue;
             var message: std.Io.Writer.Allocating = .init(arena);

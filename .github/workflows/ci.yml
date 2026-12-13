@@ -1571,7 +1571,7 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
-          tests/tla/turn_cancel/check.sh design-a design-b
+          tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
 
   tla-subagent-drivers:
@@ -1622,6 +1622,7 @@ jobs:
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
+          bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
 
   # The shell quiet notice model, the Zig lab walk along quiet_notice.zig, and
   # the built fx driven along the model. Only the design configs and the code

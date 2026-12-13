@@ -19,10 +19,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
@@ -490,12 +490,9 @@ async function waitForTerminalFixture(path: string): Promise<TerminalFixtureStat
 }
 
 async function waitForPath(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(20);
+  if (!(await waitForCondition(() => existsSync(path), TIMEOUT, 20))) {
+    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`Timed out waiting for path at ${path}`);
 }
 
 async function waitForGatewayRequestCount(

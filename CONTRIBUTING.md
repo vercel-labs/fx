@@ -121,7 +121,10 @@ A fuzz test is a `test` block that calls `std.testing.fuzz`. `tests/fuzz/targets
 ```bash
 zig build fuzz -Dfuzz-target=sse_framing               # replay the saved inputs
 zig build fuzz -Dfuzz-target=sse_framing --fuzz=200K   # try 200,000 new inputs
+zig build fuzz -Dfuzz-target=sse_framing -Dfuzz-extra-input=/tmp/input   # and one more input
 ```
+
+`-Dfuzz-extra-input` replays one file from outside `tests/fuzz/corpus/` as one more saved input of the target, so you can try an input without saving it. The nightly run confirms each failing input this way.
 
 When the search finds a failure, Zig 0.17 prints `error: test '...'` but still exits with status 0, so read the output. Without a limit, `--fuzz` runs until you stop it and opens Zig's web interface.
 
