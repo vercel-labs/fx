@@ -21,6 +21,7 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../e
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
+import { firstPaintAfter } from "./render-lab/joined-stdout";
 import { readWholeTape } from "./render-lab/tape";
 import { tapeHoldsText } from "./tape-writes";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
@@ -13103,10 +13104,10 @@ tmuxTest(
       index > promptInput && frame.kind === 2 && frame.payload.equals(Buffer.from("\r"))
     );
     expect(enter).toBeGreaterThan(promptInput);
-    const firstOutput = frames.slice(enter + 1).find((frame) => frame.kind === 1);
-    expect(firstOutput).toBeDefined();
-    expect(firstOutput!.payload.includes(prompt)).toBe(true);
-    expect(firstOutput!.payload.includes("Thinking")).toBe(false);
+    const firstPaint = firstPaintAfter(frames, enter);
+    expect(firstPaint).not.toBeNull();
+    expect(firstPaint!.bytes.includes(prompt)).toBe(true);
+    expect(firstPaint!.bytes.includes("Thinking")).toBe(false);
 
     const replay = await runFx(["replay", tapePath, "--frames-dir", replayPath]);
     expect(replay.code).toBe(0);
