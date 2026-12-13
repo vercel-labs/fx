@@ -611,11 +611,13 @@ class SignalTests(Scratch):
         self.assertEqual([], pending, "a step never came")
 
     @contextlib.contextmanager
-    def stops_within_grace(self):
-        """Fails unless a stop that the block starts ends before
+    def stops_within_grace(self, *raised: type[BaseException]):
+        """Fails unless the block starts a stop that ends before
         STOP_GRACE_SECONDS, timed from its SIGTERM: a child that ignored
         SIGTERM ran on until the SIGKILL after the grace, and the test still
-        passed (FXC-4334)."""
+        passed (FXC-4334). A block that ends, or ends with one of `raised`,
+        the exceptions its signals raise, with no stop fails too, since it
+        checked nothing (FXC-4383)."""
         sent: list[float] = []
         terminate = child_process.Child._terminate
 
@@ -626,7 +628,14 @@ class SignalTests(Scratch):
         with mock.patch.object(child_process.Child, "_terminate", timed):
             try:
                 yield
+            except raised:
+                self.assertTrue(sent, "the block ran no stop")
+                raise
+            else:
+                self.assertTrue(sent, "the block ran no stop")
             finally:
+                # Another error says nothing about the stop, but one that ran
+                # still must not wait out its grace.
                 if sent:
                     self.assertLess(time.monotonic() - sent[0], child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
 
@@ -680,7 +689,7 @@ class SignalTests(Scratch):
                     began = time.monotonic()
                     raised = None
                     try:
-                        with self.signals_at((step, signum)), self.stops_within_grace():
+                        with self.signals_at((step, signum)), self.stops_within_grace(KeyboardInterrupt, Stopped):
                             self.block(pid_file)
                     except (KeyboardInterrupt, Stopped) as error:
                         raised = type(error)
@@ -808,7 +817,7 @@ class SignalTests(Scratch):
         fds = set(os.listdir("/dev/fd"))
         raised = None
         try:
-            with self.signals_at(("draining", signal.SIGTERM), ("closing", signal.SIGINT)), self.stops_within_grace():
+            with self.signals_at(("draining", signal.SIGTERM), ("closing", signal.SIGINT)), self.stops_within_grace(Stopped, KeyboardInterrupt):
                 self.quiet_block(pid_file, self.WAIT_SECONDS)
         except (Stopped, KeyboardInterrupt) as error:
             # Caught here, so a SIGINT raised first fails this test alone.
