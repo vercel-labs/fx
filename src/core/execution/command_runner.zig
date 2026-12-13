@@ -7186,64 +7186,93 @@ test "natural completion keeps its exit when the deadline passes during the outp
     const pid_name = "drain-deadline.pid";
     const pid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, pid_name });
     defer alloc.free(pid_path);
+    const on_time_name = "drain-deadline.on-time";
+    const on_time_path = try std.Io.Dir.path.join(alloc, &.{ workspace, on_time_name });
+    defer alloc.free(on_time_path);
     const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
     defer alloc.free(trace_path);
-    debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
-    defer debug_trace.resetForTest();
-    const timeout_ms: usize = 3_000;
     // The command exits 500 ms before its deadline while a detached daemon
     // keeps the output open, so the deadline lands inside the drain, which
     // waits up to natural_completion_wait_ms. It times its exit by the wall
-    // clock, so a slow Python start on a busy machine cannot push the exit
-    // past the deadline. Its last line has no newline, so only the final
-    // flush delivers it live.
-    const exit_at_ms = io_mod.milliTimestamp() + @as(i64, @intCast(timeout_ms)) - 500;
-    const command = try alloc.print(
-        "python3 -c 'import os,sys,time\n" ++
-            "ready_r,ready_w=os.pipe()\n" ++
-            "if os.fork() == 0:\n" ++
-            " os.close(ready_r)\n" ++
-            " os.setsid()\n" ++
-            " kept=os.dup(1)\n" ++
-            " null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
-            " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
-            " with open(\"{s}\",\"w\") as f: f.write(str(os.getpid()))\n" ++
-            " os.write(ready_w,b\"R\"); os.close(ready_w)\n" ++
-            " time.sleep(30)\n" ++
-            " os._exit(0)\n" ++
-            "os.close(ready_w)\n" ++
-            "if os.read(ready_r,1) != b\"R\": raise SystemExit(1)\n" ++
-            "time.sleep(max(0.0, {d}/1000.0 - time.time()))\n" ++
-            "sys.stdout.write(\"FINISHED-BEFORE-DEADLINE\"); sys.stdout.flush()'",
-        .{ pid_name, exit_at_ms },
-    );
-    defer alloc.free(command);
+    // clock and writes the on-time file only when it is ready before that
+    // exit time. A run with no on-time file started too slowly for its
+    // deadline and checks nothing (`testing_timeout`). Its last line has no
+    // newline, so only the final flush delivers it live.
+    const Run = struct {
+        workspace: []const u8,
+        pid_path: []const u8,
+        on_time_path: []const u8,
+        trace_path: []const u8,
 
-    var recorder = LiveOutputRecorder{};
-    defer recorder.delivered.deinit(std.testing.allocator);
-    const result = try executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = timeout_ms,
-        .output_chunk_ctx = @ptrCast(&recorder),
-        .on_output_chunk = LiveOutputRecorder.onChunk,
-    }, alloc, command, workspace);
-    defer alloc.free(result.output);
-    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
-    try std.testing.expect(
-        std.mem.find(u8, result.output, "FINISHED-BEFORE-DEADLINE") != null,
-    );
-    // The drain ended at the deadline, not at its wait limit or when the
-    // daemon ends.
-    try expectDrainStopReasonForTest(alloc, trace_path, "deadline");
-    try std.testing.expect(!result.command_result.?.output_incomplete);
-    try std.testing.expect(std.mem.endsWith(u8, recorder.delivered.items, "FINISHED-BEFORE-DEADLINE"));
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            const run_alloc = std.testing.allocator;
+            try deleteAbsoluteFileForTest(self.pid_path);
+            try deleteAbsoluteFileForTest(self.on_time_path);
+            try deleteAbsoluteFileForTest(self.trace_path);
+            debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(run_alloc, self.trace_path, "core");
+            defer debug_trace.resetForTest();
+            const started_ms = io_mod.milliTimestamp();
+            const exit_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 500;
+            const command = try run_alloc.print(
+                "python3 -c 'import os,sys,time\n" ++
+                    "exit_at={d}/1000.0\n" ++
+                    "if time.time() > exit_at: raise SystemExit(3)\n" ++
+                    "ready_r,ready_w=os.pipe()\n" ++
+                    "if os.fork() == 0:\n" ++
+                    " os.close(ready_r)\n" ++
+                    " os.setsid()\n" ++
+                    " kept=os.dup(1)\n" ++
+                    " null=os.open(\"/dev/null\",os.O_RDWR)\n" ++
+                    " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)\n" ++
+                    " with open(\"{s}\",\"w\") as f: f.write(str(os.getpid()))\n" ++
+                    " os.write(ready_w,b\"R\"); os.close(ready_w)\n" ++
+                    " time.sleep(30)\n" ++
+                    " os._exit(0)\n" ++
+                    "os.close(ready_w)\n" ++
+                    "if os.read(ready_r,1) != b\"R\": raise SystemExit(1)\n" ++
+                    "if time.time() > exit_at: raise SystemExit(3)\n" ++
+                    "open(\"{s}\",\"w\").close()\n" ++
+                    "time.sleep(max(0.0, exit_at - time.time()))\n" ++
+                    "sys.stdout.write(\"FINISHED-BEFORE-DEADLINE\"); sys.stdout.flush()'",
+                .{ exit_at_ms, pid_name, on_time_name },
+            );
+            defer run_alloc.free(command);
 
-    const pids = try readPidsForTest(alloc, pid_path);
-    defer alloc.free(pids);
-    defer stopProcessesForTest(pids);
-    try std.testing.expectEqual(@as(usize, 1), pids.len);
-    try std.testing.expect(try process_tree.processIsAlive(alloc, pids[0]));
+            var recorder = LiveOutputRecorder{};
+            defer recorder.delivered.deinit(std.testing.allocator);
+            const outcome = executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+                .output_chunk_ctx = @ptrCast(&recorder),
+                .on_output_chunk = LiveOutputRecorder.onChunk,
+            }, run_alloc, command, self.workspace);
+            defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
+            // A slow run can still have started the daemon.
+            const pids = if (absoluteFileExists(self.pid_path)) try readPidsForTest(run_alloc, self.pid_path) else try run_alloc.alloc(std.posix.pid_t, 0);
+            defer run_alloc.free(pids);
+            defer stopProcessesForTest(pids);
+            if (!absoluteFileExists(self.on_time_path)) return false;
+
+            const result = try outcome;
+            try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+            try std.testing.expect(
+                std.mem.find(u8, result.output, "FINISHED-BEFORE-DEADLINE") != null,
+            );
+            // The drain ended at the deadline, not at its wait limit or when the
+            // daemon ends.
+            try expectDrainStopReasonForTest(run_alloc, self.trace_path, "deadline");
+            try std.testing.expect(!result.command_result.?.output_incomplete);
+            try std.testing.expect(std.mem.endsWith(u8, recorder.delivered.items, "FINISHED-BEFORE-DEADLINE"));
+            try std.testing.expectEqual(@as(usize, 1), pids.len);
+            try std.testing.expect(try process_tree.processIsAlive(run_alloc, pids[0]));
+            return true;
+        }
+    };
+    // The daemon sleeps 30 s and must outlive the longest run.
+    var run: Run = .{ .workspace = workspace, .pid_path = pid_path, .on_time_path = on_time_path, .trace_path = trace_path };
+    _ = try testing_timeout.doubleUntilStarted(3_000, 12_000, &run, Run.attempt);
 }
 
 test "natural completion stops waiting on a detached daemon that keeps writing" {
@@ -7516,24 +7545,57 @@ test "natural completion marks output incomplete when the deadline cuts leftover
     defer tmp.cleanup();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
+    const on_time_name = "leftover.on-time";
+    const on_time_path = try std.Io.Dir.path.join(alloc, &.{ workspace, on_time_name });
+    defer alloc.free(on_time_path);
     // The command exits at once, but delivering its 200 lines takes about
     // eight seconds, so the deadline lands while its output is still unread.
-    // The 3 s give a slow Python start on a busy machine time to exit first.
-    var consumer = SlowOutputConsumer{ .delay_ms = 40 };
-    const result = try executeCommand(.{
-        .max_command_output_bytes = 1024,
-        .timeout_ms = 3_000,
-        .output_chunk_ctx = @ptrCast(&consumer),
-        .on_output_chunk = SlowOutputConsumer.onChunk,
-    }, alloc, "python3 -c 'import sys; sys.stdout.write((\"y\"*99+\"\\n\")*200)'", workspace);
-    defer alloc.free(result.output);
-    const command_result = result.command_result.?;
-    try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
-    try std.testing.expect(!command_result.timed_out);
-    try std.testing.expect(command_result.output_incomplete);
-    // Live delivery ends at the deadline, so the confirming read is not
-    // delivered line by line.
-    try std.testing.expect(consumer.lines < 100);
+    // It writes the on-time file after its output only when it got there
+    // 500 ms before the deadline. A run with no on-time file started too
+    // slowly for its deadline and checks nothing (`testing_timeout`).
+    const Run = struct {
+        workspace: []const u8,
+        on_time_path: []const u8,
+
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            const run_alloc = std.testing.allocator;
+            try deleteAbsoluteFileForTest(self.on_time_path);
+            const started_ms = io_mod.milliTimestamp();
+            const late_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 500;
+            const command = try run_alloc.print(
+                "python3 -c 'import sys,time; sys.stdout.write((\"y\"*99+\"\\n\")*200); sys.stdout.flush()\n" ++
+                    "if time.time() <= {d}/1000.0: open(\"{s}\",\"w\").close()'",
+                .{ late_at_ms, on_time_name },
+            );
+            defer run_alloc.free(command);
+
+            var consumer = SlowOutputConsumer{ .delay_ms = 40 };
+            const outcome = executeCommand(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+                .output_chunk_ctx = @ptrCast(&consumer),
+                .on_output_chunk = SlowOutputConsumer.onChunk,
+            }, run_alloc, command, self.workspace);
+            defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
+            if (!absoluteFileExists(self.on_time_path)) return false;
+
+            const command_result = (try outcome).command_result.?;
+            try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
+            try std.testing.expect(!command_result.timed_out);
+            try std.testing.expect(command_result.output_incomplete);
+            // Live delivery ends at the deadline, so the confirming read is not
+            // delivered line by line: no more lines than fit before the
+            // deadline, with one second's lines to spare.
+            const lines_before_deadline = @as(u64, timeout_ms) / consumer.delay_ms;
+            const spare_lines = std.time.ms_per_s / consumer.delay_ms;
+            try std.testing.expect(consumer.lines < lines_before_deadline + spare_lines);
+            return true;
+        }
+    };
+    // Delivery takes about eight seconds, so every deadline stays inside it.
+    var run: Run = .{ .workspace = workspace, .on_time_path = on_time_path };
+    _ = try testing_timeout.doubleUntilStarted(3_000, 6_000, &run, Run.attempt);
 }
 
 /// Reads whitespace-separated PIDs. The caller owns the returned slice.
@@ -7763,69 +7825,88 @@ test "cancel and timeout tie chooses cancellation" {
 test "runtime cancellation observed at the timeout deadline stays graceful" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
-    for (0..10) |_| {
-        const alloc = std.testing.allocator;
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(workspace);
-        // The trap sits inside single quotes, so a quoted path would end them at a
-        // quote in the checkout path. The command names its file relative to `workspace`.
-        const term_name = "tie.term";
-        const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, term_name });
-        defer alloc.free(term_path);
-        // `wait` lets the trap run as soon as TERM arrives. A shell defers it
-        // while a foreground `sleep` runs, and a `sleep` that starts after
-        // fx's last look at the process tree outlasts the grace period.
-        const command = try alloc.print(
-            "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf 'TIE-READY\n'; while :; do sleep 1 & wait $!; done",
-            .{term_name},
-        );
-        defer alloc.free(command);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // The trap sits inside single quotes, so a quoted path would end them at a
+    // quote in the checkout path. The command names its files relative to `workspace`.
+    const term_name = "tie.term";
+    const ready_name = "tie.ready";
+    const term_path = try std.Io.Dir.path.join(alloc, &.{ workspace, term_name });
+    defer alloc.free(term_path);
+    const ready_path = try std.Io.Dir.path.join(alloc, &.{ workspace, ready_name });
+    defer alloc.free(ready_path);
+    // `wait` lets the trap run as soon as TERM arrives. A shell defers it
+    // while a foreground `sleep` runs, and a `sleep` that starts after
+    // fx's last look at the process tree outlasts the grace period.
+    const command = try alloc.print(
+        "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf READY > {s}; while :; do sleep 1 & wait $!; done",
+        .{ term_name, ready_name },
+    );
+    defer alloc.free(command);
 
-        const timeout_ms: usize = 2000;
-        const started_ms = io_mod.milliTimestamp();
-        var cancel = std.atomic.Value(bool).init(false);
-        const CancelNearDeadline = struct {
-            fn run(flag: *std.atomic.Value(bool), request_at_ms: i64) void {
-                while (io_mod.milliTimestamp() < request_at_ms) {
-                    io_mod.sleep(std.time.ns_per_ms);
-                }
-                flag.store(true, .seq_cst);
+    const CancelNearDeadline = struct {
+        fn run(flag: *std.atomic.Value(bool), request_at_ms: i64) void {
+            while (io_mod.milliTimestamp() < request_at_ms) {
+                io_mod.sleep(std.time.ns_per_ms);
             }
-        };
-        const request_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 25;
-        const thread = try std.Thread.spawn(
-            .{},
-            CancelNearDeadline.run,
-            .{ &cancel, request_at_ms },
-        );
-        defer thread.join();
-        var result: ?CommandExecutionResult = null;
-        var cancelled = false;
-        if (executeCommand(.{
-            .max_command_output_bytes = 4096,
-            .cancel_flag = &cancel,
-            .timeout_ms = timeout_ms,
-            .timeout_started_ms = started_ms,
-        }, alloc, command, workspace)) |value| {
-            result = value;
-            cancelled = value.cancelled;
-        } else |err| switch (err) {
-            error.Cancelled => cancelled = true,
-            else => {
-                try std.testing.expectEqual(error.Cancelled, err);
-                cancelled = true;
-            },
+            flag.store(true, .seq_cst);
         }
-        defer if (result) |value| alloc.free(value.output);
+    };
+    // A cancel comes 25 ms before the deadline. The shell writes the ready
+    // file after it sets its trap, so a run with no ready file was stopped
+    // before the trap was set, and checks nothing (`testing_timeout`).
+    const Run = struct {
+        workspace: []const u8,
+        command: []const u8,
+        term_path: []const u8,
+        ready_path: []const u8,
 
-        try std.testing.expect(cancelled);
-        try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
-        try std.testing.expect(absoluteFileExists(term_path));
-        const term_text = try readAbsoluteFile(alloc, term_path, 64);
-        defer alloc.free(term_text);
-        try std.testing.expectEqualStrings("TERM", term_text);
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            try deleteAbsoluteFileForTest(self.term_path);
+            try deleteAbsoluteFileForTest(self.ready_path);
+            const started_ms = io_mod.milliTimestamp();
+            var cancel = std.atomic.Value(bool).init(false);
+            const thread = try std.Thread.spawn(
+                .{},
+                CancelNearDeadline.run,
+                .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
+            );
+            defer thread.join();
+            var result: ?CommandExecutionResult = null;
+            var cancelled = false;
+            if (executeCommand(.{
+                .max_command_output_bytes = 4096,
+                .cancel_flag = &cancel,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = started_ms,
+            }, std.testing.allocator, self.command, self.workspace)) |value| {
+                result = value;
+                cancelled = value.cancelled;
+            } else |err| switch (err) {
+                error.Cancelled => cancelled = true,
+                else => {
+                    try std.testing.expectEqual(error.Cancelled, err);
+                    cancelled = true;
+                },
+            }
+            defer if (result) |value| std.testing.allocator.free(value.output);
+            if (!absoluteFileExists(self.ready_path)) return false;
+
+            try std.testing.expect(cancelled);
+            try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
+            try std.testing.expect(absoluteFileExists(self.term_path));
+            const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);
+            defer std.testing.allocator.free(term_text);
+            try std.testing.expectEqualStrings("TERM", term_text);
+            return true;
+        }
+    };
+    var run: Run = .{ .workspace = workspace, .command = command, .term_path = term_path, .ready_path = ready_path };
+    for (0..10) |_| {
+        _ = try testing_timeout.doubleUntilStarted(2000, 8000, &run, Run.attempt);
     }
 }
 

@@ -1105,14 +1105,19 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 isBareImageSlashPrefix(app.input_runtime.edit_state.input.items);
             if (consume_image_slash) {
                 debug_trace.logf("input", "event=image_slash_prefix_consumed reason=pasted_image_attachment", .{});
+                // Nothing may fail once the draft is cleared: the room is
+                // reserved above, and the paste ends in a history boundary,
+                // so the text goes in without an undo entry to allocate.
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                app.input_runtime.insertionState().insertSliceAssumeCapacity(app.alloc, stage.replacement.items);
+            } else {
+                std.debug.assert(try replacement.replaceSelectionOrInsertPastedSliceBounded(
+                    app.alloc,
+                    stage.replacement.items,
+                    max_input_len,
+                ) == .inserted);
             }
             const structured_start: usize = if (consume_image_slash) 0 else start;
-            std.debug.assert(try replacement.replaceSelectionOrInsertPastedSliceBounded(
-                app.alloc,
-                stage.replacement.items,
-                max_input_len,
-            ) == .inserted);
             for (stage.images.items) |image| {
                 agent.pending_images.appendAssumeCapacity(image);
             }

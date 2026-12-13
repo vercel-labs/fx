@@ -188,7 +188,7 @@ pub fn Runtime(comptime App: type) type {
                     // Only text that changed the composer gives a menu new
                     // text to filter with, as a bracketed paste's end does
                     // (`app_input_runtime.settleTerminalPasteDeliveryEpochWithLimits`).
-                    if (app.input_runtime.edit_state.text_revision != revision) app_input_runtime.Runtime(App).syncCatalogMenus(app, agent);
+                    app_input_runtime.Runtime(App).syncCatalogMenusIfTextChanged(app, agent, revision);
                     app_input_runtime.Runtime(App).settleModelPickerDraft(app);
                 },
                 .no_text => try status_note.showOn(app, .{

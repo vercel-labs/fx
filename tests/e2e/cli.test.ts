@@ -69,7 +69,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { ISO_UTC_MS, withoutCallDetails } from "./ask-tool-calls";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
@@ -16413,9 +16413,7 @@ describe("cli: ask stream events", () => {
         // The case's end stops the head.done wait, so it does not poll a removed folder.
         const stopHeadWait = new AbortController();
         const gateway = startDynamicFakeGateway(async () => {
-          if (!(await waitForCondition(() => existsSync(headDonePath), 5000, 25, stopHeadWait.signal))) {
-            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}; its folder holds:\n${shownFileState(dirname(headDonePath))}`);
-          }
+          await waitForPath(headDonePath, 5000, 25, stopHeadWait.signal);
           return fakeGatewayFinalText("DONE_AFTER_HEAD");
         });
         try {
