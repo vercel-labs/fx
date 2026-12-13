@@ -171,14 +171,31 @@ function readFileState(path: string): string | null {
   return `(${state.what})`;
 }
 
+/** A control character: C0, DEL, or C1, which a terminal can read as the start of an escape code. */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * `text` quoted as JSON, with DEL and the C1 controls escaped as well, since
+ * JSON leaves them as they are, so no control character in it stays raw.
+ */
+function quoted(text: string): string {
+  return JSON.stringify(text).replace(/[\u007f-\u009f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** A name as it is, or quoted when it holds a control character, so an escape code in a name shows and never reaches the log raw. */
+function shownName(name: string): string {
+  return CONTROL_CHARACTER.test(name) ? quoted(name) : name;
+}
+
 /**
  * What a failed wait shows: the end of the file, or each name in the folder
- * with the end of its text, or what else it is. Text is quoted as JSON, so
- * escape codes and a missing last newline show. It opens no fifo or socket.
+ * with the end of its text, or what else it is. Text is quoted (`quoted`),
+ * so escape codes and a missing last newline show, and so is a name with a
+ * control character in it (`shownName`). It opens no fifo or socket.
  */
 export function shownFileState(path: string): string {
   const tail = (text: string) =>
-    text.length > FILE_WAIT_SHOWN_CHARS ? `...${JSON.stringify(text.slice(-FILE_WAIT_SHOWN_CHARS))}` : JSON.stringify(text);
+    text.length > FILE_WAIT_SHOWN_CHARS ? `...${quoted(text.slice(-FILE_WAIT_SHOWN_CHARS))}` : quoted(text);
   const state = pathState(path);
   if (state === null) return "(nothing)";
   if (state.kind === "other") return `(${state.what})`;
@@ -186,10 +203,11 @@ export function shownFileState(path: string): string {
   if (state.names.length === 0) return "(an empty folder)";
   return state.names.map((name) => {
     const entry = pathState(join(path, name));
-    if (entry === null) return `${name} (${isLink(join(path, name)) ? "a broken link" : "gone"})`;
-    if (entry.kind === "folder") return `${name}/`;
-    if (entry.kind === "other") return `${name} (${entry.what})`;
-    return `${name} (${entry.text.length} characters): ${tail(entry.text)}`;
+    const shown = shownName(name);
+    if (entry === null) return `${shown} (${isLink(join(path, name)) ? "a broken link" : "gone"})`;
+    if (entry.kind === "folder") return `${shown}/`;
+    if (entry.kind === "other") return `${shown} (${entry.what})`;
+    return `${shown} (${entry.text.length} characters): ${tail(entry.text)}`;
   }).join("\n");
 }
 

@@ -164,6 +164,29 @@ describe("shownFileState", () => {
     expect(shownFileState(join(folder, "link"))).toBe("(nothing)");
   });
 
+  // FXC-4344: a name with an escape code in it went into the failure text raw,
+  // and JSON quoting left DEL and the C1 controls, such as the one-byte CSI, raw.
+  test("quotes a name or text with a control character in it, so no escape code reaches the log raw", () => {
+    const folder = tempFolder();
+    writeFileSync(join(folder, "a\u001b[2Jred.txt"), "x");
+    mkdirSync(join(folder, "b\u009b31m"));
+    writeFileSync(join(folder, "c\u007f.log"), "tail\u009b2J");
+    symlinkSync(join(folder, "removed"), join(folder, "d\u0007link"));
+    writeFileSync(join(folder, "plain.txt"), "x");
+    const shown = shownFileState(folder);
+    expect(shown).toBe(
+      [
+        `"a\\u001b[2Jred.txt" (1 characters): "x"`,
+        `"b\\u009b31m"/`,
+        `"c\\u007f.log" (7 characters): "tail\\u009b2J"`,
+        `"d\\u0007link" (a broken link)`,
+        `plain.txt (1 characters): "x"`,
+      ].join("\n"),
+    );
+    // Only the newlines between the entries are control characters.
+    expect(shown.replaceAll("\n", "")).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
   test.skipIf(readsWithoutPermission())("names a file or folder the test cannot read, not as gone", async () => {
     const folder = tempFolder();
     const file = join(folder, "secret.txt");
