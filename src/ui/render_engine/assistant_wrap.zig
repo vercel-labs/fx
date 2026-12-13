@@ -229,11 +229,6 @@ threadlocal var test_footnote_digit_steps: usize = 0;
 /// test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
 
-/// How many steps `lineTextStart`'s loop has taken in tests.
-threadlocal var test_line_text_steps: usize = 0;
-/// How many steps `tabAndMarkRunEnd`'s loop has taken in tests.
-threadlocal var test_tab_mark_run_steps: usize = 0;
-
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
 /// `row_limit` rows are those of the whole wrap: a wrap changes only the row
@@ -1292,6 +1287,9 @@ fn leadingBlanksEnd(text: []const u8, start: usize) usize {
     return i;
 }
 
+/// How many steps `tabAndMarkRunEnd`'s loop has taken in tests.
+threadlocal var test_tab_mark_run_steps: usize = 0;
+
 /// The end of the tabs and zero-width characters at `start`, and of the
 /// escapes among them; `start` when none come there. A tab draws no cell of
 /// the line's own, so a wrap that drops the space before it drops it with
@@ -2024,6 +2022,9 @@ fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinua
 /// row starts after it (FXC-3864). `continuation` is `assistantContinuation`
 /// of the same line, which already found the marker.
 const LineTextStart = struct { index: usize, width: usize };
+
+/// How many steps `lineTextStart`'s loop has taken in tests.
+threadlocal var test_line_text_steps: usize = 0;
 
 fn lineTextStart(text: []const u8, line_start: usize, continuation: ?AssistantContinuation) LineTextStart {
     const no_marker: LineTextStart = .{ .index = line_start, .width = 0 };
