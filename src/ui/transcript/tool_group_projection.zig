@@ -17,6 +17,7 @@ const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const file_mutation = @import("../../core/tooling/file_mutation.zig");
@@ -1794,7 +1795,7 @@ const StoryTally = struct {
                         .remote => self.commands_remote += 1,
                         .isolated => self.commands_isolated += 1,
                     }
-                } else if (storyArgString(scratch, record, "session_id")) |id| {
+                } else if (shellArgString(scratch, record, "session_id")) |id| {
                     try addDistinct(&self.followed_sessions, scratch, id);
                 } else {
                     self.unnamed_session_calls += 1;
@@ -2135,6 +2136,7 @@ fn waitRoster(phrase: []const u8) ?[]const u8 {
 /// call names no command, so the story counts it as another call.
 fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (record.activity_kind != .command) return false;
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record) != null;
     if (record.command_display != null) return true;
     if (std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command")) return true;
     return storyArgString(scratch, record, "command") != null or storyArgString(scratch, record, "session_id") != null;
@@ -2143,6 +2145,8 @@ fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecor
 /// A shell call that sends input to a running session or stops it, rather
 /// than running a command.
 fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    // A monitor's stop names its monitor, not a shell session.
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return false;
     const action = storyArgString(scratch, record, "action") orelse return false;
     return std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop");
 }
@@ -2153,8 +2157,29 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 /// model's "null", is one the tool drops before it runs
 /// (src/tools/shell/shell.zig elideKnownNullFields).
 fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record);
     if (isSessionFollowUp(scratch, record)) return null;
-    return storyArgString(scratch, record, "command");
+    return shellArgString(scratch, record, "command");
+}
+
+/// A field of a shell call as the shell reads it: it drops a null
+/// placeholder such as "null" before it runs (src/tools/shell/shell.zig
+/// elideKnownNullFields).
+fn shellArgString(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?[]const u8 {
+    const value = storyArgString(scratch, record, key) orelse return null;
+    if (std.mem.eql(u8, record.tool_name, "shell") and tool_args.isNullPlaceholderText(value)) return null;
+    return value;
+}
+
+/// The command a monitor call runs, read as the monitor tool reads it
+/// (`tool_args.monitorStartCommand`): only a start runs one, a call with no
+/// action runs none, and a start whose command is a null placeholder such as
+/// "null", or only spaces, sets a reminder.
+fn monitorCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    // The tool refuses a call with no action, so it runs nothing.
+    const action = storyArgString(scratch, record, "action") orelse return null;
+    if (!std.mem.eql(u8, action, "start")) return null;
+    return tool_args.monitorStartCommandText(storyArgString(scratch, record, "command") orelse return null);
 }
 
 /// Core's labels for a shell check, an `interact` call that sends no input:
@@ -2169,7 +2194,7 @@ const check_waited_label = "Waited for";
 /// input.
 fn isSessionCheck(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     const action = storyArgString(scratch, record, "action") orelse return false;
-    return std.mem.eql(u8, action, "interact") and storyArgString(scratch, record, "chars") == null;
+    return std.mem.eql(u8, action, "interact") and shellArgString(scratch, record, "chars") == null;
 }
 
 /// Whether the turn of the call at `status_index` has ended: its summary or
@@ -6525,6 +6550,90 @@ test "MCP rows name the server and tool core named for the call, in every state"
     try std.testing.expect(std.mem.find(u8, text, "an MCP tool") == null);
 }
 
+test "a reminder sent with a null placeholder command groups as a reminder, not as a command" {
+    const alloc = std.testing.allocator;
+    const Monitor = struct {
+        fn text(a: std.mem.Allocator, command_field: []const u8, stop_field: []const u8) ![]u8 {
+            var first: [160]u8 = undefined;
+            var second: [160]u8 = undefined;
+            var stop: [96]u8 = undefined;
+            const entries = [_]TranscriptEntry{
+                .{ .raw_bytes = .{ .id = 1, .bytes = "● Started monitor reminder\n", .class = .tool_status } },
+                .{ .raw_bytes = .{ .id = 2, .bytes = "● Started monitor reminder\n", .class = .tool_status } },
+                .{ .raw_bytes = .{ .id = 3, .bytes = "● Stopped monitor m1\n", .class = .tool_status } },
+            };
+            const details = [_]ToolDetailRecord{
+                .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&first, "{{\"action\":\"start\",{s}\"every\":\"1h\",\"prompt\":\"First reminder\"}}", .{command_field}) },
+                .{ .entry_id = 2, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&second, "{{\"action\":\"start\",{s}\"every\":\"2h\",\"prompt\":\"Second reminder\"}}", .{command_field}) },
+                .{ .entry_id = 3, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = try std.mem.print(&stop, "{{\"action\":\"stop\",{s}\"id\":\"m1\"}}", .{stop_field}) },
+            };
+            return groupTextForTest(a, &entries, &details);
+        }
+    };
+    // A reminder with no command is the story every placeholder must match.
+    const plain = try Monitor.text(alloc, "", "");
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "×2") == null);
+    const placeholders = [_][]const u8{ "\"command\":\"null\",", "\"command\":\" NULL \",", "\"command\":\"\\tnull\\n\",", "\"command\":\"  \",", "\"command\":null," };
+    for (placeholders) |field| {
+        const text = try Monitor.text(alloc, field, "\"command\":\"ls\",");
+        defer alloc.free(text);
+        errdefer std.debug.print("{s}\n=> {s}\nexpected {s}\n", .{ field, text, plain });
+        try std.testing.expectEqualStrings(plain, text);
+    }
+    // A call with no action is refused before it runs, whatever command it names.
+    const no_action = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Failed monitor request\n", .class = .tool_status } }};
+    const refused = try groupTextForTest(alloc, &no_action, &.{.{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .failed, .arguments_json = @constCast("{\"command\":\"sleep 614\"}") }});
+    defer alloc.free(refused);
+    const named_none = try groupTextForTest(alloc, &no_action, &.{.{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .failed, .arguments_json = @constCast("{}") }});
+    defer alloc.free(named_none);
+    try std.testing.expectEqualStrings(named_none, refused);
+}
+
+test "a monitor or shell call names the command its tool runs, read as the tool reads it" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const Case = struct { tool: []const u8, args: []const u8, command: ?[]const u8 };
+    const cases = [_]Case{
+        // Only a start runs a command, read as `tool_args.monitorStartCommand` reads it.
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"echo null\"}", .command = "echo null" },
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"\\u000b\"}", .command = "\x0b" },
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"p\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"action\":\"list\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"command\":\"sleep 614\"}", .command = null },
+        // fx takes a terminal tool's call out of its "request" wrapper before it runs
+        // (src/core/agent/runtime/orchestrator.zig), so this start runs its command.
+        .{ .tool = "monitor", .args = "{\"request\":{\"action\":\"start\",\"command\":\"echo wrapped\"}}", .command = "echo wrapped" },
+        // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+        .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"null\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"echo null\"}", .command = "echo null" },
+    };
+    for (cases) |case| {
+        const record: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = .command, .arguments_json = @constCast(case.args) };
+        errdefer std.debug.print("{s} {s}\n", .{ case.tool, case.args });
+        const command = storyCommandArg(scratch, &record);
+        if (case.command) |want| try std.testing.expectEqualStrings(want, command orelse "(none)") else try std.testing.expectEqual(@as(?[]const u8, null), command);
+        if (std.mem.eql(u8, case.tool, "monitor")) try std.testing.expectEqual(case.command != null, isShellCommandCall(scratch, &record));
+    }
+
+    // A monitor stop names its monitor by "id" (src/tools/monitor/monitor.zig callStop);
+    // a stray "session_id" joins no shell session's row.
+    const stop: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}") };
+    try std.testing.expect(!isSessionFollowUp(scratch, &stop));
+    try std.testing.expect((try storyIdentity(scratch, &stop)).kind != .session);
+
+    // A shell follow-up whose session_id is a null placeholder names no session.
+    const null_session: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"session_id\":\"null\"}") };
+    const identity = try storyIdentity(scratch, &null_session);
+    try std.testing.expect(identity.kind != .session or !std.mem.eql(u8, identity.key, "null"));
+
+    // A shell interact whose chars is a null placeholder sends nothing, so it is a check.
+    const check: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}") };
+    try std.testing.expect(isSessionCheck(scratch, &check));
+}
+
 /// A running subagent call's identity by the agent its status names, such
 /// as "Managing reviewer", while its arguments, which name the agent, have
 /// not arrived or do not parse yet, so a second message to an agent joins
@@ -6560,7 +6669,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // the one its result names: a `session_id` the run carries, such
             // as a strict-schema model's "null", is one the tool drops
             // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
-            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            if (isSessionFollowUp(scratch, record)) if (shellArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },

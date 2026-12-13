@@ -1767,11 +1767,14 @@ test.skipIf(!tmuxAvailable())(
 /// first frame: they reach the terminal before fx starts, and the shell starts
 /// fx only once the test wrote the gate file after typing them. With
 /// `rawEnter`, the terminal passes Enter on as `\r`, as it does for a key
-/// typed after fx set the terminal up and before its first frame.
+/// typed after fx set the terminal up and before its first frame. The keys
+/// then wait until `stty -icrnl` has run: a key that came before it would be
+/// cooked into `\n`, and on macOS the shell often starts that late.
 async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: { rawEnter?: boolean } = {}): Promise<TmuxSession> {
   const gate = join(fixture.root, "start-fx");
   const waitForGate = `n=0; until [ -e ${shellQuote(gate)} ]; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo "the gate never opened" >&2; exit 3; fi; sleep 0.05; done`;
-  const rawEnter = options.rawEnter ? "stty -icrnl; " : "";
+  const rawEnterSet = join(fixture.root, "raw-enter-set");
+  const rawEnter = options.rawEnter ? `stty -icrnl && : > ${shellQuote(rawEnterSet)}; ` : "";
   const active = await TmuxSession.create({
     cmd: `sh -c ${shellQuote(`${rawEnter}${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
     cwd: fixture.other,
@@ -1781,6 +1784,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     height: 30,
     startupWaitMs: 0,
   });
+  if (options.rawEnter) await waitForFile(rawEnterSet);
   await active.sendLiteral(keys);
   writeFileSync(gate, "");
   return active;
@@ -1890,6 +1894,35 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
       expect(pwdRequests(fixture)).toHaveLength(0);
       // A /new that had not run would hold the composer, and the prompt would not be in it.
+      expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.other);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A default tty is cooked and turns the typed Enter into a line feed before
+// fx sets raw mode; fx reads that line feed as the Enter it was
+// (`src/ui/terminal/cooked_typeahead.zig`).
+test.skipIf(!tmuxAvailable())(
+  "a /new and Enter typed in the cooked tty before fx sets raw mode run, and the launch prompt waits unsent in the new session (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await launchWithEarlyKeys(fixture, "/new\r");
+      await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
       expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);

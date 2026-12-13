@@ -434,7 +434,8 @@ fn tokenize(
 /// still pair with later bytes, so it and everything after it wait. The last
 /// word waits too, since later bytes can still join it, and so does a wide
 /// character at the very end, which a skin tone or a combining mark can still
-/// join (FXC-2779).
+/// join (FXC-2779). `text` is the line as it renders, its terminal-safe copy:
+/// a control byte that the copy escapes can change which marks pair.
 pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
@@ -1648,7 +1649,13 @@ test "every saved input of the decided_open_length fuzz target starts with the l
 fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {
     var input: [max_fuzz_bytes]u8 = undefined;
     const len = smith.slice(&input);
-    try expectDecidedIsShownPrefix(std.testing.allocator, input[0..len]);
+    // fx renders a line only as the terminal-safe copy that
+    // `handleModelLine` makes, so no raw control byte reaches this file.
+    // Rendered raw, an ESC would join the byte after it.
+    var shown_line: std.ArrayList(u8) = .empty;
+    defer shown_line.deinit(std.testing.allocator);
+    try text_utils.appendTerminalSafeText(std.testing.allocator, &shown_line, input[0..len]);
+    try expectDecidedIsShownPrefix(std.testing.allocator, shown_line.items);
 }
 
 /// The decided part of an open line shows the same text as the whole line

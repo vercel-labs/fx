@@ -206,7 +206,10 @@ function styledRows(escapes: string): StyledCell[][] {
       if (line[index] === "\x1b") {
         const rest = line.slice(index);
         const sgr = /^\x1b\[([0-9;:]*)m/.exec(rest);
-        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ?? /^\x1b\[[0-9;?]*[A-Za-z]/.exec(rest);
+        // An OSC, any other CSI, and every other ECMA-35 escape, such as
+        // ESC 7 or ESC ( B, go whole, so no byte of one is left as a cell.
+        const other = sgr ?? /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest) ??
+          /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) ?? /^\x1b[ -/]*[0-~]/.exec(rest);
         if (sgr) style = applyCapturedSgr(style, sgr[1]!);
         index += other ? other[0].length : 1;
         continue;
@@ -230,6 +233,14 @@ function styleOfWord(escapes: string, word: string): CellStyle | null {
 function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
   return got !== null && got.fg === want.fg && got.bg === want.bg && got.bold === want.bold;
 }
+
+// FXC-4280: styledRows left all but the ESC of an escape it did not read, so
+// ESC 7, ESC ( B, or a CSI with an intermediate byte showed as cells.
+test("styledRows leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
+  const rows = styledRows("\x1b[1mab\x1b7c\x1b(Bd\x1b[2 qe\x1b[?25lf");
+  expect(rows.map((cells) => cells.map((cell) => cell.ch).join(""))).toEqual(["abcdef"]);
+  expect(rows[0]!.every((cell) => cell.style.bold)).toBe(true);
+});
 
 /**
  * Checks every cell of the span of words `<prefix>01` to `<prefix><count>`:
@@ -2139,7 +2150,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "the MCP servers that connect at launch show in the status line, not on an activity row, and the footer stays on the last row of a full screen",
+    "the MCP servers that connect at launch show nowhere, and the footer stays on the last row of a full screen",
     async () => {
       const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
       const home = join(root, "home");
@@ -2177,9 +2188,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.kill();
       session = null;
 
-      // A server that is slow to start keeps the status line's count up
-      // until it is ready. Before, an activity row above the composer said
-      // it, and its removal left the footer two rows up with blank rows under it.
+      // A server that is slow to start shows nowhere while it connects: a
+      // healthy server needs nothing from the person. Before, an activity row
+      // above the composer said it, and its removal left the footer two rows
+      // up with blank rows under it; then the status line counted it.
       writeFileSync(
         join(home, ".fx", "mcp.json"),
         JSON.stringify({
@@ -2187,11 +2199,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
             slow: {
               command: process.execPath,
               args: [join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs")],
-              env: { FX_MCP_DISCOVER_DELAY_MS: "3000" },
+              env: { FX_MCP_DISCOVER_DELAY_MS: "3000", FX_MCP_WIRE_LOG: join(root, "wire.jsonl") },
             },
           },
         }),
       );
+      const listed = () => existsSync(join(root, "wire.jsonl")) && readFileSync(join(root, "wire.jsonl"), "utf8").includes('"method":"tools/list"');
       session = await createResizeSession({
         cmd: `${shellQuote(FX_BIN)} --continue`,
         cwd: workspace,
@@ -2202,16 +2215,17 @@ describe.skipIf(SKIP)("tui: resize", () => {
         remainOnExit: true,
       });
       const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
-      const connecting = await session.waitForPane((text) => text.includes("MCP: connecting 1") && text.includes(markers.at(-1)!), 15_000);
-      expect(lastRow(connecting)).toContain("MCP: connecting 1");
-      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
-      const settled = (await session.waitForPane(
-        (text) => !text.includes("MCP: connecting") && lastRow(text).trim() !== "",
-        15_000,
-      )).replace(/\n$/, "").split("\n");
-      expect(settled).toHaveLength(30);
-      expect(findFooterBlocks(settled)).toHaveLength(1);
-      expect(settled.join("\n")).toContain(markers.at(-1)!);
+      await session.waitForPane((text) => text.includes(markers.at(-1)!) && lastRow(text).trim() !== "", 15_000);
+      // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
+      let wrong = "";
+      await session.waitForPane((pane) => {
+        const rows = pane.replace(/\n$/, "").split("\n");
+        const fine = !/MCP: connecting|Connecting \d+ MCP server/.test(pane) && rows.length === 30 &&
+          rows.at(-1)!.trim() !== "" && findFooterBlocks(rows).length === 1 && pane.includes(markers.at(-1)!);
+        if (!fine && wrong === "") wrong = pane;
+        return listed();
+      }, 15_000);
+      expect(wrong).toBe("");
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -3686,9 +3700,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
         minimumHistoryLines: MINIMUM_RESIZE_HISTORY_LINES,
       });
       await session.waitForComposer(10_000);
-      const beforeMarker = "mode set to auto";
-      const afterMarker = "mode set to ask";
-      await session.sendText("/permissions auto");
+      // Two errors that stay in the transcript mark it (a setting's change shows only in the status line).
+      const beforeMarker = "image file not found";
+      const afterMarker = "unsupported image type";
+      await session.sendText("/image /no/such/fx-resize-marker.png");
       await session.waitForText(beforeMarker, 10_000);
 
       await session.sendLiteral("/");
@@ -3724,7 +3739,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
-      await session.sendText("/permissions ask");
+      await session.sendText(`/image ${tracePath}`);
       await session.waitForText(afterMarker, 10_000);
       const finalStage = await session.captureFullScrollback();
       const markerRows = semanticMarkerRows(finalStage, [
@@ -3740,7 +3755,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(
         finalStage
           .split("\n")
-          .some((line) => line.trimStart().startsWith("/permissions")),
+          .some((line) => line.trimStart().startsWith("/image")),
       ).toBe(false);
       writeFileSync(join(root, "scrollback-final.txt"), finalStage);
       writeFileSync(join(root, "pane-final.txt"), `${await session.capturePane()}\n`);
@@ -6001,6 +6016,111 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a paced quoted list keeps each item's marker and indent wherever a tick ends, also after a resize",
+    async () => {
+      // From #6019's deep review (FXC-4307): a pacer tick that ended inside a
+      // quote's rail made the next tick start with a reset and the restore
+      // log, whose closed dim spans from the lines before ended the wrap's
+      // skip of the restore early. The wrap then drew the item as a plain
+      // quote line: rows under the rail, a bullet alone on its row, and a
+      // mark on a tab's blanks. The transcript keeps the paced text, so a
+      // resize drew the same rows. Many items, sent two lines at a time, give
+      // the ticks many rails to end in.
+      const root = mkdtempSync(join(tmpdir(), "fx-paced-quoted-list-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const items = Array.from(
+        { length: 16 },
+        (_, index) => `> - item${String(index + 1).padStart(2, "0")} alpha beta gamma delta epsilon`,
+      );
+      const lines = [
+        "> 12. [ ] task alpha beta gamma delta",
+        ...items.slice(0, 8),
+        "> - superlongwordthatwr more words here",
+        ...items.slice(8),
+        "> - \t\u0301abc def ghi jkl mno pqr stu",
+      ];
+      // Each row of the quote is an item's first row, with its marker, or a
+      // row of its text under the item's text.
+      const badItemRows = (grid: string[]): string[] => {
+        const bad: string[] = [];
+        let indent = -1;
+        for (const row of grid) {
+          if (!row.startsWith("  │ ")) continue;
+          const body = row.slice("  │ ".length);
+          if (body.startsWith("• ")) indent = "• ".length;
+          else if (body.startsWith("12. ☐ ")) indent = "12. ☐ ".length;
+          else if (indent < 0 || !body.startsWith(" ".repeat(indent)) || body[indent] === " ") bad.push(row);
+        }
+        return bad;
+      };
+      const expectItemRows = (grid: string[]): void => {
+        expect(badItemRows(grid)).toEqual([]);
+        expect(grid.filter((row) => row.startsWith("  │ • ")).length).toBe(18);
+        expect(grid.filter((row) => row.startsWith("  │ 12. ☐ ")).length).toBe(1);
+        expect(grid.join("\n")).not.toContain(" \u0301");
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-paced-quoted-list-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "pacer,resize",
+        },
+        stderrPath,
+        width: 24,
+        height: 70,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Stream a long quoted list.");
+      held.send(lines.slice(0, 2).join("\n") + "\n");
+      await session.waitForText("task alpha", TIMEOUT);
+      // The pacer shows a backlog within about 100 ms, so each part gets ticks
+      // of its own.
+      for (let index = 2; index < lines.length; index += 2) {
+        await Bun.sleep(150);
+        held.send(lines.slice(index, index + 2).join("\n") + "\n");
+      }
+      held.send("\n");
+      await session.waitForText("stu", TIMEOUT);
+      held.release("PACED_LIST_DONE\n");
+      await session.waitForReplyAndTurnEnd("PACED_LIST_DONE", TIMEOUT);
+      expectItemRows(await session.capturePaneGrid());
+      // Later ticks opened with the restore log's replay, so ticks did end
+      // inside the quote's styles.
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+
+      await session.resizeWindow(30, 70, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 1);
+      await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
+      expectItemRows(await session.capturePaneGrid());
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "grow keeps the current composer at the wider terminal width",
     async () => {
       session = await launchAt(80, 30);
@@ -6222,6 +6342,110 @@ describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
       expect(sizes.at(-1)).toEqual([100, 40]);
       expect(readFileSync(root.stderrPath, "utf8")).toBe("");
       expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+});
+
+describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
+  // The scrollback's rows, trimmed and joined with spaces, so text that a
+  // short pane wraps reads whole.
+  function joinedRows(scrollback: string): string {
+    return scrollback
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join(" ");
+  }
+
+  function count(text: string, needle: string): number {
+    return text.split(needle).length - 1;
+  }
+
+  async function waitForJoinedCount(
+    s: TmuxSession,
+    needle: string,
+    want: number,
+    timeoutMs = TIMEOUT,
+  ): Promise<string> {
+    const deadline = Date.now() + timeoutMs;
+    let joined = "";
+    while (Date.now() < deadline) {
+      joined = joinedRows(await s.captureFullScrollback());
+      if (count(joined, needle) >= want) return joined;
+      await Bun.sleep(100);
+    }
+    throw new Error(`Timed out waiting for ${want} of ${needle}\n${await s.captureFullScrollback()}`);
+  }
+
+  function shortTerminalEnv(gateway: ReturnType<typeof startFakeGateway>) {
+    return {
+      AI_GATEWAY_API_KEY: "fake-short-terminal-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      NO_COLOR: "1",
+    };
+  }
+
+  test(
+    "a start on a 60x5 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
+    async () => {
+      // The banner and the notice are taller than the 1-row transcript area
+      // at the first frame, so its view starts below them; they are owed and
+      // written later, never counted as in scrollback unwritten (FXC-4058).
+      const rows = Array.from({ length: 20 }, (_, i) => `reply-row-${String(i + 1).padStart(2, "0")}`);
+      const gateway = startFakeGateway([fakeGatewayFinalText(rows.join("\n\n"))]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: { ...shortTerminalEnv(gateway), FX_THEME: "nope" },
+        width: 60,
+        height: 5,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Reply with twenty rows.");
+      await waitForJoinedCount(session, rows[rows.length - 1]!, 1);
+      await session.waitForComposer(TIMEOUT);
+      const joined = joinedRows(await session.captureFullScrollback());
+      expect(count(joined, "Run /help for commands")).toBe(1);
+      expect(count(
+        joined,
+        "FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+      )).toBe(1);
+      for (const row of rows) expect(count(joined, row)).toBe(1);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "/new on a 30x5 pane keeps the old session's rows and writes the new session's banner once",
+    async () => {
+      // `/new` scrolls the old rows into scrollback and clears the
+      // transcript, so the new flow starts unwritten: its first view starts
+      // below the banner rows that a 1-row area cannot hold, and those are
+      // owed, not counted as in scrollback.
+      const gateway = startFakeGateway([fakeGatewayFinalText("old-session-reply")]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: shortTerminalEnv(gateway),
+        width: 30,
+        height: 5,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Say something short.");
+      await waitForJoinedCount(session, "old-session-reply", 1);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/new");
+      const joined = await waitForJoinedCount(session, "/help", 2);
+      await session.waitForComposer(TIMEOUT);
+      const settled = joinedRows(await session.captureFullScrollback());
+      expect(count(settled, "/help")).toBe(2);
+      expect(count(settled, "old-session-reply")).toBe(1);
+      expect(count(joined, "/help")).toBe(2);
     },
     TIMEOUT * 3,
   );

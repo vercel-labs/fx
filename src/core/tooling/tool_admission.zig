@@ -1021,8 +1021,7 @@ fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     if (!std.mem.eql(u8, call.name, "shell") or tool.executor_kind != .terminal) return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     if (!std.mem.eql(u8, tool_args.optionalStringArg(args, "action") orelse "", "interact")) return false;
-    const chars = tool_args.optionalStringArg(args, "chars") orelse return false;
-    return chars.len > 0;
+    return tool_args.shellInteractChars(args) != null;
 }
 
 fn shellInputReceiver(
@@ -4745,6 +4744,29 @@ test "interactive terminal exec approval permits command amendments" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf foreground\"}",
     }, null);
     try std.testing.expect(foreground.amendment_allowed);
+}
+
+test "a shell interact sends input only with chars the shell keeps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input: Input = .{
+        .workspace_root = "/tmp/workspace",
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .tool_registry = test_admission_registry,
+        .worker = &worker,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const Case = struct { chars: []const u8, sends: bool };
+    // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+    for ([_]Case{ .{ .chars = "\"null\"", .sends = false }, .{ .chars = "\"\"", .sends = false }, .{ .chars = "\"y\\n\"", .sends = true } }) |case| {
+        const arguments = try std.mem.concat(arena_state.allocator(), u8, &.{ "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":", case.chars, "}" });
+        errdefer std.debug.print("{s}\n", .{arguments});
+        try std.testing.expectEqual(case.sends, try isShellInputCall(input, arena_state.allocator(), .{ .id = "i", .name = "shell", .arguments_json = arguments }));
+    }
 }
 
 test "interactive command approval keeps activity projection out of permission request" {

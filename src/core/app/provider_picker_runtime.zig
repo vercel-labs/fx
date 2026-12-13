@@ -29,6 +29,10 @@ const app_auth_runtime = @import("app_auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
+
+/// What `Runtime.lateComposerWrite` decides for a write.
+pub const LateComposerWrite = enum { lands, entry_holds_composer, entry_opened_since };
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
@@ -681,6 +685,48 @@ pub fn Runtime(comptime App: type) type {
         pub fn keyFieldTakesKeys(app: *App) bool {
             if (comptime !supported(App)) return false;
             return app.auth.apiKeyInlineActive();
+        }
+
+        /// Whether an API key entry holds the composer now: the inline key
+        /// field, whose line holds it until its key saves, or the sign-in
+        /// picker's staged field while it shows. A staged field that a
+        /// running turn hides waits unseen, and the composer takes the
+        /// person's own keys and pastes then (`composer_menu.SignInPicker.place`).
+        pub fn keyEntryHoldsComposer(app: *App) bool {
+            if (comptime supported(App)) {
+                if (app.input_runtime.picker.key_field_open) return true;
+            }
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "apiKeyEntryActive")) return false;
+            if (!app.auth.apiKeyEntryActive()) return false;
+            return composer_menu.Menus(App).signInPlace(app, agents.screenAgentOf(app)) != .hidden;
+        }
+
+        /// How many key fields have opened so far. The act that starts a
+        /// write, such as a paste, Ctrl+V, or a paste event, keeps the count
+        /// so its result can learn that a key field opened since.
+        pub fn keyEntriesOpened(app: *App) u32 {
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "apiKeyEntriesOpened")) return 0;
+            return app.auth.apiKeyEntriesOpened();
+        }
+
+        pub fn keyFieldOpenedSince(app: *App, opened_at_start: u32) bool {
+            return keyEntriesOpened(app) != opened_at_start;
+        }
+
+        /// The one rule for a write that reaches the composer after the act
+        /// that asked for it: a paste's end, a terminal's reply, or a
+        /// clipboard read (`RULES.md` R1.8, R4.8). It lands only when no key
+        /// entry holds the composer now and no key field opened since the
+        /// act began. A paste or Ctrl+V the person makes while a turn hides
+        /// a staged key field so lands in the composer they see, as typed
+        /// keys do, and a result whose act began before a key field opened
+        /// never lands: the clipboard may hold the key the person copied for
+        /// it (`tests/tla/clipboard_read/ClipboardRead.tla` KeyFieldUntouched,
+        /// NoWriteAfterKeyFieldOpened).
+        pub fn lateComposerWrite(app: *App, key_field_opened_since: bool) LateComposerWrite {
+            if (keyEntryHoldsComposer(app)) return .entry_holds_composer;
+            if (key_field_opened_since) return .entry_opened_since;
+            return .lands;
         }
 
         /// Closes the key column once nothing holds it open: the field took
@@ -2384,25 +2430,7 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // What began in the step of each answer to Enter on oauth, and what the
     // ambient OIDC token was then: there to switch to, already the
     // credential in use, or not there at all.
-    const outcome_count = @typeInfo(TeamOutcome).@"enum".field_names.len;
-    var vercel_sign_ins_by_outcome: [outcome_count]usize = @splat(0);
-    var oidc_switches_by_outcome: [outcome_count]usize = @splat(0);
-    var fx_login_switches_by_outcome: [outcome_count]usize = @splat(0);
-    var token_answers_by_outcome: [outcome_count]usize = @splat(0);
-    var token_in_use_answers_by_outcome: [outcome_count]usize = @splat(0);
-    var no_token_answers_by_outcome: [outcome_count]usize = @splat(0);
-    var oidc_switches_with_token_in_use: usize = 0;
-    // Answers that switch to a token there (`needs_sign_in`, `blocked`) while
-    // another credential is in use, by that credential, and the switches
-    // they began.
-    var token_beside_login_answers: usize = 0;
-    var token_beside_key_answers: usize = 0;
-    var token_beside_gateway_key_answers: usize = 0;
-    var token_beside_plan_answers: usize = 0;
-    var token_beside_other_answers: usize = 0;
-    // Vercel sign-ins on `needs_sign_in` answers with no token at all.
-    var vercel_sign_ins_with_no_token: usize = 0;
-    var oidc_switches_beside_other: usize = 0;
+    var tally: OauthTally = .{};
     // A team list that arrives and could not load answers too, through
     // `continueOauthChoice`, in a step with no answer to Enter on oauth.
     var failed_lists_taken: usize = 0;
@@ -2506,29 +2534,14 @@ test "a /provider column follows its text whatever edits and picker keys made it
                 if (after == outcomes) continue;
                 try std.testing.expectEqual(outcomes + 1, after);
                 team_outcomes_seen[outcome] += 1;
-                vercel_sign_ins_by_outcome[outcome] += vercel_began;
-                oidc_switches_by_outcome[outcome] += oidc_switched;
-                fx_login_switches_by_outcome[outcome] += fx_login_switched;
-                if (!token_there) {
-                    no_token_answers_by_outcome[outcome] += 1;
-                    if (outcome == @backingInt(TeamOutcome.needs_sign_in)) vercel_sign_ins_with_no_token += vercel_began;
-                } else if (token_in_use) {
-                    token_in_use_answers_by_outcome[outcome] += 1;
-                    oidc_switches_with_token_in_use += oidc_switched;
-                } else {
-                    token_answers_by_outcome[outcome] += 1;
-                    const switches_to_token = outcome == @backingInt(TeamOutcome.needs_sign_in) or outcome == @backingInt(TeamOutcome.blocked);
-                    if (switches_to_token) if (source_before) |other| {
-                        switch (other) {
-                            .fx_login => token_beside_login_answers += 1,
-                            .stored_key => token_beside_key_answers += 1,
-                            .ai_gateway_api_key => token_beside_gateway_key_answers += 1,
-                            .google_subscription => token_beside_plan_answers += 1,
-                            else => token_beside_other_answers += 1,
-                        }
-                        oidc_switches_beside_other += oidc_switched;
-                    };
-                }
+                tally.record(outcome, .{
+                    .token_there = token_there,
+                    .token_in_use = token_in_use,
+                    .source_before = source_before,
+                    .vercel_began = vercel_began,
+                    .oidc_switched = oidc_switched,
+                    .fx_login_switched = fx_login_switched,
+                });
                 oauth_answered = true;
             }
             const list_failed = edited.auth.team_list_failures - list_failures_before;
@@ -2584,6 +2597,20 @@ test "a /provider column follows its text whatever edits and picker keys made it
         google_sign_ins += edited.auth.google_sign_ins;
         handoffs += edited.auth.handoffs;
     }
+    const vercel_sign_ins_by_outcome = tally.vercel_sign_ins_by_outcome;
+    const oidc_switches_by_outcome = tally.oidc_switches_by_outcome;
+    const fx_login_switches_by_outcome = tally.fx_login_switches_by_outcome;
+    const token_answers_by_outcome = tally.token_answers_by_outcome;
+    const token_in_use_answers_by_outcome = tally.token_in_use_answers_by_outcome;
+    const no_token_answers_by_outcome = tally.no_token_answers_by_outcome;
+    const oidc_switches_with_token_in_use = tally.oidc_switches_with_token_in_use;
+    const token_beside_login_answers = tally.token_beside_login_answers;
+    const token_beside_key_answers = tally.token_beside_key_answers;
+    const token_beside_gateway_key_answers = tally.token_beside_gateway_key_answers;
+    const token_beside_plan_answers = tally.token_beside_plan_answers;
+    const token_beside_other_answers = tally.token_beside_other_answers;
+    const vercel_sign_ins_with_no_token = tally.vercel_sign_ins_with_no_token;
+    const oidc_switches_beside_other = tally.oidc_switches_beside_other;
     // An edit reaches the key column only while its key saves: the open
     // field takes every key.
     for (edited_in, 0..) |count, stage| {
@@ -2633,7 +2660,9 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // OIDC token that is not the credential already. Else `needs_sign_in`
     // opens a Vercel sign-in and `blocked` does nothing. A list that cannot
     // load (`unavailable`) keeps the login: one switch to it. A list that
-    // loads, or arrives later in this walk, does none of these.
+    // loads, at once or when it arrives later in this walk, does none of
+    // these; a list that arrives later and cannot load keeps the login too,
+    // checked below with the lists that could not load.
     for (vercel_sign_ins_by_outcome, oidc_switches_by_outcome, fx_login_switches_by_outcome, token_answers_by_outcome, team_outcomes_seen, 0..) |began, switched, kept_login, with_token, seen, index| {
         const outcome: TeamOutcome = @fromBackingInt(@intCast(index));
         const expected_sign_ins: usize = switch (outcome) {
@@ -2722,6 +2751,76 @@ test "a /provider column follows its text whatever edits and picker keys made it
     try std.testing.expectEqual(@as(usize, 0), oidc_switches_with_no_outcome);
     try std.testing.expectEqual(@as(usize, 0), fx_login_switches_with_no_outcome);
 }
+
+/// What the `/provider` walk counts for each answer to Enter on oauth: what
+/// began in that step, by answer, and by what the ambient OIDC token was then:
+/// there to switch to, already the credential in use, or not there at all.
+const OauthTally = struct {
+    const outcome_count = @typeInfo(TeamOutcome).@"enum".field_names.len;
+
+    vercel_sign_ins_by_outcome: [outcome_count]usize = @splat(0),
+    oidc_switches_by_outcome: [outcome_count]usize = @splat(0),
+    fx_login_switches_by_outcome: [outcome_count]usize = @splat(0),
+    token_answers_by_outcome: [outcome_count]usize = @splat(0),
+    token_in_use_answers_by_outcome: [outcome_count]usize = @splat(0),
+    no_token_answers_by_outcome: [outcome_count]usize = @splat(0),
+    oidc_switches_with_token_in_use: usize = 0,
+    /// Answers that switch to a token there (`needs_sign_in`, `blocked`)
+    /// while another credential is in use, by that credential, and the
+    /// switches they began.
+    token_beside_login_answers: usize = 0,
+    token_beside_key_answers: usize = 0,
+    token_beside_gateway_key_answers: usize = 0,
+    token_beside_plan_answers: usize = 0,
+    token_beside_other_answers: usize = 0,
+    oidc_switches_beside_other: usize = 0,
+    /// Vercel sign-ins on `needs_sign_in` answers with no token at all.
+    vercel_sign_ins_with_no_token: usize = 0,
+
+    /// One step's facts, from the walk's own state before the step, and what
+    /// the step began.
+    const Step = struct {
+        token_there: bool,
+        token_in_use: bool,
+        source_before: ?credentials.Source,
+        vercel_began: usize,
+        oidc_switched: usize,
+        fx_login_switched: usize,
+    };
+
+    /// Counts one answer to Enter on oauth, `outcome`, and what its step began.
+    fn record(self: *OauthTally, outcome: usize, step: Step) void {
+        self.vercel_sign_ins_by_outcome[outcome] += step.vercel_began;
+        self.oidc_switches_by_outcome[outcome] += step.oidc_switched;
+        self.fx_login_switches_by_outcome[outcome] += step.fx_login_switched;
+        if (!step.token_there) {
+            self.no_token_answers_by_outcome[outcome] += 1;
+            if (outcome == @backingInt(TeamOutcome.needs_sign_in)) self.vercel_sign_ins_with_no_token += step.vercel_began;
+            return;
+        }
+        if (step.token_in_use) {
+            self.token_in_use_answers_by_outcome[outcome] += 1;
+            self.oidc_switches_with_token_in_use += step.oidc_switched;
+            return;
+        }
+        self.token_answers_by_outcome[outcome] += 1;
+        const switches_to_token = outcome == @backingInt(TeamOutcome.needs_sign_in) or outcome == @backingInt(TeamOutcome.blocked);
+        if (!switches_to_token) return;
+        const other = step.source_before orelse return;
+        self.recordBeside(other);
+        self.oidc_switches_beside_other += step.oidc_switched;
+    }
+
+    fn recordBeside(self: *OauthTally, other: credentials.Source) void {
+        switch (other) {
+            .fx_login => self.token_beside_login_answers += 1,
+            .stored_key => self.token_beside_key_answers += 1,
+            .ai_gateway_api_key => self.token_beside_gateway_key_answers += 1,
+            .google_subscription => self.token_beside_plan_answers += 1,
+            else => self.token_beside_other_answers += 1,
+        }
+    }
+};
 
 /// Whether Enter on `query` would pick the Google plan: the method column,
 /// with `plan` as the row Enter acts on (`Runtime.selectedIndex`).

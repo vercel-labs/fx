@@ -734,7 +734,7 @@ pub fn streamPrepared(
 
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [send_buffer_bytes]u8 = undefined;
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
     try body_writer.writer.writeAll(payload);
     try body_writer.end();
@@ -743,6 +743,7 @@ pub fn streamPrepared(
 
     if (watch.armHead()) |err| return err;
     var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
 
     if (response.head.status != .ok) {

@@ -14,6 +14,8 @@ const Allocator = std.mem.Allocator;
 
 pub const native_opener = host.UrlOpener{
     .open_fn = openUrlForHost,
+    // As `launchUrl` does: only these start a launcher.
+    .starts_child = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux,
 };
 
 fn openUrlForHost(_: ?*anyopaque, alloc: Allocator, url: []const u8) host.UrlOpenError!bool {

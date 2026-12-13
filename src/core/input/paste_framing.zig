@@ -1,6 +1,7 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const suffix_shape = @import("suffix_shape.zig");
 
 const Allocator = std.mem.Allocator;
 const paste_start_marker = "\x1b[200~";
@@ -16,6 +17,9 @@ pub const Owner = enum {
     /// The `/login` key field or a device sign-in. Its text goes to the key
     /// field when the paste ends; a device sign-in has no text field.
     auth_picker,
+    /// A compact command menu, which draws in the composer's place and takes
+    /// no text: the paste is counted, never kept, and dropped with a notice.
+    compact_menu,
 };
 
 /// How long a paste that ends on a stall may wait for its next read. A paste
@@ -49,7 +53,7 @@ pub const InputLimits = struct {
     pub fn forOwner(self: InputLimits, owner: Owner) usize {
         return switch (owner) {
             .composer => self.composer_bytes,
-            .none, .decision_prompt, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.decision_bytes,
+            .none, .decision_prompt, .question_freeform, .approval_amendment, .auth_code, .auth_picker, .compact_menu => self.decision_bytes,
         };
     }
 };
@@ -107,7 +111,7 @@ fn acceptsPastedByte(owner: Owner, byte: u8) bool {
         .question_freeform => byte == '\r' or byte == '\n' or is_printable,
         .approval_amendment => byte == '\r' or byte == '\n' or byte == '\t' or is_printable,
         .auth_code, .auth_picker => is_printable,
-        .none, .decision_prompt => false,
+        .none, .decision_prompt, .compact_menu => false,
     };
 }
 
@@ -120,6 +124,8 @@ pub const State = struct {
     /// The suffix bytes that were whole replies the terminal owed fx
     /// (`noteSuffixReply`), counted in `unsafe_suffix_bytes` too.
     reply_suffix_bytes: usize = 0,
+    /// What the suffix bytes were, by kind, for the trace (`suffix_shape.zig`).
+    suffix: suffix_shape.Shape = .{},
     /// How much of a start marker came right after the end marker.
     continuation_match_len: usize = 0,
     end_match_len: usize = 0,
@@ -137,6 +143,9 @@ pub const State = struct {
     seen_bytes_at_last: usize = 0,
     /// Every byte the paste has seen, its end marker included.
     seen_bytes: usize = 0,
+    /// How many key fields had opened when the paste began, which its owner
+    /// gives (`input_paste_runtime.PasteCaptureTarget`) and reads at its end.
+    key_entries_opened: u32 = 0,
     buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
@@ -232,7 +241,7 @@ pub const State = struct {
 
         switch (self.owner) {
             .none => return,
-            .decision_prompt => {},
+            .decision_prompt, .compact_menu => {},
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 if (byte == 0x1b) {
                     self.end_candidate_buffer_len = self.buffer.items.len;
@@ -246,7 +255,7 @@ pub const State = struct {
 
         switch (self.owner) {
             .none => {},
-            .decision_prompt => self.decision_bytes -|= paste_end_marker.len,
+            .decision_prompt, .compact_menu => self.decision_bytes -|= paste_end_marker.len,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.buffer.items.len = @min(
                     self.buffer.items.len,
@@ -289,6 +298,13 @@ pub const State = struct {
         self.reply_suffix_bytes += len;
     }
 
+    /// What the bytes after the end marker were, by kind: whole terminal reports, or other bytes such as keys.
+    pub fn suffixShape(self: *const State) suffix_shape.Shape {
+        var shape = self.suffix;
+        shape.finish();
+        return shape;
+    }
+
     /// Whether the open paste's end marker came, so each byte it takes now is
     /// part of its suffix, or the start of its next block.
     pub fn afterEndMarker(self: *const State) bool {
@@ -303,7 +319,7 @@ pub const State = struct {
     pub fn byteCount(self: *const State) usize {
         return switch (self.owner) {
             .none => 0,
-            .decision_prompt => self.decision_bytes,
+            .decision_prompt, .compact_menu => self.decision_bytes,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => self.buffer.items.len,
         };
     }
@@ -389,8 +405,8 @@ pub const State = struct {
                 if (self.decision_bytes > 0) {
                     debug_trace.logf(
                         "input",
-                        "decision prompt paste dropped bytes={d} reason=new_paste_stale_state",
-                        .{self.decision_bytes},
+                        "{s} paste dropped bytes={d} reason=new_paste_stale_state",
+                        .{ ownerLabel(if (self.owner == .compact_menu) .compact_menu else .decision_prompt), self.decision_bytes },
                     );
                 }
                 if (self.carried_bytes > 0) {
@@ -403,10 +419,10 @@ pub const State = struct {
             },
             .decision_prompt_active, .session_reset, .shutdown => {
                 switch (self.owner) {
-                    .decision_prompt => debug_trace.logf(
+                    .decision_prompt, .compact_menu => debug_trace.logf(
                         "input",
-                        "decision prompt paste dropped bytes={d} reason={s}",
-                        .{ self.decision_bytes, resetReasonName(reason) },
+                        "{s} paste dropped bytes={d} reason={s}",
+                        .{ ownerLabel(self.owner), self.decision_bytes, resetReasonName(reason) },
                     ),
                     .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                         if (self.carried_bytes > 0) {
@@ -433,6 +449,7 @@ pub const State = struct {
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
         self.reply_suffix_bytes = 0;
+        self.suffix = .{};
         self.continuation_match_len = 0;
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
@@ -454,7 +471,7 @@ pub const State = struct {
     ) Allocator.Error!void {
         switch (self.owner) {
             .none => return,
-            .decision_prompt => self.decision_bytes +|= 1,
+            .decision_prompt, .compact_menu => self.decision_bytes +|= 1,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.carried_bytes +|= 1;
                 const captured_byte: u8 = if (self.owner == .question_freeform and byte == '\t')
@@ -486,6 +503,7 @@ pub const State = struct {
     fn advanceContinuationMatcher(self: *State, byte: u8) bool {
         const opens_suffix = self.unsafe_suffix_bytes == self.continuation_match_len;
         self.unsafe_suffix_bytes +|= 1;
+        self.suffix.feed(byte);
         if (!opens_suffix or byte != paste_start_marker[self.continuation_match_len]) {
             self.continuation_match_len = 0;
             return false;
@@ -507,6 +525,7 @@ pub const State = struct {
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
         self.reply_suffix_bytes = 0;
+        self.suffix = .{};
         self.continuation_match_len = 0;
     }
 
@@ -548,6 +567,7 @@ fn ownerLabel(owner: Owner) []const u8 {
         .approval_amendment => "approval amendment",
         .auth_code => "authorization code",
         .auth_picker => "sign-in",
+        .compact_menu => "compact menu",
     };
 }
 

@@ -5,6 +5,7 @@
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, createMemoryPersistence, FxFencedError, FxJournalVersionError } from "../node.js";
@@ -1743,11 +1744,14 @@ async function cancelWhileHeld(backend) {
 }
 
 // `tests/tla/sdk/CancelMark.tla` `HearCancel`, `Store` and `SayCancelled`,
-// whose rule `SaidAfterMark` this checks against the engine. The native core
-// takes the cancel on its reader while the turn's request is open, so the
-// mark goes ahead of the end. The web core reads no ACP message while a
-// prompt runs: a cancel that aborts the open request ends the turn in the
-// same step, so there its end is the first record of the cancel.
+// whose rule `SaidAfterMark` this checks against the engine. On the native
+// core, `turn.cancel()` aborts only the host's own fetch and leaves the
+// core's side of the turn's open request to the core: the core takes the
+// cancel on its reader, marks the turn, and only then ends the request, so
+// the mark goes ahead of the end whenever the cancel arrives (`CancelEnd`,
+// and the test of a late cancel below). The web core reads no ACP message while a prompt runs: there the
+// host's cancel aborts the open request and ends the turn in the same step,
+// so its end is the first record of the cancel.
 test("a turn's result says cancelled only once its cancel is stored, ahead of its end on the native core", async () => {
   for (const backend of [sourceBackend, targetBackend]) {
     const { result, cancelStoredAtResult, events } = await cancelWhileHeld(backend);
@@ -1789,6 +1793,87 @@ test("a process that dies after a turn's cancel never continues the turn: resume
   assert.equal((await run(resumed, "after the cancel")).result.stopReason, "end_turn");
   await resumed.close();
   assertContiguous(crashed.events);
+});
+
+// `tests/tla/sdk/CancelMark.tla` `HostCancel`, `HearCancel` and `CancelEnd`:
+// planted bug AbortFirst. The addon holds the turn's `session/cancel` on its
+// way to the native core. When the core's side of the open request is still
+// open after `cancel()`, the cancel goes on at once: the core marks the turn,
+// and only then ends the request, so the turn ends cancelled. A host that
+// ended the core's side as it cancelled lets the failed request end the turn
+// on its own, as a finished turn with no mark; the cancel reaches the core
+// only after that and finds no turn to mark.
+test("a cancel the native core takes late still ends the turn cancelled, with its mark ahead of its end", async () => {
+  const nativeModule = createRequire(import.meta.url)(addon);
+  let holding = true;
+  let heldCancel = null;
+  let open = null;
+  const nativeAddon = {
+    ...nativeModule,
+    takeCoreFetch(core) {
+      const fetchRequest = nativeModule.takeCoreFetch(core);
+      if (fetchRequest) open = { core, handle: JSON.parse(fetchRequest.request.toString("utf8")).handle };
+      return fetchRequest;
+    },
+    writeCore(core, data) {
+      if (holding && data.includes('"method":"session/cancel"')) {
+        heldCancel = () => nativeModule.writeCore(core, data);
+        return undefined;
+      }
+      return nativeModule.writeCore(core, data);
+    },
+  };
+  let sawAnswer;
+  const answered = new Promise((resolveAnswer) => { sawAnswer = resolveAnswer; });
+  // The core's answer to the prompt: a stop reason, or the error of a request
+  // that failed.
+  const onEvent = (event) => {
+    if (event.type !== "acp.receive" || event.message?.id === undefined) return;
+    if (typeof event.message.result?.stopReason === "string" || event.message.error !== undefined) sawAnswer();
+  };
+  const journal = eventJournal();
+  const agent = await createFxEngine(options("native", journal, { onEvent, nativeAddon }));
+  hold.armed = true;
+  const requestHeld = new Promise((resolveHeld) => { hold.onHeld = resolveHeld; });
+  const turn = agent.prompt("use the tool, then hold");
+  const drained = (async () => { for await (const _ of turn) {} })();
+  // The tool step is done and the next model request is open.
+  await requestHeld;
+  hold.onHeld = null;
+  turn.cancel();
+  holding = false;
+  assert.equal(typeof heldCancel, "function", "the addon held the cancel");
+  const coreSideOpen = nativeModule.coreFetchDisposition(open.core, open.handle) === 1;
+  if (!coreSideOpen) await answered;
+  heldCancel();
+  const result = await turn.result;
+  await drained;
+  for (const response of hold.responses.splice(0)) response.destroy();
+  await agent.close();
+  const events = journal.events;
+  const committed = events.filter((event) => event.type === "turn_committed").at(-1);
+  const types = `the core's side ${coreSideOpen ? "stayed open" : "ended"} at cancel(): ${events.map((event) => event.type).join(",")}; end ${JSON.stringify(committed?.data).slice(0, 200)}`;
+  assert.equal(result.stopReason, "cancelled", types);
+  const mark = events.findIndex((event) => event.type === "turn_cancelling");
+  const end = events.findIndex(endsTurn);
+  assert.ok(mark >= 0 && end > mark, `the mark is stored ahead of the turn's end; ${types}`);
+  assert.equal(committed?.data?.kind, "interrupted", types);
+  assert.equal(committed?.data?.terminal_reason, "cancelled", types);
+  assert.equal(coreSideOpen, true, `cancel() left the core's side of the request to the core; ${types}`);
+  // The ended turn is not resumed.
+  const reopened = await createFxEngine(options(targetBackend, eventJournal(events)));
+  assert.equal(reopened.resume(), null, types);
+  await reopened.close();
+  // A process that died before the turn's end was stored never continues it.
+  const crashed = eventJournal(events.slice(0, end));
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  const before = requests.length;
+  const again = resumed.resume();
+  assert.ok(again, `the open turn is there to end; ${types}`);
+  for await (const _ of again) {}
+  assert.equal((await again.result).stopReason, "cancelled", types);
+  assert.equal(requests.length - before, 0, `a cancelled turn sends no model request; ${types}`);
+  await resumed.close();
 });
 
 // A new prompt after the crash, instead of a resume, ends the marked turn as

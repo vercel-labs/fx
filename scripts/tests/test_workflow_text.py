@@ -11,8 +11,10 @@ from scripts.tests.workflow_text import (
     comment_out,
     has_line,
     read_workflow,
+    step_index,
     workflow_files,
     workflow_jobs,
+    workflow_step,
 )
 
 
@@ -150,6 +152,37 @@ class WorkflowJobsTests(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 with self.assertRaises(AssertionError):
                     workflow_jobs(workflow)
+
+
+class WorkflowStepTests(unittest.TestCase):
+    STEP = "      - name: Build\n"
+
+    def test_a_deeper_name_line_is_not_the_step(self) -> None:
+        # The deep review of #5903: a step was found anywhere its name line
+        # was a substring, so a deeper copy in a block scalar came first.
+        workflow = (
+            "    steps:\n"
+            "      - name: Note\n"
+            "        run: |\n"
+            "          echo one\n"
+            "        - name: Build\n"
+            "          - name: Build\n"
+            "      - name: Build\n"
+            "        run: make\n"
+        )
+        self.assertEqual("        run: make\n", workflow_step(workflow, self.STEP))
+
+    def test_only_a_deeper_name_line_is_no_step(self) -> None:
+        workflow = "    steps:\n      - name: Note\n        run: |\n          - name: Build\n"
+        with self.assertRaises(ValueError):
+            workflow_step(workflow, self.STEP)
+
+    def test_step_index_finds_the_whole_line_or_raises(self) -> None:
+        workflow = "    steps:\n      - name: Note\n        run: |\n          - name: Build\n"
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            step_index(workflow, self.STEP)
+        real = workflow + self.STEP
+        self.assertEqual(len(workflow), step_index(real, self.STEP))
 
 
 class ReadWorkflowTests(unittest.TestCase):

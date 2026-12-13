@@ -57,7 +57,29 @@ pub const TickCallbacks = struct {
     /// Shows the first word pieces of the tail with this id while it reveals,
     /// with `emit_ctx`; 0 words clears the tail.
     tail_cut_fn: ?*const fn (*anyopaque, u64, usize) anyerror!void = null,
+    /// The screen's rows and columns. With 0 rows every backlog is paced; with
+    /// 0 columns a line counts as one row.
+    screen_rows: usize = 0,
+    screen_cols: usize = 0,
 };
+
+/// Whether the text waiting to show needs more rows than the screen shows,
+/// counted after wrapping at the screen's width. Its first rows would scroll
+/// off during a paced reveal, where nobody can read them move, so pacing it
+/// would only delay the reply (`tests/tla/assistant_stream/StreamTail.tla`
+/// BurstShowsAtOnce).
+fn backlogOverflowsScreen(waiting: []const u8, screen_rows: usize, screen_cols: usize) bool {
+    if (screen_rows == 0) return false;
+    var rows: usize = 0;
+    var lines = std.mem.splitScalar(u8, waiting, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 and lines.index == null) break;
+        const width = display_width.visibleWidthIgnoringAnsi(line);
+        rows += if (screen_cols == 0 or width == 0) 1 else @divCeil(width, screen_cols);
+        if (rows > screen_rows) return true;
+    }
+    return false;
+}
 
 /// One word step of a model chunk. Its text ends at `released_target`, and
 /// the screen then shows the first `cut_words` word pieces of the chunk's
@@ -1407,10 +1429,11 @@ pub const AssistantPacer = struct {
             (self.deferred_started_ns.? + reveal_finish_window_ns) - now_ns
         else
             null;
+        const overflows_screen = backlogOverflowsScreen(self.pending.items, cb.screen_rows, cb.screen_cols);
         if (tail_count > 0) {
             const age_steps = self.expiredTailSlotCount(now_ns);
             const plan = revealPlan(tail_count, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, age_steps);
-            const k = @min(tail_count, plan.steps);
+            const k = if (overflows_screen) tail_count else @min(tail_count, plan.steps);
             if (k == 0) return;
 
             const target_slot = self.tailAt(k - 1);
@@ -1445,13 +1468,13 @@ pub const AssistantPacer = struct {
                 self.prev_word_backlog = 0;
                 debug_trace.logf(
                     "pacer",
-                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
-                    .{ k, tail_count, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null) },
+                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d} overflows_screen={d}",
+                    .{ k, tail_count, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null), @intFromBool(overflows_screen) },
                 );
             }
         } else {
             const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, self.expiredWordCount(now_ns));
-            const k = @min(word_backlog_at_entry, plan.steps);
+            const k = if (overflows_screen) word_backlog_at_entry else @min(word_backlog_at_entry, plan.steps);
             if (k == 0) return;
 
             const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
@@ -1464,8 +1487,8 @@ pub const AssistantPacer = struct {
                 self.dropOldestWords(k);
                 debug_trace.logf(
                     "pacer",
-                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
-                    .{ k, word_backlog_at_entry, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null) },
+                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d} overflows_screen={d}",
+                    .{ k, word_backlog_at_entry, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null), @intFromBool(overflows_screen) },
                 );
             }
             if (self.deferred_presentation != null and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
@@ -3383,6 +3406,64 @@ fn logRestoreAfter(text: []const u8, buf: *[RestoreLog.max_bytes]u8) []const u8 
     var pacer = AssistantPacer{};
     pacer.updateSgrFromEmitted(text);
     return buf[0..pacer.restore_log.writeRestore(buf)];
+}
+
+// From #6019's deep review (FXC-4307): a tick that ended inside a quote's
+// rail or a list's marker made the next one start with a reset and the
+// restore log, whose closed dim spans from the lines before ended the
+// wrap's skip of the restore early. So the wrap took a close inside the
+// restore for the rail's, missed the list marker after it, and drew the
+// item's rows as plain quote rows: rows that start under the rail, a
+// bullet alone on its row, and a mark on a tab's blanks.
+test "a paced quoted list draws the rows of the text it paces wherever a tick ends" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    const bullet = "\x1b[2m\xe2\x80\xa2 \x1b[22m";
+    const box = "\x1b[2m\xe2\x98\x90 \x1b[22m";
+    const text = rail ++ bullet ++ "first item alpha beta gamma\n" ++
+        rail ++ "\x1b[2m12.\x1b[22m " ++ box ++ "task alpha beta gamma\n" ++
+        rail ++ bullet ++ "superlongwordthatwr more words here\n" ++
+        rail ++ bullet ++ "\t\u{301}abc def ghi";
+    for ([_]u16{ 14, 22 }) |cols| {
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        for (1..text.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text[0..split]) != split) continue;
+            var pacer: AssistantPacer = .{};
+            defer pacer.deinit(alloc);
+            var cap: TestCapture = .{};
+            defer cap.deinit();
+            try pacer.enqueue(alloc, text);
+            try pacer.emitLen(cap.callbacks(), split);
+            try pacer.emitLen(cap.callbacks(), text.len - split);
+            const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+            defer alloc.free(got);
+            const got_cells = try cellsWithoutEscapes(alloc, got);
+            defer alloc.free(got_cells);
+            errdefer std.debug.print("tick ends after {f} at {d} columns\n", .{ std.zig.fmtString(text[0..split]), cols });
+            try std.testing.expectEqualStrings(want_cells, got_cells);
+        }
+    }
+}
+
+/// `rows` without their escapes: the characters and marks they draw, and
+/// their line breaks. Test helper; the caller owns it.
+fn cellsWithoutEscapes(alloc: Allocator, rows: []const u8) ![]u8 {
+    var cells: std.ArrayList(u8) = .empty;
+    errdefer cells.deinit(alloc);
+    var index: usize = 0;
+    while (index < rows.len) {
+        if (rows[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(rows, index), index + 1);
+            continue;
+        }
+        try cells.append(alloc, rows[index]);
+        index += 1;
+    }
+    return cells.toOwnedSlice(alloc);
 }
 
 test "a user link or inline code style with an attribute retints on a live theme flip" {
@@ -5476,6 +5557,93 @@ fn expectRevealsInTerms(alloc: Allocator, reply: []const u8, words: usize, parts
             .random => @as(i128, random.intRangeAtMost(u32, 5_000, 60_000)) * std.time.ns_per_us,
         };
     }
+}
+
+fn appendReplyLines(alloc: Allocator, pacer: *AssistantPacer, out: *std.ArrayList(u8), count: usize) !void {
+    for (0..count) |i| {
+        var line_buf: [32]u8 = undefined;
+        const line = try std.mem.print(&line_buf, "item {d} of the reply\n", .{i + 1});
+        try pacer.enqueue(alloc, line);
+        try out.appendSlice(alloc, line);
+    }
+}
+
+test "a backlog with more lines than the screen shows is revealed in one tick" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    try appendReplyLines(alloc, &pacer, &expected, 50);
+
+    var cb = cap.callbacks();
+    cb.screen_rows = 40;
+    cb.screen_cols = 80;
+    try pacer.tick(alloc, 0, cb);
+    try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
+    try std.testing.expect(!pacer.hasPendingText());
+}
+
+test "a chunk whose text holds more lines than the screen shows is due in one tick" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    try appendReplyLines(alloc, &pacer, &expected, 50);
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = AssistantPacer.countPendingWords(expected.items) });
+
+    var cb = cap.callbacks();
+    cb.screen_rows = 40;
+    cb.screen_cols = 80;
+    try pacer.tick(alloc, reveal_frame_ns, cb);
+    try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
+    try std.testing.expect(!pacer.hasTail());
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
+}
+
+test "a paragraph that wraps past the screen's rows is revealed in one tick" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    // 500 words of 6 cells wrap to 38 rows of 80 columns, with no line break.
+    for (0..500) |_| try expected.appendSlice(alloc, "words ");
+    try expected.appendSlice(alloc, "end\n");
+    try pacer.enqueue(alloc, expected.items);
+
+    var cb = cap.callbacks();
+    cb.screen_rows = 30;
+    cb.screen_cols = 80;
+    try pacer.tick(alloc, 0, cb);
+    try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
+    try std.testing.expect(!pacer.hasPendingText());
+}
+
+test "a backlog that fits on the screen keeps its word-by-word reveal" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(alloc);
+    try appendReplyLines(alloc, &pacer, &lines, 10);
+
+    var cb = cap.callbacks();
+    cb.screen_rows = 40;
+    cb.screen_cols = 80;
+    try pacer.tick(alloc, 0, cb);
+    try std.testing.expect(cap.emitted.items.len > 0);
+    try std.testing.expect(pacer.hasPendingText());
 }
 
 const StepJumpCapture = struct {

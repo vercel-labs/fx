@@ -21,6 +21,11 @@
 #   text-to-screen   Ctrl+V's text goes to the agent on screen         ImageToRequester
 #   paste-reads-text /paste pastes clipboard text with no image        PasteStaysImageOnly
 #   no-key-check     a read lands while a key field takes keys         KeyFieldUntouched
+#   inline-only      a read lands over the staged key field            KeyFieldUntouched
+#   no-open-mark     a read lands that a key field opened during,      NoWriteAfterKeyFieldOpened
+#                    once the field closed or while a turn hides it
+#   hidden-drops     the person's own read is dropped while a turn     DropOnlyWhenClosed
+#                    hides a staged key field
 #
 # The trace-*.cfg configs check TraceClipboardRead, the checker the driver
 # uses, on the sample runs in ClipboardTraces.tla: four runs of the design
@@ -55,6 +60,9 @@ ClipboardRead clipboard-read-mutation-silent-drop EveryReadSettles
 ClipboardRead clipboard-read-mutation-text-to-screen ImageToRequester
 ClipboardRead clipboard-read-mutation-paste-reads-text PasteStaysImageOnly
 ClipboardRead clipboard-read-mutation-no-key-check KeyFieldUntouched
+ClipboardRead clipboard-read-mutation-inline-only KeyFieldUntouched
+ClipboardRead clipboard-read-mutation-no-open-mark NoWriteAfterKeyFieldOpened
+ClipboardRead clipboard-read-mutation-hidden-drops DropOnlyWhenClosed
 TraceClipboardRead trace-image -
 TraceClipboardRead trace-timeout -
 TraceClipboardRead trace-quit -

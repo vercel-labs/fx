@@ -52,9 +52,9 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
-import { tapeBytes } from "./render-lab/joined-stdout";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
-import { writtenBytes, writtenBytesAfterExit } from "./tape-writes";
+import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
@@ -211,7 +211,9 @@ function withoutEscapes(text: string): string {
 // whose final byte is from `@` to `_`, so ESC 7, ESC 8, ESC =, ESC >, ESC c,
 // and ESC ( B left a byte as text, joined to the word after it.
 test("withoutEscapes leaves no byte of an escape as text", () => {
-  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
+  // ESC 0 and ESC ~ are the first and last final bytes, and ESC $ ( B has
+  // two intermediates (FXC-4133).
+  const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b0", "\x1b~", "\x1b$(B", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
   for (const escape of escapes) expect(withoutEscapes(`pa01${escape}pa02`), JSON.stringify(escape)).toBe("pa01pa02");
 });
 
@@ -227,14 +229,31 @@ function tapesShowed(tapes: readonly string[], texts: readonly string[], framesR
       const screen = grid.join("\n");
       for (const text of texts) if (screen.includes(text)) seen.add(text);
     }
-    for (const frame of readTapeFrames(tape, { ignoreTruncatedTail: true })) {
-      if (frame.kind !== 1) continue;
-      const written = withoutEscapes(frame.payload.toString("utf8"));
-      for (const text of texts) if (written.includes(text)) seen.add(text);
-    }
+    // fx's writes, joined, so a text that two writes split reads whole
+    // (FXC-4165).
+    const joined = joinStdout(readTapeFrames(tape, { ignoreTruncatedTail: true }));
+    const written = withoutEscapes(Buffer.from(joined.text, "binary").toString("utf8"));
+    for (const text of texts) if (written.includes(text)) seen.add(text);
   });
   return texts.filter((text) => seen.has(text));
 }
+
+// FXC-4165: tapesShowed read each write on its own, so a text that two
+// writes split and the second one erased at once showed on no grid and in no
+// write.
+test("tapesShowed finds a text that two writes split and the second one erased", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-tapes-showed-joined-"));
+  try {
+    const text = "Resuming the interrupted request";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: `${text.slice(cut)}\r\x1b[2K` }]));
+      expect({ cut, shown: tapesShowed([tapePath], [text], join(dir, `frames-${cut}`)) }).toEqual({ cut, shown: [text] });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 async function waitForScrollbackOccurrences(
   session: TmuxSession,
@@ -409,7 +428,9 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
     expect(readFileSync(events).subarray(0, accepted.length).equals(accepted)).toBe(true);
     expect(await tui.captureFullScrollback()).not.toContain("InvalidTranscriptTransition");
     await tui.sendText("/quit");
-    await tui.waitForPane(() => existsSync(exitPath), TIMEOUT);
+    // The shell creates the file before printf writes the status, so the test
+    // waits for the status, not the file.
+    await tui.waitForPane(() => existsSync(exitPath) && readFileSync(exitPath, "utf8") !== "", TIMEOUT);
     expect(readFileSync(exitPath, "utf8")).toBe("0");
     const cold = await runFx(["ask", "--json", "--resume", id, "Read the saved conversation."], { cwd: workspace, env, timeoutMs: TIMEOUT });
     expect(cold.code).toBe(0);
@@ -1413,16 +1434,25 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
-async function expectAltExitToPreserveNormalViewport(tapePath: string): Promise<void> {
+/// Checks the first frame fx drew after it left the alternate screen. The
+/// leave must come after the last enter and after `after`, an offset the
+/// caller knows, and fx records a write after the terminal takes it, so the
+/// check waits until the tape holds the leave and the end of that frame.
+async function expectAltExitToPreserveNormalViewport(tapePath: string, after = -1): Promise<void> {
+  const enterAlternate = Buffer.from("\x1b[?1049h");
+  const leaveAlternate = Buffer.from("\x1b[?1049l");
+  const synchronizedEnd = Buffer.from("\x1b[?2026l");
   // fx's writes, joined, without the tape's frame headers between them, so a
   // marker that two writes split reads whole (FXC-4005).
-  const tape = await writtenBytes(tapePath, TIMEOUT);
-  const leaveAlternate = Buffer.from("\x1b[?1049l");
+  const tape = await writtenBytesHolding(tapePath, "leave of the alternate screen and the frame after it", (bytes) => {
+    const leave = bytes.lastIndexOf(leaveAlternate);
+    return leave > Math.max(after, bytes.lastIndexOf(enterAlternate)) &&
+      bytes.indexOf(synchronizedEnd, leave + leaveAlternate.length) >= 0;
+  }, TIMEOUT);
   const leaveOffset = tape.lastIndexOf(leaveAlternate);
   expect(leaveOffset).toBeGreaterThanOrEqual(0);
 
   const bytesAfterExit = tape.subarray(leaveOffset + leaveAlternate.length);
-  const synchronizedEnd = Buffer.from("\x1b[?2026l");
   const firstFrameEnd = bytesAfterExit.indexOf(synchronizedEnd);
   const firstNormalFrame = firstFrameEnd >= 0
     ? bytesAfterExit.subarray(0, firstFrameEnd + synchronizedEnd.length)
@@ -1446,6 +1476,87 @@ test("the normal viewport check after the alternate screen reads markers that tw
     const clearsFirstRow = join(dir, "clears-first-row.fxtape");
     writeFileSync(clearsFirstRow, tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" }]));
     await expect(expectAltExitToPreserveNormalViewport(clearsFirstRow)).rejects.toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// FXC-4134: both live callers check the tape while fx still runs, and fx
+// writes a frame's header and its payload in two writes
+// (`src/core/workspace/record_tape.zig`), so the check can find the last
+// frame cut short. It waits until the frame is whole, and then still sees a
+// first normal frame that clears row 1.
+test("the normal viewport check waits for a running fx's half-written last frame", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-half-written-"));
+  try {
+    const viewer = { kind: 1, payload: "\x1b[?1049h\x1b[?2026hviewer\x1b[?2026l" };
+    const exit = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[?25lrows\x1b[?2026l" };
+    const clearsFirstRow = { kind: 1, payload: "\x1b[?1049l\x1b[?2026h\x1b[1;1H\x1b[2Krows\x1b[?2026l" };
+    for (const [last, clears] of [[exit, false], [clearsFirstRow, true]] as const) {
+      // Each cut leaves the last frame's header or its payload short.
+      await checkEachCutBeforeTheRestArrives(dir, tapeBytes([viewer, last]), tapeBytes([viewer]).length + 1, async (tapePath) => {
+        const check = expectAltExitToPreserveNormalViewport(tapePath);
+        if (clears) await expect(check).rejects.toThrow("expect(received).toBe(expected)");
+        else await check;
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Writes each cut of `whole` from `from` on, then runs `check` on it while a
+// 1 ms timer writes the rest, as a running fx does. An async check reads the
+// tape once before its first wait, so that read finds the frame cut. The
+// timer is set before the check starts, since Bun's `expect(...).rejects`
+// waits for its promise in place. Each timer is cleared once its check
+// settles, so a check that settles early leaves no write behind for the
+// caller to find after it removes the dir.
+async function checkEachCutBeforeTheRestArrives(
+  dir: string,
+  whole: Buffer,
+  from: number,
+  check: (tapePath: string) => Promise<void>,
+): Promise<void> {
+  let late: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (let cut = from; cut < whole.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, whole.subarray(0, cut));
+      late = setTimeout(() => writeFileSync(tapePath, whole), 1);
+      await check(tapePath);
+      clearTimeout(late);
+    }
+  } finally {
+    clearTimeout(late);
+  }
+}
+
+// FXC-4225: a check that settled before its 1 ms timer fired left the timer
+// to write into a dir that the test had already removed, and the ENOENT
+// failed whichever test ran next.
+test("the half-written frame check leaves no late write once a check settles early", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-settled-early-"));
+  try {
+    const whole = tapeBytes([{ kind: 1, payload: "\x1b[?1049l\x1b[?2026hrows\x1b[?2026l" }]);
+    const from = whole.length - 3;
+    const gaveUp = join(dir, "gave-up");
+    const passed = join(dir, "passed");
+    mkdirSync(gaveUp);
+    mkdirSync(passed);
+    const giveUp = async () => {
+      throw new Error("gave up early");
+    };
+    await expect(checkEachCutBeforeTheRestArrives(gaveUp, whole, from, giveUp)).rejects.toThrow("gave up early");
+    await checkEachCutBeforeTheRestArrives(passed, whole, from, async () => {});
+    // Timers fire in the order they are due, so this one fires after every
+    // 1 ms timer that the helper set and left.
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    // No rest arrived after its check settled, so each cut is still short.
+    expect(readdirSync(gaveUp).map((name) => [name, readFileSync(join(gaveUp, name)).length])).toEqual([[`cut-${from}.fxtape`, from]]);
+    for (let cut = from; cut < whole.length; cut += 1) {
+      expect(readFileSync(join(passed, `cut-${cut}.fxtape`)).length).toBe(cut);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -3202,9 +3313,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText(draft);
       await active.waitForText(draft, TIMEOUT);
       await active.sendKeys("C-o");
-      await Bun.sleep(150);
-      const entered = await writtenBytes(tapePath, TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
+      const leaveAlternate = Buffer.from("\x1b[?1049l");
+      const entered = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf(enterAlternate) > bytes.lastIndexOf(leaveAlternate), TIMEOUT);
       const enterOffset = entered.lastIndexOf(enterAlternate);
       expect(enterOffset).toBeGreaterThanOrEqual(0);
 
@@ -3218,11 +3330,11 @@ test.skipIf(!tmuxAvailable())(
       expect(restored).toContain(`┃ ${draft}`);
       expect(restored).not.toContain("press ctrl+c again to exit");
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
-      const leaveAlternate = Buffer.from("\x1b[?1049l");
+      const tape = await writtenBytesHolding(tapePath, "the leave after Ctrl-O's enter", (bytes) =>
+        bytes.lastIndexOf(leaveAlternate) > enterOffset, TIMEOUT);
       const leaveOffset = tape.lastIndexOf(leaveAlternate);
       expect(leaveOffset).toBeGreaterThan(enterOffset);
-      await expectAltExitToPreserveNormalViewport(tapePath);
+      await expectAltExitToPreserveNormalViewport(tapePath, enterOffset);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
       if (active) {
@@ -3487,14 +3599,15 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       const enterAlternate = Buffer.from("\x1b[?1049h");
       const leaveAlternate = Buffer.from("\x1b[?1049l");
-      const tapeBeforeCancel = await writtenBytes(tapePath, TIMEOUT);
+      const tapeBeforeCancel = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf(enterAlternate) > bytes.lastIndexOf(leaveAlternate), TIMEOUT);
       const enterOffset = tapeBeforeCancel.lastIndexOf(enterAlternate);
       expect(enterOffset).toBeGreaterThanOrEqual(0);
 
       await active.sendKeys("C-c");
-      await Bun.sleep(250);
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      const tape = await writtenBytesHolding(tapePath, "the leave after Ctrl-O's enter", (bytes) =>
+        bytes.indexOf(leaveAlternate, enterOffset + enterAlternate.length) > enterOffset, TIMEOUT);
       expect(tape.indexOf(leaveAlternate, enterOffset + enterAlternate.length)).toBeGreaterThan(
         enterOffset,
       );
@@ -3846,12 +3959,16 @@ test.skipIf(!tmuxAvailable())(
     const commandMarker = "CTRL_O_QUESTION_COMMAND_RUNNING";
     const questionMarker = "CTRL_O_QUESTION_PROMPT";
     const doneMarker = "CTRL_O_QUESTION_DONE";
-    const gateway = startFakeGateway([
-      fakeShellRun(
-        "ctrl-o-question-command",
-        `sh -c 'printf "${commandMarker}\\n"; sleep 1'`,
-      ),
-      fakeGatewayToolCall("ctrl-o-question", "ask_user_question", {
+    // The question must reach fx while Ctrl-O's view is open. The command's
+    // sleep alone does not hold it back on a slow runner, so the gateway
+    // sends it only after the tape shows the view open.
+    let releaseQuestion!: () => void;
+    const questionGate = new Promise<void>((resolve) => {
+      releaseQuestion = resolve;
+    });
+    const gatedQuestion = async () => {
+      await questionGate;
+      return fakeGatewayToolCall("ctrl-o-question", "ask_user_question", {
         questions: [
           {
             question: questionMarker,
@@ -3861,9 +3978,18 @@ test.skipIf(!tmuxAvailable())(
             ],
           },
         ],
-      }),
+      });
+    };
+    const gateway = startFakeGateway([
+      fakeShellRun(
+        "ctrl-o-question-command",
+        `sh -c 'printf "${commandMarker}\\n"; sleep 1'`,
+      ),
+      gatedQuestion,
       fakeGatewayFinalText(doneMarker),
     ]);
+    const enterAlternate = Buffer.from("\x1b[?1049h");
+    const leaveAlternate = Buffer.from("\x1b[?1049l");
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
@@ -3879,12 +4005,19 @@ test.skipIf(!tmuxAvailable())(
       // The command's row shows its inline script's steps in short form.
       await active.waitForText("printf, sleep", TIMEOUT);
       await active.sendKeys("C-o");
+      const opened = await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf(enterAlternate) > bytes.lastIndexOf(leaveAlternate), TIMEOUT);
+      const enterOffset = opened.lastIndexOf(enterAlternate);
+      releaseQuestion();
       await active.waitForText(questionMarker, TIMEOUT);
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      // fx records a write after the terminal takes it, so the screen can
+      // show the question before the tape holds it (FXC-4202).
+      const tape = await writtenBytesHolding(tapePath, "the question", (bytes) =>
+        bytes.includes(questionMarker), TIMEOUT);
       const questionOffset = tape.lastIndexOf(Buffer.from(questionMarker));
-      expect(questionOffset).toBeGreaterThanOrEqual(0);
-      expect(tape.lastIndexOf(Buffer.from("\x1b[?1049l"), questionOffset)).toBeGreaterThanOrEqual(0);
+      expect(questionOffset).toBeGreaterThan(enterOffset);
+      expect(tape.lastIndexOf(leaveAlternate, questionOffset)).toBeGreaterThan(enterOffset);
 
       await active.sendLiteralText("1");
       await active.sendKeys("Enter");
@@ -3895,6 +4028,7 @@ test.skipIf(!tmuxAvailable())(
       expect(inline).not.toContain("Use numbers, Up/Down, or tab to choose");
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
     } finally {
+      releaseQuestion();
       if (active) {
         try {
           await active.sendText("/quit");
@@ -4424,7 +4558,8 @@ test.skipIf(!tmuxAvailable())(
         expect(occurrences).toBeGreaterThanOrEqual(1);
         expect(occurrences).toBeLessThanOrEqual(2);
       }
-      const tape = (await writtenBytes(tapePath, TIMEOUT)).toString("latin1");
+      const tape = (await writtenBytesHolding(tapePath, "the alternate screen's leave", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1049l")), TIMEOUT)).toString("latin1");
       expect(countOccurrences(tape, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(tape, "\x1b[?1049l")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
@@ -8566,7 +8701,7 @@ test.skipIf(!tmuxAvailable())(
       // screen, so nothing reads the project instructions before the first
       // paint (RULES.md R2.2).
       const trace = readFileSync(tracePath, "utf8");
-      const painted = trace.indexOf("resumed history owed rows=");
+      const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
       expect(painted).toBeGreaterThanOrEqual(0);
       expect(started).toBeGreaterThan(painted);
@@ -15707,7 +15842,7 @@ test.skipIf(!tmuxAvailable())(
       // screen, so nothing reads the project instructions before the first
       // paint (RULES.md R2.2).
       const trace = readFileSync(tracePath, "utf8");
-      const painted = trace.indexOf("resumed history owed rows=");
+      const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
       expect(painted).toBeGreaterThanOrEqual(0);
       expect(started).toBeGreaterThan(painted);
@@ -16858,7 +16993,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A question the stop left open is asked again before the turn goes on, and
-// its answer continues that turn once (D116 in
+// its answer continues that turn once (D118 in
 // `tests/tla/session_manager/system-design.md`).
 
 const STOPPED_TOOL_NOTE = "fx stopped while this tool was running";
@@ -16960,6 +17095,15 @@ test.skipIf(!tmuxAvailable())(
       await waitForScrollback(active, "SHIPPED_AFTER_ANSWER_6120");
       expect(await active.capturePane()).not.toContain(QUESTION_BOX_HINT);
       expect(gateway.requests.length).toBe(asked + 1);
+      // The saved history holds the answered turn once.
+      await active.sendText("Anything else?");
+      await active.waitForReplyAndTurnEnd("SHIPPED_AFTER_ANSWER_6120", TIMEOUT);
+      const next = gateway.requests.at(-1)!.body;
+      expect(next).toContain("Anything else?");
+      expect(requestMessages(next).filter((text) => text.includes(prompt))).toHaveLength(1);
+      expect(toolResultsFor(next, "stopped_question").map((output) => JSON.parse(output))).toEqual([
+        [{ question, answer: "Ship" }],
+      ]);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -17051,6 +17195,68 @@ test.skipIf(!tmuxAvailable())(
         [{ question, answer: "West" }],
       ]);
       expect(requestMessages(sent[0]!.body).filter((text) => text === RESUME_NOTE)).toHaveLength(1);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer to the first of two questions shown again survives a kill while the second one shows",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-pair-");
+    const prompt = "Ask the two questions apart.";
+    const first = "PAIR_FIRST_4471: which color?";
+    const second = "PAIR_SECOND_4471: how many?";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (toolResultsFor(body, "pair_q1").length > 0 && toolResultsFor(body, "pair_q2").length > 0) {
+        return fakeGatewayFinalText("PAIR_ANSWERED_4471");
+      }
+      if (body.includes(prompt)) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "pair_q1", toolName: "ask_user_question", input: { questions: [{ question: first, options: [{ label: "Red" }, { label: "Green" }] }] } },
+          { type: "tool-call", toolCallId: "pair_q2", toolName: "ask_user_question", input: { questions: [{ question: second, options: [{ label: "One" }, { label: "Seven" }] }] } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("UNRELATED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(first, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      active = (await launchFxToQuestion(fixture, gateway, "-c", "second", {}, "2) Green")).session;
+      await active.sendLiteralText("2");
+      await active.waitForText("2) Seven", TIMEOUT);
+      await endFx(active, "SIGKILL");
+      expect(gateway.requests.length).toBe(asked);
+
+      // The answer to the first question was written before the second one
+      // showed, so this launch asks only the second.
+      const third = await launchFxToQuestion(fixture, gateway, "-c", "third");
+      active = third.session;
+      expect(third.box).toContain("2) Seven");
+      expect(third.box).not.toContain("2) Green");
+      await active.sendLiteralText("2");
+      await active.waitForReplyAndTurnEnd("PAIR_ANSWERED_4471", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      expect(toolResultsFor(sent[0]!.body, "pair_q1").map((output) => JSON.parse(output))).toEqual([
+        [{ question: first, answer: "Green" }],
+      ]);
+      expect(toolResultsFor(sent[0]!.body, "pair_q2").map((output) => JSON.parse(output))).toEqual([
+        [{ question: second, answer: "Seven" }],
+      ]);
+      expect(sent[0]!.body).not.toContain(STOPPED_TOOL_NOTE);
+      expect(requestMessages(sent[0]!.body).filter((text) => text.includes(prompt))).toHaveLength(1);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -17204,6 +17410,94 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a question that toolbox ran shows again after a kill, and its answer comes back under the toolbox call",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-toolbox-");
+    const prompt = "Ask through the toolbox.";
+    const question = "TOOLBOX_QUESTION_4471: which branch?";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (toolResultsFor(body, "toolbox_question").length > 0) return fakeGatewayFinalText("TOOLBOX_ANSWERED_4471");
+      if (body.includes(prompt)) {
+        return fakeGatewayToolCall("toolbox_question", "toolbox", {
+          run: "ask_user_question",
+          arguments: { questions: [{ question, options: [{ label: "main" }, { label: "release" }] }] },
+        });
+      }
+      return fakeGatewayFinalText("UNRELATED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(QUESTION_BOX_HINT, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      const second = await launchFxToQuestion(fixture, gateway, "-c", "second");
+      active = second.session;
+      expect(second.box).toContain(question);
+      expect(gateway.requests.length).toBe(asked);
+      await active.sendLiteralText("2");
+      await active.waitForReplyAndTurnEnd("TOOLBOX_ANSWERED_4471", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      expect(toolResultsFor(sent[0]!.body, "toolbox_question").map((output) => JSON.parse(output))).toEqual([
+        [{ question, answer: "release" }],
+      ]);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an answer to a question shown again keeps the tool result size limit, as a live answer does",
+  async () => {
+    const fixture = resumeFixture("fx-resume-question-limit-");
+    const limit = 1024;
+    writeFileSync(join(fixture.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: limit }));
+    const prompt = "Ask for the long note.";
+    const question = "LIMIT_QUESTION_6650: paste the note";
+    const note = `NOTE_START_${"x".repeat(3000)}_NOTE_END`;
+    const gateway = questionGateway(prompt, "limit_question", [
+      { question, options: [{ label: "Short" }, { label: "None" }] },
+    ], "LIMIT_ANSWERED_6650");
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText(prompt);
+      await active.waitForText(QUESTION_BOX_HINT, TIMEOUT);
+      await endFx(active, "SIGKILL");
+      const asked = gateway.requests.length;
+
+      const second = await launchFxToQuestion(fixture, gateway, "-c", "second");
+      active = second.session;
+      await active.sendLiteralText("3");
+      await active.sendLiteralText(note);
+      await active.sendKeys("Enter");
+      await active.waitForReplyAndTurnEnd("LIMIT_ANSWERED_6650", TIMEOUT);
+      const sent = gateway.requests.slice(asked);
+      expect(sent).toHaveLength(1);
+      const [result] = toolResultsFor(sent[0]!.body, "limit_question");
+      // The model reads a bounded preview with a handle, not the whole answer.
+      expect(result).toBeDefined();
+      expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
+      expect(result!.length).toBeLessThanOrEqual(limit);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
 );
 
 /// The model-facing messages of a gateway request, as text.
@@ -17593,6 +17887,8 @@ async function launchQueuingFx(
   name: string,
   extraEnv: Record<string, string | undefined> = {},
   waitEmptyComposer = true,
+  // Keeps the pane after fx ends, so a test can read what fx printed last.
+  remainOnExit = false,
 ) {
   const stderrPath = join(fixture.root, `${name}-stderr.log`);
   writeFileSync(stderrPath, "");
@@ -17608,6 +17904,7 @@ async function launchQueuingFx(
     stderrPath,
     width: 120,
     height: 40,
+    remainOnExit,
   });
   if (waitEmptyComposer) {
     await session.waitForComposer(TIMEOUT);
@@ -17709,6 +18006,83 @@ test.skipIf(!tmuxAvailable())(
 
       expect(resumed.scrollback).toContain(RESTORE_SINGULAR_NOTICE);
       expect(composerText(resumed.pane)).toBe(p2);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      mcpFixture.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a prompt queued behind an MCP call comes back after /quit, so the exit does not say it was lost",
+  async () => {
+    // The session log keeps the queued prompt, so the exit's last words leave it out, and the next launch gives it
+    // back (R3.8).
+    const fixture = resumeFixture("fx-eb03-mcp-quit-");
+    const mcpFixture = startModernMcpHttpFixture("stall_call");
+    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+
+    const p1 = "Start the stalled MCP call before /quit.";
+    const p2 = "QUEUED_BEFORE_QUIT";
+    let inResume = false;
+    let resumeReqCount = 0;
+
+    const gateway = startDynamicFakeGateway((body) => {
+      if (inResume) {
+        resumeReqCount += 1;
+        return fakeGatewayFinalText("UNEXPECTED_RESUME");
+      }
+      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
+      if (body.includes("select_mcp")) {
+        return fakeGatewayToolCall("call_mcp", "toolbox", {
+          run: "mcp_fixture_echo",
+          arguments: { text: "hello" },
+        });
+      }
+      if (body.includes(p1)) {
+        return fakeGatewayToolCall("select_mcp", "toolbox", {
+          open: "mcp_fixture_echo",
+        });
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchQueuingFx(fixture, gateway, "", "first", {}, true, true)).session;
+      await active.sendText(p1);
+      await waitForCondition(
+        () => mcpFixture.requests.some((req) => req.message.method === "tools/call"),
+        "MCP tools/call held",
+      );
+
+      active.sendLiteralImmediate(p2);
+      active.sendKeysImmediate(["Enter"]);
+      await waitForQueuedRow(active, p2);
+
+      await active.sendText("/quit");
+      const ended = active;
+      await waitForCondition(() => ended.paneStatus().dead, "fx ended after /quit");
+      expect(ended.paneStatus().status).toBe(0);
+      const printed = (await ended.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(printed).toContain("Resume this session with:");
+      expect(printed).not.toContain("was not sent");
+      await active.kill();
+      active = null;
+
+      inResume = true;
+      const second = await launchQueuingFx(fixture, gateway, "-c", "second", {}, false);
+      active = second.session;
+      // The quit ended the turn, so nothing is sent again: the prompt waits in the composer.
+      const resumed = await waitForResumedPaneSettled(active, p1, null, "UNEXPECTED_RESUME", true);
+
+      expect(resumed.scrollback).toContain(RESTORE_SINGULAR_NOTICE);
+      expect(composerText(resumed.pane)).toBe(p2);
+      expect(resumeReqCount).toBe(0);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

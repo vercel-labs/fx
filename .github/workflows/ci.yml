@@ -111,7 +111,11 @@ jobs:
             step="test"
           fi
           printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all
+          # The test binary prints nothing until it ends, so --test-timeout
+          # names a test that hangs, stops it, and runs the rest, instead of
+          # leaving the job silent until TEST_TIMEOUT_SECONDS. The slowest test
+          # takes about a minute.
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -509,7 +513,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -518,7 +522,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 22 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 23 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -1520,16 +1524,18 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
-  # The subagent steering, stop-then-message, main-mail and wait-nudge models, the
-  # session-write, live sessions, and accepted-input models, and the drivers
-  # that run a built fx along them. Only the design configs and the session
-  # witnesses run here; the planted bugs, simulations, and fx's old defects stay
-  # local (both check.sh scripts with no arguments): they measure the checks, not
-  # the code.
-  # The two check.sh scripts run only TLC and start no fx, so they do not wait
-  # for the build job; the drivers job does.
-  tla-subagent:
-    name: TLA+ subagent and session-write models
+  # The subagent steering, stop-then-message, main-mail and wait-nudge models,
+  # the turn cancel model, the session-write, live sessions, and accepted-input
+  # models, and the drivers that run a built fx along them. Only the design
+  # configs and the session witnesses run here; the planted bugs, simulations,
+  # and fx's old defects stay local (each check.sh with no arguments): they
+  # measure the checks, not the code.
+  # The check.sh scripts run only TLC and start no fx, so they do not wait for
+  # the build job; the drivers job does. The subagent configs are split across
+  # two jobs by their run time: the four deep ones take about 14 minutes on
+  # main, the rest with turn cancel and the session models about 10.
+  tla-subagent-deep:
+    name: TLA+ subagent deep models
     if: ${{ !inputs.dev_gate }}
     needs: ci-need
     runs-on: ubuntu-24.04
@@ -1540,15 +1546,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.subagent == 'true'
-      - name: Model-check subagent messages, session writes, live sessions, and accepted input
+      - name: Model-check the deep subagent configs
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
           scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
-          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep
-          tests/tla/turn_cancel/check.sh design-a design-b
+          tests/tla/subagent/check.sh steer-queue-deep stop-message-deep quiet-relay-deep question-route-deep
+
+  tla-subagent:
+    name: TLA+ subagent, turn cancel, and session models
+    if: ${{ !inputs.dev_gate }}
+    needs: ci-need
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.subagent == 'true'
+      - name: Model-check subagent messages, turn cancel, session writes, live sessions, and accepted input
+        if: needs.ci-need.outputs.subagent == 'true'
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
+          tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
 
   tla-subagent-drivers:
@@ -1599,6 +1626,7 @@ jobs:
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
+          bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
 
   # The shell quiet notice model, the Zig lab walk along quiet_notice.zig, and
   # the built fx driven along the model. Only the design configs and the code
