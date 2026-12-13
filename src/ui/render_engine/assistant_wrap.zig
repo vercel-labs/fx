@@ -1302,9 +1302,21 @@ fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, cont
     const drop = lineStartBlankDrop(text, line_text, col, cols, content_cols, too_wide);
     // The drop takes the spaces that a prose indent counts, so the line's
     // text starts its first row, and the rows after it take no indent
-    // either (FXC-3993).
-    const drops_indent = drop.until > drop.from and continuation != null and continuation.? == .prose_indent;
+    // either (FXC-3993). A drop of only the marks before those spaces
+    // leaves them, and the indent with them, as the text without the marks
+    // keeps it (FXC-4129).
+    const drops_indent = continuation != null and continuation.? == .prose_indent and dropTakesSpace(text, drop);
     return .{ .continuation = if (drops_indent) null else continuation, .drop = drop, .marker_end = line_text.index };
+}
+
+/// Whether `drop` holds a space of `text`, outside its escapes.
+fn dropTakesSpace(text: []const u8, drop: BlankDrop) bool {
+    var i = drop.from;
+    while (i < drop.until) {
+        if (text[i] == ' ') return true;
+        i = if (text[i] == 0x1b) @max(display_width.ansiSequenceEnd(text, i), i + 1) else i + 1;
+    }
+    return false;
 }
 
 /// The blanks that start a line's text, after its marker (`lineTextStart`),
@@ -1827,7 +1839,17 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                 i = sequence_end;
             },
             0...8, 9...13, 14...26, 28...31, 127 => return null,
-            else => return if (width > 0) width else null,
+            else => {
+                // A zero-width mark draws no cell, so it ends no indent: the
+                // byte after it decides, as it does without the mark
+                // (FXC-4129).
+                const marks_end = display_width.nonAsciiMarksEnd(text, i);
+                if (marks_end > i) {
+                    i = marks_end;
+                    continue;
+                }
+                return if (width > 0) width else null;
+            },
         }
     }
     return null;
@@ -2107,6 +2129,42 @@ test "paragraph indentation ignores blank incomplete and non-prose prefixes" {
     }
     try std.testing.expectEqual(@as(?usize, 3), proseIndent("\x1b[2m \x1b[0m  text", 0));
     try std.testing.expectEqual(@as(?usize, 2), proseIndent(" \x1b]8;;https://example.com\x07 text", 0));
+}
+
+// FXC-4129: the prose indent read a zero-width mark as the line's first cell,
+// so a mark among a line's leading blanks gave the line another indent than
+// the same blanks without it: a tab after spaces and a mark kept the spaces'
+// indent, and marks before spaces ended it. A drop of only the marks before
+// the spaces also took the indent. The continuation rows and the tab stops
+// moved, and the mark could add a row (#5953's deep review).
+test "a mark among a line's leading blanks does not change its prose indent" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, indent: ?usize };
+    for ([_]Case{
+        .{ .text = "  \u{301}\tab cd ef gh", .cols = 6, .indent = null },
+        .{ .text = "\u{301} ab cd\tef gh", .cols = 10, .indent = 1 },
+        .{ .text = "  \u{301} ab cd\tef gh", .cols = 10, .indent = 3 },
+        .{ .text = "  \x1b[31m\u{302}\x1b[39m a\u{6f22}x", .cols = 6, .indent = 3 },
+        .{ .text = "\u{301}\u{302} ab cd ef gh", .cols = 7, .indent = 1 },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        try std.testing.expectEqual(case.indent, proseIndent(case.text, 0));
+        const markless = try std.mem.replaceOwned(u8, alloc, case.text, "\u{301}", "");
+        defer alloc.free(markless);
+        const plain = try std.mem.replaceOwned(u8, alloc, markless, "\u{302}", "");
+        defer alloc.free(plain);
+        const want = try wrapTranscriptAssistantTextInterruptible(alloc, plain, case.cols, null);
+        defer alloc.free(want);
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(wrapped);
+        // The rows are the rows of the text without the marks, with the
+        // marks that stay on a space of the line's own.
+        const drawn = try std.mem.replaceOwned(u8, alloc, wrapped, "\u{301}", "");
+        defer alloc.free(drawn);
+        const drawn_plain = try std.mem.replaceOwned(u8, alloc, drawn, "\u{302}", "");
+        defer alloc.free(drawn_plain);
+        try std.testing.expectEqualStrings(want, drawn_plain);
+    }
 }
 
 // From #5268's gate (FXC-3646): a row with one column for text draws a
@@ -4250,14 +4308,6 @@ const ProseWrapTexts = struct {
         defer held.deinit(alloc);
         var held_escapes: std.ArrayList(u8) = .empty;
         defer held_escapes.deinit(alloc);
-        // What the line holds before its first cell or tab: nothing yet,
-        // spaces, marks, or spaces and then marks. The prose indent reads a
-        // mark as the line's first cell (FXC-4129), so a blank after the
-        // marks gives the line an indent other than the one that the same
-        // blank without the marks gives: a tab after spaces and marks does
-        // not end the indent, and a space after marks does not grow it.
-        // Until that is fixed, the texts leave out such a blank.
-        var lead: enum { start, spaces, marks, spaces_and_mark, done } = .start;
         // Whether the line drew a character yet, and a space after one,
         // where the wrap can break. An open line ends a word at a tab where
         // the orphan rule does not (FXC-4144), so the open line's rule
@@ -4274,34 +4324,21 @@ const ProseWrapTexts = struct {
             const piece = prose_wrap_pieces[choice % prose_wrap_pieces.len];
             switch (piece.kind) {
                 .cells => {
-                    lead = .done;
                     line_draws = true;
                     blank_run = .none;
                 },
                 .blank => if (piece.bytes[0] == '\t') {
-                    if (lead == .spaces_and_mark) continue;
-                    lead = .done;
                     if (line_breaks) self.last_line_tab_after_break = true;
                     if (blank_run != .none) blank_run = .spaces_then_tab;
                 } else {
-                    if (lead == .marks or lead == .spaces_and_mark) continue;
-                    if (lead == .start) lead = .spaces;
                     if (line_draws) line_breaks = true;
                     blank_run = .spaces;
                 },
-                .mark => {
-                    if (blank_run == .spaces_then_tab) continue;
-                    lead = switch (lead) {
-                        .start => .marks,
-                        .spaces => .spaces_and_mark,
-                        else => lead,
-                    };
-                },
+                .mark => if (blank_run == .spaces_then_tab) continue,
                 .escape => {},
                 .line_break => {
                     const marker = piece.bytes[1..];
                     const marker_draws = std.mem.trim(u8, marker, " ").len > 0;
-                    lead = if (marker.len == 0) .start else if (marker_draws) .done else .spaces;
                     line_draws = marker_draws;
                     line_breaks = false;
                     self.last_line_tab_after_break = false;

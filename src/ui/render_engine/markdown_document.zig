@@ -348,7 +348,9 @@ test "markdown rows after a marker that wraps draw no mark that only a tab comes
         .{ .text = "1234. \t{mark}abc", .without = "1234. abc" },
         .{ .text = "- [ ] \t{mark}abc", .without = "- [ ] abc" },
         .{ .text = "- [x] \t{mark}abc", .without = "- [x] abc" },
-        .{ .text = "a[^1]\n\n[^1]: x\n\n    \t{mark}abc", .without = "a[^1]\n\n[^1]: x\n\n    abc" },
+        // A footnote's continuation line comes right after the definition;
+        // after a blank line, an indented line is a code block (FXC-4213).
+        .{ .text = "a[^1]\n\n[^1]: x\n  \t{mark}abc", .without = "a[^1]\n\n[^1]: x\n  abc" },
         // FXC-4053's own row: a space after the tab.
         .{ .text = "> > \t {mark}abc", .without = "> > abc" },
         // A list in a quote (FXC-4136).
@@ -369,6 +371,16 @@ test "markdown rows after a marker that wraps draw no mark that only a tab comes
             try std.testing.expect(std.mem.count(u8, rows, "\n") <= std.mem.count(u8, without, "\n"));
         }
     };
+    // The footnote case reaches the wrap as a continuation line, after the
+    // definition's dim indent, and its mark goes at every width.
+    for (1..9) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        const rows = try renderRows(alloc, "a[^1]\n\n[^1]: x\n  \t\u{301}abc", cols, .{});
+        defer alloc.free(rows);
+        errdefer std.debug.print("{d} columns: rows {f}\n", .{ cols, std.zig.fmtString(rows) });
+        try std.testing.expect(std.mem.find(u8, rows, "\u{301}") == null);
+        if (cols == 8) try std.testing.expect(std.mem.endsWith(u8, rows, "\x1b[2m    \x1b[22mab\n      c"));
+    }
 }
 
 // From #5687's deep review (FXC-4045, B-1): a link whose text is only a

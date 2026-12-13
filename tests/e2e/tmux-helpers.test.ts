@@ -898,52 +898,95 @@ const UNIT_ONLY_FX_ENV_KEYS = new Set<string>([
   "FX_SECRET_SCAN_KEYCHAIN_SECOND",
 ]);
 
-// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
-// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
-// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
-// would fail every test that expects an empty stderr.
-test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
-  const src = join(REPO_ROOT, "src");
-  const reads = new Set<string>();
-  // A read names its variable in a call to a function such as `getenv`,
-  // `getenvAbsolutePath`, `envOverrideText`, or `rawEnvValue`, or in a
-  // constant such as `strict_env` that such a call takes.
+/// A constant that holds the name of an FX_ variable, and where a reader can
+/// take it: by its own name in its file, or after a `.` anywhere when it is
+/// pub.
+type FxNameConstant = { file: string; name: string; isPub: boolean; fxName: string; bare: RegExp; qualified: RegExp };
+
+function fxNameConstant(file: string, name: string, isPub: boolean, fxName: string): FxNameConstant {
+  return { file, name, isPub, fxName, bare: new RegExp(`(?<![\\w.])${name}\\b`), qualified: new RegExp(`\\.${name}\\b`) };
+}
+
+/// Each line of `text` that holds `needle`, once.
+function linesHolding(text: string, needle: string): string[] {
+  const lines: string[] = [];
+  for (let at = text.indexOf(needle); at >= 0; ) {
+    const start = text.lastIndexOf("\n", at) + 1;
+    const newline = text.indexOf("\n", at);
+    const end = newline < 0 ? text.length : newline;
+    lines.push(text.slice(start, end));
+    at = text.indexOf(needle, end);
+  }
+  return lines;
+}
+
+/// Every FX_ name that the .zig files under `src` read from the environment.
+///
+/// A read names its variable in a call to a function such as `getenv`,
+/// `getenvAbsolutePath`, `envOverrideText`, or `loadOptionalEnv`, or in a
+/// constant such as `strict_env` that such a call takes. It can also take
+/// its name from any other constant, such as child_env's `session_id_name`
+/// in `getenv(child_env.session_id_name)` (FXC-4099), or from a constant
+/// that names such a constant, such as tool_bridge's
+/// `pub const socket_env = child_env.bridge_socket_name;` (FXC-4262).
+function fxEnvReads(src: string): Set<string> {
   const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
   const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
-  // A read can also take its name from any other constant, such as
-  // child_env's `session_id_name` in `getenv(child_env.session_id_name)`
-  // (FXC-4099). Such a constant counts where a call such as `getenv` takes
-  // it: by its own name in its file, or after a `.` anywhere when it is pub.
   const named = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"\s*;/g;
+  const alias = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*(?:\w+\.)+(\w+)\s*;/g;
   const callArguments = /\b\w*env\w*\(([^)\n]*)/gi;
-  const constants: { file: string; name: string; isPub: boolean; bare: RegExp; qualified: RegExp; fxName: string }[] = [];
-  const texts = new Map<string, string>();
+  const reads = new Set<string>();
+  const constants: FxNameConstant[] = [];
+  const bytes = new Map<string, Buffer>();
   for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
-    if (!file.endsWith(".zig")) continue;
-    const text = readFileSync(join(src, file), "utf8");
-    if (text.includes("env")) texts.set(file, text);
-    if (!text.includes('"FX_')) continue;
-    // Each read is on one line, so only the lines that name an FX_ variable
-    // are matched, which keeps the scan fast on a loaded runner.
-    for (const line of text.split("\n")) {
-      if (!line.includes('"FX_')) continue;
+    if (file.endsWith(".zig")) bytes.set(file, readFileSync(join(src, file)));
+  }
+  // Each read and each name constant is on one line that names an FX_
+  // variable, and most files name none: a search of the raw bytes skips
+  // them before any decoding (FXC-4260).
+  for (const [file, data] of bytes) {
+    if (data.indexOf('"FX_') < 0) continue;
+    for (const line of linesHolding(data.toString("utf8"), '"FX_')) {
       for (const match of line.matchAll(call)) reads.add(match[1]!);
       for (const match of line.matchAll(constant)) reads.add(match[1]!);
-      for (const match of line.matchAll(named)) {
-        const name = match[2]!;
-        constants.push({
-          file,
-          name,
-          isPub: match[1] !== undefined,
-          bare: new RegExp(`(?<![\\w.])${name}\\b`),
-          qualified: new RegExp(`\\.${name}\\b`),
-          fxName: match[3]!,
-        });
-      }
+      for (const match of line.matchAll(named)) constants.push(fxNameConstant(file, match[2]!, match[1] !== undefined, match[3]!));
     }
   }
+  // Any file can take a pub constant after a `.`, or name it in a constant
+  // of its own, so each round searches every file for the pub names it has
+  // not searched yet. A new pub constant goes to the next round.
+  const texts = new Map([...bytes].map(([file, data]) => [file, data.toString("utf8")]));
+  const taken = new Map<string, Set<string>>();
+  const searched = new Set<string>();
+  for (let round = new Set(constants.filter((c) => c.isPub).map((c) => c.name)); round.size > 0; ) {
+    for (const name of round) searched.add(name);
+    const next = new Set<string>();
+    const qualified = new RegExp(`\\.(${[...round].join("|")})\\b`, "g");
+    for (const [file, text] of texts) {
+      const found = new Set([...text.matchAll(qualified)].map((match) => match[1]!));
+      if (found.size === 0) continue;
+      if (!taken.has(file)) taken.set(file, new Set());
+      for (const name of found) {
+        taken.get(file)!.add(name);
+        for (const line of linesHolding(text, `.${name}`)) {
+          for (const match of line.matchAll(alias)) {
+            if (match[3] !== name) continue;
+            for (const target of constants.filter((c) => c.isPub && c.name === name)) {
+              if (constants.some((c) => c.file === file && c.name === match[2] && c.fxName === target.fxName)) continue;
+              constants.push(fxNameConstant(file, match[2]!, match[1] !== undefined, target.fxName));
+              if (match[1] !== undefined && !searched.has(match[2]!)) next.add(match[2]!);
+            }
+          }
+        }
+      }
+    }
+    round = next;
+  }
+  // A reader's name holds env in any case, such as `getenv` or
+  // `loadOptionalEnv`, and callArguments ignores case, so no file is left
+  // out for the case of its letters (FXC-4262).
   for (const [file, text] of texts) {
-    const here = constants.filter((c) => c.file === file || (c.isPub && text.includes(`.${c.name}`)));
+    const here = constants.filter((c) => c.file === file || (c.isPub && taken.get(file)?.has(c.name)));
     if (here.length === 0) continue;
     for (const line of text.split("\n")) {
       if (!here.some((c) => line.includes(c.name))) continue;
@@ -954,6 +997,15 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
       }
     }
   }
+  return reads;
+}
+
+// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
+// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
+// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
+// would fail every test that expects an empty stderr.
+test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
+  const reads = fxEnvReads(join(REPO_ROOT, "src"));
   // A read by `getenv`, by another reader with the name after its first
   // argument, through a constant whose name says env, and through child_env's
   // name constants.
@@ -970,6 +1022,49 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   // It reads every file under src/, which on a loaded runner can pass Bun's
   // 5 s default.
 }, 30_000);
+
+// From #5934's review (FXC-4262): the scan skipped a file whose only reader
+// is camelCase, and did not follow a constant that names a constant, such as
+// tool_bridge's `pub const socket_env = child_env.bridge_socket_name;`.
+test("the FX_ read scan counts a camelCase reader and a constant that names a name constant", () => {
+  const src = mkdtempSync(join(tmpdir(), "fx-env-read-scan-"));
+  try {
+    const files: Record<string, string[]> = {
+      // The only reader is camelCase, and no line says "env".
+      "camel.zig": ['const camel_key = "FX_PLANTED_CAMEL";', "fn read() void {", "    _ = loadOptionalEnv(camel_key);", "}"],
+      "child.zig": [
+        'pub const planted_name = "FX_PLANTED_ALIAS";',
+        'pub const planted_chain = "FX_PLANTED_CHAIN";',
+        'pub const planted_local = "FX_PLANTED_LOCAL";',
+        'pub const planted_unread = "FX_PLANTED_UNREAD";',
+      ],
+      "wire.zig": [
+        'const child = @import("child.zig");',
+        "pub const socket_env = child.planted_name;",
+        "pub const chain_one: []const u8 = child.planted_chain;",
+        "pub const unread_env = child.planted_unread;",
+      ],
+      // A constant that names a constant that names one.
+      "nested/chain.zig": ['const wire = @import("../wire.zig");', "pub const chain_two = wire.chain_one;"],
+      "reader.zig": [
+        'const wire = @import("wire.zig");',
+        'const chain = @import("nested/chain.zig");',
+        "fn read() void {",
+        "    _ = io_mod.getenv(wire.socket_env);",
+        "    _ = io_mod.getenv(chain.chain_two);",
+        "}",
+      ],
+      // A constant of the file's own that names one, read by its own name.
+      "local.zig": ['const child = @import("child.zig");', "const local = child.planted_local;", "fn read() void {", "    _ = std.posix.getenv(local);", "}"],
+    };
+    mkdirSync(join(src, "nested"));
+    for (const [name, lines] of Object.entries(files)) writeFileSync(join(src, name), lines.join("\n") + "\n");
+    // FX_PLANTED_UNREAD has a constant that names it, but no reader takes it.
+    expect([...fxEnvReads(src)].sort()).toEqual(["FX_PLANTED_ALIAS", "FX_PLANTED_CAMEL", "FX_PLANTED_CHAIN", "FX_PLANTED_LOCAL"]);
+  } finally {
+    rmSync(src, { recursive: true, force: true });
+  }
+});
 
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
