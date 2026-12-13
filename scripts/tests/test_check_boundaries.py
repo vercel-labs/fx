@@ -3243,26 +3243,34 @@ class TargetPickScanTests(unittest.TestCase):
         # As for DoorScan's entries (#5889's review, item 4): an entry whose
         # function is gone, renamed, or no longer picks beside store work lets
         # a later function of that name pass. So the rule, with only that
-        # entry left out, must find that function in its file.
+        # entry left out, must find that function in its file, which must be
+        # one the rule reads (#5997's review).
         tree = check_boundaries.Tree(ROOT)
         checked = 0
-        for rule in check_boundaries.RULES["session-store"]:
-            if not isinstance(rule, check_boundaries.TargetPickScan):
-                continue
-            for index, (path, function) in enumerate(rule.picks_allowed_in):
-                with self.subTest(path=path, function=function):
-                    self.assertTrue((ROOT / path).is_file(), path)
-                    spans = tree.facts_of(path, names=True).fn_spans or ()
-                    lines = {span.line for span in spans if span.name == function and not span.in_test}
-                    self.assertTrue(lines, f"{path} has no function {function}")
-                    rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
-                    found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
-                    self.assertTrue(
-                        any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
-                        f"{path}: the rule finds no pick beside store work in {function}",
-                    )
-                    checked += 1
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.TargetPickScan):
+                    continue
+                checked += self.check_allowed_picks(tree, name, rule)
         self.assertGreater(checked, 0)
+
+    def check_allowed_picks(self, tree: check_boundaries.Tree, name: str, rule: check_boundaries.TargetPickScan) -> int:
+        checked = 0
+        for index, (path, function) in enumerate(rule.picks_allowed_in):
+            with self.subTest(name, path=path, function=function):
+                self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
+                self.assertTrue((ROOT / path).is_file(), path)
+                spans = tree.facts_of(path, names=True).fn_spans or ()
+                lines = {span.line for span in spans if span.name == function and not span.in_test}
+                self.assertTrue(lines, f"{path} has no function {function}")
+                rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
+                found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
+                self.assertTrue(
+                    any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
+                    f"{path}: the rule finds no pick beside store work in {function}",
+                )
+                checked += 1
+        return checked
 
 
 class FieldWalkMemoryTests(unittest.TestCase):
