@@ -306,6 +306,12 @@ test "markdown rows after a quote rail or a list marker that wraps hold no row o
         .{ .text = "> > \t\u{200b} \u{301}abc", .without = "> > abc" },
         .{ .text = "> \t \u{301}abc", .without = "> abc" },
         .{ .text = "- \t \u{301}abc", .without = "- abc" },
+        // FXC-4136: a list in a quote. The wrap read the rail alone as the
+        // marker, so the bullet was the line's text, and the blanks and the
+        // mark after it kept a row of the rail, a blank, and the mark.
+        .{ .text = "> - \t \u{301}abc", .without = "> - abc" },
+        .{ .text = "> > - \t \u{301}abc", .without = "> > - abc" },
+        .{ .text = "> 1. \t \u{301}abc", .without = "> 1. abc" },
     }) |case| for (3..7) |cols_usize| {
         const cols: u16 = @intCast(cols_usize);
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
@@ -345,6 +351,9 @@ test "markdown rows after a marker that wraps draw no mark that only a tab comes
         .{ .text = "a[^1]\n\n[^1]: x\n\n    \t{mark}abc", .without = "a[^1]\n\n[^1]: x\n\n    abc" },
         // FXC-4053's own row: a space after the tab.
         .{ .text = "> > \t {mark}abc", .without = "> > abc" },
+        // A list in a quote (FXC-4136).
+        .{ .text = "> - \t{mark}abc", .without = "> - abc" },
+        .{ .text = "> > - \t {mark}abc", .without = "> > - abc" },
     }) |case| for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
         const text = try std.mem.replaceOwned(u8, alloc, case.text, "{mark}", mark);
         defer alloc.free(text);
@@ -391,6 +400,9 @@ test "markdown quote and list rows drop a tab and the mark after it that start t
         .{ .text = "> > \t\u{301}abc", .without = "> > abc" },
         .{ .text = "> \t\u{301}abc", .without = "> abc" },
         .{ .text = "- \t\u{301}abc", .without = "- abc" },
+        // A list in a quote starts its text after the bullet (FXC-4136).
+        .{ .text = "> - \t\u{301}abc", .without = "> - abc" },
+        .{ .text = "> 1. \t\u{301}abc", .without = "> 1. abc" },
     }) |case| for (4..21) |cols_usize| {
         const cols: u16 = @intCast(cols_usize);
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), cols });
