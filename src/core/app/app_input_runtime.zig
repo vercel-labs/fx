@@ -385,8 +385,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn pasteClipboardTextOr(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !void {
+            const revision = app.input_runtime.edit_state.text_revision;
             if (!try pasteClipboardText(app, agent, max_input_len, miss)) return;
-            syncCatalogMenus(app, agent);
+            syncCatalogMenusIfTextChanged(app, agent, revision);
             settleModelPickerDraft(app);
         }
 
@@ -573,7 +574,7 @@ pub fn Runtime(comptime App: type) type {
                             // History browsing and a steer pulled back to the
                             // composer change the text, so the menus that read
                             // it follow, as after any other edit.
-                            if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
+                            syncCatalogMenusIfTextChanged(app, agent, revision);
                         },
                     }
                     // The cursor can enter or leave a `$` word.
@@ -652,8 +653,9 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .history_next => {
+                    const revision = app.input_runtime.edit_state.text_revision;
                     try completion_rt.navigatePromptHistory(app, agent, 1);
-                    syncCatalogMenus(app, agent);
+                    syncCatalogMenusIfTextChanged(app, agent, revision);
                     app.shell.render_requests.request(.footer);
                 },
                 .delete_backward => {
@@ -1217,7 +1219,7 @@ pub fn Runtime(comptime App: type) type {
                     // Only a paste that changed the composer gives a menu new
                     // text to filter with. A dropped one, such as a paste the
                     // folder question takes, leaves the list as it is.
-                    if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
+                    syncCatalogMenusIfTextChanged(app, agent, revision);
                     settleModelPickerDraft(app);
                 }
             }
@@ -4016,6 +4018,14 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.picker.resetInlinePickerEpisode();
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// The menus follow an edit, a paste, or history browsing only when
+        /// it changed the composer's text since `revision`: one that changed
+        /// nothing, such as a dropped paste, leaves an open menu's selection
+        /// and view as they are (R1.8).
+        pub fn syncCatalogMenusIfTextChanged(app: *App, agent: *AppAgent, revision: u64) void {
+            if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
         }
 
         /// After an edit, the menu that holds the composer filters with its
@@ -8839,6 +8849,72 @@ test "app_input_runtime Ctrl+V pastes clipboard text into the model catalog sear
     try std.testing.expectEqualStrings("two", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.menu.filteredItemCount(app.input_runtime.edit_state.input.items));
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
+/// Opens `/usage` on its third model's detail view, the state a filter
+/// resets (`usage_menu.State.resetForQuery`).
+fn openRoutingUsageDetail(app: *RoutingFakeApp) void {
+    app.input_runtime.usage_menu.active = true;
+    app.input_runtime.usage_menu.selected_model = 3;
+    app.input_runtime.usage_menu.detail = true;
+}
+
+test "app_input_runtime Ctrl+V clipboard text that the paste drops keeps /usage's selected model and detail view" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, max_input_len: usize };
+    const cases = [_]Case{
+        // Only control bytes, which the paste filters out.
+        .{ .text = "\x01\x02", .max_input_len = RoutingFakeApp.input_byte_limit },
+        // More text than the composer takes.
+        .{ .text = "over the limit", .max_input_len = 4 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text={any}\n", .{case.text});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        openRoutingUsageDetail(&app);
+        app.clipboard_text = case.text;
+        const revision = app.input_runtime.edit_state.text_revision;
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 0x16, case.max_input_len, 100);
+
+        try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
+        try std.testing.expectEqual(revision, app.input_runtime.edit_state.text_revision);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.usage_menu.active);
+        try std.testing.expectEqual(@as(usize, 3), app.input_runtime.usage_menu.selected_model);
+        try std.testing.expect(app.input_runtime.usage_menu.detail);
+    }
+}
+
+test "app_input_runtime Ctrl+V clipboard text that lands in /usage's search filters it" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    openRoutingUsageDetail(&app);
+    app.clipboard_text = "rop";
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+
+    try std.testing.expectEqualStrings("rop", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.usage_menu.selected_model);
+    try std.testing.expect(!app.input_runtime.usage_menu.detail);
+}
+
+test "app_input_runtime Ctrl+N with no newer prompt to show keeps /usage's selected model and detail view" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    openRoutingUsageDetail(&app);
+    const revision = app.input_runtime.edit_state.text_revision;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 14, RoutingFakeApp.input_byte_limit, 100);
+
+    try std.testing.expectEqual(revision, app.input_runtime.edit_state.text_revision);
+    try std.testing.expect(app.input_runtime.usage_menu.active);
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.usage_menu.selected_model);
+    try std.testing.expect(app.input_runtime.usage_menu.detail);
 }
 
 test "app_input_runtime ctrl+v in a menu search with no clipboard text says the search takes only text" {
