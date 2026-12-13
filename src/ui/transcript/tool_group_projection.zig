@@ -6627,6 +6627,7 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
         .{ .tool = "shell", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
         .{ .tool = "shell", .args = "{\"action\":\"bogus\",\"command\":\"ls\"}", .command = null },
         .{ .tool = "shell", .args = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"session_id\":7,\"command\":\"ls\"}", .command = null },
         .{ .tool = "shell", .args = "{\"command\":\"git status\"}", .command = "git status" },
     };
     for (cases) |case| {

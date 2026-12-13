@@ -124,7 +124,7 @@ pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
 /// Whether a shell call runs a command, as the shell reads it. An action that
 /// is not the string "run", such as JSON null or a number, is refused before
 /// anything runs. A call with no action is a run only when it names a command
-/// and no `session_id`, `chars`, or `force` that asks for something: the shell
+/// and its `session_id`, `chars`, and `force` ask for nothing: the shell
 /// places such a call by its fields (src/tools/shell/shell.zig inferAction),
 /// and refuses a command beside a session field, which could start a run or
 /// act on the session. Unlike inferAction, this rule does not refuse a field
@@ -132,9 +132,20 @@ pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
 pub fn shellActionIsRun(args: std.json.ObjectMap) bool {
     if (args.get("action")) |action| return action == .string and std.mem.eql(u8, action.string, "run");
     if (nullablePlaceholderStringArg(args, "command") == null) return false;
-    if (nullablePlaceholderStringArg(args, "session_id")) |id| if (id.len > 0) return false;
-    if (nullablePlaceholderStringArg(args, "chars")) |chars| if (chars.len > 0) return false;
-    return !(optionalBoolArg(args, "force") orelse false);
+    for ([_][]const u8{ "session_id", "chars", "force" }) |key| {
+        if (shellFieldAsks(args, key)) return false;
+    }
+    return true;
+}
+
+/// Whether a shell field asks for something, as inferAction reads it: a
+/// field of any type does, unless it is absent, JSON null, a null placeholder
+/// such as "null", or empty (`isEmptyArgumentValue`).
+fn shellFieldAsks(args: std.json.ObjectMap, key: []const u8) bool {
+    const value = args.get(key) orelse return false;
+    if (value == .null) return false;
+    if (value == .string and isNullPlaceholderText(value.string)) return false;
+    return !isEmptyArgumentValue(value);
 }
 
 /// The input a shell `interact` call sends, as the shell reads it: none for
@@ -338,6 +349,11 @@ test "a shell call runs a command only with no action or the action run" {
         .{ .json = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .runs = false },
         .{ .json = "{\"command\":\"ls\",\"force\":true}", .runs = false },
         .{ .json = "{\"command\":\"ls\",\"chars\":\"y\"}", .runs = false },
+        // A session field of the wrong type still asks for something, so the shell refuses the call.
+        .{ .json = "{\"command\":\"ls\",\"session_id\":7}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":\"true\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":5}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"session_id\":\"\",\"chars\":\"\",\"force\":false}", .runs = true },
         .{ .json = "{\"session_id\":\"shell-1\",\"chars\":\"y\\n\"}", .runs = false },
         .{ .json = "{}", .runs = false },
         .{ .json = "{\"command\":null}", .runs = false },
