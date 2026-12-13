@@ -4335,9 +4335,11 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, cols: u16, plain: []const u8, prose: []const u8 };
     for ([_]Case{
-        // The tab and the mark still go, so no mark draws on a blank.
-        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 2, .plain = "\x1b[2m[1\x1b[0m\n\x1b[2m] \x1b[22m", .prose = " \x1b[2m[\x1b[0m\n \x1b[2m1\x1b[0m\n \x1b[2m]\x1b[0m\n \x1b[2m\x1b[22m" },
-        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 3, .plain = "\x1b[2m[1]\x1b[0m\n\x1b[2m\x1b[22m", .prose = "  \x1b[2m[\x1b[0m\n  \x1b[2m1\x1b[0m\n  \x1b[2m]\x1b[0m\n  \x1b[2m\x1b[22m" },
+        // The tab and the mark still go, so no mark draws on a blank. The
+        // prefix's last space, which does not fit, goes with the break, and
+        // the escape after it makes no row either (#5953).
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 2, .plain = "\x1b[2m[1\x1b[0m\n\x1b[2m] \x1b[22m", .prose = " \x1b[2m[\x1b[0m\n \x1b[2m1\x1b[0m\n \x1b[2m]\x1b[22m" },
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 3, .plain = "\x1b[2m[1]\x1b[22m", .prose = "  \x1b[2m[\x1b[0m\n  \x1b[2m1\x1b[0m\n  \x1b[2m]\x1b[22m" },
         .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 4, .plain = "\x1b[2m[1] \x1b[22m", .prose = "  \x1b[2m[1\x1b[0m\n  \x1b[2m] \x1b[22m" },
         .{ .text = "a\n\t\u{301}\x1b[2m[1] \x1b[22m", .cols = 4, .plain = "a\n\x1b[2m[1] \x1b[22m", .prose = "  a\n  \x1b[2m[1\x1b[0m\n  \x1b[2m] \x1b[22m" },
         // Escapes alone before a marker leave it at the line's start, and a
@@ -4356,13 +4358,15 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         defer alloc.free(prose);
         try std.testing.expectEqualStrings(case.prose, prose);
     }
-    // No visible character goes, in either wrap, at any width.
-    // An open line holds back its last word, which a later byte could still
-    // change, so a line with a word after the prefix draws less while open.
-    for ([_]struct { text: []const u8, want: []const u8, open_holds_word: bool = false }{
+    // No visible character goes, in either wrap, at any width. An open line
+    // holds back its last word, which a later byte could still change, and
+    // after the prefix's last space, when it does not fit, starts the row
+    // where a next word would go, which the closed line does not draw
+    // (#5953), so the open line draws the start of each closed row.
+    for ([_]struct { text: []const u8, want: []const u8 }{
         .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "a\n\t\u{301}\x1b[2m[1] \x1b[22m", .want = "a[1]" },
-        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22mab", .want = "[1]ab", .open_holds_word = true },
+        .{ .text = "\t\u{301}\x1b[2m[1] \x1b[22mab", .want = "[1]ab" },
         .{ .text = "\u{301}   \x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "\t\x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "   \x1b[2m[1] \x1b[22m", .want = "[1]" },
@@ -4377,7 +4381,7 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
             defer alloc.free(prose);
             try expectDrawsText(prose, case.want);
             try expectNoMarkOnRowBlanks(prose, cols);
-            if (!case.open_holds_word) try expectOpenDrawsAsClosed(case.text, cols);
+            try expectOpenDrawsClosedRows(alloc, case.text, cols, prose);
         }
     }
 }
