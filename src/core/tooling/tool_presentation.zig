@@ -2603,7 +2603,7 @@ test "tool presentation reads labels from the supplied registry" {
 // so each must write what its `Plain` formatter writes, at its width.
 test "the web progress Shown formatters at their widths write the Plain lines" {
     const alloc = std.testing.allocator;
-    const long = "a" ++ text_utils.repeat("b", 200);
+    const long = "https://example.com/docs/" ++ text_utils.repeat("page/", 40);
     var label_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
     for ([_]types.WebSearchProgress{ .{ .query_started = long }, .{ .results_received = .{ .query = long, .result_count = 3 } } }) |progress| {
         const plain = try formatWebSearchProgressPlain(alloc, progress);
