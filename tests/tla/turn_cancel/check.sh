@@ -28,6 +28,16 @@
 # The #5232 rows build on design b, which they are bugs of. The build row is
 # a case the build of design a found: a late commit of an earlier turn closes
 # the next turn's log turn, which then writes a new one.
+#
+# The full-*.cfg rows are a disk that fills and stays full (design/SPACE.md).
+# full-today, design a as fx builds it, must break FullDiskCancelKept: the
+# refused write marks the session failed (D40), so the mark never lands.
+# full-reserved, the log's reserve for the mark, must pass every rule. Each
+# other full row is one way the reserve can go wrong, and must break it too:
+#
+#   space  poison-on-refusal       a write refused before it touched the file
+#                                  still marks the session failed             FullDiskCancelKept
+#          reserve-after-write     a write lands in the reserve first         FullDiskCancelKept
 
 set -eu
 
@@ -55,4 +65,8 @@ TurnCancel current-continue-marked UncancelledResumes
 TurnCancel current-mark-before-own-write SyncedMarkNamesItsTurn
 TurnCancel current-adopt-before-write SyncedMarkNamesItsTurn
 TurnCancel current-final-kept-at-reopen CancelledNeverResumes
+TurnCancel full-today FullDiskCancelKept
+TurnCancel full-reserved -
+TurnCancel full-poison-on-refusal FullDiskCancelKept
+TurnCancel full-reserve-after-write FullDiskCancelKept
 VERDICTS
