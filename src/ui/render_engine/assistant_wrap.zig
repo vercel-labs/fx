@@ -1803,17 +1803,23 @@ fn orphanWrapAtSpace(
     source_map: ?*RetentionSourceMap,
 ) !?OrphanWrap {
     if (remainingWordWidth(text, next_word_start) == 0 or !isFinalWordOnLine(text, next_word_start)) return null;
-    const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
-    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter, next_width) orelse return null;
     const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
+    // A wrap that keeps no space drops the tabs and marks before the word
+    // with the space (`tabAndMarkRunEnd`, as the caller's drop does), so
+    // the word starts after them and they take no column (FXC-4323). In
+    // prose, a wrap that moves no word and no tab keeps no space, and the
+    // word's first cell is then the new row's first, so the row's indent
+    // and the word's fit are measured on it, not on the tab before it
+    // (FXC-4364).
+    const word_after_drop = tabAndMarkRunEnd(text, next_word_start);
+    const drops_space = !moves_word and tabs.len == 0 and literal == .prose;
+    const next_width = firstVisibleWidth(text[if (drops_space) word_after_drop else next_word_start..]) orelse space_width;
+    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter, next_width) orelse return null;
     // A tab that drew no space at the row's end draws spaces on the new
     // row, so the row keeps the space after it, as a row that the tab
     // starts does, though no word moves (FXC-4288).
     const keeps_space = moves_word or moved.end > moved.start or literal != .prose;
-    // A wrap that keeps no space drops the tabs and marks before the word
-    // with the space (`tabAndMarkRunEnd`, as the caller's drop does), so
-    // the word starts after them and they take no column (FXC-4323).
-    const word_start = if (keeps_space) next_word_start else tabAndMarkRunEnd(text, next_word_start);
+    const word_start = if (keeps_space) next_word_start else word_after_drop;
     if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, word_start, cols)) return null;
     const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
     return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
@@ -4235,6 +4241,16 @@ test "the orphan rule fits the last word without the tabs and marks that its wra
         // A tab after a style or a mark among the dropped tabs goes too.
         .{ .text = "a  \t\x1b[1m\tcc\x1b[22m", .cols = 4, .gutter = true, .want = "  a\n  \x1b[1mcc\x1b[22m" },
         .{ .text = "a  \t\u{301}\tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        // From #6103's deep review (FXC-4364): a wide letter after the
+        // dropped tab, under an indent that leaves it one column. The
+        // row's first cell was read at the tab, as one column wide, so the
+        // indent seemed to fit, the letter did not, and the rule gave up.
+        .{ .text = "     \u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "     \n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "\x1b[41m     \u{4e16} aa  \t\u{4e16}\x1b[0m", .cols = 6, .gutter = false, .want = "\x1b[41m     \x1b[0m\n\x1b[41m\u{4e16} aa\x1b[0m\n\x1b[41m\u{4e16}\x1b[0m" },
+        .{ .text = "     \u{4e16} aa  \t\u{4e16}", .cols = 8, .gutter = true, .want = "       \n  \u{4e16} aa\n  \u{4e16}" },
+        .{ .text = "\x1b[2m100.\x1b[22m \u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "\x1b[2m100.\x1b[22m \n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "   \x1b[2m\u{2022} \x1b[22m\u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "   \x1b[2m\u{2022} \x1b[22m\n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "  \x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m\u{4e16} aaa  \t\u{4e16}", .cols = 7, .gutter = false, .want = "  \x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m\n\u{4e16} aaa\n\u{4e16}" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         const out = if (case.gutter)
