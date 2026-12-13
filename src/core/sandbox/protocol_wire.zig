@@ -128,6 +128,16 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+pub fn parseErrorText(err: ParseError) []const u8 {
+    return switch (err) {
+        error.FrameTooLarge => "frame exceeded 1048576 bytes",
+        error.NestingTooDeep => "JSON nesting too deep",
+        error.InvalidJson => "invalid JSON",
+        error.InvalidProtocol => "invalid JSON-RPC frame",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
 pub const InitializeResult = struct {
     protocol_version: u32,
     name: []const u8,

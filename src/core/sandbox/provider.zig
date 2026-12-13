@@ -10,10 +10,8 @@
 //! from PR 8, which moves `vercel.zig` and `link.zig` behind
 //! `fx sandbox provider serve vercel` and removes the legacy bridge.
 const std = @import("std");
-const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
-const text_utils = @import("../shared/text_utils.zig");
 const sandbox_policy = @import("../runner/policy.zig");
 const link = @import("link.zig");
 const list_parse = @import("list_parse.zig");
@@ -159,14 +157,14 @@ pub const Session = struct {
 
                 if (probe_cli) {
                     const ver_argv = try vercel.versionArgv(arena);
-                    if (vercel.runCaptured(self.gpa, ver_argv, vercel.status_cli_timeout_ms)) |ver_res| {
+                    if (vercel.runCapturedWithForbidden(self.gpa, ver_argv, vercel.status_cli_timeout_ms, vl.forbidden_root)) |ver_res| {
                         defer self.gpa.free(ver_res.stdout);
                         defer self.gpa.free(ver_res.stderr);
                         const line = firstNonEmptyLine(if (ver_res.stdout.len > 0) ver_res.stdout else ver_res.stderr);
                         if (line.len > 0) cli_version = try arena.dupe(u8, line);
 
                         const who_argv = try vercel.whoamiArgv(arena);
-                        if (vercel.runCaptured(self.gpa, who_argv, vercel.status_cli_timeout_ms)) |who_res| {
+                        if (vercel.runCapturedWithForbidden(self.gpa, who_argv, vercel.status_cli_timeout_ms, vl.forbidden_root)) |who_res| {
                             defer self.gpa.free(who_res.stdout);
                             defer self.gpa.free(who_res.stderr);
                             const ok = switch (who_res.term) {
@@ -244,7 +242,7 @@ pub const Session = struct {
             .protocol => |c| return c.create(arena, box_name, snapshot, timeout_minutes, vcpus),
             .vercel_legacy => |vl| {
                 const create_argv = try vercel.createArgv(arena, vl.vercel_dir, box_name, vcpus);
-                const res = vercel.runCaptured(self.gpa, create_argv, vercel.create_timeout_ms) catch |err| {
+                const res = vercel.runCapturedWithForbidden(self.gpa, create_argv, vercel.create_timeout_ms, vl.forbidden_root) catch |err| {
                     if (err == error.FileNotFound) {
                         return .{ .err = .{ .rpc = .{
                             .code = wire.ErrorCode.internal_error,
@@ -284,7 +282,7 @@ pub const Session = struct {
             .protocol => |c| return c.upload(arena, box_name, local_path, remote_path),
             .vercel_legacy => |vl| {
                 const copy_argv = try vercel.copyArgv(arena, vl.vercel_dir, local_path, box_name, remote_path);
-                const res = vercel.runCaptured(self.gpa, copy_argv, vercel.copy_timeout_ms) catch |err| {
+                const res = vercel.runCapturedWithForbidden(self.gpa, copy_argv, vercel.copy_timeout_ms, vl.forbidden_root) catch |err| {
                     return .{ .err = .{ .rpc = .{ .code = wire.ErrorCode.transfer_failed, .message = @errorName(err) } } };
                 };
                 defer self.gpa.free(res.stdout);
@@ -312,7 +310,7 @@ pub const Session = struct {
             .protocol => |c| return c.download(arena, box_name, remote_path, local_path),
             .vercel_legacy => |vl| {
                 const down_argv = try vercel.copyFromSandboxArgv(arena, vl.vercel_dir, box_name, remote_path, local_path);
-                const res = vercel.runCaptured(self.gpa, down_argv, vercel.copy_timeout_ms) catch |err| {
+                const res = vercel.runCapturedWithForbidden(self.gpa, down_argv, vercel.copy_timeout_ms, vl.forbidden_root) catch |err| {
                     return .{ .err = .{ .rpc = .{ .code = wire.ErrorCode.transfer_failed, .message = @errorName(err) } } };
                 };
                 defer self.gpa.free(res.stdout);
@@ -335,7 +333,7 @@ pub const Session = struct {
             },
             .vercel_legacy => |vl| {
                 const argv = try vercel.extendArgv(arena, vl.vercel_dir, box_name);
-                const res = vercel.runCaptured(self.gpa, argv, vercel.extend_timeout_ms) catch |err| {
+                const res = vercel.runCapturedWithForbidden(self.gpa, argv, vercel.extend_timeout_ms, vl.forbidden_root) catch |err| {
                     return .{ .err = .{ .rpc = .{ .code = wire.ErrorCode.internal_error, .message = @errorName(err) } } };
                 };
                 defer self.gpa.free(res.stdout);
@@ -365,7 +363,7 @@ pub const Session = struct {
             .protocol => |c| return c.list(arena, prefix, include_stopped, limit, cursor, timeout_ms),
             .vercel_legacy => |vl| {
                 const argv = try vercel.listArgv(arena, vl.vercel_dir, prefix, cursor);
-                const res = vercel.runCapturedLimited(self.gpa, argv, timeout_ms, 2 * 1024 * 1024, 256 * 1024) catch |err| {
+                const res = vercel.runCapturedLimitedWithForbidden(self.gpa, argv, timeout_ms, 2 * 1024 * 1024, 256 * 1024, vl.forbidden_root) catch |err| {
                     if (err == error.FileNotFound) {
                         return .{ .err = .{ .rpc = .{
                             .code = wire.ErrorCode.internal_error,
@@ -413,7 +411,7 @@ pub const Session = struct {
             .vercel_legacy => |vl| {
                 if (names.len == 0) return .{ .ok = .{ .removed = &.{}, .failed = &.{} } };
                 const batch_argv = try vercel.removeManyArgv(arena, vl.vercel_dir, names);
-                if (vercel.runCaptured(self.gpa, batch_argv, timeout_ms)) |r| {
+                if (vercel.runCapturedWithForbidden(self.gpa, batch_argv, timeout_ms, vl.forbidden_root)) |r| {
                     defer self.gpa.free(r.stdout);
                     defer self.gpa.free(r.stderr);
                     const batch_ok = switch (r.term) {
@@ -429,7 +427,7 @@ pub const Session = struct {
                 var failed: std.ArrayList(wire.RemoveFailure) = .empty;
                 for (names) |n| {
                     const one_argv = try vercel.removeArgv(arena, vl.vercel_dir, n);
-                    const one_res = vercel.runCaptured(self.gpa, one_argv, timeout_ms) catch {
+                    const one_res = vercel.runCapturedWithForbidden(self.gpa, one_argv, timeout_ms, vl.forbidden_root) catch {
                         try failed.append(arena, .{ .name = n, .message = "remove failed" });
                         continue;
                     };
@@ -485,7 +483,7 @@ pub const Session = struct {
                 var full: std.ArrayList([]const u8) = .empty;
                 try full.appendSlice(arena, &.{ "vercel", "--cwd", vl.vercel_dir, "sandbox", "exec", box_name, "--" });
                 try full.appendSlice(arena, argv);
-                const res = vercel.runCapturedLimited(self.gpa, full.items, timeout_ms, max_stdout, max_stderr) catch |err| {
+                const res = vercel.runCapturedLimitedWithForbidden(self.gpa, full.items, timeout_ms, max_stdout, max_stderr, vl.forbidden_root) catch |err| {
                     return .{ .err = .{ .rpc = .{ .code = wire.ErrorCode.exec_failed, .message = @errorName(err) } } };
                 };
                 const code: u8 = switch (res.term) {
@@ -525,7 +523,7 @@ pub const Session = struct {
             .vercel_legacy => |vl| {
                 const kill_timeout_ms = @max(@as(i64, 1500), grace_ms - 1000);
                 const argv = vercel.execKillArgv(arena, vl.vercel_dir, box_name, remote_helper_path, nonce) catch return false;
-                const res = vercel.runCaptured(self.gpa, argv, kill_timeout_ms) catch return false;
+                const res = vercel.runCapturedWithForbidden(self.gpa, argv, kill_timeout_ms, vl.forbidden_root) catch return false;
                 defer self.gpa.free(res.stdout);
                 defer self.gpa.free(res.stderr);
                 return switch (res.term) {
@@ -609,7 +607,7 @@ fn runLegacyExecStream(
             if (now - last_extend_ms >= 5 * 60 * 1000) {
                 last_extend_ms = now;
                 if (vercel.extendArgv(arena, vl.vercel_dir, params.sandbox)) |eargv| {
-                    if (vercel.runCaptured(gpa, eargv, vercel.extend_timeout_ms)) |eres| {
+                    if (vercel.runCapturedWithForbidden(gpa, eargv, vercel.extend_timeout_ms, vl.forbidden_root)) |eres| {
                         gpa.free(eres.stdout);
                         gpa.free(eres.stderr);
                     } else |_| {}

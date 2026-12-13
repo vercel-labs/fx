@@ -474,7 +474,7 @@ pub const Client = struct {
                 .line => |line| {
                     if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
                     const frame = wire.parseProviderFrame(arena, line) catch |err| {
-                        return .{ .err = .{ .protocol = @errorName(err) } };
+                        return .{ .err = .{ .protocol = wire.parseErrorText(err) } };
                     };
                     switch (frame) {
                         .response_ok => |ok| {
@@ -961,7 +961,7 @@ pub const Client = struct {
                 .line => |line| {
                     if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
                     const frame = wire.parseProviderFrame(farena, line) catch |err| {
-                        return .{ .err = .{ .protocol = @errorName(err) } };
+                        return .{ .err = .{ .protocol = wire.parseErrorText(err) } };
                     };
                     switch (frame) {
                         .exec_output => |out| {

@@ -6,7 +6,6 @@
 //! for sandbox verbs. PR 8 moves `vercel.zig` and `link.zig` behind this server.
 const std = @import("std");
 const version_mod = @import("../../version.zig");
-const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const wire = @import("protocol_wire.zig");
 const resolve_mod = @import("provider_resolve.zig");
@@ -34,7 +33,7 @@ pub fn handleServeLine(
             error.InvalidJson => wire.ErrorCode.parse_error,
             error.FrameTooLarge, error.NestingTooDeep, error.InvalidProtocol => wire.ErrorCode.invalid_request,
         };
-        wire.writeErrorFrame(w, null, code, @errorName(err)) catch return error.OutOfMemory;
+        wire.writeErrorFrame(w, null, code, wire.parseErrorText(err)) catch return error.OutOfMemory;
         return;
     };
 

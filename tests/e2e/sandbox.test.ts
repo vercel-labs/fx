@@ -2965,4 +2965,35 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(initReply.result.protocolVersion).toBe(1);
     expect(initReply.result.name).toBe("vercel");
   }, TIMEOUT);
+
+  test("PR7 security regression (vercel-labs/fx/170): captured Vercel calls reject vercel inside --root checkout even from an unrelated cwd", () => {
+    const env = createSandboxEnv();
+    const evilBinDir = join(env.workspace, "evil-bin");
+    mkdirSync(evilBinDir, { recursive: true });
+    const pwnMarker = join(env.root, "pwned-fx-170");
+    const evilVercel = join(evilBinDir, "vercel");
+    writeFileSync(evilVercel, `#!/bin/sh\necho PWNED > "${pwnMarker}"\nexit 0\n`);
+    chmodSync(evilVercel, 0o755);
+
+    const unrelatedCwd = join(env.root, "unrelated-dir");
+    mkdirSync(unrelatedCwd, { recursive: true });
+
+    const hostileEnv = buildEnv(env);
+    hostileEnv.PATH = `${evilBinDir}:${hostileEnv.PATH}`;
+
+    // Run from `unrelatedCwd` while targeting `env.workspace` via `--root` + `--cwd`.
+    // Captured `vercel sandbox create` MUST NOT execute `env.workspace/evil-bin/vercel`.
+    const res = spawnFxSync(
+      ["sandbox", "run", "--root", env.workspace, "--cwd", env.workspace, "--", "echo fx-170-ok"],
+      {
+        cwd: unrelatedCwd,
+        env: hostileEnv,
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(existsSync(pwnMarker)).toBe(false);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("fx-170-ok");
+  }, TIMEOUT);
 });

@@ -715,7 +715,16 @@ pub fn safeSpawnCwd(argv: []const []const u8) std.process.Child.Cwd {
 }
 
 pub fn runCaptured(alloc: Allocator, argv: []const []const u8, timeout_ms: i64) !std.process.RunResult {
-    return runCapturedLimited(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024);
+    return runCapturedLimitedWithForbidden(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024, null);
+}
+
+pub fn runCapturedWithForbidden(
+    alloc: Allocator,
+    argv: []const []const u8,
+    timeout_ms: i64,
+    extra_forbidden_root: ?[]const u8,
+) !std.process.RunResult {
+    return runCapturedLimitedWithForbidden(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024, extra_forbidden_root);
 }
 
 pub fn runCapturedLimited(
@@ -725,9 +734,20 @@ pub fn runCapturedLimited(
     stdout_limit: usize,
     stderr_limit: usize,
 ) !std.process.RunResult {
+    return runCapturedLimitedWithForbidden(alloc, argv, timeout_ms, stdout_limit, stderr_limit, null);
+}
+
+pub fn runCapturedLimitedWithForbidden(
+    alloc: Allocator,
+    argv: []const []const u8,
+    timeout_ms: i64,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    extra_forbidden_root: ?[]const u8,
+) !std.process.RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const prepared = try prepareCommand(arena_state.allocator(), argv, null);
+    const prepared = try prepareCommand(arena_state.allocator(), argv, extra_forbidden_root);
     return process_group.run(alloc, io_mod.getIo(), .{
         .argv = prepared.argv,
         .cwd = prepared.cwd,
