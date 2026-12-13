@@ -6827,13 +6827,8 @@ fn collectStoryRows(
     return rows;
 }
 
-/// A finished row that says the same as an earlier row of its group joins
-/// that row, which then counts the calls of both, so a repeat shows once and
-/// the other rows keep their order. A row still running or that failed keeps
-/// its own, and so does a row for a file, a saved output, a pattern, or a
-/// host, whose calls already share a row: two files with the same name stay
-/// two rows. A subagent's report keeps its own line, and so does a subagent
-/// wait or status, whose row tells what main did while its subagents worked.
+/// A repeat keeps the first row's place and counts every call. A command
+/// shows its running status there instead of adding a row until it finishes.
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -6845,7 +6840,17 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
             if (first.found_existing) {
-                rows.items[first.value_ptr.*].joined_calls += row.count;
+                const kept_row = &rows.items[first.value_ptr.*];
+                try kept_row.notices.appendSlice(scratch, row.notices.items);
+                if (row.detail.?.outcome == null) {
+                    const entry_id = kept_row.entry_id;
+                    const notices = kept_row.notices;
+                    const calls = rowCalls(kept_row);
+                    kept_row.* = row;
+                    kept_row.entry_id = entry_id;
+                    kept_row.notices = notices;
+                    kept_row.joined_calls = calls;
+                } else kept_row.joined_calls += row.count;
                 continue;
             }
             first.value_ptr.* = kept;
@@ -6859,8 +6864,8 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
 /// The widest row joinRepeatedRows compares, so no row's text is clipped.
 const repeat_key_cols = std.math.maxInt(u16);
 
-/// What a row says once its calls finished, which a later row must say too
-/// to join it. Null for a row that keeps its own.
+/// The unclipped phrase a successful call would show. Null for a row that
+/// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
     if (record.activity_kind == .subagent and !isSubagentMessage(scratch, record)) return null;
@@ -6874,7 +6879,15 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
         .single => if (record.activity_kind == .command or joinsByArgument(record) or !storyHasArgs(record)) return null,
         else => {},
     }
-    if (record.outcome != .completed or record.streaming or row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    if (row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
+    if (record.outcome == null) {
+        if (row.identity.kind != .command and row.identity.kind != .commands) return null;
+        const body = (try storyRowText(scratch, row, .{}, repeat_key_cols)).body;
+        const running = "Running ";
+        if (!std.mem.startsWith(u8, body, running)) return null;
+        return try std.mem.concat(scratch, u8, &.{ "Ran ", body[running.len..] });
+    }
+    if (record.outcome != .completed or record.streaming) return null;
     // A web search's row says only its words (`webSearchRowText`), so its
     // key needs none of the rest of a row's work.
     if (row.web_search) |call| return (try webSearchRowText(scratch, call, .lone)).phrase;
@@ -10119,37 +10132,48 @@ fn sortedDetailForEntry(
         null;
 }
 
+fn inToolRun(entry: TranscriptEntry) bool {
+    return toolStatusEntryId(entry) != null or isAttachedEntry(entry) or isTransparentCompactEntry(entry);
+}
+
+/// The memo and the rebuilt suffix must never split a group. A reply can
+/// arrive between two streamed calls of one group, so the cut itself need
+/// not be a tool entry (`tests/tla/incremental_transcript/IncrementalTranscript.tla` ShownMatchesFull).
 pub fn incrementalRebuildStart(
+    alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
     dirty_entry_index: usize,
-) ?usize {
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !?usize {
     if (dirty_entry_index >= entries.len) return null;
     var first = dirty_entry_index;
-    const dirty_entry_id = entries[first].id();
+    if (first == 0) return first;
 
-    const dirty_group = presentationGroupId(sortedDetailForEntry(details, dirty_entry_id));
-    if (dirty_group) |group_id| {
-        for (entries, 0..) |entry, index| {
-            const detail = sortedDetailForEntry(details, entry.id()) orelse continue;
-            const candidate = detail.presentation_group_id orelse continue;
-            if (candidate.turn_id != group_id.turn_id or
-                candidate.anchor_step_id != group_id.anchor_step_id) continue;
-            first = @min(first, index);
-        }
+    var end = first;
+    while (end < entries.len and !breaksPresentationGroup(entries[end])) : (end += 1) {
+        try build_checkpoint.tick(checkpoint);
     }
-
-    const first_entry = entries[first];
-    if (toolStatusEntryId(first_entry) == null and
-        !isAttachedEntry(first_entry) and
-        !isTransparentCompactEntry(first_entry)) return first;
-
-    while (first > 0) {
-        const previous = entries[first - 1];
-        if (toolStatusEntryId(previous) == null and
-            !isAttachedEntry(previous) and
-            !isTransparentCompactEntry(previous)) break;
-        first -= 1;
+    // Keep the last member, not the nearest: widening the cut for one
+    // group can put it inside another.
+    var last: std.AutoHashMapUnmanaged(types.ToolPresentationGroupId, usize) = .empty;
+    defer last.deinit(alloc);
+    var index = end;
+    while (index > 0) {
+        try build_checkpoint.tick(checkpoint);
+        index -= 1;
+        const entry = entries[index];
+        if (index + 1 == first and inToolRun(entries[first]) and inToolRun(entry)) first = index;
+        if (index < first and last.count() == 0) break;
+        if (breaksPresentationGroup(entry)) break;
+        const id = toolStatusEntryId(entry) orelse continue;
+        if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
+        const detail = sortedDetailForEntry(details, id) orelse continue;
+        const group = detail.presentation_group_id orelse continue;
+        if (statusNamesAsk(entry, detail)) continue;
+        const member = try last.getOrPut(alloc, group);
+        if (!member.found_existing) member.value_ptr.* = index;
+        if (member.value_ptr.* >= first) first = @min(first, index);
     }
     return first;
 }
@@ -13955,7 +13979,7 @@ test "ordinary append does not reopen a retained tool run" {
 
     try std.testing.expectEqual(
         retained_count,
-        incrementalRebuildStart(entries, &.{}, @intCast(retained_count)).?,
+        (try incrementalRebuildStart(alloc, entries, &.{}, retained_count, null)).?,
     );
 }
 
@@ -13968,7 +13992,7 @@ test "incremental rebuild uses transcript order after lifecycle reposition" {
 
     try std.testing.expectEqual(
         @as(usize, 2),
-        incrementalRebuildStart(&entries, &.{}, 2).?,
+        (try incrementalRebuildStart(std.testing.allocator, &entries, &.{}, 2, null)).?,
     );
 }
 
@@ -14960,6 +14984,81 @@ test "a command run again after another joins its first row" {
     );
 }
 
+fn childLinesForTest(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, "\n");
+    return std.mem.trimStart(u8, trimmed[firstLineForTest(trimmed).len..], "\n");
+}
+
+test "a repeat after a read updates the first command row while running and after it finishes" {
+    const alloc = std.testing.allocator;
+    const args = "{\"command\":\"sh check.sh\"}";
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran sh check.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Running sh check.sh\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{ storyCommandDetail(1, args, 0, null), storyReadDetailForTest(2, "a.txt"), storyCommandDetail(3, args, 0, null) };
+    details[0].command_display = @constCast("sh check.sh");
+    details[2].command_display = @constCast("sh check.sh");
+    details[2].command_process_presentation = null;
+    details[2].outcome = null;
+    for ([_]bool{ true, false }) |streaming| {
+        details[2].streaming = streaming;
+        const live = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(live);
+        try std.testing.expectEqualStrings("├ Running sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(live));
+        try std.testing.expect(std.mem.find(u8, live, "✓") == null);
+    }
+    entries[2].raw_bytes.bytes = "● Ran sh check.sh\n";
+    details[2].outcome = .completed;
+    details[2].command_process_presentation = .{ .exit_code = 0 };
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Ran sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(done));
+
+    entries[2].raw_bytes.bytes = "● Exited 1 sh check.sh\n";
+    details[2].command_process_presentation = .{ .exit_code = 1 };
+    details[2].result = @constCast("Error: missing file");
+    const failed = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(failed);
+    try std.testing.expect(std.mem.find(u8, failed, "├ Ran sh check.sh\n├ Read a.txt\n└ Exited 1 sh check.sh") != null);
+    try std.testing.expect(std.mem.find(u8, failed, "missing file") != null);
+}
+
+test "a running pair of git grep calls stays on the earlier git grep row" {
+    const alloc = std.testing.allocator;
+    const first = "git grep -n first -- src/ui/transcript/tool_group_projection.zig";
+    const second = "git grep -n second";
+    const third = "git grep -n third";
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran " ++ first ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran " ++ second ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Running " ++ third ++ "\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"command\":\"" ++ first ++ "\"}", 0, null),
+        storyReadDetailForTest(2, "a.txt"),
+        storyCommandDetail(3, "{\"command\":\"" ++ second ++ "\"}", 0, null),
+        storyCommandDetail(4, "{\"command\":\"" ++ third ++ "\"}", 0, null),
+    };
+    details[0].command_display = @constCast(first);
+    details[2].command_display = @constCast(second);
+    details[3].command_display = @constCast(third);
+    details[3].outcome = null;
+    details[3].command_process_presentation = null;
+    const live = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running git grep · 3 calls\n└ Read a.txt", childLinesForTest(live));
+
+    entries[3].raw_bytes.bytes = "● Ran " ++ third ++ "\n";
+    details[3].outcome = .completed;
+    details[3].command_process_presentation = .{ .exit_code = 0 };
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Ran git grep · 3 calls\n└ Read a.txt", childLinesForTest(done));
+}
+
 test "a row said again in its group joins the first and counts its calls" {
     const alloc = std.testing.allocator;
     // Three calls share the first "Ran sed, grep" row. After a read, one call
@@ -14983,6 +15082,17 @@ test "a row said again in its group joins the first and counts its calls" {
         storyCommandDetail(6, "{\"command\":\"sed -n 3p d.ts; grep -c z d.ts\"}", 1, null),
     };
     for ([_]usize{ 0, 1, 2, 4, 5 }, commands) |index, command| details[index].command_display = @constCast(command);
+    // The three-call row and the single call have the same short form.
+    // The first row keeps its place while the other call runs.
+    var running = entries;
+    running[4].raw_bytes.bytes = "● Running sed -n 2p c.ts; grep -c z c.ts\n";
+    var live_details = details;
+    live_details[4].outcome = null;
+    live_details[4].command_process_presentation = null;
+    const live = try groupTextForTest(alloc, running[0..5], live_details[0..5]);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running sed, grep · 4 calls\n└ Read b.ts", childLinesForTest(live));
+
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("group:\n{s}\n", .{text});

@@ -23,12 +23,15 @@
 (*               a frame gives the terminal the theme's background (OSC    *)
 (*               11), unless a read of the terminal's own still has to     *)
 (*               write its query (theme_monitor.zig                        *)
-(*               keepsTerminalBackground).                                 *)
+(*               keepsTerminalBackground) or a hold keeps theme writes     *)
+(*               (themeWritesHeld).                                        *)
 (*   GiveBack    theme_monitor.zig noteOwnBackground: fx gives its         *)
-(*               background back, and the read must be done again.         *)
+(*               background back, and the read must be done again. A      *)
+(*               frame writes it, so it waits for a hold to end too.       *)
 (*   Deadline    theme_monitor.zig poll: a read with no reply settles the  *)
 (*               report that waits, else the guess (COLORFGBG), which      *)
-(*               waits while a switch's scheme request is held.            *)
+(*               waits while a switch's scheme request is held; then the   *)
+(*               read the switch left to the loop is still owed.           *)
 (*   FxRead      theme_monitor.zig feed: queueRefresh for a report,        *)
 (*               finishResponseFence for a fence.                          *)
 (*   TermRead    The terminal answers in order. A reply may describe the   *)
@@ -57,6 +60,12 @@ CONSTANTS
                   \*     while a query is out and a read is owed again since it went out,
                   \*     so fx drops the reply and the read after it asks nothing
                   \*     (#5441's deep review)
+                  \*   "bg_in_hold": a frame sets or gives back the background during a
+                  \*     hold once no read keeps it, as after a read's deadline in the
+                  \*     native clear probe (#5441's gate, F1)
+                  \*   "clear_dirty_with_no_guess": a read's deadline during a hold clears
+                  \*     the mark of the read a switch left to the loop when no guess
+                  \*     waits (#5367's deep review, follow-up 2)
     MaxSwitches, MaxFlips, MaxHolds,
     MaxBgs        \* how many times fx gives the terminal its background or gives it back
 
@@ -92,13 +101,14 @@ VARIABLES
     own_at_switch, \* the last switch came while the terminal showed fx's background, and
                   \* fx has not given it back since, so fx asks nothing by design
     reports,      \* the terminal sends the color-scheme reports it is asked for
+    hold_read,    \* a switch during a hold left its read to the loop, which has not done it
     switches, flips, holds, bgs
 
 bg_vars == <<own_bg, term_own, own_at_switch, reports, bgs>>
 
 vars == <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due,
           pending, shown, wrote_in_hold, last_report, stale_settle, answers, early, guess_due, switches, flips,
-          holds, bg_vars>>
+          holds, bg_vars, hold_read>>
 
 TypeOK ==
     /\ term_light \in BOOLEAN /\ notif_on \in BOOLEAN /\ hold \in BOOLEAN
@@ -109,7 +119,7 @@ TypeOK ==
     /\ last_report \in Modes \cup {"none"} /\ stale_settle \in BOOLEAN
     /\ answers \in BOOLEAN /\ early \in BOOLEAN /\ guess_due \in BOOLEAN
     /\ own_bg \in BOOLEAN /\ term_own \in BOOLEAN /\ own_at_switch \in BOOLEAN /\ reports \in BOOLEAN
-    /\ bgs \in 0..MaxBgs
+    /\ bgs \in 0..MaxBgs /\ hold_read \in BOOLEAN
 
 Init ==
     /\ term_light \in BOOLEAN
@@ -122,7 +132,7 @@ Init ==
     /\ wrote_in_hold = FALSE /\ last_report = "none" /\ stale_settle = FALSE /\ early = FALSE
     /\ guess_due = FALSE
     /\ own_bg = FALSE /\ term_own = FALSE /\ own_at_switch = FALSE
-    /\ switches = 0 /\ flips = 0 /\ holds = 0 /\ bgs = 0
+    /\ switches = 0 /\ flips = 0 /\ holds = 0 /\ bgs = 0 /\ hold_read = FALSE
 
 Query == Msg("query", Mode(term_light))
 Fence == Msg("fence", "none")
@@ -142,7 +152,7 @@ SwitchOut ==
     /\ shown' = (IF pending # "none" THEN pending ELSE shown) /\ pending' = "none"
     /\ guess_due' \in BOOLEAN
     /\ IF hold
-         THEN /\ dirty' = TRUE /\ reread' = TRUE
+         THEN /\ dirty' = TRUE /\ reread' = TRUE /\ hold_read' = TRUE
               /\ UNCHANGED <<q, bg_reply>>
               /\ CASE Variant = "write_in_hold" ->
                         /\ toTerm' = Append(toTerm, Rearm) /\ wrote_in_hold' = TRUE
@@ -152,21 +162,25 @@ SwitchOut ==
                    [] OTHER ->
                         /\ rearm_due' = TRUE
                         /\ UNCHANGED <<toTerm, wrote_in_hold>>
-         ELSE /\ UNCHANGED <<reread, rearm_due, wrote_in_hold>>
+         ELSE \* It sends the request at once, also one an earlier switch held,
+              \* so the loop owes none (app_render_runtime.zig watchTerminalMode).
+              /\ rearm_due' = FALSE
+              /\ UNCHANGED wrote_in_hold
               /\ CASE q \in {"bg", "fence"} ->
                         \* A read is out: it answers this one too, and the mark of a
-                        \* report newer than its reply stays.
+                        \* report newer than its reply, or of a read owed since, stays.
                         /\ dirty' = (IF Variant = "clear_dirty_before_wait" /\ q = "bg" THEN FALSE ELSE dirty)
-                        /\ UNCHANGED <<q, bg_reply>>
+                        /\ UNCHANGED <<q, bg_reply, reread, hold_read>>
                         /\ toTerm' = Append(toTerm, Rearm)
                    [] own_bg ->
                         \* A query would read fx's color, so the guess waits for a
                         \* report until the read's deadline.
-                        /\ dirty' = FALSE
+                        /\ dirty' = FALSE /\ reread' = FALSE /\ hold_read' = FALSE
                         /\ q' = "report" /\ bg_reply' = "none"
                         /\ toTerm' = Append(toTerm, Rearm)
                    [] OTHER ->
-                        /\ dirty' = FALSE
+                        \* Its read does the one a hold or a give-back left too.
+                        /\ dirty' = FALSE /\ reread' = FALSE /\ hold_read' = FALSE
                         /\ q' = "bg" /\ bg_reply' = "none"
                         /\ toTerm' = toTerm \o <<Query, Fence, Rearm>>
     /\ own_at_switch' = own_bg
@@ -184,14 +198,14 @@ LoopHeld ==
     /\ toTerm' = Append(toTerm, Rearm)
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, q, bg_reply, dirty, notif, reread, pending, shown,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars>>
+                   bg_vars, hold_read>>
 
 \* While the terminal shows fx's background a query would read fx's color, so
 \* fx asks nothing (theme_monitor.zig settleWithoutAsking): a report that
 \* waits settles, a guess waits for a report until the read's deadline, and
 \* else nothing settles.
 SettleWithoutAsking ==
-    /\ dirty' = FALSE /\ reread' = FALSE
+    /\ dirty' = FALSE /\ reread' = FALSE /\ hold_read' = FALSE
     /\ IF notif = "none" /\ guess_due
          THEN /\ q' = "report"
               /\ UNCHANGED <<notif, pending, guess_due>>
@@ -203,7 +217,7 @@ LoopFence ==
     /\ ~hold /\ q = "idle" /\ dirty /\ HeldFirst
     /\ IF own_bg
          THEN SettleWithoutAsking
-         ELSE /\ q' = "fence" /\ reread' = FALSE
+         ELSE /\ q' = "fence" /\ reread' = FALSE /\ hold_read' = FALSE
               /\ toTerm' = Append(toTerm, Fence)
               /\ UNCHANGED <<bg_reply, dirty, notif, pending, guess_due>>
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, rearm_due, shown,
@@ -214,7 +228,9 @@ LoopQuery ==
     /\ IF own_bg
          THEN SettleWithoutAsking
          ELSE /\ q' = "bg" /\ bg_reply' = "none" /\ dirty' = FALSE
-              /\ toTerm' = toTerm \o <<Query, Fence>>
+              \* The query reads the terminal now, also for a switch a hold made
+              \* wait since the fence went out.
+              /\ toTerm' = toTerm \o <<Query, Fence>> /\ hold_read' = FALSE
               /\ UNCHANGED <<notif, reread, pending, guess_due>>
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, rearm_due, shown,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, bg_vars>>
@@ -227,18 +243,21 @@ ReadWaitsToAsk ==
     \/ q \in {"fence", "ready"}
     \/ dirty /\ (q = "idle" \/ (q = "bg" /\ Variant # "paint_over_owed_read"))
 
-\* A frame gives the terminal the theme's background, also during a hold, as
-\* OSC 11 has no reply. It keeps the terminal's own while a read waits to
-\* ask: once the query is out, the terminal answers it first, as it answers
-\* in order.
+\* A frame gives the terminal the theme's background. It keeps the
+\* terminal's own while a read waits to ask: once the query is out, the
+\* terminal answers it first, as it answers in order. It also keeps it
+\* during a hold: OSC 11 has no reply, but tmux derives its color-scheme
+\* report from the background, and the report would go into the held bytes.
 FrameBg ==
     /\ ~own_bg /\ bgs < MaxBgs
     /\ Variant = "paint_before_read" \/ ~ReadWaitsToAsk
+    /\ Variant = "bg_in_hold" \/ ~hold
     /\ own_bg' = TRUE /\ bgs' = bgs + 1
     /\ toTerm' = Append(toTerm, OwnBg)
+    /\ wrote_in_hold' = (wrote_in_hold \/ hold)
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due, pending,
-                   shown, wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early,
-                   guess_due, term_own, own_at_switch, reports>>
+                   shown, switches, flips, holds, last_report, stale_settle, answers, early,
+                   guess_due, term_own, own_at_switch, reports, hold_read>>
 
 \* fx gives its background back (OSC 111), which marks the read
 \* (theme_monitor.zig noteOwnBackground), at any time, also while the session
@@ -247,20 +266,22 @@ FrameBg ==
 \* waited for a report only because fx could not ask waits no more.
 GiveBack ==
     /\ own_bg /\ bgs < MaxBgs
+    /\ Variant = "bg_in_hold" \/ ~hold
     /\ own_bg' = FALSE /\ bgs' = bgs + 1 /\ own_at_switch' = FALSE
     /\ toTerm' = Append(toTerm, GiveBackBg)
+    /\ wrote_in_hold' = (wrote_in_hold \/ hold)
     /\ dirty' = TRUE /\ reread' = TRUE
     /\ q' = (IF q = "report" THEN "idle" ELSE q)
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, bg_reply, notif, rearm_due, pending, shown,
-                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   term_own, reports>>
+                   switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
+                   term_own, reports, hold_read>>
 
 LoopApply ==
     /\ pending # "none"
     /\ shown' = pending /\ pending' = "none"
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars>>
+                   bg_vars, hold_read>>
 
 \* The read's deadline passes with no reply, or, for a read that asked
 \* nothing, with no report yet: everything on the wire has come, as the
@@ -270,8 +291,11 @@ LoopApply ==
 Deadline ==
     /\ q \in {"bg", "report"} /\ bg_reply = "none" /\ toTerm = <<>> /\ toFx = <<>>
     /\ q' = "idle" /\ notif' = "none"
-    /\ CASE notif # "none" ->
-              /\ pending' = notif /\ dirty' = FALSE /\ guess_due' = FALSE
+    \* The read a switch during a hold left to the loop stays owed until the
+    \* loop starts it (theme_monitor.zig read_held).
+    /\ LET owed == hold_read /\ Variant # "clear_dirty_with_no_guess" IN
+       CASE notif # "none" ->
+              /\ pending' = notif /\ dirty' = owed /\ guess_due' = FALSE
               /\ UNCHANGED early
          [] guess_due /\ rearm_due /\ Variant # "held_after_read" ->
               \* The report the held request asks for can still answer, so the
@@ -280,13 +304,13 @@ Deadline ==
               /\ UNCHANGED <<pending, early, guess_due>>
          [] guess_due ->
               \E guess \in Modes :
-                /\ pending' = guess /\ dirty' = FALSE /\ guess_due' = FALSE
+                /\ pending' = guess /\ dirty' = owed /\ guess_due' = FALSE
                 /\ early' = (early \/ rearm_due)
          [] OTHER ->
-              /\ dirty' = FALSE
+              /\ dirty' = owed
               /\ UNCHANGED <<pending, early, guess_due>>
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, bg_reply, reread, rearm_due, shown,
-                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, bg_vars>>
+                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, bg_vars, hold_read>>
 
 \* A hold starts with nothing on the wire, so every reply it could catch is
 \* one that fx wrote during it.
@@ -295,13 +319,13 @@ HoldStart ==
     /\ hold' = TRUE /\ holds' = holds + 1
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, q, bg_reply, dirty, notif, reread, rearm_due,
                    pending, shown, wrote_in_hold, switches, flips, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars>>
+                   bg_vars, hold_read>>
 
 HoldEnd ==
     /\ hold /\ hold' = FALSE
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, q, bg_reply, dirty, notif, reread, rearm_due,
                    pending, shown, wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars>>
+                   bg_vars, hold_read>>
 
 FxRead ==
     /\ ~hold /\ toFx # <<>>
@@ -332,7 +356,7 @@ FxRead ==
                 /\ UNCHANGED <<stale_settle, guess_due>>
            [] OTHER -> UNCHANGED <<q, bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due>>
     /\ UNCHANGED <<term_light, notif_on, toTerm, hold, reread, rearm_due, shown, wrote_in_hold,
-                   switches, flips, holds, answers, early, bg_vars>>
+                   switches, flips, holds, answers, early, bg_vars, hold_read>>
 
 ---------------------------------------------------------------------------
 \* The terminal
@@ -363,7 +387,7 @@ TermRead ==
                 /\ toFx' = (IF reports THEN Append(toFx, Answer("report", Mode(term_light))) ELSE toFx)
     /\ UNCHANGED <<term_light, hold, q, bg_reply, dirty, notif, reread, rearm_due, pending, shown,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   own_bg, own_at_switch, reports, bgs>>
+                   own_bg, own_at_switch, reports, bgs, hold_read>>
 
 TermFlip ==
     /\ flips < MaxFlips
@@ -372,7 +396,7 @@ TermFlip ==
     /\ toFx' = (IF notif_on /\ reports THEN Append(toFx, Answer("report", Mode(~term_light))) ELSE toFx)
     /\ UNCHANGED <<notif_on, toTerm, hold, q, bg_reply, dirty, notif, reread, rearm_due, pending, shown,
                    wrote_in_hold, switches, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars>>
+                   bg_vars, hold_read>>
 
 Next ==
     \/ SwitchOut \/ LoopHeld \/ LoopFence \/ LoopQuery \/ LoopApply \/ Deadline
@@ -406,6 +430,11 @@ NoStaleSettle == ~stale_settle
 \* a switch held, whose report would answer the read (`TerminalColors.tla`
 \* GuessLast).
 GuessLast == ~early
+
+\* With nothing left to do, the loop has done the read that a switch during
+\* a hold left to it (theme_monitor.zig settleNotificationFallback keeps the
+\* mark while the request the switch held waits).
+ReadDone == Quiet => ~hold_read
 
 \* With nothing left to do and the reports on, fx shows the terminal's mode.
 Follows == (Quiet /\ notif_on /\ reports /\ shown # "none") => shown = Mode(term_light)
