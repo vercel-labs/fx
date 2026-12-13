@@ -28,6 +28,7 @@ IncrementalTranscript design-ashadow -
 IncrementalTranscript limit-ashadow-scan BoundedScan
 IncrementalTranscript limit-ashadow-copy BoundedCopy
 IncrementalTranscript mutant-ashadow-missed-bump ShownMatchesFull
+IncrementalTranscript mutant-split-group ShownMatchesFull
 IncrementalTranscript mutant-noop-moves-floor BoundedRebuild
 IncrementalTranscript mutant-shadow-writes-memo ShownMatchesFull
 IncrementalTranscript design-a -

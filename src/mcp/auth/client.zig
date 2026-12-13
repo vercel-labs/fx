@@ -24,7 +24,7 @@ pub const Options = struct {
     client_id: ?[]const u8 = null,
     client_secret: ?[]const u8 = null,
     /// The client ID metadata document's URL, used when the
-    /// authorization server supports them. None until fx hosts one.
+    /// authorization server supports them and no `client_id` is set.
     client_metadata_url: ?[]const u8 = null,
     client_name: []const u8 = "fx",
     flow: core.FlowConfig = .{},

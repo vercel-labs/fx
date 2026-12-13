@@ -28,12 +28,43 @@ pub const event = event_mod;
 pub const schedule = schedule_mod;
 pub const saved = @import("saved.zig");
 pub const output_log = @import("output_log.zig");
+pub const menu = @import("menu.zig");
 
 /// The most monitors one agent runs at once.
 pub const max_monitors: usize = 16;
 
 /// The most events one monitor emits before ending itself.
 pub const max_events: u32 = event_mod.max_events;
+
+/// A monitor's or its backing execution's id as a trace writes it. A trace
+/// (`debug_trace`: `FX_TRACE_LOG`, `FX_TRACE_STDERR`) can leave the machine in
+/// a person's report, so it holds no label, command, or prompt text: `mon-N`
+/// and `shell-N` show as they are, and any other id, such as one an older fx
+/// made from a label and a saved session still holds, shows as `mon-?`.
+pub fn traceId(id: []const u8) TraceId {
+    return .{ .id = id };
+}
+
+pub const TraceId = struct {
+    id: []const u8,
+
+    pub fn format(self: TraceId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const shown = if (isNumberedId(self.id, "mon-") or isNumberedId(self.id, "shell-")) self.id else masked_trace_id;
+        try writer.writeAll(shown);
+    }
+};
+
+/// What a trace writes for an id that is not `mon-N` or `shell-N`.
+pub const masked_trace_id = "mon-?";
+
+/// Whether `id` is `prefix` and then 1 to 20 decimal digits.
+fn isNumberedId(id: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, id, prefix)) return false;
+    const digits = id[prefix.len..];
+    if (digits.len == 0 or digits.len > 20) return false;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
 
 /// The output of a monitor's command that the loop has not read yet, at most.
 /// The loop reads about once a second, and a read can come two seconds late
@@ -344,6 +375,10 @@ pub const Registry = struct {
     last_save_ms: i64 = 0,
     /// How many monitors the footer last showed (`takeCountChange`).
     shown_count: usize = 0,
+    /// Bumped whenever monitors start, stop, or emit an event (`takeMenuChange`).
+    menu_revision: u64 = 0,
+    shown_menu_revision: u64 = 0,
+    shown_menu_version: u64 = 0,
     /// The session whose monitors these are, so a switch to another session
     /// (`/new`, `/resume`) is noticed (`followSession`). Owned.
     session: ?[]u8 = null,
@@ -588,7 +623,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.items.append(self.alloc, kept) catch |err| {
-            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ kept.id, @errorName(err) });
+            debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ traceId(kept.id), @errorName(err) });
             freeItem(self.alloc, kept);
             return;
         };
@@ -637,6 +672,18 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         if (self.items.items.len == self.shown_count) return false;
         self.shown_count = self.items.items.len;
+        return true;
+    }
+
+    /// Whether any monitor started, ended, or emitted an event since the last
+    /// call, so an open `/monitor` menu refreshes without redrawing on idle ticks.
+    pub fn takeMenuChange(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.menu_revision == self.shown_menu_revision and self.version == self.shown_menu_version) return false;
+        self.shown_menu_revision = self.menu_revision;
+        self.shown_menu_version = self.version;
         return true;
     }
 
@@ -809,6 +856,7 @@ pub const Registry = struct {
 
         const label = try alloc.dupe(u8, item.label);
         item.events_emitted += 1;
+        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
         item.last_hash = hash;
         item.pending.clearRetainingCapacity();
@@ -940,6 +988,7 @@ pub const Registry = struct {
             }
             const label = try alloc.dupe(u8, item.label);
             item.events_emitted += 1;
+            self.menu_revision +%= 1;
             item.last_event_ms = now_ms;
             return .{ .post_event = .{
                 .label = label,
@@ -1009,6 +1058,7 @@ pub const Registry = struct {
             item.first_run_done = true;
             item.baseline = fp;
             item.events_emitted += 1;
+            self.menu_revision +%= 1;
             item.last_event_ms = now_ms;
             return .{ .post_event = .{
                 .label = label,
@@ -1046,6 +1096,7 @@ pub const Registry = struct {
         const label = try alloc.dupe(u8, item.label);
         item.baseline = fp;
         item.events_emitted += 1;
+        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
         return .{ .post_event = .{
             .label = label,
@@ -1107,6 +1158,7 @@ pub const Registry = struct {
         errdefer alloc.free(label);
         const body = try alloc.dupe(u8, safe.bytes);
         item.events_emitted += 1;
+        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
         return .{ .post_event = .{
             .label = label,
@@ -1421,6 +1473,66 @@ pub const Registry = struct {
         return true;
     }
 
+    /// Snapshots all running monitors for the inline `/monitor` menu. Caller
+    /// owns the slice and each row (`row.deinit(alloc)`).
+    pub fn snapshotMenuRows(
+        self: *Registry,
+        alloc: Allocator,
+        home: ?[]const u8,
+        session_id: ?[]const u8,
+    ) Allocator.Error![]menu.Row {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const out = try alloc.alloc(menu.Row, self.items.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |row| row.deinit(alloc);
+            alloc.free(out);
+        }
+        for (self.items.items) |item| {
+            const id = try alloc.dupe(u8, item.id);
+            errdefer alloc.free(id);
+            const label = try alloc.dupe(u8, item.label);
+            errdefer alloc.free(label);
+            const raw_body = if (item.kind == .reminder) (item.prompt orelse "") else item.command;
+            const body = try alloc.dupe(u8, raw_body);
+            errdefer alloc.free(body);
+            const every: ?[]u8 = if (item.every_text) |e| try alloc.dupe(u8, e) else null;
+            errdefer if (every) |e| alloc.free(e);
+            const until: ?[]u8 = if (item.until_pattern) |u| try alloc.dupe(u8, u) else null;
+            errdefer if (until) |u| alloc.free(u);
+            const log_path: ?[]u8 = blk: {
+                if (item.kind == .reminder) break :blk null;
+                const h = home orelse break :blk null;
+                const sid = session_id orelse break :blk null;
+                const path = output_log.filePath(alloc, h, sid, item.id) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :blk null,
+                };
+                if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| {
+                    break :blk path;
+                } else |_| {
+                    alloc.free(path);
+                    break :blk null;
+                }
+            };
+            errdefer if (log_path) |p| alloc.free(p);
+            out[built] = .{
+                .id = id,
+                .label = label,
+                .kind = item.kind,
+                .body = body,
+                .every = every,
+                .until = until,
+                .events_emitted = item.events_emitted,
+                .log_path = log_path,
+            };
+            built += 1;
+        }
+        return out;
+    }
+
     /// The `list` answer: one line per monitor with its ID, label, command or
     /// prompt, `every` schedule, `until` regex, and event count, or a sentence
     /// when none run. Caller owns the result.
@@ -1549,6 +1661,39 @@ test "the footer is drawn again only when the number of monitors changes" {
     try std.testing.expect(!registry.takeCountChange());
     _ = registry.remove(id2);
     try std.testing.expect(registry.takeCountChange());
+}
+
+test "a monitor's trace id holds no text of its label, command, or prompt" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const phone = "+1 415 867 5309 call back about the refund";
+    const command = "SECRET_TOKEN=sk_live_9f8e7d6c5b sleep 300";
+    // With no label the tool passes the prompt or the command as the label.
+    const reminder = try registry.addReminder(alloc, phone, phone, "1d", std.time.ms_per_day, 0, null);
+    defer alloc.free(reminder);
+    const stream = try registry.add(alloc, "shell-4", command, command, null);
+    defer alloc.free(stream);
+    try std.testing.expectEqualStrings("mon-1", reminder);
+    try std.testing.expectEqualStrings("mon-2", stream);
+
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.print("event=start id={f} event=start id={f} exec_id={f}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
+    try std.testing.expectEqualStrings("event=start id=mon-1 event=start id=mon-2 exec_id=shell-4", line.written());
+
+    // An id an older fx made from a label, as a saved session may still hold
+    // one, or any other text an id field can carry, shows only as mon-?.
+    for ([_][]const u8{ "1-415-867-5309-call-back", "secret-token-sk-live", "fx-main-ci", "mon-", "mon-1x", "shell-", "mon-123456789012345678901", "", "mon-1\x1b[31m" }) |id| {
+        line.clearRetainingCapacity();
+        try line.writer.print("{f}", .{traceId(id)});
+        try std.testing.expectEqualStrings(masked_trace_id, line.written());
+    }
+
+    // The label stays where the person's list shows it.
+    const listed = try registry.listText(alloc);
+    defer alloc.free(listed);
+    try std.testing.expect(std.mem.find(u8, listed, "+1 415 867 5309") != null);
 }
 
 test "a registry mints mon-N ids, maps exec_ids, and raises next_id past old ids" {

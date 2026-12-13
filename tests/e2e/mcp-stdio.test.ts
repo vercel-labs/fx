@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive as isProcessAlive } from "./process-alive";
+import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
 import {
   existsSync,
   linkSync,
@@ -36,6 +36,7 @@ import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { bunSpawnFx } from "./fx-spawn";
+import { PtySession } from "./pty-session";
 import { catalogMenuShown } from "./tui-render-assertions";
 
 const MODEL = "openai/gpt-5";
@@ -918,9 +919,96 @@ describe("modern MCP stdio compatibility", () => {
       expect(result.code).toBe(0);
       expect(cut).not.toContain("InvalidContent");
       expect(cut).not.toContain("<tool_result_handle>");
-      expect(cut).toContain("[mcp tool result truncated for fixture/");
-      expect(cut.length).toBeLessThanOrEqual(64 * 1024);
+      expect(cut).toContain("<tool_result_preview stored_bytes=");
+      expect(cut).toContain("... [omitted ");
+      expect(cut).toContain("Full result was not saved (--no-save); no handle is available.");
+      expect(cut).toContain("SBXF2_TAIL:hello");
+      expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(16 * 1024);
     }, 45_000);
+
+    test("fx ask --no-save matches saved MCP 16 KiB head+tail views byte-for-byte for text and structured results", async () => {
+      const stripPreview = (text: string) => {
+        const startTagEnd = text.indexOf('">\n');
+        const endTag = text.lastIndexOf("\n</tool_result_preview>\n");
+        expect(startTagEnd).toBeGreaterThan(0);
+        expect(endTag).toBeGreaterThan(startTagEnd);
+        return text.slice(startTagEnd + 3, endTag);
+      };
+
+      const cases: Array<{ name: string; env: Record<string, string>; expectCut: boolean; mustContain: string[] }> = [
+        { name: "text-40k", env: { FX_MCP_RESULT_PAD_BYTES: String(40 * 1024), FX_MCP_RESULT_TEXT: "SBXF2_TAIL" }, expectCut: true, mustContain: ["SBXF2_TAIL:hello"] },
+        { name: "text-100k", env: { FX_MCP_RESULT_PAD_BYTES: String(100 * 1024), FX_MCP_RESULT_TEXT: "SBXF2_TAIL" }, expectCut: true, mustContain: ["SBXF2_TAIL:hello"] },
+        { name: "struct-only-40k", env: { FX_MCP_MODE: "structured_only_line", FX_MCP_LINE_BYTES: String(40 * 1024) }, expectCut: true, mustContain: ['"structuredContent":{"blob":"sss'] },
+        { name: "struct-summary-40k", env: { FX_MCP_MODE: "structured_summary_line", FX_MCP_LINE_BYTES: String(40 * 1024) }, expectCut: true, mustContain: ["Summary: structured payload attached.", "STRUCT_HEAD", "STRUCT_TAIL"] },
+        { name: "struct-only-8k", env: { FX_MCP_MODE: "structured_only_line", FX_MCP_LINE_BYTES: String(8 * 1024) }, expectCut: false, mustContain: ['"structuredContent":{"blob":"sss'] },
+      ];
+
+      for (const c of cases) {
+        const makeCaseRoot = (label: string) => {
+          const root = createRoot(label, MODERN_FIXTURE);
+          const profilePath = join(root.home, ".fx", "mcp.json");
+          const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+          Object.assign(profile.mcp.fixture.environment, c.env);
+          writeFileSync(profilePath, JSON.stringify(profile));
+          return root;
+        };
+
+        const savedRoot = makeCaseRoot(`mcp-parity-saved-${c.name}`);
+        let savedOut = "";
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+          fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+          (body: string) => {
+            savedOut = toolResultText(body, "call_mcp");
+            return fakeGatewayFinalText("SAVED_OK");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const savedRun = await runFx(["ask", "--json", "--auto", "Read the result."], {
+          cwd: savedRoot.workspace,
+          env: fixtureEnv(savedRoot, gateway),
+          timeoutMs: 30_000,
+        });
+        gateway.stop();
+        expect(savedRun.code).toBe(0);
+
+        const unsavedRoot = makeCaseRoot(`mcp-parity-unsaved-${c.name}`);
+        let unsavedOut = "";
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+          fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+          (body: string) => {
+            unsavedOut = toolResultText(body, "call_mcp");
+            return fakeGatewayFinalText("UNSAVED_OK");
+          },
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const unsavedRun = await runFx(["ask", "--json", "--auto", "--no-save", "Read the result."], {
+          cwd: unsavedRoot.workspace,
+          env: fixtureEnv(unsavedRoot, gateway),
+          timeoutMs: 30_000,
+        });
+        gateway.stop();
+        expect(unsavedRun.code).toBe(0);
+
+        expect(Buffer.byteLength(savedOut)).toBeLessThanOrEqual(16 * 1024);
+        expect(Buffer.byteLength(unsavedOut)).toBeLessThanOrEqual(16 * 1024);
+        for (const needle of c.mustContain) {
+          expect(savedOut).toContain(needle);
+          expect(unsavedOut).toContain(needle);
+        }
+        if (!c.expectCut) {
+          expect(unsavedOut).toBe(savedOut);
+          expect(unsavedOut).not.toContain("<tool_result_preview");
+        } else {
+          expect(savedOut).toContain("<tool_result_preview handle=");
+          expect(savedOut).toContain("<tool_result_handle>");
+          expect(unsavedOut).toContain("<tool_result_preview stored_bytes=");
+          expect(unsavedOut).not.toContain("<tool_result_handle>");
+          expect(unsavedOut).toContain("Full result was not saved (--no-save); no handle is available.");
+          // Byte-for-byte identical preview (head, omission marker, and tail).
+          expect(stripPreview(unsavedOut)).toBe(stripPreview(savedOut));
+        }
+      }
+    }, 90_000);
   });
 
   test(
@@ -1871,6 +1959,194 @@ describe("modern MCP stdio compatibility", () => {
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
     }, 30_000);
   }
+
+  /** The Kitty graphics query fx sends a terminal that names itself kitty or Ghostty, and the answer that says it
+   * draws images. */
+  const IMAGE_QUERY = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+  const IMAGE_QUERY_OK = "\x1b_Gi=31;OK\x1b\\";
+  const IMAGE_TRANSMIT = /\x1b_Ga=T,U=1,q=2,f=100,t=f,i=(\d+),c=(\d+),r=(\d+);([A-Za-z0-9+/=]+)\x1b\\/g;
+
+  type ImageTerminal = { term: string; program: string; answers: boolean };
+  const GHOSTTY: ImageTerminal = { term: "xterm-ghostty", program: "ghostty", answers: true };
+
+  /** Starts fx on a PTY that acts as `terminal`, with `experimental.inline_tool_images` as `experiment` says, and
+   * runs one turn whose MCP call returns `png`. The fake terminal answers fx's image query only when
+   * `terminal.answers`. */
+  async function runImageTurn(opts: { label: string; experiment: boolean; terminal: ImageTerminal; png: Buffer; tempDir?: string }) {
+    const root = createRoot(opts.label, MODERN_FIXTURE, { mode: "image_result", image: opts.png });
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify(opts.experiment ? { experimental: { inline_tool_images: true } } : {}),
+    );
+    const turnGateway = startFakeGateway([
+      fakeGatewayToolCall("image_select", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("image_call", "toolbox", { run: TOOL_NAME, arguments: { text: "screenshot" } }),
+      fakeGatewayFinalText("Image result observed."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    const ptyDir = join(root.root, "pty");
+    const tempDir = opts.tempDir ?? join(root.root, "tmp");
+    mkdirSync(ptyDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    const env = Object.fromEntries(
+      Object.entries({
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        // No tmux here: a multiplexer takes the image for itself, so fx draws none inside one.
+        TERM: opts.terminal.term,
+        TERM_PROGRAM: opts.terminal.program,
+        TMPDIR: tempDir,
+        FX_SOUND: "0",
+        ...fixtureEnv(root, turnGateway),
+      }).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
+    const pty = await PtySession.launch({ bin: FX_BIN, cwd: root.workspace, dir: ptyDir, cols: 120, rows: 40, env });
+    try {
+      expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), 20_000)).toBe(true);
+      // A terminal that draws images answers the query, as kitty and Ghostty do.
+      if (opts.terminal.answers && pty.output().includes(IMAGE_QUERY)) pty.write(IMAGE_QUERY_OK);
+      pty.write("Get an image from the fixture\r");
+      expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), 30_000)).toBe(true);
+      // The turn's last frame follows its done report.
+      expect(await pty.waitForQuietOutput(500, 10_000)).toBe(true);
+    } catch (error) {
+      await pty.dispose();
+      throw error;
+    }
+    const imageFolders = () => readdirSync(tempDir).filter((name) => name.startsWith("fx-images-"));
+    return { root, pty, tempDir, imageFolders };
+  }
+
+  const inlineImageCases = [
+    { name: "shows an MCP image under its call once experimental.inline_tool_images is on", experiment: true, terminal: GHOSTTY, drawn: true },
+    { name: "shows no MCP image while experimental.inline_tool_images is off", experiment: false, terminal: GHOSTTY, drawn: false },
+    { name: "shows no MCP image, with the experiment on, when it is not one that draws them", experiment: true, terminal: { term: "xterm-256color", program: "Apple_Terminal", answers: false }, drawn: false },
+    // Alacritty started from a Ghostty shell keeps TERM_PROGRAM=ghostty, and never answers the query.
+    { name: "shows no MCP image when it names Ghostty but does not answer the image query", experiment: true, terminal: { term: "alacritty", program: "ghostty", answers: false }, drawn: false },
+  ];
+  for (const imageCase of inlineImageCases) {
+    test.skipIf(process.platform === "win32")(
+      `a terminal ${imageCase.name}`,
+      async () => {
+        const png = solidPng(300, 200);
+        const { root, pty, tempDir, imageFolders } = await runImageTurn({ label: "inline-image", experiment: imageCase.experiment, terminal: imageCase.terminal, png });
+        try {
+          const out = pty.output();
+          const transmits = [...out.matchAll(IMAGE_TRANSMIT)];
+          // fx asks only a terminal that names itself kitty or Ghostty, and only with the experiment on.
+          const asks = imageCase.experiment && imageCase.terminal.program === "ghostty";
+          expect(out.includes(IMAGE_QUERY)).toBe(asks);
+          if (!imageCase.drawn) {
+            expect(transmits).toEqual([]);
+            expect(out).not.toContain("\u{10EEEE}");
+            expect(imageFolders()).toEqual([]);
+          } else {
+            // The terminal gets the image once, by the name of a private file that holds the tool's own bytes.
+            expect(transmits).toHaveLength(1);
+            const [, id, cols, rows, encodedPath] = transmits[0]!;
+            expect([cols, rows]).toEqual(["30", "10"]);
+            const imagePath = Buffer.from(encodedPath!, "base64").toString("utf8");
+            expect(dirname(imagePath)).toBe(join(realpathSync(tempDir), imageFolders()[0]!));
+            expect(readFileSync(imagePath).equals(png)).toBe(true);
+            expect(statSync(imagePath).mode & 0o777).toBe(0o600);
+            expect(statSync(dirname(imagePath)).mode & 0o777).toBe(0o700);
+
+            // The transcript shows it as rows of placeholder cells in the image's color, after the escape: ten
+            // rows of thirty cells, each row with its own mark, so the terminal draws each row of the image once.
+            const imageId = Number(id);
+            const color = `\x1b[38;2;${imageId >> 16};${(imageId >> 8) & 0xff};${imageId & 0xff}m`;
+            const painted = out.slice(out.indexOf(transmits[0]![0]));
+            const rowMarks = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F", "\u0346", "\u034A"];
+            for (const mark of rowMarks) {
+              expect(painted).toContain(`${color}${`\u{10EEEE}${mark}`.repeat(30)}\x1b[0m`);
+            }
+            expect(painted).not.toContain("\u{10EEEE}\u034B");
+            // The terminal's answer never reaches the composer.
+            expect(painted).not.toContain("Gi=31");
+
+            // Ctrl+O draws on the alternate screen, which has none of the main screen's images: the terminal
+            // gets the image again, then the same cells.
+            const beforeFull = out.length;
+            pty.write("\x0f");
+            expect(await pty.waitForOutput((now) => now.includes("pgup/pgdn scroll"), 10_000)).toBe(true);
+            expect(await pty.waitForQuietOutput(500, 10_000)).toBe(true);
+            const full = pty.output().slice(beforeFull);
+            expect(full.split(transmits[0]![0]).length - 1).toBe(1);
+            expect(full.indexOf(`${color}${`\u{10EEEE}\u0305`.repeat(30)}`)).toBeGreaterThan(full.indexOf(transmits[0]![0]));
+            pty.write("\x1b");
+            expect(await pty.waitForOutput((now) => now.slice(beforeFull).includes("\x1b[?1049l"), 10_000)).toBe(true);
+            expect(await pty.waitForQuietOutput(500, 10_000)).toBe(true);
+          }
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(20_000)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+          // The exit removes the folder it made.
+          expect(imageFolders()).toEqual([]);
+        } finally {
+          await pty.dispose();
+        }
+        await expectFixtureProcessesExited(readWire(root.wireLogPath));
+      },
+      90_000,
+    );
+  }
+
+  // A close by the window or by a signal removes the images too, not only /quit.
+  const imageCloseCases = [
+    { name: "the terminal hangs up", close: (pty: PtySession) => pty.hangUp() },
+    // kitty and Ghostty send SIGHUP when their window closes.
+    { name: "fx gets SIGHUP", close: (pty: PtySession) => process.kill(pty.pid, "SIGHUP") },
+    { name: "fx gets SIGTERM", close: (pty: PtySession) => process.kill(pty.pid, "SIGTERM") },
+  ];
+  for (const closeCase of imageCloseCases) {
+    test.skipIf(process.platform === "win32")(
+      `tool images leave no file behind when ${closeCase.name}`,
+      async () => {
+        const { pty, imageFolders } = await runImageTurn({ label: "inline-image-close", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200) });
+        try {
+          expect(imageFolders()).toHaveLength(1);
+          closeCase.close(pty);
+          expect(await pty.waitForExit(20_000)).not.toBeNull();
+          expect(imageFolders()).toEqual([]);
+        } finally {
+          await pty.dispose();
+        }
+      },
+      90_000,
+    );
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
+    async () => {
+      const shared = realpathSync(mkdtempSync(join("/tmp", "fx-images-shared-")));
+      cleanupRoots.push(shared);
+      const killed = await runImageTurn({ label: "inline-image-killed", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200), tempDir: shared });
+      const killedFolders = killed.imageFolders();
+      expect(killedFolders).toHaveLength(1);
+      process.kill(killed.pty.pid, "SIGKILL");
+      expect(await killed.pty.waitForExit(20_000)).toEqual({ code: null, signal: "SIGKILL" });
+      // SIGKILL runs nothing: the folder stays.
+      expect(killed.imageFolders()).toEqual(killedFolders);
+      await killed.pty.dispose();
+
+      const running = await runImageTurn({ label: "inline-image-running", experiment: true, terminal: GHOSTTY, png: solidPng(200, 100), tempDir: shared });
+      const next = await runImageTurn({ label: "inline-image-next", experiment: true, terminal: GHOSTTY, png: solidPng(100, 100), tempDir: shared });
+      try {
+        const left = next.imageFolders();
+        expect(left).toHaveLength(2);
+        expect(left).not.toContain(killedFolders[0]!);
+        next.pty.write("/quit\r");
+        running.pty.write("/quit\r");
+        expect(await next.pty.waitForExit(20_000)).toEqual({ code: 0, signal: null });
+        expect(await running.pty.waitForExit(20_000)).toEqual({ code: 0, signal: null });
+        expect(next.imageFolders()).toEqual([]);
+      } finally {
+        await next.pty.dispose();
+        await running.pty.dispose();
+      }
+    },
+    120_000,
+  );
 
   test("MCP images within request limits reach the model unchanged without a downscale notice", async () => {
     const original = solidPng(3420, 2224);
@@ -3741,6 +4017,48 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       }
     },
     120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a 20 KiB zod invalid-params refusal with --no-save still reports the exact cause",
+    async () => {
+      const issue = {
+        code: "invalid_type",
+        expected: "number",
+        received: "string",
+        path: ["limit"],
+        message: `${"z".repeat(20 * 1024)}ZOD_TAIL_END`,
+      };
+      const root = createRoot("nosave-20k-zod-cause", LEGACY_FIXTURE, {
+        mode: "invalid_params",
+        legacyVersion: "2025-06-18",
+        protocolErrorMessage: `Invalid arguments: ${JSON.stringify([issue])}`,
+      });
+      const activeGateway = startToolGateway("No-save 20 KiB refusal complete.");
+      gateway = activeGateway;
+      const stderrPath = join(root.root, "stderr.log");
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 32,
+        stderrPath,
+        remainOnExit: true,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the MCP fixture with a typed argument.")}`,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForText("No-save 20 KiB refusal complete.", 25_000);
+      const screen = await tui.captureFullScrollback();
+      const body = activeGateway.requests.at(-1)?.body ?? "";
+      const sentToModel = toolResultText(body, "call_mcp", "error-text");
+      expect(Buffer.byteLength(sentToModel)).toBeLessThanOrEqual(16 * 1024);
+      expect(sentToModel).toContain("ZOD_TAIL_END");
+      expect(screen).toContain(
+        `Couldn't use ${TOOL_ROW} · arguments rejected: limit is a string, the schema wants a number`,
+      );
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+    },
+    45_000,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -7057,7 +7375,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   test("the bridge's live file is locked while fx runs, and a kill -9 of fx frees it with a child of the command alive, so a call exits 3 at once", async () => {
     const root = bridgeRoot("bridge-live-kill");
     // The child detaches with setsid, as in the test above, so it outlives fx.
-    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 60 > /dev/null 2>&1 & echo $! > child.pid; while true; do sleep 0.2; done`;
+    // It writes its pid only once it has its own session: a kill of fx before
+    // that would take it too.
+    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; open(my $f, ">", "child.pid") or die; print $f "$$\\n"; close $f; exec @ARGV' sleep 60 > /dev/null 2>&1 & while true; do sleep 0.2; done`;
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     gateway = startFakeGateway([
@@ -7077,8 +7397,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     try {
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
-      pids.push(Number(await waitForFileValue(join(root.workspace, "command.pid"), 5_000)));
-      const childPid = Number(await waitForFileValue(join(root.workspace, "child.pid"), 5_000));
+      // The shell creates each pid file before it writes the pid: wait for
+      // the whole line (FXC-4311).
+      pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
+      const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
       const livePath = join(dirname(socketPath), "live");
       expect(statSync(livePath).mode & 0o777).toBe(0o600);
@@ -7103,7 +7425,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       release();
       if (fx.exitCode === null) fx.kill("SIGKILL");
       await fx.exited;
-      for (const pid of pids) if (pid > 0 && isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (isProcessAlive(pid)) signalProcess(pid, "SIGKILL");
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 60_000);
@@ -7178,13 +7500,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
-        const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
+        const clientPid = await pidWrittenTo(join(root.workspace, "client.pid"), { timeoutMs: 5_000 });
         // The bridge's trace says when the call waits for room.
         waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         try {
-          // Only the call's own pid: a pid below 1 would signal a whole process group.
-          if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
-          process.kill(clientPid, "SIGKILL");
+          signalProcess(clientPid, "SIGKILL");
         } catch (error) {
           killError = String(error);
         }
@@ -7564,7 +7884,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async (body: string) => {
         const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
         await review.start;
-        terminalPid = Number(await waitForFileValue(join(root.workspace, "term.pid"), 10_000));
+        terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
         return fakeGatewayToolCall("stop_1", "shell", { action: "stop", session_id: sessionId, force: true });
       },

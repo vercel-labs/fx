@@ -19,6 +19,7 @@ from scripts import child_process
 from scripts.pgso import runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import cancellation_guard, run_checked
+from scripts.tests.sigterm import default_sigterm
 
 
 class FakeChild:
@@ -1060,7 +1061,7 @@ class PgsoRunnerTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with self.assertRaisesRegex(PgsoError, "timed out after 0.5 seconds"):
+            with self.assertRaisesRegex(PgsoError, "timed out after 0.5 seconds"), default_sigterm():
                 run_checked(
                     ["/bin/sh", str(script)],
                     cwd=root,

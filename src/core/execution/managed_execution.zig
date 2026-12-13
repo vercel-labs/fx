@@ -31,16 +31,26 @@ else
 /// every captured wait when it settles the entry; the poll still drives the
 /// cancel, yield, steering and quiet checks, which have no wake signal.
 const captured_wait_poll_ms: i64 = 10;
-/// Tests set a long poll, so a run that misses its wake-up shows as slow.
+/// The wake-up tests set a poll longer than their commands run, so on a
+/// loaded runner a woken wait still runs no poll out, and one that missed its
+/// wake-up runs one out, which `test_wait_poll_timeouts` counts.
 var test_captured_wait_poll_ms: ?i64 = null;
-/// Tests set a long termination grace, so a stop that grants it where it
-/// should kill at once shows as slow.
+/// How many captured waits ran a whole poll out in tests, so a test can tell
+/// a wait that the worker woke from one that only its poll ended, without
+/// reading a clock (`RULES.md` R7.3).
+var test_wait_poll_timeouts = std.atomic.Value(usize).init(0);
+/// Tests set a long termination grace, so on a loaded runner it runs out only
+/// when a stop grants it where it should kill at once, and the stop's `core`
+/// trace lines show which one it did.
 var test_termination_grace_ms: ?i64 = null;
 
 /// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
 /// which another call can drop its last hold on one of them.
 pub const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
+/// Test-only: set once a call of `joinEntry` holds the entry's join lock and
+/// joins its worker, so a test can start a second join while the first runs.
+var test_join_entered: ?*std.Io.Event = null;
 
 fn capturedWaitPollMs() i64 {
     if (builtin.is_test) {
@@ -263,7 +273,7 @@ test "a host note goes only to a result that reports the command's end" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -331,7 +341,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "detach_call" },
         .output_chunk_ctx = &probe,
@@ -346,7 +356,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
     try std.testing.expect(runtime.commandRunningForOutputContext(&probe, "detach_call"));
     try std.testing.expect(!runtime.commandRunningForOutputContext(&probe, "other_call"));
 
-    try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } });
     errdefer probe.gate.set(zio);
     const detacher = try std.Thread.spawn(.{}, DetachProbe.detach, .{ &runtime, &probe });
     probe.gate.set(zio);
@@ -355,7 +365,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
     try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
 
     try tmp.dir.writeFile(zio, .{ .sub_path = "go", .data = "go\n" });
-    var done = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    var done = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer done.deinit(alloc);
     try std.testing.expect(std.meta.activeTag(done.snapshot.state) != .running);
     try std.testing.expectEqual(@as(u32, 1), probe.calls.load(.seq_cst));
@@ -919,7 +929,10 @@ const Entry = struct {
         } }) catch |err| switch (err) {
             // Canceled is ignored, as io_mod.sleep ignored it before. Every
             // caller's loop re-runs its checks, so both errors fall through.
-            error.Timeout, error.Canceled => {},
+            error.Timeout => if (builtin.is_test) {
+                _ = test_wait_poll_timeouts.fetchAdd(1, .monotonic);
+            },
+            error.Canceled => {},
         };
     }
 
@@ -1947,8 +1960,12 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        // Read once: the same token decides the listed wait and the await.
+        // `Group.await` would read it again, and a group that drained since
+        // would return without the wait the listed site counts on.
+        const background = self.background.token.load(.acquire);
         // Only a stop that has something to wait for is the listed wait.
-        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or self.background.token.load(.acquire) != null)
+        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or background != null)
             input_loop_guard.beginKnownWait(.command_threads_stop, &.{ .group_await, .thread_join })
         else
             null;
@@ -1958,8 +1975,9 @@ pub const Runtime = struct {
         }
         // After the commands are told to end, so a background stop that
         // waits on one returns soon, and before the joins and the caller's
-        // teardown, which the tasks still use.
-        self.background.await(zio) catch |err| debug_trace.logf(
+        // teardown, which the tasks still use. A group that drained since
+        // the read returns at once.
+        if (background) |token| zio.vtable.groupAwait(zio.userdata, &self.background, token) catch |err| debug_trace.logf(
             "shell",
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
@@ -2242,6 +2260,9 @@ pub const Runtime = struct {
         entry.join_mutex.lockUncancelable(zio);
         defer entry.join_mutex.unlock(zio);
         if (entry.thread) |thread| {
+            if (builtin.is_test) {
+                if (test_join_entered) |entered| entered.set(zio);
+            }
             thread.join();
             entry.thread = null;
         }
@@ -2552,7 +2573,7 @@ fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -2581,7 +2602,7 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode
     defer requested.deinit(alloc);
     try runtime.commitDelivery(requested.snapshot.execution_id, requested.reservation_id);
     entry.start_gate.set(io_mod.getIo());
-    var settled = try runtime.wait(alloc, gated_execution_id, 5_000, null);
+    var settled = try runtime.wait(alloc, gated_execution_id, state_wait_ms, null);
     defer settled.deinit(alloc);
     try runtime.commitDelivery(settled.snapshot.execution_id, settled.reservation_id);
 
@@ -2682,7 +2703,7 @@ test "captured managed execution yields one handle and delivers ordered output o
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 2_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -2699,7 +2720,7 @@ test "captured managed execution yields one handle and delivers ordered output o
     command[0] = 'P';
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    var completed = try runtime.wait(alloc, input.execution_id, 2_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     try std.testing.expect(completed.snapshot.state != .running);
     const first_in_started = std.mem.find(u8, started.snapshot.output_delta, "first") != null;
@@ -2723,12 +2744,26 @@ test "captured managed execution yields one handle and delivers ordered output o
 test "process-exit termination joins a command a cancelled foreground wait is already joining" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    defer debug_trace.resetForTest();
+    // Set when the cancelled foreground wait joins the worker. It goes only
+    // after the runtime and every thread that joins are gone.
+    var join_entered: std.Io.Event = .unset;
+    test_join_entered = &join_entered;
+    defer test_join_entered = null;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     // A cooperative stop grants the whole grace to a command that ignores
-    // TERM, and process exit kills it at once, so a termination that ends
-    // within half of the grace killed it, on a runner of any speed, where a
-    // bound of 500 ms under the built-in 800 ms was not (FXC-4033).
+    // TERM, and process exit kills it at once. The grace is long, so on a
+    // runner of any speed it runs out only when process exit grants it
+    // (FXC-4033).
     const grace_ms: i64 = 60_000;
     test_termination_grace_ms = grace_ms;
     defer test_termination_grace_ms = null;
@@ -2787,12 +2822,23 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     // unserialized, glibc rejects the second pthread_join with EINVAL, and a
     // join that races the first one's completion reuses a released handle.
     cancel.store(true, .seq_cst);
-    io_mod.sleep(100 * std.time.ns_per_ms);
+    try join_entered.waitTimeout(io_mod.getIo(), .{ .duration = .{
+        .raw = .fromMilliseconds(state_wait_ms),
+        .clock = .awake,
+    } });
 
-    const started_ms = io_mod.milliTimestamp();
     runtime.terminateForProcessExit();
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(elapsed_ms < grace_ms / 2);
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    // Process exit asked for the kill: it escalated the cancel's stop, or
+    // the cancel had not stopped the command yet and the first stop was the
+    // kill. A stop whose grace ran out was not killed by it (FXC-4041).
+    try std.testing.expect(std.mem.find(u8, trace, "command force-killed reason=force_cancel") != null or
+        std.mem.find(u8, trace, "command termination requested source=cancelled force=true") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "termination_grace_expired") == null);
 }
 
 test "captured stop returns lost when its worker cannot settle" {
@@ -2879,26 +2925,32 @@ test "captured stop returns lost when its worker cannot settle" {
             stopped.deinit(std.testing.allocator);
         }
     };
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     const stop_thread = try std.Thread.spawn(
         .{},
         StopTask.run,
         .{ &runtime, &stop_finished, &stop_lost, &stop_failed },
     );
-    // The stop returns after its own settle timeout,
-    // `captured_stop_settle_timeout_ms`, and one that waits for the worker
-    // returns only after the release below. A wait this long tells them
-    // apart on a runner of any speed, where 250 ms was not (FXC-4033).
-    const stop_wait_ms: i64 = 30_000;
+    // A stop that waits for the worker returns only after the release
+    // below, so this wait only guards against a hang (FXC-4033).
     const settled_before_release = if (stop_finished.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(stop_wait_ms),
+        .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
     } })) |_| true else |_| false;
+    const stop_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
     blocking.release.set(io_mod.getIo());
     stop_thread.join();
 
     try std.testing.expect(settled_before_release);
     try std.testing.expect(stop_lost.load(.seq_cst));
     try std.testing.expect(!stop_failed.load(.seq_cst));
+    // Each poll that runs out lasts a poll at least, so a stop that gives up
+    // at its settle deadline runs out at most this many, one more for the
+    // milliseconds the deadline check rounds off, on a runner of any speed.
+    // A stop that waited longer runs out more (FXC-4041).
+    const max_stop_poll_timeouts: usize = @intCast(@divTrunc(captured_stop_settle_timeout_ms, captured_wait_poll_ms) + 1);
+    errdefer std.debug.print("the stop ran out {d} polls\n", .{stop_poll_timeouts});
+    try std.testing.expect(stop_poll_timeouts <= max_stop_poll_timeouts);
 }
 
 test "generated captured execution identities do not depend on provider call ids" {
@@ -2915,7 +2967,7 @@ test "generated captured execution identities do not depend on provider call ids
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 1024,
-        .timeout_ms = 2_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -2972,6 +3024,25 @@ test "captured managed execution capacity rejects before spawn" {
 test "steering yield returns a captured command running and keeps it running" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "managed-execution");
+    defer debug_trace.resetForTest();
+    const Trace = struct {
+        fn has(trace_alloc: std.mem.Allocator, path: []const u8, line: []const u8) !bool {
+            var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+            defer file.close(io_mod.getIo());
+            const text = try io_mod.readFileToEnd(trace_alloc, &file, 1024 * 1024);
+            defer trace_alloc.free(text);
+            return std.mem.find(u8, text, line) != null;
+        }
+    };
+
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     var yield_flag = std.atomic.Value(bool).init(true);
@@ -2982,31 +3053,44 @@ test "steering yield returns a captured command running and keeps it running" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .tool_yield_flag = &yield_flag,
     };
     input.authority = testAuthority(input);
     const started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
+    // It returns for steering, not at `yield_time_ms` or when the command
+    // ends, and after the grace time.
+    try std.testing.expect(try Trace.has(alloc, trace_path, "run yielded for steering execution=managed-steer-yield "));
     try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
-    // It returns after the grace time, long before `yield_time_ms`.
-    const returned_after_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(returned_after_ms >= steerYieldGraceMs());
-    try std.testing.expect(returned_after_ms < 3_000);
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms >= steerYieldGraceMs());
+    // Each poll the wait ran out lasted a whole poll, so a wait that yields
+    // once the grace has passed runs out no more polls than the grace holds,
+    // on a runner of any speed (`RULES.md` R7.3).
+    const start_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
+    try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    // A follow-up wait yields too, and the command still runs.
-    var followed = try runtime.waitOrYield(alloc, input.execution_id, 30_000, null, &yield_flag);
+    // A follow-up wait yields too, once its own grace has passed and within
+    // as many polls, and the command still runs.
+    const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
+    const wait_started_ms = io_mod.milliTimestamp();
+    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag);
     defer followed.deinit(alloc);
+    try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
+    try std.testing.expect(io_mod.milliTimestamp() - wait_started_ms >= steerYieldGraceMs());
+    const wait_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - wait_timeouts_before;
+    try std.testing.expect(wait_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try std.testing.expectEqual(SnapshotState.running, followed.snapshot.state);
     try runtime.commitDelivery(followed.snapshot.execution_id, followed.reservation_id);
 
     // Once the turn takes its steering, a wait sees the command finish.
     yield_flag.store(false, .seq_cst);
-    var completed = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     switch (completed.snapshot.state) {
         .completed => {},
@@ -3029,7 +3113,7 @@ test "a command that ends inside the steering grace returns its result" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .tool_yield_flag = &yield_flag,
@@ -3068,7 +3152,7 @@ test "a captured command's end notice is sent once when the command ends" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .end_notice = .{ .id = 7, .notify = Notices.notify },
@@ -3085,7 +3169,7 @@ test "a captured command's end notice is sent once when the command ends" {
     // The worker sends the notice after it settles the command, so the test
     // waits for the send itself.
     try Notices.sent.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(10_000),
+        .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
     } });
     try std.testing.expectEqual(@as(u64, 7), Notices.last_id.load(.acquire));
@@ -3114,7 +3198,7 @@ test "a start that is refused or reuses an entry sends its end notice" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
         .end_notice = .{ .id = 1, .notify = Notices.notify },
@@ -3175,7 +3259,7 @@ test "a timed yield returns its command running only after the test hold lets it
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 50,
     };
@@ -3190,7 +3274,7 @@ test "a timed yield returns its command running only after the test hold lets it
     try std.testing.expect(returned_ms >= timed_yield_held_at_ms);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    var completed = try runtime.wait(alloc, input.execution_id, 10_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     switch (completed.snapshot.state) {
         .completed => {},
@@ -3214,9 +3298,9 @@ test "a command that ends before its yield time never reaches the test hold" {
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
-        .yield_time_ms = 30_000,
+        .yield_time_ms = state_wait_ms,
     };
     input.authority = testAuthority(input);
     var started = try runtime.startCaptured(alloc, input);
@@ -3241,7 +3325,6 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "managed-execution");
     defer debug_trace.resetForTest();
-    defer debug_trace.shutdown();
 
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
@@ -3262,7 +3345,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         ) void {
             const zio = io_mod.getIo();
             const limit_ms = quietLimitMs();
-            const deadline_ms = io_mod.milliTimestamp() + 5_000;
+            const deadline_ms = io_mod.milliTimestamp() + state_wait_ms;
             while (!stop_helper.load(.seq_cst) and io_mod.milliTimestamp() < deadline_ms) {
                 if (rt.acquireEntry(execution_id)) |entry| {
                     defer rt.releaseEntry(entry);
@@ -3329,9 +3412,9 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * state_wait_ms,
         .command_artifact_dir = null,
-        .yield_time_ms = 5_000,
+        .yield_time_ms = state_wait_ms,
         .cancel_flag = &run_cancel,
     };
     run_input.authority = testAuthority(run_input);
@@ -3348,7 +3431,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3371,7 +3454,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer wait_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.Cancelled,
-            runtime.waitOrYield(alloc, wait_execution_id, 5_000, &wait_cancel, null),
+            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null),
         );
     }
     try std.testing.expect(!wait_timed_out.load(.seq_cst));
@@ -3383,7 +3466,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = 2 * state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3405,7 +3488,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer preempt_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.WaitPreempted,
-            runtime.waitOrYield(alloc, preempt_execution_id, 5_000, null, null),
+            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null),
         );
     }
     try std.testing.expect(!preempt_timed_out.load(.seq_cst));
@@ -3428,13 +3511,19 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     try std.testing.expect(std.mem.find(u8, trace, "sleep 30") == null);
 }
 
-/// The poll the wake-up tests set. A wait that misses its wake-up waits the
-/// poll out, so one that ends within half of it was woken, on a runner of
-/// any speed, where a bound of one second was not (FXC-3859).
+/// The poll the wake-up tests set, longer than any of their commands run, so
+/// a wait that the worker woke runs no poll out, and one that missed its
+/// wake-up runs one out (`test_wait_poll_timeouts`), on a runner of any speed
+/// (FXC-3859, FXC-4041).
 const wake_test_poll_ms: i64 = 60_000;
 /// How long a test waits for a command's first output. It only guards
 /// against a hang: a loaded runner can take seconds to start a shell.
 const first_output_wait_ms: i64 = 30_000;
+/// How long a test lets a short command run, or waits for a state that a
+/// loaded runner can delay, such as a command's end or a quiet notice coming
+/// due. Each wait ends as soon as the state comes, so the bound only guards
+/// against a hang.
+const state_wait_ms = 30_000;
 
 test "captured run returns when its command ends without waiting out the poll" {
     if (comptime builtin.target.os.tag == .wasi) return;
@@ -3455,11 +3544,10 @@ test "captured run returns when its command ends without waiting out the poll" {
         .yield_time_ms = 2 * wake_test_poll_ms,
     };
     input.authority = testAuthority(input);
-    const started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
-    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
+    try std.testing.expectEqual(timeouts_before, test_wait_poll_timeouts.load(.monotonic));
     switch (started.snapshot.state) {
         .completed => |status| try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, status),
         else => return error.TestUnexpectedResult,
@@ -3491,11 +3579,10 @@ test "captured wait returns when its command ends without waiting out the poll" 
     try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
 
-    const wait_started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var completed = try runtime.wait(alloc, input.execution_id, 2 * wake_test_poll_ms, null);
     defer completed.deinit(alloc);
-    const elapsed_ms = io_mod.milliTimestamp() - wait_started_ms;
-    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
+    try std.testing.expectEqual(timeouts_before, test_wait_poll_timeouts.load(.monotonic));
     switch (completed.snapshot.state) {
         .completed => |status| try std.testing.expectEqual(command_contract.CommandStatus{ .exit_code = 0 }, status),
         else => return error.TestUnexpectedResult,
@@ -3549,11 +3636,10 @@ test "captured stop returns when the command settles without waiting out the pol
         .clock = .awake,
     } });
 
-    const stop_started_ms = io_mod.milliTimestamp();
+    const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var stopped = try runtime.stop(alloc, input.execution_id, false);
     defer stopped.deinit(alloc);
-    const elapsed_ms = io_mod.milliTimestamp() - stop_started_ms;
-    try std.testing.expect(elapsed_ms < wake_test_poll_ms / 2);
+    try std.testing.expectEqual(timeouts_before, test_wait_poll_timeouts.load(.monotonic));
     switch (stopped.snapshot.state) {
         .stopped => {},
         else => return error.TestUnexpectedResult,
@@ -3625,6 +3711,46 @@ test "a shutdown holds each command it stops until it joined it, so a call's las
     try std.testing.expect(runtime.acquireEntry("managed-shutdown-hold") == null);
 }
 
+test "a stop on the input loop whose background work drains before its await waits as its listed site, never as a stale one" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const Work = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            self.release.waitUncancelable(io_mod.getIo());
+        }
+    };
+    var work: Work = .{};
+    try runtime.startBackground(Work.run, .{&work});
+    // In the window after the stop read the group's token, the work ends
+    // and the group drains, as a background stop that ends then does.
+    const Drain = struct {
+        runtime: *Runtime,
+        work: *Work,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.work.release.set(io_mod.getIo());
+            var spins: u64 = 0;
+            while (self.runtime.background.token.load(.acquire) != null and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+        }
+    };
+    var drain: Drain = .{ .runtime = &runtime, .work = &work };
+    test_stop_window_hook = .{ .context = &drain, .run = Drain.run };
+    defer test_stop_window_hook = null;
+
+    input_loop_guard.enter();
+    defer input_loop_guard.leave();
+    const reports = input_loop_guard.reportCountForTest();
+    const stale = input_loop_guard.staleReportCountForTest();
+    runtime.shutdown();
+    try std.testing.expectEqual(stale, input_loop_guard.staleReportCountForTest());
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
 test "a cancel takes only the running commands steering detached in its turn" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
@@ -3639,7 +3765,7 @@ test "a cancel takes only the running commands steering detached in its turn" {
             .environment = .legacy,
             .authority = undefined,
             .max_output_bytes = 4096,
-            .timeout_ms = 60_000,
+            .timeout_ms = 2 * state_wait_ms,
             .command_artifact_dir = null,
             .yield_time_ms = 0,
         };
@@ -3648,7 +3774,7 @@ test "a cancel takes only the running commands steering detached in its turn" {
         defer started.deinit(alloc);
         try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
     }
-    var ended = try runtime.wait(alloc, "ended", 10_000, null);
+    var ended = try runtime.wait(alloc, "ended", state_wait_ms, null);
     defer ended.deinit(alloc);
     try std.testing.expect(ended.snapshot.state != .running);
     try runtime.commitDelivery(ended.snapshot.execution_id, ended.reservation_id);
@@ -3694,22 +3820,24 @@ test "a close awaits background work to its end and process exit cancels it" {
     if (comptime builtin.single_threaded) return;
     const Work = struct {
         runtime: *Runtime,
-        wait_for_cancel: bool,
+        /// Set once the stop began and before it awaits the tasks
+        /// (`test_stop_window_hook`), so the work cannot end before it.
+        stop_began: std.Io.Event = .unset,
         saw_cancel: std.atomic.Value(bool) = .init(false),
         done: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
-            if (self.wait_for_cancel) {
-                // Runs until process exit sets the cancel flag, as a stop
-                // waiting on a stubborn command does.
-                while (!self.runtime.backgroundCancelled()) io_mod.sleep(std.time.ns_per_ms);
-                self.saw_cancel.store(true, .release);
-            } else {
-                // A stop that ends its command on its own, after its wait.
-                io_mod.sleep(100 * std.time.ns_per_ms);
-                self.saw_cancel.store(self.runtime.backgroundCancelled(), .release);
-            }
+            // A stop whose command ends only after the close began, as a stop
+            // waiting on a stubborn command does. It notes whether the close
+            // had cancelled it by then.
+            self.stop_began.waitUncancelable(io_mod.getIo());
+            self.saw_cancel.store(self.runtime.backgroundCancelled(), .release);
             self.done.store(true, .release);
+        }
+
+        fn stopBegan(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.stop_began.set(io_mod.getIo());
         }
     };
 
@@ -3717,8 +3845,11 @@ test "a close awaits background work to its end and process exit cancels it" {
     // close does not end tty commands.
     {
         var runtime = Runtime.init(std.testing.allocator);
+        var work: Work = .{ .runtime = &runtime };
+        test_stop_window_hook = .{ .context = &work, .run = Work.stopBegan };
+        defer test_stop_window_hook = null;
+        // Before the hook goes, so a failed check still lets the work end.
         defer runtime.deinit();
-        var work: Work = .{ .runtime = &runtime, .wait_for_cancel = false };
         runtime.startBackground(Work.run, .{&work}) catch |err| switch (err) {
             error.ConcurrencyUnavailable => return error.SkipZigTest,
             else => return err,
@@ -3730,11 +3861,13 @@ test "a close awaits background work to its end and process exit cancels it" {
         try std.testing.expect(!runtime.backgroundCancelled());
         try std.testing.expectError(error.RuntimeStopping, runtime.startBackground(Work.run, .{&work}));
     }
-    // Process exit cancels the work, which then ends at once.
+    // Process exit cancels the work before it awaits it.
     {
         var runtime = Runtime.init(std.testing.allocator);
+        var work: Work = .{ .runtime = &runtime };
+        test_stop_window_hook = .{ .context = &work, .run = Work.stopBegan };
+        defer test_stop_window_hook = null;
         defer runtime.deinit();
-        var work: Work = .{ .runtime = &runtime, .wait_for_cancel = true };
         runtime.startBackground(Work.run, .{&work}) catch |err| switch (err) {
             error.ConcurrencyUnavailable => return error.SkipZigTest,
             else => return err,
@@ -3777,7 +3910,7 @@ test "captured managed execution exposes full output only by opaque replay handl
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 64,
-        .timeout_ms = 2_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };
@@ -3785,7 +3918,7 @@ test "captured managed execution exposes full output only by opaque replay handl
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
-    var completed = try runtime.wait(alloc, input.execution_id, 2_000, null);
+    var completed = try runtime.wait(alloc, input.execution_id, state_wait_ms, null);
     defer completed.deinit(alloc);
     try std.testing.expect(completed.snapshot.output_truncated);
     const handle = completed.snapshot.output_file orelse return error.TestExpectedEqual;
@@ -4486,7 +4619,7 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         .environment = .legacy,
         .authority = undefined,
         .max_output_bytes = 4096,
-        .timeout_ms = 10_000,
+        .timeout_ms = state_wait_ms,
         .command_artifact_dir = null,
         .yield_time_ms = 0,
     };

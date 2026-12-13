@@ -1247,20 +1247,26 @@ test "a grant event frees what it copied when an allocation fails" {
     const worker_runtime = @import("../worker_runtime.zig");
     const Sweep = struct {
         var event_alloc: Allocator = undefined;
+        var pushes: usize = 0;
 
         fn push(_: *anyopaque, event: worker_runtime.WorkerEvent) anyerror!void {
             defer worker_runtime.freeWorkerEvent(event_alloc, event);
+            pushes += 1;
+            try std.testing.expectEqualStrings("read_file", event.session_grant.tool_name);
             try std.testing.expectEqualStrings("/tmp/a", event.session_grant.target_path);
+            try std.testing.expectEqual(@as(u64, 3), event.session_grant.shell_epoch);
         }
 
         fn run(alloc: Allocator) !void {
             event_alloc = alloc;
+            pushes = 0;
             var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
             defer fake.deinit();
             var deps = fake.deps();
             deps.push_event = push;
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
             try pushGrantEvent(&deps, alloc, grant);
+            try std.testing.expectEqual(@as(usize, 1), pushes);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});

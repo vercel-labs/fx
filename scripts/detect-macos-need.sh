@@ -5,9 +5,10 @@
 #
 # macOS runs only when a change touches behavior that can differ on macOS: a
 # change to a Zig file's macOS, BSD, or Linux code before or after the change
-# (scripts/zig_platform_code.py decides, from the changed lines), build.zig, the macOS signing script, the native SDK addon, an E2E file listed
-# in tests/e2e/macos-platform-tests.json, a shared E2E helper that reads the
-# platform before or after the change, a TLA+ driver that only macOS runs (one
+# (scripts/zig_platform_code.py decides, from the changed lines), build.zig or
+# build.zig.zon, the macOS signing script, the native SDK addon, an E2E file
+# listed in tests/e2e/macos-platform-tests.json, a shared E2E helper that reads
+# the platform before or after the change, a TLA+ driver that only macOS runs (one
 # that macos.yml names) or a local file it imports or a model it checks, or
 # the macOS checks themselves. A Linux
 # branch counts because macOS takes its other path. A Windows-only branch does
@@ -158,7 +159,7 @@ while IFS= read -r -d '' path; do
   case "$path" in
     .github/workflows/macos.yml)
       require_sdk_native "$path: the macOS checks changed" ;;
-    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
+    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/child_process.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | scripts/unit_test_shards.py | scripts/unit_test_weights.json | scripts/zig_imports.py | scripts/zig_text.py | scripts/download-tla2tools.sh | scripts/download-verified.sh | .github/actions/setup-zig/action.yml | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
       require "$path: the macOS checks changed" ;;
     build.zig | build.zig.zon)
       require "$path: build configuration changed" ;;

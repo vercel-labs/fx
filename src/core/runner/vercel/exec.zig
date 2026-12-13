@@ -13,6 +13,7 @@ const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const stream = @import("stream.zig");
 const test_server = @import("test_server.zig");
 const transport = @import("transport.zig");
@@ -40,7 +41,7 @@ pub const stop_margin_ms: i64 = 200;
 /// V12: the extension cadence while a command streams (20 minutes).
 pub const extend_every_ms: i64 = 20 * 60 * 1000;
 const poll_ns: u64 = 10 * std.time.ns_per_ms;
-/// The longest detail N23 carries: an HTTP status or an error name.
+/// The longest detail N23 carries: an HTTP status or an error in words.
 const max_extend_detail_bytes: usize = 64;
 /// The longest command id the runner accepts. A longer one is outside bytes (R3.2).
 const max_id_bytes: usize = 256;
@@ -324,7 +325,7 @@ fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
         shared.session_id,
         id,
         signal,
-        .{ .connect_ms = @min(stream.connect_limit_ms, total_ms), .total_ms = total_ms },
+        .{ .total_ms = total_ms },
     ) catch |err| {
         debug_trace.logf("remote run", "event=kill_failed signal={d} reason={s}", .{ signal, @errorName(err) });
         return;
@@ -340,7 +341,8 @@ fn extendOnWatch(shared: *Shared) void {
     defer arena.deinit();
     var never = std.atomic.Value(bool).init(false);
     const status = sandbox.extendTime(arena.allocator(), &never, shared.base, shared.token, shared.trace, shared.team_id, shared.session_id) catch |err| {
-        noteExtendFailure(shared, @errorName(err));
+        var words_buffer: [max_extend_detail_bytes]u8 = undefined;
+        noteExtendFailure(shared, extendErrorWords(&words_buffer, err));
         return;
     };
     // The run thread is blocked in the stream, so it does not touch the record while this writes it (V3).
@@ -352,6 +354,14 @@ fn extendOnWatch(shared: *Shared) void {
         const text = fmt_rt.bufPrint(&detail, "HTTP {d}", .{status}) catch return noteExtendFailure(shared, "HTTP status");
         noteExtendFailure(shared, text);
     }
+}
+
+/// A failed extend call's error in words, in `buffer`. Words longer than the
+/// note's room are cut, as any detail is.
+fn extendErrorWords(buffer: *[max_extend_detail_bytes]u8, err: anyerror) []const u8 {
+    var words = std.Io.Writer.fixed(buffer);
+    error_words.write(&words, @errorName(err)) catch {};
+    return words.buffered();
 }
 
 /// Counts a failed extend and keeps the first one's detail for N23. Only the watch thread
@@ -395,7 +405,7 @@ pub fn runRecovering(ctx: *sandbox.Context, session: *sandbox.Session, request: 
 
 fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
     if (err == error.Refused) return .{ .sandbox_refused = ctx.failure };
-    return .{ .not_sent = @errorName(err) };
+    return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
 }
 
 /// Runs the exec once (V6). `ctx.cancel` is the stop flag (V10). A failed start is an unknown start,
@@ -468,7 +478,7 @@ fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared
         .sent = &shared.sent,
         .send_gate = &shared.send_gate,
     }) catch |err| {
-        if (!shared.sent.load(.acquire)) return .{ .not_sent = @errorName(err) };
+        if (!shared.sent.load(.acquire)) return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
         return .{ .unknown = idText(ctx.alloc, shared) };
     };
     defer line_stream.close();
@@ -1120,6 +1130,8 @@ test "a request that is not sent in full did not run: not_sent, never a second r
 
     const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
     try testing.expect(std.meta.activeTag(outcome) == .not_sent);
+    // Its detail, which the run's note and the model read, is in words.
+    try error_words.expectNoErrorName(outcome.not_sent);
 }
 
 test "a stop before the request is sent exits 143 and sends nothing (V10)" {
@@ -1483,6 +1495,42 @@ test "a failed extend is one N23 line with its detail, and the run continues (V1
         "fx: could not extend the sandbox time limit: HTTP 500; the run continued\n",
         out_stderr.written(),
     );
+}
+
+test "an extend that fails before any answer keeps its error in words, within the note's room (V12, N23)" {
+    // A port that was just closed refuses the extend's connection.
+    var closed: test_server.Server = .{ .replies = &.{} };
+    try closed.listen();
+    const port = closed.port();
+    closed.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, port);
+    var stop = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = 0,
+        .limits = test_limits,
+    };
+    extendOnWatch(&shared);
+    try testing.expectEqual(@as(usize, 1), shared.extend_failures.load(.seq_cst));
+    const detail = shared.extend_detail[0..shared.extend_detail_len];
+    try testing.expect(detail.len > 0 and detail.len <= max_extend_detail_bytes);
+    try testing.expect(!std.mem.startsWith(u8, detail, "HTTP"));
+    try error_words.expectNoErrorName(detail);
+}
+
+test "an extend error whose words pass the note's room is cut to fit" {
+    var buffer: [max_extend_detail_bytes]u8 = undefined;
+    const words = extendErrorWords(&buffer, error.ThisErrorHasAVeryLongNameWhoseWordsRunWellPastTheSixtyFourBytesANoteHolds);
+    try testing.expectEqual(max_extend_detail_bytes, words.len);
+    try testing.expect(std.mem.startsWith(u8, words, "this error has a very long name"));
+    try testing.expectEqualStrings("the connection was refused", extendErrorWords(&buffer, error.ConnectionRefused));
 }
 
 test "a 410 on the cadence extend marks the record at once, while the stream is still open (V12, V3)" {

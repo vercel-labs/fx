@@ -18,6 +18,7 @@ import unittest
 import warnings
 from unittest import mock
 
+from scripts import child_process
 from scripts.pgso import addon, qualify
 from scripts.pgso import repository_copy as repository_copy_module
 from scripts.pgso.model import PgsoError
@@ -109,6 +110,29 @@ class CompileAndLinkTests(unittest.TestCase):
         for output in ("info(verbose): install -C a b\n", BUILD_OUTPUT + f"info(verbose): {COMPILE}\n"):
             with self.subTest(output=output[:30]), self.assertRaises(PgsoError):
                 addon.addon_compile_argv(output)
+
+    def test_finds_the_addon_compile_on_a_colored_line(self) -> None:
+        # Under CLICOLOR_FORCE=1, Zig 0.17.1 colors `info` and `(verbose): `
+        # even into a pipe.
+        colored = BUILD_OUTPUT.replace("info(verbose): ", "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m")
+        self.assertEqual(addon.addon_compile_argv(BUILD_OUTPUT), addon.addon_compile_argv(colored))
+
+    def test_the_control_build_runs_without_color(self) -> None:
+        # NO_COLOR wins over CLICOLOR_FORCE, so the compile that
+        # `addon_compile_argv` reads comes without color.
+        class Stop(Exception):
+            pass
+
+        seen: dict[str, str] = {}
+
+        def run_checked(*_args: object, env: dict[str, str], **_kwargs: object) -> None:
+            seen.update(env)
+            raise Stop
+
+        paths = addon.AddonPaths(pathlib.Path("/tmp/pgso-addon-test"))
+        with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}), mock.patch.object(addon, "run_checked", run_checked), self.assertRaises(Stop):
+            addon.build_control(mock.Mock(), paths, (), "stable")
+        self.assertEqual(("1", "1"), (seen.get("NO_COLOR"), seen.get("CLICOLOR_FORCE")))
 
     def test_an_addon_compile_that_is_not_release_safe_fails(self) -> None:
         with self.assertRaises(PgsoError):
@@ -962,6 +986,7 @@ class AddonRunTests(unittest.TestCase):
                 self.assertEqual("started", started.read())
             benchmark = int(self.pid.read_text())
             process.send_signal(signal.SIGTERM)
+            stopped = time.monotonic()
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:
@@ -975,6 +1000,9 @@ class AddonRunTests(unittest.TestCase):
                 os.kill(benchmark, signal.SIGKILL)
         # The benchmark the run started is gone with it.
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
+        # A benchmark that ignored SIGTERM ran on until the SIGKILL after the
+        # grace, and the run still ended as cancelled (FXC-4334).
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
         self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
@@ -1017,6 +1045,7 @@ class AddonRunTests(unittest.TestCase):
             self.assertEqual(b"started", said)
             archive = int(archive_pid.read_text())
             process.send_signal(signal.SIGTERM)
+            stopped = time.monotonic()
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:
@@ -1026,6 +1055,7 @@ class AddonRunTests(unittest.TestCase):
             if outlived:
                 os.kill(archive, signal.SIGKILL)
         self.assertFalse(outlived, f"git archive {archive} outlived the run")
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
         self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")

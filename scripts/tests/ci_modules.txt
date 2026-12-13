@@ -1,3 +1,4 @@
+scripts.tests.test_build_fuzz_extra_input
 scripts.tests.test_cdn_backfill
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape
@@ -34,4 +35,6 @@ scripts.tests.test_version_file
 scripts.tests.test_workflow_temp_paths
 scripts.tests.test_workflow_text
 scripts.tests.test_zig_cache
+scripts.tests.test_zig_cache_prune
 scripts.tests.test_zig_imports
+scripts.tests.test_zig_verbose

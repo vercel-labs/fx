@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { makeFifo } from "./hooks-helpers";
 
 const CHILD_LIMIT_MS = 10_000;
@@ -164,6 +164,29 @@ describe("shownFileState", () => {
     expect(shownFileState(join(folder, "link"))).toBe("(nothing)");
   });
 
+  // FXC-4344: a name with an escape code in it went into the failure text raw,
+  // and JSON quoting left DEL and the C1 controls, such as the one-byte CSI, raw.
+  test("quotes a name or text with a control character in it, so no escape code reaches the log raw", () => {
+    const folder = tempFolder();
+    writeFileSync(join(folder, "a\u001b[2Jred.txt"), "x");
+    mkdirSync(join(folder, "b\u009b31m"));
+    writeFileSync(join(folder, "c\u007f.log"), "tail\u009b2J");
+    symlinkSync(join(folder, "removed"), join(folder, "d\u0007link"));
+    writeFileSync(join(folder, "plain.txt"), "x");
+    const shown = shownFileState(folder);
+    expect(shown).toBe(
+      [
+        `"a\\u001b[2Jred.txt" (1 characters): "x"`,
+        `"b\\u009b31m"/`,
+        `"c\\u007f.log" (7 characters): "tail\\u009b2J"`,
+        `"d\\u0007link" (a broken link)`,
+        `plain.txt (1 characters): "x"`,
+      ].join("\n"),
+    );
+    // Only the newlines between the entries are control characters.
+    expect(shown.replaceAll("\n", "")).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
   test.skipIf(readsWithoutPermission())("names a file or folder the test cannot read, not as gone", async () => {
     const folder = tempFolder();
     const file = join(folder, "secret.txt");
@@ -203,11 +226,54 @@ describe("waitForFileState", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
+  // FXC-4302: a wait for a file that never came showed only "(nothing)", not
+  // the file that went to another name beside it.
+  test("a failed wait on nothing also shows its folder, and a failed wait on a file does not", async () => {
+    const folder = tempFolder();
+    writeFileSync(join(folder, "other.txt"), "went elsewhere\n");
+    const missing = join(folder, "wanted.txt");
+    await expect(waitForFileState(missing, (state) => state !== null, { timeoutMs: 100, describe: "the file" })).rejects.toThrow(
+      `${missing} did not show the file within 100 ms. It holds:\n(nothing)\nIts folder holds:\nother.txt (15 characters): "went elsewhere\\n"`,
+    );
+    const present = join(folder, "other.txt");
+    const failed = waitForFileState(present, () => false, { timeoutMs: 100, describe: "more text" });
+    await expect(failed).rejects.toThrow(`${present} did not show more text within 100 ms. It holds:\n"went elsewhere\\n"`);
+    await expect(failed).rejects.not.toThrow("Its folder holds");
+  });
+
   test("waitForCondition stops at once for a signal that already aborted", async () => {
     let checks = 0;
     const stopWaiting = new AbortController();
     stopWaiting.abort(new Error("already stopped"));
     await expect(waitForCondition(() => (checks += 1) > 100, 10_000, 25, stopWaiting.signal)).rejects.toThrow("already stopped");
     expect(checks).toBe(0);
+  });
+});
+
+describe("waitForPath", () => {
+  test("waits until something is at the path", async () => {
+    const folder = tempFolder();
+    const path = join(folder, "ready");
+    setTimeout(() => writeFileSync(path, ""), 50);
+    await waitForPath(path, 5_000, 10);
+    mkdirSync(join(folder, "made"));
+    await waitForPath(join(folder, "made"), 100);
+  });
+
+  test("fails after its limit with what the path's folder holds", async () => {
+    const folder = tempFolder();
+    writeFileSync(join(folder, "ready.tmp"), "half\n");
+    const path = join(folder, "ready");
+    await expect(waitForPath(path, 100)).rejects.toThrow(
+      `Timed out after 100 ms waiting for ${path}; its folder holds:\nready.tmp (5 characters): "half\\n"`,
+    );
+    const empty = join(tempFolder(), "ready");
+    await expect(waitForPath(empty, 100)).rejects.toThrow("its folder holds:\n(an empty folder)");
+  });
+
+  test("an aborted signal ends the wait with its reason", async () => {
+    const stopWaiting = new AbortController();
+    stopWaiting.abort(new Error("the test ended"));
+    await expect(waitForPath(join(tempFolder(), "never"), 10_000, 25, stopWaiting.signal)).rejects.toThrow("the test ended");
   });
 });

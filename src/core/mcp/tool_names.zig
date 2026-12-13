@@ -213,7 +213,9 @@ pub fn serversOverlap(left: []const u8, right: []const u8) bool {
     return short.len == long.len or segmentByte(long[short.len]) == '_';
 }
 
-fn segmentByte(byte: u8) u8 {
+/// The byte a permission name writes for `byte` of a server's or a tool's
+/// name (`permissionNameOf`).
+pub fn segmentByte(byte: u8) u8 {
     return if (isIdentifierByte(byte)) byte else '_';
 }
 
