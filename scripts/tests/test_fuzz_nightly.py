@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
+from scripts.tests.imported_helpers import imported_helpers, pull_request_paths
 from scripts.fuzz_nightly import (
     COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
@@ -1088,6 +1089,18 @@ class StatusBodyTests(unittest.TestCase):
     def test_a_run_that_passed_touches_no_issue(self) -> None:
         action, calls = opened_issue({**self.RESULT, "status": "ok"})
         self.assertEqual(("nothing to report: the run passed", []), (action, calls))
+
+
+class WorkflowPathTests(unittest.TestCase):
+    """A change to a script that fuzz_nightly.py imports, directly or through
+    another, starts both fuzz workflows on a pull request (FXC-4337)."""
+
+    def test_each_fuzz_workflow_starts_for_every_helper_fuzz_nightly_imports(self) -> None:
+        helpers = imported_helpers("scripts/fuzz_nightly.py")
+        self.assertIn("scripts/zig_verbose.py", helpers)
+        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual([], sorted(helpers - set(pull_request_paths(workflow))))
 
 
 if __name__ == "__main__":
