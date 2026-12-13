@@ -27835,6 +27835,114 @@ test("ACP shell progress keeps the character after an ESC whole for 2-, 3- and 4
   }
 }, 60000);
 
+/// Text with escapes, cut in two inside an escape or inside a link's text,
+/// with what the client gets for each part: no part of an escape, and a link
+/// cut in two as two links to the same address.
+function escapeSplits(): Array<{ text: string; cut: number; before: string; after: string }> {
+  const open = "\x1b]8;;https://a.example\x1b\\";
+  const close = "\x1b]8;;\x1b\\";
+  const linked = `${open}link${close}`;
+  const link = (text: string) => `[${text}](https://a.example)`;
+  const red = "\x1b[31mred\x1b[0m";
+  const range = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => from + index);
+  return [
+    ...range(1, 5).map(cut => ({ text: red, cut, before: "", after: "red" })),
+    ...range(1, open.length).map(cut => ({ text: linked, cut, before: "", after: link("link") })),
+    { text: linked, cut: open.length + 2, before: link("li"), after: link("nk") },
+    ...range(open.length + 4 + 1, linked.length).map(cut => ({ text: linked, cut, before: link("link"), after: "" })),
+  ];
+}
+
+/// `text` as a printf format: each byte that is not a letter, digit, or
+/// space as an octal escape.
+function printfFormat(text: string): string {
+  return [...text].map(char => /[A-Za-z0-9 ]/.test(char) ? char : `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`).join("");
+}
+
+// From FXC-4433: each chunk of command output lost its escapes alone, so an
+// escape that a chunk cut off showed its end, such as "31m", and a link cut
+// off showed the rest of its opener or lost its address.
+test("ACP shell progress holds an escape split across chunks and keeps a split link a link", async () => {
+  // Each first write fills the runner's 4096-byte chunk and ends inside an
+  // escape or a link's text; the command holds until the test has seen its
+  // progress, so the rest of the line arrives as the next chunk.
+  const splits = escapeSplits();
+  const gates = shellGates(splits.length);
+  try {
+    const command = splits.flatMap(({ text, cut }, index) => [
+      `printf '%${4096 - cut}s${printfFormat(text.slice(0, cut))}' ' '`,
+      gates.hold(index),
+      `printf '${printfFormat(text.slice(cut))}\\n'`,
+    ]).join("; ");
+    let shown = "";
+    const after: string[] = [];
+    for (const split of splits) {
+      shown += " ".repeat(4096 - split.cut) + split.before;
+      after.push(shown);
+      shown += `${split.after}\n`;
+    }
+    const result = await runShellProgress(command, "call_escape_split", { after, release: gates.release });
+    expect(result.invalid.map(line => line.subarray(0, 120).toString("latin1"))).toEqual([]);
+    expect(result.progress).toBe(shown);
+    expect(result.statuses.at(-1)).toBe("completed");
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  } finally {
+    gates.remove();
+  }
+}, 90000);
+
+test("ACP holds an escape split across a reply's deltas and keeps a split link a link", async () => {
+  // The model's reply streams each part of a split text as its own delta: the
+  // fake provider sends the second part only once the client shows the first.
+  const splits = escapeSplits();
+  const encoder = new TextEncoder();
+  const event = (value: unknown) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let model = "";
+  const fixture = createConfiguredProviderFixture(body => {
+    model = body.model;
+    return new Response(new ReadableStream<Uint8Array>({ start: controller => { stream = controller; } }), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const delta = (content: string) => event({ id: "chat-split", model, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] });
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  const replyText = () => client.rawLines
+    .map(line => JSON.parse(line))
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.sessionUpdate === "agent_message_chunk")
+    .map((message: any) => message.params.update.content?.text ?? "")
+    .join("");
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sendPrompt(client, 3, "Reply.");
+    await waitForCondition("the reply's request", () => stream !== undefined, TIMEOUT);
+    let shown = "";
+    for (const [index, { text, cut, before, after }] of splits.entries()) {
+      stream!.enqueue(delta(`${index}:${text.slice(0, cut)}`));
+      shown += `${index}:${before}`;
+      await waitForCondition(`the reply's text through delta ${index}`, () => replyText().length >= shown.length, 10_000)
+        .catch(err => { throw new Error(`${err.message}: got ${JSON.stringify(replyText())}, want ${JSON.stringify(shown)}`); });
+      stream!.enqueue(delta(`${text.slice(cut)} `));
+      shown += `${after} `;
+    }
+    stream!.enqueue(event({ id: "chat-split", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    stream!.enqueue(event({ id: "chat-split", model, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } }));
+    stream!.enqueue(encoder.encode("data: [DONE]\n\n"));
+    stream!.close();
+    const { responses } = await readUntilResponses(client, [3], TIMEOUT);
+    expect(responses.get(3)!.result.stopReason).toBe("end_turn");
+    expect(replyText()).toBe(shown);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+}, 90000);
+
 test("ACP keeps a yielded command's held character until the rest of it prints", async () => {
   // The command writes the first half of a 2-byte character, yields, and
   // writes the second half while the turn is still running.
