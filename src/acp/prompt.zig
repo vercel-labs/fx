@@ -1831,10 +1831,30 @@ const AcpElicitationResponderContext = struct {
 /// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
 pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.findScalar(u8, text, 0x1b) == null) return text;
+    return (try stripAnsiPrefixAlloc(alloc, text, std.math.maxInt(usize))).text;
+}
+
+/// What `stripAnsiPrefixAlloc` keeps of a text, and whether it left text out.
+pub const StrippedPrefix = struct { text: []const u8, cut: bool };
+
+/// `stripAnsiAlloc`, kept to the first `max_bytes` bytes of the text it shows,
+/// cut before a character that would pass them. The escapes come out before
+/// the cut, so the cut never splits one, and a link the cut leaves open closes
+/// with its target, so text that fx puts after the result, such as a cut
+/// marker, is never read as part of an escape or a link. `cut` is true when
+/// shown text was left out; escapes left out are not counted. Returns a prefix
+/// of `text` when it holds no escape byte; callers free the result only when
+/// it does not start where `text` does.
+pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize) !StrippedPrefix {
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
+        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes);
+        return .{ .text = prefix, .cut = prefix.len < text.len };
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var open_link_uri: ?[]const u8 = null;
+    var kept: usize = 0;
+    var cut = false;
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
@@ -1854,14 +1874,23 @@ pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
             }
             index = end;
         } else {
-            try out.append(alloc, text[index]);
+            // A character's first byte admits the whole character, so the
+            // cut falls between two characters.
+            const byte = text[index];
+            const units: usize = if (byte & 0xc0 == 0x80) 1 else std.unicode.utf8ByteSequenceLength(byte) catch 1;
+            if (units > max_bytes - kept) {
+                cut = true;
+                break;
+            }
+            try out.append(alloc, byte);
+            kept += 1;
             index += 1;
         }
     }
-    // A link left open by a chunk boundary still closes with its target so
-    // the emitted Markdown stays balanced.
+    // A link left open by a chunk boundary or the cut still closes with its
+    // target so the emitted Markdown stays balanced.
     if (open_link_uri) |uri| try appendMarkdownLinkClose(alloc, &out, uri);
-    return try out.toOwnedSlice(alloc);
+    return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
 }
 
 fn appendMarkdownLinkClose(alloc: Allocator, out: *std.ArrayList(u8), uri: []const u8) !void {
@@ -2330,13 +2359,50 @@ fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why:
     defer current.deinit(alloc);
     const info = try session.sink.info(alloc);
     defer if (info) |saved| if (saved.title) |title| alloc.free(title);
-    var note: std.Io.Writer.Allocating = .init(alloc);
-    defer note.deinit();
     const title = if (info) |saved| saved.title orelse current.title else current.title;
-    try note.writer.print("Kept \"{s}\": {s}", .{ title, why });
-    if (detail.len > 0) try note.writer.print(" ({s})", .{detail});
+    const note = try keptTitleNote(alloc, title, why, detail);
+    defer alloc.free(note);
+    sendRenameNote(ctx, .warning, note);
+}
+
+/// `Kept "<title>": <why> (<detail>).` Caller owns the result. The title can
+/// come from the first prompt and the detail from a provider's reply, so each
+/// loses its escapes on its own, before fx's words follow it, and the strip of
+/// the whole note never reads those words as part of an escape or a link.
+fn keptTitleNote(alloc: Allocator, title: []const u8, why: []const u8, detail: []const u8) ![]u8 {
+    const shown_title = try stripAnsiAlloc(alloc, title);
+    defer if (shown_title.ptr != title.ptr) alloc.free(shown_title);
+    const shown_detail = try stripAnsiAlloc(alloc, detail);
+    defer if (shown_detail.ptr != detail.ptr) alloc.free(shown_detail);
+    var note: std.Io.Writer.Allocating = .init(alloc);
+    errdefer note.deinit();
+    try note.writer.print("Kept \"{s}\": {s}", .{ shown_title, why });
+    if (shown_detail.len > 0) try note.writer.print(" ({s})", .{shown_detail});
     try note.writer.writeAll(".");
-    sendRenameNote(ctx, .warning, note.written());
+    return note.toOwnedSlice();
+}
+
+// From #6151's review (FXC-4416): a title taken from the first prompt, or a
+// detail from a provider's reply, came before fx's words in the note, and the
+// strip of the whole note read those words into an escape or a link that the
+// title or the detail left open.
+test "a kept-title note keeps fx's words out of the title's and the detail's escapes" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { title: []const u8, detail: []const u8, shown: []const u8 }{
+        // The title's link closes in the title, before fx's words.
+        .{ .title = "\x1b]8;;https://a.example\x1b\\pasted", .detail = "", .shown = "Kept \"[pasted](https://a.example)\": why." },
+        .{ .title = "abc\x1b]8;;htt", .detail = "", .shown = "Kept \"abc\": why." },
+        .{ .title = "plain", .detail = "HTTP 500 \x1b[31", .shown = "Kept \"plain\": why (HTTP 500 )." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f} {f}\n", .{ std.zig.fmtString(case.title), std.zig.fmtString(case.detail) });
+        const note = try keptTitleNote(alloc, case.title, "why", case.detail);
+        defer alloc.free(note);
+        // What `sendNotice` and `sendNoticeAsText` send.
+        const shown = try stripAnsiAlloc(alloc, note);
+        defer if (shown.ptr != note.ptr) alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
 }
 
 fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
@@ -8555,6 +8621,30 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
 
 // From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
 // never ends for a link's opener, which no terminal does (`link_rows`).
+test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two characters" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
+    for ([_]Case{
+        // Escapes count for nothing.
+        .{ .text = "\x1b[31mab\x1b[0mcd", .max = 3, .shown = "abc", .cut = true },
+        // A character that would pass the limit stays out whole.
+        .{ .text = "a\x1b[1m\u{e9}", .max = 2, .shown = "a", .cut = true },
+        // Escapes alone after the limit leave no text out.
+        .{ .text = "ab\x1b[0m", .max = 2, .shown = "ab", .cut = false },
+        // A link the cut leaves open closes with its target.
+        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 4, .shown = "[link](https://a.example)", .cut = true },
+        // With no escape, a prefix of the text, cut between two characters.
+        .{ .text = "a\u{e9}", .max = 2, .shown = "a", .cut = true },
+        .{ .text = "abc", .max = 3, .shown = "abc", .cut = false },
+    }) |case| {
+        errdefer std.debug.print("{f} max={d}\n", .{ std.zig.fmtString(case.text), case.max });
+        const result = try stripAnsiPrefixAlloc(alloc, case.text, case.max);
+        defer if (result.text.ptr != case.text.ptr) alloc.free(result.text);
+        try std.testing.expectEqualStrings(case.shown, result.text);
+        try std.testing.expectEqual(case.cut, result.cut);
+    }
+}
+
 test "stripAnsiAlloc makes no link of an OSC 8 with no terminator" {
     const alloc = std.testing.allocator;
     const cut = try stripAnsiAlloc(alloc, "see \x1b]8;;https://example.com");
