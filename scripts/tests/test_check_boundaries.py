@@ -2670,13 +2670,14 @@ class CappedJoinTests(unittest.TestCase):
         # safe only while no rule looks for a name that long.
         source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
         limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
-        names = [
-            name
-            for rules in check_boundaries.RULES.values()
-            for rule in rules
-            if isinstance(rule, check_boundaries.FieldSwitchScan)
-            for name in rule.fields
-        ]
+        names = []
+        for rules in check_boundaries.RULES.values():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.FieldSwitchScan):
+                    names += rule.fields
+                elif isinstance(rule, check_boundaries.TargetPickScan):
+                    # #5889's review, item 4: its names come from the same reader.
+                    names += [*rule.picks, *rule.store_calls, *(name for pair in rule.store_fields for name in pair)]
         self.assertTrue(names)
         for name in names:
             self.assertLess(len(name.encode()), limit, name)
@@ -3238,11 +3239,30 @@ class TargetPickScanTests(unittest.TestCase):
         )
         self.assertEqual({"src/acp/wrapped_picks.zig": {7, 10, 13, 16, 19, 22}}, self.found({"src/acp/wrapped_picks.zig": text}))
 
-    def test_the_rule_names_an_allowed_file_that_is_there(self) -> None:
+    def test_each_allowed_function_still_picks_beside_store_work(self) -> None:
+        # As for DoorScan's entries (#5889's review, item 4): an entry whose
+        # function is gone, renamed, or no longer picks beside store work lets
+        # a later function of that name pass. So the rule, with only that
+        # entry left out, must find that function in its file.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
         for rule in check_boundaries.RULES["session-store"]:
-            if isinstance(rule, check_boundaries.TargetPickScan):
-                for path, _function in rule.picks_allowed_in:
+            if not isinstance(rule, check_boundaries.TargetPickScan):
+                continue
+            for index, (path, function) in enumerate(rule.picks_allowed_in):
+                with self.subTest(path=path, function=function):
                     self.assertTrue((ROOT / path).is_file(), path)
+                    spans = tree.facts_of(path, names=True).fn_spans or ()
+                    lines = {span.line for span in spans if span.name == function and not span.in_test}
+                    self.assertTrue(lines, f"{path} has no function {function}")
+                    rest = tuple(entry for at, entry in enumerate(rule.picks_allowed_in) if at != index)
+                    found = check_boundaries.target_pick_scan(tree, dataclasses.replace(rule, sources=(path,), picks_allowed_in=rest))
+                    self.assertTrue(
+                        any(hit.startswith(f"{path}:{line}: ") for hit in found for line in lines),
+                        f"{path}: the rule finds no pick beside store work in {function}",
+                    )
+                    checked += 1
+        self.assertGreater(checked, 0)
 
 
 class FieldWalkMemoryTests(unittest.TestCase):
@@ -3449,6 +3469,101 @@ class JoinScratchMemoryTests(unittest.TestCase):
             return "".join(f'{kind} s{i} = "x{i}";\n' for i in range(200000))
 
         self.assertLess(self.growth(strings("var"), strings("const")), 16 * 1024)
+
+
+class TreeViewTests(unittest.TestCase):
+    """Tree.load reads each view of a file once and keeps the views it read
+    before (#5889's review, item 4)."""
+
+    def test_a_later_load_reads_only_the_views_and_files_it_lacks(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a.zig": "const a = 1;\nfn f() void {}\n", "src/b.zig": "const b = 2;\n"})
+        tree = check_boundaries.Tree(repo.path)
+        asked: list[tuple[list[str], tuple[bool, ...]]] = []
+        real = zig_facts.read
+
+        def read(root: pathlib.Path, paths: list[str], *views: bool) -> dict[str, zig_facts.Facts]:
+            asked.append((list(paths), views))
+            return real(root, paths, *views)
+
+        with mock.patch.object(zig_facts, "read", read):
+            tree.load(["src/a.zig"], code=True)
+            tree.load(["src/a.zig", "src/b.zig"], names=True)
+            tree.load(["src/a.zig", "src/b.zig"], code=True, names=True)
+            tree.load(["src/a.zig"], names=True)
+        self.assertEqual(
+            [
+                (["src/a.zig"], (True, False, False, False)),
+                (["src/a.zig", "src/b.zig"], (False, False, False, True)),
+                (["src/b.zig"], (True, False, False, True)),
+            ],
+            asked,
+        )
+        a = tree.facts["src/a.zig"]
+        self.assertIsNotNone(a.code)
+        self.assertEqual(["f"], [span.name for span in a.fn_spans or ()])
+        self.assertEqual(["a"], [binding.name for binding in a.bindings or ()])
+        self.assertIsNone(a.calls)
+        self.assertIsNotNone(tree.facts["src/b.zig"].code)
+
+
+class FieldWalkReuseTests(unittest.TestCase):
+    """The field name, `++`, switch, call text, and const string walks
+    clear the lists they reuse for a file at each use (#5867's review), so
+    each fact of a file that reads many of them in turn is its own."""
+
+    def assert_each_field_is_its_own(self, constants: str, calls: list[str], expected: list[set[str]]) -> None:
+        # Each call in one file gives the names, in order, that it gives read
+        # alone; a name two leaves give is given twice either way.
+        def fields(body: str) -> list[tuple[str, ...]]:
+            facts = zig_facts.read_text(constants + "fn f(w: anytype) void {\n" + body + "}\n")
+            self.assertIsNone(facts.error)
+            return [names for _line, _in_test, names in facts.fields]
+
+        together = fields("".join(f"    _ = @field(w, {call});\n" for call in calls))
+        alone = [fields(f"    _ = @field(w, {call});\n")[0] for call in calls]
+        self.assertEqual(alone, together)
+        self.assertEqual(expected, [set(names) for names in together])
+
+    def test_each_field_of_a_shared_branch_chain_gets_its_own_names(self) -> None:
+        chain = 'const c = true;\nconst b0 = "s0";\n' + "".join(f'const b{i} = if (c) b{i - 1} else "s{i}";\n' for i in range(1, 2000))
+        reads = (1999, 3, None, 1999, 0, 1999)
+        calls = [f"b{at}" if at is not None else '"plain"' for at in reads]
+        expected = [{f"s{i}" for i in range(at + 1)} if at is not None else {"plain"} for at in reads]
+        self.assert_each_field_is_its_own(chain, calls, expected)
+
+    def test_each_join_and_cycle_gets_its_own_names(self) -> None:
+        constants = (
+            'const c = true;\nconst b0 = "s0";\n'
+            + "".join(f'const b{i} = if (c) b{i - 1} else "s{i}";\n' for i in range(1, 200))
+            + 'const j0 = if (c) "n0" else j1 ++ "";\nconst j1 = if (c) "n1" else j0 ++ "";\n'
+            + 'const k0 = if (c) "m0" else k1 ++ "";\nconst k1 = if (c) "m1" else k2 ++ "";\nconst k2 = if (c) "m2" else k0 ++ "";\n'
+        )
+        calls = ['b199 ++ "" ++ "x"', '"q" ++ "r"', "j0", "k1", '"y" ++ b1', "j1"]
+        expected = [{f"s{i}x" for i in range(200)}, {"qr"}, {"n0", "n1"}, {"m0", "m1", "m2"}, {"ys0", "ys1"}, {"n0", "n1"}]
+        self.assert_each_field_is_its_own(constants, calls, expected)
+
+    def test_each_switch_and_call_gets_its_own_names_and_text(self) -> None:
+        text = (
+            "fn f(a: anytype, b: anytype) void {\n"
+            "    switch (a.a_rather_long_field_name) { else => {} }\n"
+            "    switch (b) { else => {} }\n"
+            "    aRatherLongFunctionName(a.first_argument, a.second_argument);\n"
+            "    g(b);\n"
+            "}\n"
+        )
+        facts = zig_facts.read_text(text, calls=True)
+        self.assertIsNone(facts.error)
+        self.assertEqual([("a_rather_long_field_name",), ("b",)], [names for _line, _in_test, names in facts.switches])
+        calls = [(call.callee, tuple(call.args)) for call in facts.calls or ()]
+        self.assertEqual([("aRatherLongFunctionName", ("a.first_argument", "a.second_argument")), ("g", ("b",))], calls)
+
+    def test_each_const_string_gets_its_own_text(self) -> None:
+        # d names b's chain, read before c's: it keeps b's text.
+        text = 'const a = "A";\nconst b = a;\nconst c = "C";\nconst d = b;\nconst e = (c);\n'
+        facts = zig_facts.read_text(text)
+        self.assertIsNone(facts.error)
+        self.assertEqual([("a", "A"), ("b", "A"), ("c", "C"), ("d", "A"), ("e", "C")], [(name, value) for _line, _public, name, value in facts.const_strings])
 
 
 if __name__ == "__main__":

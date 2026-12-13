@@ -938,7 +938,9 @@ function fxEnvReads(src: string): Set<string> {
   const reads = new Set<string>();
   const constants: FxNameConstant[] = [];
   const bytes = new Map<string, Buffer>();
-  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+  // In the order of their paths, so that a test can give the same files in
+  // another order by their names alone.
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" }).sort()) {
     if (file.endsWith(".zig")) bytes.set(file, readFileSync(join(src, file)));
   }
   // Each read and each name constant is on one line that names an FX_
@@ -953,15 +955,27 @@ function fxEnvReads(src: string): Set<string> {
     }
   }
   // Any file can take a pub constant after a `.`, or name it in a constant
-  // of its own, so each round searches every file for the pub names it has
-  // not searched yet. A new pub constant goes to the next round.
+  // of its own. Two modules can give one pub name different FX_ names, and
+  // a constant made of that name takes each of them, so each round searches
+  // every file for the pairs of a pub name and an FX_ name that it has not
+  // searched yet, and a constant made of the name takes the pair's FX_ name.
+  // A new pub pair goes to the next round, so the result is the same in any
+  // order of the files and the rounds (FXC-4291).
   const texts = new Map([...bytes].map(([file, data]) => [file, data.toString("utf8")]));
   const taken = new Map<string, Set<string>>();
   const searched = new Set<string>();
-  for (let round = new Set(constants.filter((c) => c.isPub).map((c) => c.name)); round.size > 0; ) {
-    for (const name of round) searched.add(name);
-    const next = new Set<string>();
-    const qualified = new RegExp(`\\.(${[...round].join("|")})\\b`, "g");
+  const queue = (round: Map<string, Set<string>>, name: string, fxName: string) => {
+    const pair = `${name} ${fxName}`;
+    if (searched.has(pair)) return;
+    searched.add(pair);
+    if (!round.has(name)) round.set(name, new Set());
+    round.get(name)!.add(fxName);
+  };
+  let round = new Map<string, Set<string>>();
+  for (const c of constants) if (c.isPub) queue(round, c.name, c.fxName);
+  while (round.size > 0) {
+    const next = new Map<string, Set<string>>();
+    const qualified = new RegExp(`\\.(${[...round.keys()].join("|")})\\b`, "g");
     for (const [file, text] of texts) {
       const found = new Set([...text.matchAll(qualified)].map((match) => match[1]!));
       if (found.size === 0) continue;
@@ -971,10 +985,11 @@ function fxEnvReads(src: string): Set<string> {
         for (const line of linesHolding(text, `.${name}`)) {
           for (const match of line.matchAll(alias)) {
             if (match[3] !== name) continue;
-            for (const target of constants.filter((c) => c.isPub && c.name === name)) {
-              if (constants.some((c) => c.file === file && c.name === match[2] && c.fxName === target.fxName)) continue;
-              constants.push(fxNameConstant(file, match[2]!, match[1] !== undefined, target.fxName));
-              if (match[1] !== undefined && !searched.has(match[2]!)) next.add(match[2]!);
+            const isPub = match[1] !== undefined;
+            for (const fxName of round.get(name)!) {
+              if (constants.some((c) => c.file === file && c.name === match[2] && c.fxName === fxName)) continue;
+              constants.push(fxNameConstant(file, match[2]!, isPub, fxName));
+              if (isPub) queue(next, match[2]!, fxName);
             }
           }
         }
@@ -1063,6 +1078,47 @@ test("the FX_ read scan counts a camelCase reader and a constant that names a na
     expect([...fxEnvReads(src)].sort()).toEqual(["FX_PLANTED_ALIAS", "FX_PLANTED_CAMEL", "FX_PLANTED_CHAIN", "FX_PLANTED_LOCAL"]);
   } finally {
     rmSync(src, { recursive: true, force: true });
+  }
+});
+
+// From #6027's review (FXC-4291): the scan searched each pub name once, so a
+// name that two modules share, such as `override_env` in runner/vercel's
+// transport.zig and vercel.zig, lost the FX_ name that a later round, or a
+// later file in the same round, gave it.
+test("the FX_ read scan gives a constant every FX_ name of the shared name it is made of, whatever order the files come in", () => {
+  // The review's case: d.zig's `shared_key` gets FX_TWO only in a later
+  // round, after `shared_key` was searched for a.zig's FX_ONE.
+  const laterRound: [string, string[]][] = [
+    ["a.zig", ['pub const shared_key = "FX_ONE";']],
+    ["b.zig", ['pub const raw_key = "FX_TWO";']],
+    ["c.zig", ['const b = @import("b.zig");', "pub const z = b.raw_key;"]],
+    ["d.zig", ['const c = @import("c.zig");', "pub const shared_key = c.z;"]],
+    ["e.zig", ['const d = @import("d.zig");', "const local_alias = d.shared_key;", "fn read() void {", "    _ = io_mod.getenv(local_alias);", "}"]],
+  ];
+  // d.zig's `shared_key` gets FX_TWO in the round that searches a.zig's, so
+  // e.zig took it only when it came after d.zig.
+  const sameRound: [string, string[]][] = [
+    ["a.zig", ['pub const shared_key = "FX_ONE";']],
+    ["b.zig", ['pub const raw_key = "FX_TWO";']],
+    ["d.zig", ['const b = @import("b.zig");', "pub const shared_key = b.raw_key;"]],
+    ["e.zig", ['const d = @import("d.zig");', "const local_alias = d.shared_key;", "fn read() void {", "    _ = io_mod.getenv(local_alias);", "}"]],
+  ];
+  for (const [name, files] of [["later round", laterRound], ["same round", sameRound]] as const) {
+    // The scan reads the files in the order of their names, so the same
+    // contents under the names in reverse come in the other order.
+    const names = files.map(([file]) => file);
+    for (const order of ["forward", "reverse"] as const) {
+      const src = mkdtempSync(join(tmpdir(), "fx-env-read-order-"));
+      try {
+        files.forEach(([, lines], index) => {
+          const file = order === "forward" ? names[index]! : names[names.length - 1 - index]!;
+          writeFileSync(join(src, file), lines.join("\n") + "\n");
+        });
+        expect({ name, order, reads: [...fxEnvReads(src)].sort() }).toEqual({ name, order, reads: ["FX_ONE", "FX_TWO"] });
+      } finally {
+        rmSync(src, { recursive: true, force: true });
+      }
+    }
   }
 });
 

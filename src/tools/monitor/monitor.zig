@@ -620,7 +620,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
             .activity_kind = .command,
             .action_label = "Stopping monitor",
             .completed_action_label = "Stopped monitor",
-            .label_arg_kind = .session_id,
+            // The tool stops the monitor its `id` names, and reads no `session_id`.
+            .label_arg_kind = .id,
             .label_arg_default = "monitor",
         },
     };

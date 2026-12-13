@@ -5,9 +5,11 @@ scripts/check-<name>-boundary.sh runs this check for it:
 
     python3 -B -m scripts.check_boundaries NAME...
 
-Every rule reads Zig source the way Zig does: each fact about a file, its
-imports, tests, container-level variables, std.mem.eql calls, its calls, and
-which of its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
+Every rule reads Zig source the way Zig does: each fact about a file, such
+as its imports, tests, container-level variables, std.mem.eql calls, process
+starts, @field names, switches, calls, which of its text is code and which
+is strings, and, with --names, every name, function, and binding, comes from
+Zig's own parser (scripts/zig_facts.py, which lists every fact). Every
 rule reads a path as its exact bytes and applies to the file Zig reads: each
 import path is resolved by its rule, from the folder of the importing file
 as written (`import_path`), and as the file it really is when it is a link
@@ -574,8 +576,9 @@ SESSION_LOG_NAMES = (
     r"\bextern\b",
     r"@extern\s*\(",
     # The build target's store pick, which the sink's case types make once
-    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
-    # test finds an `is_wasm` pick beside store work in src/acp.
+    # (`v2` is `noreturn` where a host keeps no session logs). The rule's
+    # TargetPickScan finds a pick of the build target beside store work in
+    # src/acp, by `is_wasm`, a name given one, or a wasm architecture check.
     r"\bhas_v2_session_store\b",
     r"\bdurable_sessions\b",
 )

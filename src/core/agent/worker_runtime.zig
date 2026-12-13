@@ -1689,8 +1689,10 @@ pub const WorkerRuntime = struct {
     /// Whether a turn other than `turn_id` began after it: its rows and
     /// lines follow `turn_id`'s on the screen, so a notice of `turn_id` says
     /// "Cancelled" below them, never on them
-    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows). False
+    /// for 0, no turn, which no turn begins after.
     pub fn laterTurnBegan(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
@@ -15539,4 +15541,20 @@ test "the pending user prompts count each typed prompt that has not started, kep
     const not_durable = WorkerRuntime.pendingUserPromptsIn(&queued, false);
     try std.testing.expectEqual(@as(usize, 0), not_durable.recorded);
     try std.testing.expectEqual(@as(usize, 3), not_durable.unrecorded);
+}
+
+test "a later turn began after an earlier turn, and after no turn never" {
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    try std.testing.expect(!worker.laterTurnBegan(0));
+    try std.testing.expect(worker.beginDirectProcessing(41));
+    try std.testing.expect(!worker.laterTurnBegan(41));
+    worker.finishProcessing();
+    try std.testing.expect(worker.beginDirectProcessing(42));
+    try std.testing.expect(worker.laterTurnBegan(41));
+    try std.testing.expect(!worker.laterTurnBegan(42));
+    // 0 is no turn: no turn begins after it
+    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
+    try std.testing.expect(!worker.laterTurnBegan(0));
+    worker.finishProcessing();
 }

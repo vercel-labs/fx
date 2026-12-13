@@ -2767,6 +2767,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(statusRow(shown)).toContain("main \u2193");
           expect(statusRow(shown)).not.toContain("subagent working");
           expect(shown.trimEnd().split("\n").slice(0, -1).join("\n")).not.toContain("Copy target not found");
+          // One Ctrl+C while the note shows: the quit cue stays whole, and the note gives way to it.
+          await session.sendKeys("C-c");
+          const cue = await session.waitForPane((pane) => statusRow(pane).includes("press c"), 5_000);
+          expect(statusRow(cue)).toContain("press ctrl+c again to exit");
+          expect(statusRow(cue)).not.toContain("Copy target not found");
           helper.release();
           await session.waitForText("NOTE_MAIN_SAW_HELPER", 30_000);
         });

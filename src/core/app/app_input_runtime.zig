@@ -462,7 +462,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
             }
-            if (action != .redraw and try dropKeyOverKeyField(app, "shortcut")) return;
+            if (action != .redraw and try dropKeyOverKeyField(app, "shortcut", input_paste_runtime.key_field_typing_notice)) return;
             switch (action) {
                 .move => |intent| {
                     const cursor_before = app.input_runtime.edit_state.cursor;
@@ -1431,18 +1431,22 @@ pub fn Runtime(comptime App: type) type {
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
             if (try routeUpgradeShortcut(app, agent, byte)) return;
-            // Every byte left is the composer's. Ctrl+L only redraws.
-            const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
-            if (!redraws and try dropKeyOverKeyField(app, "byte")) return;
-            if (byte >= 0x80) {
-                try handleTextByte(app, agent, .composer, byte, max_input_len);
-                return;
-            }
             // A byte that a prompt lets through, such as Ctrl+U past `/fork`'s
             // question or a wait card, moves no picker and closes no menu
             // or sign-in behind it, as the sign-in picker took none of it
             // above; `routeComposerShortcutAction` drops the edit.
             const prompt_holds_keys = modalPromptShows(app, agent);
+            // Every byte left is the composer's. Ctrl+L only redraws. A
+            // prompt or the folder question keeps the bytes it lets through,
+            // such as Ctrl+C, from a key field behind it, in the order
+            // `routeComposerShortcutAction` keeps for shortcuts (R1.8).
+            const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
+            if (!redraws and !prompt_holds_keys and !folderQuestionShows(agent) and
+                try dropKeyOverKeyField(app, "byte", keyFieldNoteForByte(byte))) return;
+            if (byte >= 0x80) {
+                try handleTextByte(app, agent, .composer, byte, max_input_len);
+                return;
+            }
             if (!prompt_holds_keys and try routePickerControlByte(app, agent, byte)) return;
 
             // The sign-in picker or the fork menu over a menu that holds the
@@ -2968,12 +2972,18 @@ pub fn Runtime(comptime App: type) type {
         /// note again (`status_note.showOn`), so it stays on screen while the
         /// person keeps typing; a newer note takes the older one's place. The
         /// trace names the kind of key, never the key, which may be part of
-        /// the secret (R4.8).
-        fn dropKeyOverKeyField(app: *App, kind: []const u8) !bool {
+        /// the secret (R4.8). `note` says what went nowhere: typing, or a
+        /// paste for Ctrl+V.
+        fn dropKeyOverKeyField(app: *App, kind: []const u8, note: []const u8) !bool {
             if (!provider_picker_rt.keyFieldTakesKeys(app)) return false;
             debug_trace.logf("input", "composer key dropped kind={s} reason=key_field_takes_keys", .{kind});
-            try paste_rt.noticeKeyFieldHoldsComposer(app, input_paste_runtime.key_field_typing_notice);
+            try paste_rt.noticeKeyFieldHoldsComposer(app, note);
             return true;
+        }
+
+        /// The note for a byte a key field drops: Ctrl+V is a paste.
+        fn keyFieldNoteForByte(byte: u8) []const u8 {
+            return if (byte == ctrl_v_byte) input_paste_runtime.key_field_paste_notice else input_paste_runtime.key_field_typing_notice;
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
@@ -16556,6 +16566,88 @@ test "app_input_runtime decoded text that lands while another paste is open keep
             try std.testing.expect(std.mem.find(u8, trace, if (key_field_first) "reason=entry_holds_composer" else "reason=paste_arriving") != null);
         }
     }
+}
+
+test "app_input_runtime Ctrl+V a hidden key field drops under the full transcript shows the paste note" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-ctrl-v.out", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try openFullTranscriptForTest(&app, sink);
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+    defer alloc.free(line);
+    app.clipboard_text = "AIzaCLIPBOARDKEY";
+
+    try feedRoutingBytes(&app, &.{ctrl_v_byte});
+    settleKeyColumnForTest(&app);
+
+    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+    try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+}
+
+/// The control bytes that a wait card lets through (`waitCardKey`) and that
+/// carry a composer edit or move: Ctrl+A, Ctrl+E, Ctrl+J, Ctrl+K, Ctrl+R,
+/// Ctrl+U, and Ctrl+W.
+const wait_card_pass_through_edit_bytes = [_]u8{ 0x01, 0x05, 0x0a, 0x0b, ctrl_r_byte, 0x15, 0x17 };
+
+test "app_input_runtime a control key a wait card lets through over a key field goes to the card, not the key field's drop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    for (wait_card_pass_through_edit_bytes) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try HiddenPickerEntry.key_field.open(&app, alloc);
+        app.agent().wait_card_prompt.active = true;
+        const line = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(line);
+        const notes_before = app.notice_write_count;
+
+        try feedRoutingBytes(&app, &.{byte});
+        settleKeyColumnForTest(&app);
+
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expectEqualStrings(line, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(HiddenPickerEntry.key_field.stillOpen(&app));
+        try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
+    }
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=card_holds_keys") != null);
+}
+
+test "app_input_runtime Ctrl+C under /fork's question over a key field reaches the Ctrl+C handler" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try HiddenPickerEntry.key_field.open(&app, alloc);
+    try askRoutingForkQuestion(&app);
+    const notes_before = app.notice_write_count;
+
+    try feedRoutingBytes(&app, &.{3});
+
+    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+    try std.testing.expectEqual(notes_before, app.notice_write_count);
+    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {
