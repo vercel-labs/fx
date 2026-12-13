@@ -109,6 +109,18 @@ pub const State = union(enum) {
         };
     }
 
+    /// Whether Enter on an empty composer answers the wait shown, which
+    /// resends the request. A daily limit or monthly allowance takes no
+    /// resend: only its own picker, a switch, or Esc ends it, as
+    /// `recovery.usesAnswer` says for `.user_continue`.
+    pub fn takesContinue(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.kind == .need_user and
+                if (status.status.need) |need| need != .daily_limit else true,
+            .none, .api => false,
+        };
+    }
+
     /// What a turn's "Cancelled" line asks when the person cancels it now:
     /// nothing when the cancel stops a model request that failed.
     pub fn cancelQuestion(self: *const State) types.CancelQuestion {
@@ -245,4 +257,24 @@ test "worker status API state is sticky until explicitly cleared" {
     try expectLabel(&state, "⚠ API access denied · HTTP 403 · Provider: wafer", null, .danger);
     try std.testing.expect(state.clear());
     try std.testing.expect(state.projection() == null);
+}
+
+test "Enter answers a wait for the user, but not a daily limit, which takes no resend" {
+    const Case = struct { status: ?types.RouteRecoveryStatus, takes: bool };
+    const cases = [_]Case{
+        .{ .status = null, .takes = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 2 }, .takes = false },
+        .{ .status = .{ .kind = .need_user }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .rejected }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .quota }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .sign_in }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .daily_limit }, .takes = false },
+    };
+    for (cases) |case| {
+        var state: State = .none;
+        if (case.status) |status| state.set_route_recovery(status);
+        try std.testing.expectEqual(case.takes, state.takesContinue());
+        // Esc still ends every wait for the user.
+        try std.testing.expectEqual(case.status != null and case.status.?.kind == .need_user, state.waitsForUser());
+    }
 }

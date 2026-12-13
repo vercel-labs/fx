@@ -2572,14 +2572,16 @@ pub fn Runtime(comptime App: type) type {
             model: []const u8,
         ) !void {
             if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
-            if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
-                if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
-            }
+            // Every conversation that `requestWaitsForAnswer` lets switch ends
+            // its wait the same way, a second instance or a fork's too.
             if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) {
                 if (requestWaitsForAnswer(app, agent)) {
                     debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
                     agent.worker.requestRecoveryEnd();
                 }
+            }
+            if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
+                if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
             }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
@@ -4140,26 +4142,30 @@ const ProviderSwitchFakeApp = struct {
     }
 };
 
-test "a provider switch ends the main conversation's wait for an answer, and no other" {
+test "a provider switch ends the wait for an answer of every conversation but a subagent" {
     const alloc = std.testing.allocator;
-    const Case = struct { waits: bool, continue_given: bool, subagent: bool, ends: bool };
+    const Target = enum { main, instance, subagent };
+    const Case = struct { waits: bool, continue_given: bool, target: Target, ends: bool };
     const cases = [_]Case{
-        .{ .waits = true, .continue_given = false, .subagent = false, .ends = true },
+        .{ .waits = true, .continue_given = false, .target = .main, .ends = true },
+        // A second instance or a fork's waits and ends as the first's does.
+        .{ .waits = true, .continue_given = false, .target = .instance, .ends = true },
         // Nothing waits, or Enter already sent it again, before the status
         // row shows it: no wait to end.
-        .{ .waits = false, .continue_given = false, .subagent = false, .ends = false },
-        .{ .waits = true, .continue_given = true, .subagent = false, .ends = false },
+        .{ .waits = false, .continue_given = false, .target = .main, .ends = false },
+        .{ .waits = true, .continue_given = true, .target = .main, .ends = false },
+        .{ .waits = false, .continue_given = false, .target = .instance, .ends = false },
         // A subagent's wait continues on its own pick (`ViewWaits.tla` ModelChosen).
-        .{ .waits = true, .continue_given = false, .subagent = true, .ends = false },
+        .{ .waits = true, .continue_given = false, .target = .subagent, .ends = false },
     };
     for (cases) |case| {
         var app = ProviderSwitchFakeApp.init(alloc);
         defer app.deinit();
         try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
         app.waits_for_answer = case.waits;
-        const target = if (case.subagent) &app.child_agent else &app.main_agent;
-        if (case.subagent) {
-            target.role = .subagent;
+        const target = if (case.target == .main) &app.main_agent else &app.child_agent;
+        if (case.target != .main) {
+            target.role = if (case.target == .subagent) .subagent else .instance;
             target.session_persistence.session_preferences = .{
                 .provider = .gateway,
                 .model = try alloc.dupe(u8, "openai/gpt-5"),
