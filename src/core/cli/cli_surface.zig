@@ -1959,14 +1959,19 @@ const StdoutHangupWatch = struct {
 
     const check_interval_ms = 50;
 
+    const StdoutState = enum {
+        watchable,
+        not_watchable,
+        hung_up,
+    };
+
     /// Starts the watch on its own task. Without a thread to spare, such as in
     /// a single-threaded build, nothing watches and the request waits as it
     /// did before. A terminal that hung up before the start counts at once,
     /// so the caller sees it before its first request or change.
     fn start(self: *StdoutHangupWatch) void {
         if (comptime builtin.single_threaded) return;
-        if (!terminal_hangup.canHangUp(self.stdout orelse std.posix.STDOUT_FILENO)) return;
-        if (self.sawHangUp()) return;
+        if (self.sawHangUp() != .watchable) return;
         self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
             debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
             return;
@@ -1999,24 +2004,27 @@ const StdoutHangupWatch = struct {
     /// that returns right after a hang-up must not take the normal path
     /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn hungUp(self: *StdoutHangupWatch) bool {
-        return self.hung_up.load(.seq_cst) or self.sawHangUp();
+        return self.hung_up.load(.seq_cst) or self.sawHangUp() == .hung_up;
     }
 
     /// Looks at stdout once. A terminal that hung up is recorded and cancels
-    /// the request; the caller then exits quietly.
-    fn sawHangUp(self: *StdoutHangupWatch) bool {
-        login_flow.failIfTerminalHungUp(null, self.stdout orelse std.posix.STDOUT_FILENO) catch {
+    /// the request; the caller then exits quietly. A pipe, regular file, or
+    /// /dev/null reports `not_watchable` so `start` skips spawning a watcher.
+    fn sawHangUp(self: *StdoutHangupWatch) StdoutState {
+        const fd = self.stdout orelse std.posix.STDOUT_FILENO;
+        if (!terminal_hangup.canHangUp(fd)) return .not_watchable;
+        login_flow.failIfTerminalHungUp(null, fd) catch {
             self.hung_up.store(true, .seq_cst);
             self.cancel.store(true, .seq_cst);
-            return true;
+            return .hung_up;
         };
-        return false;
+        return .watchable;
     }
 
     fn watchStdout(self: *StdoutHangupWatch) void {
         const io = io_mod.getIo();
         while (true) {
-            if (self.sawHangUp()) return;
+            if (self.sawHangUp() != .watchable) return;
             self.done.waitTimeout(io, .{ .duration = .{
                 .clock = .awake,
                 .raw = .fromMilliseconds(check_interval_ms),
