@@ -113,8 +113,10 @@ pub const FrameCommitInput = struct {
     metrics: *Metrics,
 };
 
-/// Where a busy terminal stopped taking a frame. The shadow holds what it
-/// took, so these say which rows it holds as the frame meant them.
+/// Where a busy terminal stopped taking a frame: the row its cursor was on
+/// and the part of the frame its bytes stopped in. The shadow holds what it
+/// took; which rows it holds as the frame meant them is the transcript's
+/// screen proof (`src/ui/transcript/screen_proof.zig`).
 pub const FrameCut = struct {
     /// The row the terminal's cursor was on when its bytes stopped.
     cursor_row: u16,
@@ -124,8 +126,6 @@ pub const FrameCut = struct {
     /// document, in the scroll that moves the view after it, or in the paint.
     /// Every row the document wrote before the cut is whole.
     phase: enum { before_document_append, document_clear, document_append, after_document_append, paint },
-    /// The rows the terminal scrolled while it took the frame's bytes.
-    scrolled_rows: u16,
 };
 
 pub const TerminalMovementSegment = struct {
@@ -1286,7 +1286,7 @@ fn recoverPartialFrame(
     // what the terminal did not take, and a frame larger than one write
     // still reaches the terminal, a part each time it reads (FXC-3248;
     // `tests/tla/flow_ledger/FlowLedger.tla` BusyFrame, CutRepaired).
-    const shadow_cut = shadowAfterCut(
+    const cut_row = shadowAfterCut(
         input.surface.alloc,
         input.previous,
         target,
@@ -1309,7 +1309,7 @@ fn recoverPartialFrame(
     const append = frame_movement_segments.document_append;
     const accepted_bytes = accepted_write.accepted_bytes;
     const cut: FrameCut = .{
-        .cursor_row = shadow_cut.cursor_row,
+        .cursor_row = cut_row,
         .phase = if (append.hasBytes() and accepted_bytes <= append.start)
             .before_document_append
         else if (append.hasBytes() and accepted_bytes <= append.document_start)
@@ -1320,7 +1320,6 @@ fn recoverPartialFrame(
             .after_document_append
         else
             .paint,
-        .scrolled_rows = shadow_cut.scrolled_rows,
     };
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
@@ -1398,16 +1397,10 @@ fn cutWrite(
     };
 }
 
-/// What a cut frame left in the shadow (`FrameCut`).
-const ShadowCut = struct {
-    cursor_row: u16,
-    scrolled_rows: u16,
-};
-
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
 /// the frame's first bytes, fed to a clone at `target`'s size, then the
 /// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended and the rows the bytes scrolled. A terminal that took none of
+/// bytes ended (`FrameCut.cursor_row`). A terminal that took none of
 /// the frame holds what it held, at its old size, so only a cleanup reaches
 /// the shadow.
 fn shadowAfterCut(
@@ -1417,12 +1410,12 @@ fn shadowAfterCut(
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
-) !ShadowCut {
+) !u16 {
     if (consumeShadowTestFault(.cut_feed)) return error.OutOfMemory;
     if (cut_write.frame_taken == 0) {
         const cut_row = authoritative.cursor_row;
         try authoritative.feed(cut_write.recovery());
-        return .{ .cursor_row = cut_row, .scrolled_rows = 0 };
+        return cut_row;
     }
     var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
@@ -1432,7 +1425,7 @@ fn shadowAfterCut(
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    return .{ .cursor_row = cut_row, .scrolled_rows = stats.scroll_rows };
+    return cut_row;
 }
 
 fn retry_result(

@@ -10,6 +10,7 @@ const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const usage = @import("../usage/usage.zig");
@@ -14257,15 +14258,29 @@ const TornTopSink = struct {
     torn: bool,
     take: usize,
     writes: usize = 0,
-    /// The shadow when the frame's first write came, and that shadow fed
-    /// every byte of the frame: what the area's top row held before the
-    /// frame, and what the whole frame writes there (`deferredCutTop`).
-    before: ?vt_emulator.Grid = null,
-    painted: ?vt_emulator.Grid = null,
+    /// Both shadows of the frame's first write, or neither.
+    frame_rows: ?FrameRows = null,
+
+    /// The shadow when the frame's first write came (`before`), and that
+    /// shadow fed every byte of the frame (`painted`): what the area's top
+    /// row held before the frame, and what the whole frame writes there
+    /// (`deferredCutTop`).
+    const FrameRows = struct { before: vt_emulator.Grid, painted: vt_emulator.Grid };
 
     fn deinit(self: *TornTopSink) void {
-        if (self.before) |*grid| grid.deinit();
-        if (self.painted) |*grid| grid.deinit();
+        if (self.frame_rows) |*rows| {
+            rows.before.deinit();
+            rows.painted.deinit();
+        }
+    }
+
+    fn frameRows(shadow: *vt_emulator.Grid, bytes: []const u8) !FrameRows {
+        var before = try shadow.duplicate(shadow.alloc);
+        errdefer before.deinit();
+        var painted = try shadow.duplicate(shadow.alloc);
+        errdefer painted.deinit();
+        try painted.feed(bytes);
+        return .{ .before = before, .painted = painted };
     }
 
     fn sink(self: *TornTopSink) vt_emulator_frame_sink {
@@ -14283,9 +14298,7 @@ const TornTopSink = struct {
         var taken = bytes.len;
         if (self.writes == 1) {
             if (self.shell.shadow_vt) |shadow| {
-                self.before = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
-                self.painted = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
-                self.painted.?.feed(bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.frame_rows = frameRows(shadow, bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
             }
             taken = @min(self.take, bytes.len);
             if (self.torn) {
@@ -14300,6 +14313,21 @@ const TornTopSink = struct {
         return writeToTerminalTaking(self.shell, self.file, metrics, bytes, taken);
     }
 };
+
+fn tornTopFrameRowsAndFree(alloc: Allocator) !void {
+    var shadow = try vt_emulator.Grid.init(alloc, 20, 5);
+    defer shadow.deinit();
+    try shadow.feed("row one\r\nrow two");
+    var rows = try TornTopSink.frameRows(&shadow, "\x1b[1;1Hnew top");
+    rows.before.deinit();
+    rows.painted.deinit();
+}
+
+test "the torn-top sink keeps both of a frame's shadows or neither when memory runs out" {
+    // With `before` made and `painted` not, the test that reads both after
+    // the frame unwrapped an empty `painted`.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, tornTopFrameRowsAndFree, .{});
+}
 
 test "a resumed fill whose deferred frames are cut inside the area's top row, then on a terminal that takes 3000 bytes a write, ends with every row once" {
     // A cut that leaves the area's top row half painted leaves no row known
@@ -14349,11 +14377,11 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
         h.shell.test_frame_sink = cut.sink();
         defer h.shell.test_frame_sink = null;
         try fillFrame(&h, &screen, &input, &approval);
-        const torn = if (cut.before) |*before| deferredCutTop(
-            h.last_frame.cut,
+        const torn = if (cut.frame_rows) |*rows| deferredCutTop(
+            h.last_frame,
             h.shell.shadow_vt orelse return error.TestNoShadow,
-            before,
-            &cut.painted.?,
+            &rows.before,
+            &rows.painted,
             h.shell.committed_frame_layout.transcript_area.top,
         ) == .top_row_torn else false;
         if (torn) {
@@ -14967,8 +14995,9 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
     // The terminal took none of the frame, so the screen still shows the
     // notice's six old rows: no row of the rewritten flow is on it.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 0);
-    const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    try std.testing.expectEqual(@as(u16, 0), frame_cut.scrolled_rows);
+    if (h.last_frame.cut == null) return error.TestFrameNotCut;
+    try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
+    try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
@@ -15559,7 +15588,10 @@ test "a deferred frame cut anywhere in its paint, after the area grows back and 
         errdefer std.debug.print("deferred frame cut after {d} bytes\n", .{accept});
         seen.insert(try expectDeferredCutLandsRows(accept, &painted));
     }
-    try std.testing.expect(seen.eql(.full));
+    // A deferred frame scrolls no row, so every case but `scrolled`.
+    var every: std.EnumSet(DeferredCutTop) = .full;
+    every.remove(.scrolled);
+    try std.testing.expect(seen.eql(every));
 }
 
 /// The rows the shadow proves from the recovery's progress at the
@@ -15573,20 +15605,23 @@ fn recoveryRunProven(h: *Harness) !u16 {
 }
 
 /// Where a cut deferred frame's bytes stopped, as the area's top row shows.
-const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
+const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, scrolled, whole };
 
 /// Reads the area's top row in the shadow after the frame: the row the
 /// whole frame writes there (`painted`), the row the shadow held before the
-/// frame (`before`), or neither.
+/// frame (`before`), or neither. It compares rows at the same place, so it
+/// tells them apart only for a frame that scrolled no row, as a deferred
+/// frame does; a cut frame that scrolled reads `scrolled`.
 fn deferredCutTop(
-    frame_cut: ?render_engine.terminal_diff.FrameCut,
+    frame: TestFrameObservation,
     shadow: *const vt_emulator.Grid,
     before: *const vt_emulator.Grid,
     painted: *const vt_emulator.Grid,
     area_top: u16,
 ) DeferredCutTop {
-    const cut = frame_cut orelse return .whole;
+    const cut = frame.cut orelse return .whole;
     if (cut.phase != .paint) return .before_paint;
+    if (frame.committed_scroll_rows != 0 or frame.unplanned_scroll_rows != 0) return .scrolled;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;
     return .top_row_torn;
@@ -15646,11 +15681,12 @@ fn expectDeferredCutLandsRows(accept: usize, painted: *const vt_emulator.Grid) !
     // The screen's top row stays the progress's next row until the paint
     // changes it, and no row is known there once it is half painted.
     const area_top = h.shell.committed_frame_layout.transcript_area.top;
-    const top = deferredCutTop(h.last_frame.cut, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
+    const top = deferredCutTop(h.last_frame, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
     switch (top) {
         .before_paint, .top_row_unpainted => try std.testing.expect(try recoveryRunProven(&h) > 0),
         .top_row_torn => try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h)),
         .top_row_painted, .whole => {},
+        .scrolled => return error.TestDeferredCutScrolled,
     }
 
     // The draft goes and a ninth row lands: the screen's top row is not the
