@@ -37,6 +37,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 
@@ -144,13 +145,17 @@ def fuzz_command(
     iterations: int | None,
     *,
     optimize: str | None = "ReleaseSafe",
+    extra_input: pathlib.Path | None = None,
 ) -> list[str]:
     """`zig build fuzz` for one target. Without iterations it only replays the
-    target's saved inputs."""
+    target's saved inputs, and `extra_input`, a file anywhere, as one more
+    (build.zig `withFuzzExtraInput`)."""
     command = ["zig", "build", "fuzz"]
     if optimize is not None:
         command.append(f"-Doptimize={optimize}")
     command.append(f"-Dfuzz-target={name}")
+    if extra_input is not None:
+        command.append(f"-Dfuzz-extra-input={extra_input}")
     if iterations is not None:
         command.append(f"--fuzz={iterations}")
     return command
@@ -323,24 +328,18 @@ def confirm_reproducer(
         return None
     if runner(fuzz_command(target.name, None), root, timeout).returncode != 0:
         return None
-    folder = root / CORPUS_PATH / target.name
-    # Deepest first, so the cleanup below can remove each one once it is empty.
-    created = [path for path in (folder, *folder.parents) if path.is_relative_to(root) and not path.exists()]
-    folder.mkdir(parents=True, exist_ok=True)
-    try:
+    # Each candidate waits in a folder outside the source tree, and the build
+    # replays it from there. Written into tests/fuzz/corpus/, a candidate that
+    # a stopped run left there was replayed by every later build and by
+    # `zig build test` (FXC-4208).
+    with tempfile.TemporaryDirectory(prefix="fx-fuzz-candidate-") as folder:
         for data in candidates:
-            path = folder / f"nightly-{input_digest(data)}"
+            path = pathlib.Path(folder) / f"{target.name}-{input_digest(data)}"
             path.write_bytes(data)
-            try:
-                outcome = runner(fuzz_command(target.name, None), root, timeout)
-            finally:
-                path.unlink()
+            outcome = runner(fuzz_command(target.name, None, extra_input=path), root, timeout)
+            path.unlink()
             if outcome.returncode != 0:
                 return data
-    finally:
-        for path in created:
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
     return None
 
 

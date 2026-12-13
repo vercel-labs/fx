@@ -122,9 +122,15 @@ class FakeRunner:
             return self.rounds.pop(0)
         folder = cwd / "tests" / "fuzz" / "corpus" / TARGET.name
         saved = [path.read_bytes() for path in folder.iterdir()] if folder.is_dir() else []
+        saved += [pathlib.Path(path).read_bytes() for path in extra_inputs(command)]
         if self.bad_input is not None and self.bad_input in saved:
             return Outcome("error: replay failed\n", 1)
         return Outcome("", 0)
+
+
+def extra_inputs(command) -> list[str]:
+    """The files `command` replays as more saved inputs (`-Dfuzz-extra-input`)."""
+    return [arg.removeprefix("-Dfuzz-extra-input=") for arg in command if arg.startswith("-Dfuzz-extra-input=")]
 
 
 def add_runs(cache: pathlib.Path, runs: int) -> None:
@@ -304,6 +310,32 @@ class ConfirmReproducerTests(unittest.TestCase):
             confirm_reproducer(TARGET, root, [b"bad"], 60, FakeRunner([], bad_input=b"bad"))
 
             self.assertEqual([], list(existing.iterdir()))
+
+    def test_a_candidate_is_never_in_the_source_corpus_so_a_stopped_run_leaves_none(self) -> None:
+        # FXC-4208: each candidate sat in tests/fuzz/corpus/<target>/ while its
+        # replay ran, and a run stopped then, by a kill that runs no cleanup,
+        # left it there for every later build and `zig build test` to replay.
+        # What is under the corpus while the replay runs is what a kill leaves.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            corpus = root / "tests" / "fuzz" / "corpus"
+            replays: list[tuple[list[pathlib.Path], list[bytes], bool]] = []
+
+            def stopped_in_the_replay(command, cwd, timeout):
+                extra = [pathlib.Path(path) for path in extra_inputs(command)]
+                left = [path for path in corpus.rglob("*") if path.is_file()] if corpus.exists() else []
+                replays.append((left, [path.read_bytes() for path in extra], any(path.is_relative_to(root) for path in extra)))
+                if extra or left:
+                    raise KeyboardInterrupt
+                return Outcome("", 0)
+
+            with self.assertRaises(KeyboardInterrupt):
+                confirm_reproducer(TARGET, root, [b"bad"], 60, stopped_in_the_replay)
+
+            # The replay without a candidate, then the candidate's: from a file
+            # outside the tree, with nothing under the corpus.
+            self.assertEqual([([], [], False), ([], [b"bad"], False)], replays)
+            self.assertFalse(corpus.exists())
 
     def test_no_candidate_is_blamed_when_the_replay_already_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
