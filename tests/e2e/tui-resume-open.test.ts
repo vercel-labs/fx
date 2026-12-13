@@ -9,11 +9,11 @@
 import { expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -50,12 +50,9 @@ function rowOf(pane: string, title: string): string {
 }
 
 async function waitForFile(path: string, timeout = TIMEOUT): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(10);
+  if (!(await waitForCondition(() => existsSync(path), timeout, 10))) {
+    throw new Error(`Timed out after ${timeout} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 async function waitForTrace(tracePath: string, text: string, timeout = TIMEOUT): Promise<string> {
@@ -1770,11 +1767,14 @@ test.skipIf(!tmuxAvailable())(
 /// first frame: they reach the terminal before fx starts, and the shell starts
 /// fx only once the test wrote the gate file after typing them. With
 /// `rawEnter`, the terminal passes Enter on as `\r`, as it does for a key
-/// typed after fx set the terminal up and before its first frame.
+/// typed after fx set the terminal up and before its first frame. The keys
+/// then wait until `stty -icrnl` has run: a key that came before it would be
+/// cooked into `\n`, and on macOS the shell often starts that late.
 async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: { rawEnter?: boolean } = {}): Promise<TmuxSession> {
   const gate = join(fixture.root, "start-fx");
   const waitForGate = `n=0; until [ -e ${shellQuote(gate)} ]; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo "the gate never opened" >&2; exit 3; fi; sleep 0.05; done`;
-  const rawEnter = options.rawEnter ? "stty -icrnl; " : "";
+  const rawEnterSet = join(fixture.root, "raw-enter-set");
+  const rawEnter = options.rawEnter ? `stty -icrnl && : > ${shellQuote(rawEnterSet)}; ` : "";
   const active = await TmuxSession.create({
     cmd: `sh -c ${shellQuote(`${rawEnter}${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
     cwd: fixture.other,
@@ -1784,6 +1784,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     height: 30,
     startupWaitMs: 0,
   });
+  if (options.rawEnter) await waitForFile(rawEnterSet);
   await active.sendLiteral(keys);
   writeFileSync(gate, "");
   return active;

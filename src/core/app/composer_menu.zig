@@ -38,6 +38,7 @@ pub const Surface = enum {
     /// the `model` menu too, so it comes before `model`.
     settings,
     mcp,
+    monitors,
     help,
     /// The session picker of the agent whose composer it is.
     sessions,
@@ -108,6 +109,7 @@ pub const ComposerMenu = enum {
     agents,
     settings,
     mcp,
+    monitors,
     help,
     sessions,
     model,
@@ -190,6 +192,10 @@ pub fn Menus(comptime App: type) type {
                 .usage => if (comptime hasInputMenu("usage_menu")) app.input_runtime.usage_menu.active else false,
                 .mcp => if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "hostMenuActive"))
                     app.mcp.hostMenuActive()
+                else
+                    false,
+                .monitors => if (comptime @hasField(App, "monitor_menu"))
+                    app.monitor_menu.active
                 else
                     false,
                 .skills => if (comptime @hasField(App, "skills") and @hasField(@FieldType(App, "skills"), "menu"))

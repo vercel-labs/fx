@@ -317,12 +317,16 @@ pub const ActiveSessionState = struct {
     /// so the turn's workspace captures, which watch this, keep running (D98).
     /// Cleared as each prompt starts.
     turn_cancel: std.atomic.Value(bool) = .init(false),
-    /// Set only by the client's own cancel of the running turn
-    /// (`handleUserCancel`), never by the end of input, a close, or a
-    /// session switch: the v2 session writes the turn's durable cancel mark
-    /// when it is set (D108, `session_adapter.Session.watchCancel`). Cleared
-    /// as each prompt starts, before its turn opens.
-    cancel_intent: std.atomic.Value(bool) = .init(false),
+    /// The turns whose cancel this session's log keeps: only the client's
+    /// own cancel of the running prompt asks for its mark
+    /// (`handleUserCancel`), never the end of input, a close, or a session
+    /// switch (D108, `session_adapter.Session.watchTurns`). It outlives the
+    /// session's store, which a switch closes first.
+    turn_marks: session_adapter.TurnMarks = .{},
+    /// The host turn id of the running prompt, or of the last one: each
+    /// prompt takes the next as it starts, before its turn opens
+    /// (`Session.turnBegins`). Read and written on the reader's thread.
+    prompt_turn: u64 = 0,
     /// The host asked the running libfx turn to stop at its next safe point
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
@@ -344,17 +348,15 @@ pub const ActiveSessionState = struct {
             return;
         }
 
-        const name_copy = try alloc.dupe(u8, tool_name);
-        errdefer alloc.free(name_copy);
-        const target_copy = try alloc.dupe(u8, target_path);
-        errdefer alloc.free(target_copy);
+        const copy = try types.dupePermissionGrant(alloc, .{ .tool_name = @constCast(tool_name), .target_path = @constCast(target_path), .shell_epoch = shell_epoch });
+        errdefer types.freePermissionGrant(alloc, copy);
         const next = try alloc.alloc(types.PermissionGrant, self.session_grants.len + 1);
         errdefer alloc.free(next);
         if (self.session_grants.len > 0) {
             @memmove(next[0..self.session_grants.len], self.session_grants);
             alloc.free(self.session_grants);
         }
-        next[next.len - 1] = .{ .tool_name = name_copy, .target_path = target_copy, .shell_epoch = shell_epoch };
+        next[next.len - 1] = copy;
         self.session_grants = next;
     }
 };
@@ -368,6 +370,8 @@ const ActivePrompt = struct {
     mode: []const u8,
     permission_mode: types.PermissionMode,
     accepts_steering: bool = true,
+    /// The fx command the prompt runs instead of a turn, if any.
+    command: ?prompt_handler.PromptCommand = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -587,6 +591,9 @@ pub const ServerState = struct {
         // A host `session/load` replaced may still be stopping its servers;
         // they end before this process does.
         if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
+        // The cancel marker the last session's end stopped ends before the host does, so a libfx host that
+        // destroys its engine keeps none.
+        session_adapter.stopCancelMarker();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1251,7 +1258,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
-        .{ .context = state, .resolve_fn = resolveSubagentAuthority },
+        .{ .context = state, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = subagentParentPermissionMode },
         .{ .context = state, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
@@ -1377,6 +1384,26 @@ pub fn takeReportCall(state: *ServerState) ?ReportCall {
     defer state.report_mutex.unlock(io_mod.getIo());
     if (state.report_calls.items.len == 0) return null;
     return state.report_calls.orderedRemove(0);
+}
+
+/// The permission mode session `session_id` runs in now, as its client last
+/// chose it. Its turn reads it at each tool step, and its subagents follow
+/// it, so a change during a turn applies at the next tool step
+/// (`tests/tla/acp/AcpPermissionModes.tla` ToolStepEnforcesMode). Null when
+/// `session_id` is not the active session.
+pub fn livePermissionMode(state: *ServerState, session_id: []const u8) ?types.PermissionMode {
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    const active = if (state.active_session) |*value| value else return null;
+    if (!std.mem.eql(u8, active.session_id, session_id)) return null;
+    return active.permission_mode;
+}
+
+/// The mode the subagents of root `root_id` follow at each tool call: the
+/// session's live mode (`livePermissionMode`).
+fn subagentParentPermissionMode(raw: ?*anyopaque, _: Allocator, root_id: []const u8) ?types.PermissionMode {
+    const state: *ServerState = @ptrCast(@alignCast(raw.?));
+    return livePermissionMode(state, root_id);
 }
 
 fn resolveSubagentAuthority(
@@ -1604,7 +1631,7 @@ fn promptRuns(state: *ServerState) bool {
     // close writes its cancel mark within one bounded wait, so no later
     // start continues it (D108, `tests/tla/recovery/HeadlessClose.tla`
     // CloseKeepsCancel).
-    if (session.cancel_intent.load(.seq_cst)) return true;
+    if (session.turn_marks.requested(session.prompt_turn)) return true;
     return !session.cancel_flag.load(.seq_cst);
 }
 
@@ -2159,7 +2186,9 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         return handleSteeringPrompt(state, alloc, msg);
     }
 
-    if (method.waitsForActivePrompt() and state.active_prompt != null) {
+    if (method.waitsForActivePrompt() and state.active_prompt != null and
+        !(method == .session_set_config_option and isModeConfigChange(alloc, msg.params_raw)))
+    {
         return writePromptInProgress(state, alloc, msg.id);
     }
 
@@ -2443,6 +2472,28 @@ pub fn takeSteering(
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
     return active.steering.takeAll(state.alloc, result_alloc, close_if_empty);
+}
+
+/// Whether `params` of a `session/set_config_option` name the `mode` option.
+/// Such a change is answered while a turn runs, as `session/set_mode` is, and
+/// the turn takes the new mode at its next tool step.
+fn isModeConfigChange(alloc: Allocator, params: ?[]const u8) bool {
+    const raw = params orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const config_id = parsed.value.object.get("configId") orelse return false;
+    return config_id == .string and std.mem.eql(u8, config_id.string, "mode");
+}
+
+test "isModeConfigChange finds only the mode option" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(isModeConfigChange(alloc, "{\"sessionId\":\"s\",\"configId\":\"mode\",\"value\":\"ask\"}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{\"configId\":\"model\",\"value\":\"mode\"}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{\"configId\":7}"));
+    try std.testing.expect(!isModeConfigChange(alloc, "[\"mode\"]"));
+    try std.testing.expect(!isModeConfigChange(alloc, "{"));
+    try std.testing.expect(!isModeConfigChange(alloc, null));
 }
 
 fn writePromptInProgress(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
@@ -3208,7 +3259,9 @@ fn startPromptWithInputId(
         else => return err,
     };
     const session = if (state.active_session) |*active| active else unreachable;
-    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -3218,12 +3271,14 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
+        .command = command,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
     session.turn_cancel.store(false, .seq_cst);
-    session.cancel_intent.store(false, .seq_cst);
+    session.prompt_turn +|= 1;
+    session.sink.turnBegins(session.prompt_turn);
     session.cancel_flag.store(false, .seq_cst);
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
@@ -3244,7 +3299,9 @@ fn startPromptWithInputId(
 }
 
 fn parsedSessionTargetDecision(state: *const ServerState, root: std.json.Value) SessionTargetDecision {
-    const active_id = if (state.active_session) |session| session.session_id else null;
+    // Only the id: a request answered while a turn runs must not copy the
+    // session, whose fields the turn's thread writes.
+    const active_id = if (state.active_session) |*session| session.session_id else null;
     const supplied = if (root == .object) root.object.get("sessionId") else null;
     return decideSessionTarget(active_id, supplied);
 }
@@ -3328,7 +3385,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         active.v2_input_id,
-        !active.accepts_steering,
+        if (active.command) |command| .{ .command = command } else .turn,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -3778,6 +3835,36 @@ fn speedInputs(state: *const ServerState) session_pair.SpeedInputs {
         .fast_flag = state.cfg.fast_override,
         .ultrafast_flag = state.cfg.ultrafast_override,
     };
+}
+
+/// `speedInputs` without the environment's ultrafast mode: what a new
+/// session's saved speeds come from. A flag still counts, since the person
+/// chose it.
+fn savedSpeedInputs(state: *const ServerState) session_pair.SpeedInputs {
+    var inputs = speedInputs(state);
+    inputs.settings.ultrafast_mode = state.configured_ultrafast_mode;
+    return inputs;
+}
+
+test "savedSpeedInputs leaves out FX_ULTRAFAST and keeps the settings and the flags" {
+    var state = ServerState{
+        .alloc = std.testing.allocator,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+        .configured_fast_mode = true,
+        .configured_ultrafast_mode = false,
+        .process_ultrafast_override = true,
+    };
+    state.cfg.fast_override = null;
+    state.cfg.ultrafast_override = null;
+    // FX_ULTRAFAST=1 runs ultrafast, and the session saves the settings' fast mode.
+    try std.testing.expect(session_pair.runSpeeds(speedInputs(&state), false).ultrafast_mode);
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } }, savedSpeedInputs(&state));
+    try std.testing.expect(session_pair.runSpeeds(savedSpeedInputs(&state), false).fast_mode);
+    // `--ultrafast` is the person's choice and still counts.
+    state.cfg.fast_override = false;
+    state.cfg.ultrafast_override = true;
+    try std.testing.expectEqualDeep(session_pair.SpeedInputs{ .settings = .{ .fast_mode = true, .ultrafast_mode = false }, .fast_flag = false, .ultrafast_flag = true }, savedSpeedInputs(&state));
 }
 
 test "speedInputs takes the settings' speeds, the environment's ultrafast mode, and fx acp's speed flags" {
@@ -4904,6 +4991,10 @@ pub const SessionPair = struct {
     provider: model_provider.ProviderId,
     model: []u8,
     speeds: session_pair.Speeds,
+    /// The fast mode a new session saves: the rule over the settings' own
+    /// speeds and the flags, without FX_ULTRAFAST, which a session never
+    /// keeps (`savedSpeedInputs`), as the terminal's sessions save.
+    saved_fast_mode: bool,
     seed_model: ?[]u8,
     flag_provider_model: ?[]u8,
 
@@ -4964,6 +5055,7 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
         .start_model => .start_model,
     };
     const done = session_pair.finish(model, state.cfg.default_model, has_pass, speedInputs(state));
+    const saved = session_pair.finish(model, state.cfg.default_model, has_pass, savedSpeedInputs(state));
     const owned_model = switch (plan.model) {
         .chosen => |chosen| chosen,
         .start_model => try alloc.dupe(u8, done.model),
@@ -4972,6 +5064,7 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
         .provider = plan.provider,
         .model = owned_model,
         .speeds = done.speeds,
+        .saved_fast_mode = saved.speeds.fast_mode,
         .seed_model = plan.seed_model,
         .flag_provider_model = plan.flag_provider_model,
     };
@@ -5382,7 +5475,7 @@ fn handleUserCancel(state: *ServerState) bool {
     }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
-            session.cancel_intent.store(true, .seq_cst);
+            session.turn_marks.request(session.prompt_turn);
             markCancelling(session);
         }
     }
@@ -5515,8 +5608,12 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     // catalog a setup reply did not wait for first. A provider switch loads
     // the catalog it switches to. EOF or a cancel of the request during the
     // wait answers it as cancelled, and nothing changes. A client without
-    // `config_option_update` got the catalog with its setup reply.
-    if (state.client_config_option_updates and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
+    // `config_option_update` got the catalog with its setup reply. Only a
+    // mode change comes while a turn runs (`isModeConfigChange`), when the
+    // catalog must not change (`mayRefreshCatalog`), so it loads nothing,
+    // and its reply lists the catalog fx has.
+    const during_turn = state.active_prompt != null;
+    if (state.client_config_option_updates and !during_turn and !std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -5835,10 +5932,16 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
-    try refreshModelCatalogForOptions(state);
+    if (!during_turn) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
     defer options.deinit();
-    try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    {
+        // A turn's thread may adopt a catalog while this mode reply reads it
+        // (`tests/tla/acp_eof/CatalogUpdate.tla` ReplyNeverReadsAdoption).
+        state.capability_resolver.lockAdoption();
+        defer state.capability_resolver.unlockAdoption();
+        try sessions.writeConfigOptions(&options.writer, state, sessions.activeConfigChoice(state));
+    }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -7926,7 +8029,7 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     closer.claimClose();
     try std.testing.expect(!handleUserCancel(&state));
     const session = &state.active_session.?;
-    try std.testing.expect(!session.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!session.turn_marks.requested(session.prompt_turn));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
 }

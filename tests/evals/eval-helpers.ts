@@ -667,6 +667,27 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "REX_BIN_DIR",
   "REX_BLOCK",
   "REX_SERVER",
+  // Every other name fx reads, which the test "every FX_ name fx reads from
+  // the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness
+  // passes on purpose" finds. A developer's traces would write to their files
+  // and to every test's stderr, a bench run changes what starts, the sign-in,
+  // search, skill, and hook switches change what a test's fx does, and libfx
+  // reads its own settings from its host's environment.
+  "FX_TRACE",
+  "FX_TRACE_LOG",
+  "FX_TRACE_SCOPES",
+  "FX_TRACE_STDERR",
+  "FX_BENCH",
+  "FX_UI_OBSERVE_DIR",
+  "FX_AUTH_MODE",
+  "FX_OAUTH_CLIENT_ID",
+  "FX_NO_OPEN_BROWSER",
+  "FX_WEB_SEARCH_BACKEND",
+  "FX_SKILL_SYMLINK_AUTHORITIES",
+  "FX_HERDR",
+  "FX_EFFORT",
+  "FX_FAST",
+  "FX_CONFIGURED_PROVIDERS",
   // fx reads its test holds, fault injections, and timing overrides in release
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.

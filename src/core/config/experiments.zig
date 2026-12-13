@@ -22,6 +22,9 @@ const profile_paths = @import("../shared/profile_paths.zig");
 pub const Experiment = enum {
     /// Installed mods, `fx mod`, and `/mods`.
     mods,
+    /// Images a tool returned, drawn in the transcript by a terminal that
+    /// takes Kitty graphics (`src/ui/terminal/inline_images.zig`).
+    inline_tool_images,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;

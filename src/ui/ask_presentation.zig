@@ -159,6 +159,14 @@ const HeldColors = struct {
     background: ?u24 = null,
 };
 
+/// Tests only: how many callers are inside `Runtime.stopRoomWait` at once,
+/// and the most there were, so a test can show that one caller at a time
+/// joins and clears the task (vercel-labs/fx/125).
+var test_room_stops_inside: std.atomic.Value(u32) = .init(0);
+var test_room_stops_most: std.atomic.Value(u32) = .init(0);
+/// Tests only: runs inside `Runtime.stopRoomWait`, before it stops the task.
+var test_in_room_stop: ?*const fn () void = null;
+
 pub const Runtime = struct {
     alloc: Allocator,
     shell: TranscriptRuntime,
@@ -191,6 +199,13 @@ pub const Runtime = struct {
     /// No task starts: `finish`, `deinit` and an outside prompt wait for the
     /// terminal themselves.
     room_task_held: bool = false,
+    /// Held by the one caller that takes over the terminal, from
+    /// `takeOverTerminal` to `releaseTerminal`, and by `deinit`. Concurrent
+    /// MCP prompts, permission prompts and `finish` take turns on it, so only
+    /// one of them joins and clears `room_task`, and only that one lets a
+    /// task start again (vercel-labs/fx/125). It is taken before `mutex`,
+    /// and neither a push nor the task takes it.
+    handoff: std.Io.Mutex = .init,
     /// Wakes the task or a wait for room: its read end is polled with the
     /// terminal, and a Ctrl+C writes to it (`stopWaitingForTerminal`).
     wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
@@ -334,11 +349,14 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         // The task uses the shell, so it ends first, on every way out: an
         // error, a hang-up and a Ctrl+C alike. Teardown waits for no
-        // terminal (R2.5).
+        // terminal (R2.5). A prompt that still owns the terminal holds the
+        // handoff, so this waits for it as it waits for the lock.
+        self.handoff.lockUncancelable(io_mod.getIo());
         self.mutex.lockUncancelable(io_mod.getIo());
         self.room_task_held = true;
         self.mutex.unlock(io_mod.getIo());
         self.stopRoomWait();
+        self.handoff.unlock(io_mod.getIo());
         if (!self.finished) {
             if (self.activity_row != .hidden and self.pending_error == null) {
                 self.activity_row = .hidden;
@@ -466,7 +484,7 @@ pub const Runtime = struct {
     /// hang-up ends the wait at once (`waitForTerminal`).
     pub fn finish(self: *Runtime) !void {
         self.takeOverTerminal();
-        defer self.unlock();
+        defer self.releaseTerminalKeepingTasksOff();
         try self.checkPendingError();
         if (self.finished) return;
         self.activity_row = .hidden;
@@ -558,8 +576,11 @@ pub const Runtime = struct {
 
     /// Ends the task and takes the lock, so the caller alone writes to the
     /// terminal and waits for it; no task starts until `releaseTerminal`.
-    /// The task takes the lock, so it ends before the caller holds it.
+    /// The task takes the lock, so it ends before the caller holds it. The
+    /// caller holds `handoff` throughout, so a second caller waits for the
+    /// first to release the terminal before it stops a task.
     fn takeOverTerminal(self: *Runtime) void {
+        self.handoff.lockUncancelable(io_mod.getIo());
         self.mutex.lockUncancelable(io_mod.getIo());
         self.room_task_held = true;
         self.mutex.unlock(io_mod.getIo());
@@ -567,10 +588,19 @@ pub const Runtime = struct {
         self.lock();
     }
 
-    /// Lets a task start again and releases the lock `takeOverTerminal` took.
+    /// Lets a task start again and releases the lock and the handoff that
+    /// `takeOverTerminal` took.
     fn releaseTerminal(self: *Runtime) void {
         self.room_task_held = false;
         self.unlock();
+        self.handoff.unlock(io_mod.getIo());
+    }
+
+    /// Releases the lock and the handoff that `takeOverTerminal` took, and
+    /// keeps tasks off: after `finish` nothing waits for the terminal.
+    fn releaseTerminalKeepingTasksOff(self: *Runtime) void {
+        self.unlock();
+        self.handoff.unlock(io_mod.getIo());
     }
 
     /// Starts the task that sends what waits for a busy terminal, unless one
@@ -597,9 +627,18 @@ pub const Runtime = struct {
 
     /// Ends the task, if one runs, and waits for it. Called without the
     /// lock, after `room_task_held` was set under it, so no task starts
-    /// meanwhile.
+    /// meanwhile, and with `handoff` held, so no other caller joins or
+    /// clears the same task.
     fn stopRoomWait(self: *Runtime) void {
         const task = if (self.room_task) |*task| task else return;
+        if (builtin.is_test) {
+            const inside = test_room_stops_inside.fetchAdd(1, .acq_rel) + 1;
+            _ = test_room_stops_most.fetchMax(inside, .acq_rel);
+            if (test_in_room_stop) |hook| hook();
+        }
+        defer if (builtin.is_test) {
+            _ = test_room_stops_inside.fetchSub(1, .acq_rel);
+        };
         self.room_task_stop.store(true, .release);
         self.wake();
         task.await(io_mod.getIo());
@@ -1328,7 +1367,7 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
         if (outside_prompt) {
             try runtime.beginOutsidePrompt();
             try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
-            runtime.unlock();
+            runtime.releaseTerminalKeepingTasksOff();
             try runtime.restoreTerminal();
         } else {
             try runtime.finish();
@@ -1370,7 +1409,7 @@ test "fx ask gives the terminal its own text color back after an outside prompt"
     // The prompt's rows stay, and a new live area starts below them. fx ask
     // can end before it draws there.
     try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
-    runtime.unlock();
+    runtime.releaseTerminalKeepingTasksOff();
     try runtime.restoreTerminal();
 
     var bytes: [64 * 1024]u8 = undefined;
@@ -1833,7 +1872,7 @@ test "ask presentation restarts below an outside prompt without repainting earli
     try runtime.writeTerminalBytes("\nEnter a value: local-value\r\n");
     const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
     try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 }, runtime.heldColors());
-    runtime.unlock();
+    runtime.releaseTerminalKeepingTasksOff();
     try runtime.pushText("gamma line\n");
     try runtime.finish();
 
@@ -1884,6 +1923,71 @@ test "fx ask under no_color proves the rows its neutral frames write, bold, dim 
     try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
     try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
     try runtime.finish();
+}
+
+/// Fails when `bytes` open a style or a link: an SGR with a parameter other
+/// than a reset, or an OSC 8 with a URI.
+fn expectNoStyleOpens(bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+        const rest = bytes[escape..];
+        if (std.mem.startsWith(u8, rest, "\x1b]8;")) {
+            const params_end = std.mem.findScalarPos(u8, rest, 4, ';') orelse return error.TestUnexpectedResult;
+            const uri = rest[params_end + 1 ..];
+            if (!std.mem.startsWith(u8, uri, "\x1b\\") and !std.mem.startsWith(u8, uri, "\x07")) {
+                std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0..@min(rest.len, 40)]) });
+                return error.TestUnexpectedResult;
+            }
+            continue;
+        }
+        if (rest.len < 2 or rest[1] != '[') continue;
+        var end: usize = 2;
+        while (end < rest.len and (std.ascii.isDigit(rest[end]) or rest[end] == ';' or rest[end] == ':')) end += 1;
+        if (end >= rest.len or rest[end] != 'm') continue;
+        const params = rest[2..end];
+        if (params.len == 0 or std.mem.eql(u8, params, "0")) continue;
+        std.debug.print("style opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0 .. end + 1]) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "fx ask under no_color appends a reply taller than the screen with no style, and proves its rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-neutral-append.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(12, 64), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    // Rows with the bold, italic, 256-color and link bytes fx's markdown
+    // renderer writes, in a first chunk taller than the screen: its first
+    // rows reach scrollback through the document append, which writes the
+    // flow's raw bytes.
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (1..31) |row| {
+        var line_buf: [160]u8 = undefined;
+        try reply.appendSlice(alloc, try std.mem.print(
+            &line_buf,
+            "\x1b[1mbold-row-{d:0>2}\x1b[0m some \x1b[3mem\x1b[0m and \x1b[38;5;255mcode\x1b[39m \x1b]8;;https://example.com/{d}\x1b\\link\x1b]8;;\x1b\\\n",
+            .{ row, row },
+        ));
+    }
+    const first_chunk_end = std.mem.findPos(u8, reply.items, 0, "\x1b[1mbold-row-26").?;
+    try runtime.pushText(reply.items[0..first_chunk_end]);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    try runtime.pushText(reply.items[first_chunk_end..]);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    for (runtime.shell.shadow_vt.?.cells) |cell| try std.testing.expect(cell.style.eql(.{}));
+    try runtime.finish();
+
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "bold-row-01") != null);
+    try expectNoStyleOpens(bytes);
 }
 
 test "ask presentation neutralizes thinking row styling under no_color" {
@@ -1957,7 +2061,7 @@ test "an outside prompt holds the presentation lock until it ends" {
     var pushed = std.atomic.Value(bool).init(false);
     const worker = try std.Thread.spawn(.{}, pushFromWorker, .{ &runtime, &pushed });
     try std.testing.expect(!pushed.load(.seq_cst));
-    runtime.unlock();
+    runtime.releaseTerminalKeepingTasksOff();
     worker.join();
     try std.testing.expect(pushed.load(.seq_cst));
     try std.testing.expect(runtime.mutex.tryLock());
@@ -1967,6 +2071,75 @@ test "an outside prompt holds the presentation lock until it ends" {
 fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
     runtime.pushText("worker line\n") catch return;
     pushed.store(true, .seq_cst);
+}
+
+// From vercel-labs/fx/125: `takeOverTerminal` lets go of the lock while it
+// stops the task, so two MCP prompts at once on a busy terminal both joined
+// and cleared the one task handle, and a late clear could drop the handle of
+// a task started after the first prompt ended, which `deinit` then never
+// joined before it freed the shell.
+test "two outside prompts at once take turns to stop the room task" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-two-prompts.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    }), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    // A frame the busy terminal took only part of starts the task.
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.room_task != null);
+    runtime.lock();
+    tty.budget = std.math.maxInt(usize);
+    runtime.unlock();
+
+    const Prompts = struct {
+        var first_inside: std.Io.Event = .unset;
+        var second_started: std.Io.Event = .unset;
+        var held_first: std.atomic.Value(bool) = .init(false);
+
+        // The first prompt waits inside its stop until the second has begun
+        // its own, then gives it room to come in too.
+        fn holdFirst() void {
+            if (held_first.swap(true, .acq_rel)) return;
+            first_inside.set(io_mod.getIo());
+            second_started.waitUncancelable(io_mod.getIo());
+            // A yield that fails only gives the second prompt less time to
+            // come in; the count below still says whether it did.
+            for (0..20_000) |_| std.Thread.yield() catch {};
+        }
+
+        fn ask(presentation: *Runtime) void {
+            presentation.beginOutsidePrompt() catch return;
+            presentation.endOutsidePrompt();
+        }
+
+        fn askSecond(presentation: *Runtime) void {
+            second_started.set(io_mod.getIo());
+            ask(presentation);
+        }
+    };
+    test_room_stops_most.store(0, .release);
+    test_in_room_stop = Prompts.holdFirst;
+    defer test_in_room_stop = null;
+
+    const first = try std.Thread.spawn(.{}, Prompts.ask, .{&runtime});
+    Prompts.first_inside.waitUncancelable(io_mod.getIo());
+    const second = try std.Thread.spawn(.{}, Prompts.askSecond, .{&runtime});
+    first.join();
+    second.join();
+    try std.testing.expectEqual(@as(u32, 1), test_room_stops_most.load(.acquire));
+    try std.testing.expect(runtime.room_task == null);
 }
 
 test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-file errors" {

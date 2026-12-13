@@ -9,6 +9,7 @@ const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
 const testing = std.testing;
 const credentials = @import("credentials.zig");
@@ -860,9 +861,9 @@ fn segment(ctx: *Context, step: []const u8, text: []const u8) Error![]u8 {
 pub fn refuseError(ctx: *Context, step: []const u8, err: anyerror) Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (err == error.Refused) return error.Refused;
-    if (err == error.Canceled) return refuse(ctx, step, 0, "Cancelled");
+    if (err == error.Canceled) return refuse(ctx, step, 0, "cancelled");
     if (err == error.UnsafePathSegment) return refuse(ctx, step, 0, api.unsafe_segment_detail);
-    return refuse(ctx, step, 0, @errorName(err));
+    return refuse(ctx, step, 0, try error_words.text(ctx.alloc, err));
 }
 
 pub fn refuse(ctx: *Context, step: []const u8, status: u16, detail: []const u8) error{Refused} {
@@ -3332,4 +3333,23 @@ test "every field a sandbox answer, a command line or a refusal gives stays read
     try std.testing.expectEqualStrings("hi", line.output.data);
     try std.testing.expectEqualStrings("no room", message);
     try std.testing.expectEqualStrings("sandbox.vcpus is not an integer", try bad.describe(arena));
+}
+
+test "a failure that is no HTTP answer is refused with its error in words" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, 1);
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+    try testing.expectEqual(error.Refused, refuseError(&ctx, "create", error.ConnectionRefused));
+    try testing.expectEqualStrings("the connection was refused", ctx.failure.detail);
+    try testing.expectEqual(error.Refused, refuseError(&ctx, "create", error.Canceled));
+    try testing.expectEqualStrings("cancelled", ctx.failure.detail);
 }
