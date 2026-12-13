@@ -1893,6 +1893,63 @@ test("a cancel while the turn's model request is open ends it cancelled, with it
   for (const backend of [sourceBackend, targetBackend]) await cancelWithRequestOpen(backend);
 });
 
+// `tests/tla/sdk/CancelMark.tla` `HearAtAbortedRead` hears only the host's
+// cancel, which closes the turn's steering. A read that fails while steering
+// stays open is no cancel: here the host's own fetch ends the model's reply
+// with an AbortError, as an app's fetch wrapper can, and a network fault
+// fails a request once, or every time. Each turn ends as it did before the
+// web core heard a cancel at a failed read, and none has a cancel mark.
+async function turnWithFailingFetch(backend, failure) {
+  const prompt = `the host fetch fails: ${failure}`;
+  let posts = 0;
+  const failingFetch = async (input, init = {}) => {
+    const body = typeof init.body === "string" ? init.body : init.body ? new TextDecoder().decode(init.body) : "";
+    if (String(init.method ?? "GET").toUpperCase() !== "POST" || !body.includes(prompt)) return loopbackFetch(input, init);
+    posts += 1;
+    if (failure === "network" || (failure === "network once" && posts === 1)) throw new TypeError("network down for the test");
+    if (failure !== "aborted read") return loopbackFetch(input, init);
+    // One frame of the reply, then the host's AbortError.
+    let pulls = 0;
+    const reply = new ReadableStream({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "text-delta", id: "reply", delta: "PART" })}\n\n`));
+        else controller.error(new DOMException("the host's fetch stopped the read", "AbortError"));
+      },
+    });
+    return new Response(reply, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(backend, journal, { fetch: failingFetch }));
+  const turn = agent.prompt(prompt);
+  const drained = (async () => { try { for await (const _ of turn) {} } catch {} })();
+  const outcome = await turn.result.then((value) => ({ value }), (error) => ({ error }));
+  await drained;
+  await agent.close();
+  const events = journal.events;
+  const committed = events.filter((event) => event.type === "turn_committed").at(-1);
+  const label = `${backend}, ${failure}: ${outcome.error ? `rejected ${outcome.error.message}` : `resolved ${JSON.stringify(outcome.value)}`}; ${posts} requests; ${events.map((event) => event.type).join(",")}; end ${JSON.stringify(committed?.data && { kind: committed.data.kind, terminal_reason: committed.data.terminal_reason })}`;
+  assert.ok(!events.some((event) => event.type === "turn_cancelling"), `no cancel mark; ${label}`);
+  return { outcome, posts, events, committed, label };
+}
+
+test("a model read the host's own fetch aborts while steering is open, or a network fault, ends as before, with no cancel mark", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    const aborted = await turnWithFailingFetch(backend, "aborted read");
+    assert.ok(aborted.outcome.error, `the turn fails, it is not cancelled; ${aborted.label}`);
+    assert.equal(aborted.committed?.data?.kind, "interrupted", aborted.label);
+    assert.equal(aborted.committed?.data?.terminal_reason, "failed", aborted.label);
+
+    const once = await turnWithFailingFetch(backend, "network once");
+    assert.equal(once.outcome.value?.stopReason, "end_turn", `the request is sent again and the turn ends; ${once.label}`);
+    assert.equal(once.posts, 2, once.label);
+
+    const always = await turnWithFailingFetch(backend, "network");
+    assert.match(String(always.outcome.error?.message), /HostStreamFailed/, `the turn fails with the network fault; ${always.label}`);
+    assert.equal(always.events.at(-1)?.type, "turn_progress_cleared", always.label);
+  }
+});
+
 // A new prompt after the crash, instead of a resume, ends the marked turn as
 // cancelled too, and runs only itself.
 test("a new prompt after a turn's cancel and a crash ends that turn as cancelled", async () => {

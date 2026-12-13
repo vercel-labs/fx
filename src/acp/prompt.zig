@@ -3979,12 +3979,17 @@ fn webModelStream(ctx: *AcpContext, inner: agent_stream_provider.Provider) agent
 
 /// The web core's model stream. Its host closes steering and aborts the open
 /// request in one step when the user cancels, so the read fails before any
-/// pulse sees the closed steering. A read that fails as cancelled, with no
-/// cancel set and the host's steering closed, is that cancel: the turn's mark
-/// and cancel flags go before the error does, so the turn ends cancelled, not
-/// as a finished turn with an empty reply (`tests/tla/sdk/CancelMark.tla`
-/// `HearAtAbortedRead`). A read that fails for another reason, or while
-/// steering is open, fails as before.
+/// pulse sees the closed steering. A read that fails as cancelled while the
+/// host's steering is closed is that cancel: the turn's mark and cancel flags
+/// go before the error does, so the turn ends cancelled, not as a finished
+/// turn with an empty reply (`tests/tla/sdk/CancelMark.tla`
+/// `HearAtAbortedRead`). A cancel a pulse already took for the closed
+/// steering is taken again at no cost, as every pulse does while steering is
+/// closed: the journal keeps one mark and the flags stay set. A read that
+/// fails for another reason, or while steering is open, such as one the
+/// host's own fetch aborts, fails as before (`sdk/tests/test-journal.mjs` "a
+/// model read the host's own fetch aborts while steering is open, or a
+/// network fault, ends as before, with no cancel mark").
 const WebModelStream = struct {
     inner: agent_stream_provider.Provider,
     ctx: *AcpContext,
@@ -4000,8 +4005,7 @@ const WebModelStream = struct {
     fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
         const self: *WebModelStream = @ptrCast(@alignCast(raw.?));
         return self.inner.stream(alloc, request) catch |err| {
-            if (err == error.Cancelled and !request.cancel_flag.load(.seq_cst) and js_host_steering.state() == .closed)
-                cancelOnHostSteeringClosed(self.ctx);
+            if (err == error.Cancelled and js_host_steering.state() == .closed) cancelOnHostSteeringClosed(self.ctx);
             return err;
         };
     }
