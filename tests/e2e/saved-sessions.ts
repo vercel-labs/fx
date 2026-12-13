@@ -266,9 +266,10 @@ export async function waitForRootTurnCommitted(home: string, after = 0, timeoutM
 export function holdChildAnswer(home: string, waitMs?: number) {
   let committedBefore = 0;
   // A wait that fails is kept and answered with an error response, so fx sees
-  // a failed request and `runFx` ends it normally; the test throws the kept
-  // error after the run. Thrown out of the gateway's handler, it would fail
-  // the test at once and leave fx running.
+  // a failed request and the run ends; the test throws the kept error after
+  // it. Thrown out of the gateway's handler, it would fail the test at once
+  // and leave fx running. The status is 400, which fx does not send again: it
+  // sends a 500 again until `runFx`'s bound ends the run.
   let failed: unknown;
   return {
     /// Before the message that starts a child: it waits for a turn past the
@@ -286,7 +287,7 @@ export function holdChildAnswer(home: string, waitMs?: number) {
           failed = error;
         }
       }
-      return new Response("the parent's turn was not saved", { status: 500 });
+      return new Response("the parent's turn was not saved", { status: 400 });
     },
     /// After the run: throws a wait that failed.
     check() {

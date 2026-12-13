@@ -9,8 +9,10 @@ from scripts.tests.test_ci_modules import CI, LIST, ci_runs_the_list, listed_mod
 from scripts.tests.workflow_text import (
     WorkflowYamlError,
     comment_out,
+    first_code_line,
     has_line,
     read_workflow,
+    run_script,
     step_index,
     workflow_files,
     workflow_jobs,
@@ -183,6 +185,77 @@ class WorkflowStepTests(unittest.TestCase):
             step_index(workflow, self.STEP)
         real = workflow + self.STEP
         self.assertEqual(len(workflow), step_index(real, self.STEP))
+
+
+class RunScriptTests(unittest.TestCase):
+    def test_it_reads_the_block_under_the_whole_run_line(self) -> None:
+        step = (
+            "        env:\n"
+            "          A: b\n"
+            "        run: |\n"
+            "          echo one\n"
+            "\n"
+            "            echo two\n"
+            "      - name: Next\n"
+        )
+        self.assertEqual("echo one\n\n  echo two", run_script(step, "        "))
+
+    def test_a_deeper_or_commented_run_line_is_not_the_block(self) -> None:
+        # A step whose `run:` became another key keeps a deeper copy of the
+        # line in that key's block, and a commented-out line is no key.
+        for step in (
+            "        with:\n          script: |\n            run: |\n              echo one\n",
+            "        # run: |\n          echo one\n",
+        ):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "no step line"):
+                run_script(step, "        ")
+
+    def test_a_run_line_may_end_in_a_comment(self) -> None:
+        self.assertEqual("echo one", run_script("        run: |  # note\n          echo one\n", "        "))
+        self.assertEqual("echo one", run_script("        run: | \n          echo one\n", "        "))
+
+    def test_a_hash_glued_to_the_bar_is_no_comment(self) -> None:
+        # YAML reads a `#` with no whitespace before it as part of the value,
+        # and so does has_line, so this is no `run: |` line.
+        step = "        run: |#note\n          echo one\n"
+        self.assertFalse(has_line(step, "run: |", "        "))
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            run_script(step, "        ")
+
+    def test_a_line_left_of_the_block_indent_is_refused(self) -> None:
+        # YAML refuses this block; the old reads stopped at the line, so the
+        # script is never read with it shifted.
+        step = "        run: |\n          echo one\n         echo two\n"
+        with self.assertRaisesRegex(ValueError, "left of the run block's indent"):
+            run_script(step, "        ")
+
+
+class FirstCodeLineTests(unittest.TestCase):
+    TEXT = (
+        "      - name: Early\n"
+        "        # scripts/sign.sh runs later\n"
+        "        run: |\n"
+        "          # scripts/sign.sh is not run here\n"
+        "          ./scripts/sign.sh x\n"
+        "      - name: Sign\n"
+        "        run: scripts/sign.sh y\n"
+    )
+
+    def test_a_comment_line_does_not_count_and_any_other_line_does(self) -> None:
+        self.assertEqual(self.TEXT.index("          ./scripts"), first_code_line(self.TEXT, "scripts/sign.sh"))
+
+    def test_an_offset_inside_a_line_is_refused(self) -> None:
+        # The deep review of #6122: a start inside a line skipped that line.
+        with self.assertRaisesRegex(ValueError, "not a line start"):
+            first_code_line("foo bar\n", "bar", 4)
+        with self.assertRaisesRegex(ValueError, "not a line start"):
+            first_code_line("foo bar\nbaz\n", "baz", 0, 3)
+        self.assertEqual(0, first_code_line("foo bar\n", "bar", 0, 8))
+
+    def test_it_reads_only_between_start_and_end(self) -> None:
+        sign = self.TEXT.index("      - name: Sign")
+        self.assertEqual(self.TEXT.index("        run: scripts"), first_code_line(self.TEXT, "scripts/sign.sh", sign))
+        self.assertEqual(-1, first_code_line(self.TEXT, "scripts/sign.sh", 0, self.TEXT.index("          ./scripts")))
 
 
 class ReadWorkflowTests(unittest.TestCase):

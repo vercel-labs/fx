@@ -18,6 +18,7 @@ import unittest
 import warnings
 from unittest import mock
 
+from scripts import child_process
 from scripts.pgso import addon, qualify
 from scripts.pgso import repository_copy as repository_copy_module
 from scripts.pgso.model import PgsoError
@@ -985,6 +986,7 @@ class AddonRunTests(unittest.TestCase):
                 self.assertEqual("started", started.read())
             benchmark = int(self.pid.read_text())
             process.send_signal(signal.SIGTERM)
+            stopped = time.monotonic()
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:
@@ -998,6 +1000,9 @@ class AddonRunTests(unittest.TestCase):
                 os.kill(benchmark, signal.SIGKILL)
         # The benchmark the run started is gone with it.
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
+        # A benchmark that ignored SIGTERM ran on until the SIGKILL after the
+        # grace, and the run still ended as cancelled (FXC-4334).
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
         self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
@@ -1040,6 +1045,7 @@ class AddonRunTests(unittest.TestCase):
             self.assertEqual(b"started", said)
             archive = int(archive_pid.read_text())
             process.send_signal(signal.SIGTERM)
+            stopped = time.monotonic()
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:
@@ -1049,6 +1055,7 @@ class AddonRunTests(unittest.TestCase):
             if outlived:
                 os.kill(archive, signal.SIGKILL)
         self.assertFalse(outlived, f"git archive {archive} outlived the run")
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
         self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")

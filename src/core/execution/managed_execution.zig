@@ -2933,9 +2933,8 @@ test "captured stop returns lost when its worker cannot settle" {
     );
     // A stop that waits for the worker returns only after the release
     // below, so this wait only guards against a hang (FXC-4033).
-    const stop_wait_ms: i64 = 30_000;
     const settled_before_release = if (stop_finished.waitTimeout(io_mod.getIo(), .{ .duration = .{
-        .raw = .fromMilliseconds(stop_wait_ms),
+        .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
     } })) |_| true else |_| false;
     const stop_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;

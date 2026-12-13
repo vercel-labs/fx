@@ -6,6 +6,7 @@ const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const link_rows = @import("../../core/shared/link_rows.zig");
+const theme_retint = @import("../../core/shared/theme_retint.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1802,14 +1803,24 @@ fn orphanWrapAtSpace(
     source_map: ?*RetentionSourceMap,
 ) !?OrphanWrap {
     if (remainingWordWidth(text, next_word_start) == 0 or !isFinalWordOnLine(text, next_word_start)) return null;
-    const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
-    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter, next_width) orelse return null;
     const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
+    // A wrap that keeps no space drops the tabs and marks before the word
+    // with the space (`tabAndMarkRunEnd`, as the caller's drop does), so
+    // the word starts after them and they take no column (FXC-4323). In
+    // prose, a wrap that moves no word and no tab keeps no space, and the
+    // word's first cell is then the new row's first, so the row's indent
+    // and the word's fit are measured on it, not on the tab before it
+    // (FXC-4364).
+    const word_after_drop = tabAndMarkRunEnd(text, next_word_start);
+    const drops_space = !moves_word and tabs.len == 0 and literal == .prose;
+    const next_width = firstVisibleWidth(text[if (drops_space) word_after_drop else next_word_start..]) orelse space_width;
+    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter, next_width) orelse return null;
     // A tab that drew no space at the row's end draws spaces on the new
     // row, so the row keeps the space after it, as a row that the tab
     // starts does, though no word moves (FXC-4288).
     const keeps_space = moves_word or moved.end > moved.start or literal != .prose;
-    if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, next_word_start, cols)) return null;
+    const word_start = if (keeps_space) next_word_start else word_after_drop;
+    if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, word_start, cols)) return null;
     const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
     return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
@@ -1936,7 +1947,8 @@ fn continuationWidth(continuation: AssistantContinuation) usize {
 /// Recognizes MarkdownProcessor's list, definition, and blockquote prefixes, including
 /// pacer-inserted dim reassertions between visible marker characters.
 fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinuation {
-    if (listContinuationIndentWidth(text, line_start)) |indent| {
+    var list_restores: MarkerRestores = .init(text, line_start);
+    if (listContinuationIndentWidth(&list_restores, line_start)) |indent| {
         return .{ .list_indent = indent };
     }
     if (definitionPrefixEnd(text, line_start) != null) {
@@ -1953,13 +1965,14 @@ fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinua
     while (i < text.len and text[i] == ' ') : (i += 1) {}
     const indent = i - line_start;
     var depth: usize = 0;
-    while (blockquoteMarkerEnd(text, i)) |end| {
+    var restores: MarkerRestores = .init(text, line_start);
+    while (blockquoteMarkerEnd(&restores, i)) |end| {
         depth += 1;
         i = end;
     }
     // A list item in a quote has its marker after the rails, and the marker
     // is part of the line's prefix, as it is outside a quote (FXC-4136).
-    if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth, .list = listContinuationIndentWidth(text, i) orelse 0 } };
+    if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth, .list = listContinuationIndentWidth(&restores, i) orelse 0 } };
     return if (proseIndent(text, line_start)) |width| .{ .prose_indent = width } else null;
 }
 
@@ -2120,44 +2133,40 @@ fn dimCloseEnd(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn blockquoteMarkerEnd(text: []const u8, start: usize) ?usize {
-    const themed = shared_theme.current().quote_open;
+fn blockquoteMarkerEnd(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const vertical_rule = "\xe2\x94\x82";
 
-    var i = markerOpenEnd(text, start, themed) orelse return null;
-    i = skipPacerMarkerReassertions(text, i);
+    const open = markerOpenEnd(text, start, shared_theme.current().quote_open) orelse return null;
+    var i = restores.skip(open.end);
     if (!std.mem.startsWith(u8, text[i..], vertical_rule)) return null;
     i += vertical_rule.len;
-    i = skipPacerMarkerReassertions(text, i);
+    i = restores.skip(i);
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
-    const closes = markerCloses(themed);
-    i = pacerMarkerCloseStart(text, i, &closes);
-    return markerCloseEnd(text, i, themed);
+    return markerCloseEnd(restores, i, open.close);
 }
 
 /// Recognizes MarkdownProcessor's list prefix and pacer reassertions.
-fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
-    const themed = shared_theme.current().list_marker_open;
+fn listContinuationIndentWidth(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const bullet = "\xe2\x80\xa2";
 
-    var i = line_start;
+    var i = start;
     while (i < text.len and text[i] == ' ') : (i += 1) {}
-    const indent = i - line_start;
-    if (taskMarkerWidth(text, i)) |task_width| return indent + task_width;
-    i = markerOpenEnd(text, i, themed) orelse return null;
-    i = skipPacerMarkerReassertions(text, i);
+    const indent = i - start;
+    if (taskMarkerWidth(restores, i)) |task_width| return indent + task_width;
+    const open = markerOpenEnd(text, i, shared_theme.current().list_marker_open) orelse return null;
+    i = restores.skip(open.end);
 
-    if (dimTaskMarkerWidth(text, i)) |task_width| return indent + task_width;
+    if (dimTaskMarkerWidth(restores, i)) |task_width| return indent + task_width;
 
     if (std.mem.startsWith(u8, text[i..], bullet)) {
         i += bullet.len;
-        i = skipPacerMarkerReassertions(text, i);
+        i = restores.skip(i);
         if (i >= text.len or text[i] != ' ') return null;
         i += 1;
-        const closes = markerCloses(themed);
-        i = pacerMarkerCloseStart(text, i, &closes);
-        _ = markerCloseEnd(text, i, themed) orelse return null;
+        _ = markerCloseEnd(restores, i, open.close) orelse return null;
         return indent + 2;
     }
 
@@ -2165,27 +2174,26 @@ fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
     while (i < text.len and text[i] >= '0' and text[i] <= '9') {
         i += 1;
         marker_width += 1;
-        i = skipPacerMarkerReassertions(text, i);
+        i = restores.skip(i);
     }
     if (marker_width == 0 or i >= text.len or (text[i] != '.' and text[i] != ')')) return null;
     i += 1;
     marker_width += 1;
-    const closes = markerCloses(themed);
-    i = pacerMarkerCloseStart(text, i, &closes);
-    i = markerCloseEnd(text, i, themed) orelse return null;
+    i = markerCloseEnd(restores, i, open.close) orelse return null;
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
 
-    if (taskMarkerWidth(text, i)) |task_width| return indent + marker_width + 1 + task_width;
+    if (taskMarkerWidth(restores, i)) |task_width| return indent + marker_width + 1 + task_width;
 
     return indent + marker_width + 1;
 }
 
-fn dimTaskMarkerWidth(text: []const u8, start: usize) ?usize {
+fn dimTaskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const dim_close = "\x1b[22m";
     const pending = "\xe2\x98\x90";
 
-    var i = skipPacerMarkerReassertions(text, start);
+    var i = restores.skip(start);
     if (!std.mem.startsWith(u8, text[i..], pending)) return null;
     i += pending.len;
 
@@ -2193,17 +2201,17 @@ fn dimTaskMarkerWidth(text: []const u8, start: usize) ?usize {
     // its line (`block_render.zig` `writeTaskListMarker`), so a space after
     // the pacer's restores is the separator.
     var width: usize = 1;
-    const after_box = skipPacerMarkerReassertions(text, i);
+    const after_box = restores.skip(i);
     if (after_box < text.len and text[after_box] == ' ') {
         i = after_box + 1;
         width += 1;
     }
-    i = pacerMarkerCloseStart(text, i, &.{dim_close});
-    if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
+    _ = markerCloseEnd(restores, i, dim_close) orelse return null;
     return width;
 }
 
-fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
+fn taskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const dim_open = "\x1b[2m";
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
@@ -2212,7 +2220,7 @@ fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
     const completed = "\xe2\x9c\x93";
 
     if (std.mem.startsWith(u8, text[start..], dim_open)) {
-        return dimTaskMarkerWidth(text, start + dim_open.len);
+        return dimTaskMarkerWidth(restores, start + dim_open.len);
     }
 
     var i = start;
@@ -2240,66 +2248,168 @@ fn skipPacerDimReassertions(text: []const u8, start: usize) usize {
     return i;
 }
 
-/// The end of a list or quote marker's open at `start`: dim, as the builtin
-/// themes draw it, or `themed`, the theme's color for the marker
-/// (`block_render.zig` `writeListLine` and `writeBlockquoteLine`).
-fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
+/// A list or quote marker's open, and the close that ends it.
+const MarkerOpen = struct { end: usize, close: []const u8 };
+
+/// The list or quote marker's open at `start`: dim, as the builtin themes
+/// draw it, or `themed`, the theme's color for the marker, which closes
+/// with every SGR it needs (`shared_theme.closingFor`), as
+/// `block_render.zig` `writeListLine` and `writeBlockquoteLine` write it.
+fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?MarkerOpen {
     const dim_open = "\x1b[2m";
-    if (std.mem.startsWith(u8, text[start..], dim_open)) return start + dim_open.len;
-    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return start + themed.len;
+    if (std.mem.startsWith(u8, text[start..], dim_open)) return .{ .end = start + dim_open.len, .close = "\x1b[22m" };
+    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return .{ .end = start + themed.len, .close = shared_theme.closingFor(themed) };
     return null;
 }
 
-/// The end of the close that matches `markerOpenEnd`'s open.
-fn markerCloseEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
-    const dim_close = "\x1b[22m";
-    if (std.mem.startsWith(u8, text[start..], dim_close)) return start + dim_close.len;
-    if (themed.len == 0) return null;
-    const close = shared_theme.closingFor(themed);
-    if (std.mem.startsWith(u8, text[start..], close)) return start + close.len;
-    return null;
-}
-
-/// Skips the pacer's restores inside a list or quote marker. A tick that
-/// ends inside a marker makes the next one start with a reset and every SGR
-/// the reply drew since its last reset (`pacer.zig` `RestoreLog`), which
-/// for a themed marker are its color and attributes rather than dim. The
-/// log closes spans as well as opens them, since fx's text does not nest
-/// strictly (`tests/tla/assistant_stream/RestoreReplay.tla`), so up to the
-/// marker's next character every SGR after a reset is the restore's
-/// (FXC-4307).
-fn skipPacerMarkerReassertions(text: []const u8, start: usize) usize {
-    const reset = "\x1b[0m";
-    var i = start;
-    while (std.mem.startsWith(u8, text[i..], reset)) {
-        i += reset.len;
-        while (!std.mem.startsWith(u8, text[i..], reset)) i = sgrEnd(text, i) orelse break;
+/// The end of `close`, the close of a marker's open (`markerOpenEnd`), at
+/// `start`. The pacer's restores can come before it and, since a theme's
+/// close can be several SGRs, between them (FXC-4335). An unread restore
+/// runs on into the close (`MarkerRestores.skip`), which is then the run's
+/// last close (`pacerMarkerCloseStart`).
+fn markerCloseEnd(restores: *MarkerRestores, start: usize, close: []const u8) ?usize {
+    const text = restores.text;
+    var i = restores.skipExact(start);
+    if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
+        i = pacerMarkerCloseStart(text, i, close);
+        return if (std.mem.startsWith(u8, text[i..], close)) i + close.len else null;
     }
+    var rest = close;
+    while (sgrEnd(rest, 0)) |escape_len| {
+        if (!std.mem.startsWith(u8, text[i..], rest[0..escape_len])) return null;
+        i += escape_len;
+        rest = rest[escape_len..];
+        if (rest.len == 0) return i;
+        i = restores.skipExact(i);
+    }
+    return null;
+}
+
+/// Reads the pacer's restores in the markers at a line's start. A tick
+/// that ends inside a marker makes the next one start with a reset and
+/// every SGR the shown text drew since its last reset (`pacer.zig`
+/// `RestoreLog`), which for a themed marker are its color and attributes
+/// rather than dim. The log forgets a line that ends with no style on, as
+/// MarkdownProcessor's lines do, so a restore in a marker is exactly a
+/// reset and the SGRs of the marker's line before it, from the line's
+/// last reset. A restore that is not, as one after a log that passed its
+/// limit, is unread: its run of SGRs after the reset is skipped
+/// (`skipUnreadRestore`) (FXC-4307, FXC-4335).
+const MarkerRestores = struct {
+    const reset = "\x1b[0m";
+
+    text: []const u8,
+    line_start: usize,
+    /// Where the SGRs the pacer's log holds start: the line's start or
+    /// its last reset before `read`.
+    log_start: usize,
+    /// How far the line was read for `log_start`.
+    read: usize,
+
+    fn init(text: []const u8, line_start: usize) MarkerRestores {
+        return .{ .text = text, .line_start = line_start, .log_start = line_start, .read = line_start };
+    }
+
+    /// Skips the pacer's restores at `start`, exact or unread.
+    fn skip(self: *MarkerRestores, start: usize) usize {
+        var i = start;
+        while (true) {
+            i = self.skipExact(i);
+            if (!std.mem.startsWith(u8, self.text[i..], reset)) return i;
+            i = skipUnreadRestore(self.text, i);
+        }
+    }
+
+    /// Skips the pacer's exact restores at `start`.
+    fn skipExact(self: *MarkerRestores, start: usize) usize {
+        var i = start;
+        while (self.exactEnd(i)) |end| i = end;
+        return i;
+    }
+
+    /// The end of the restore at `at` when it is exactly a reset and the
+    /// SGRs the pacer's log holds there; null otherwise. A log that held
+    /// nothing writes no restore, and one past its limit collapses to its
+    /// state (`RestoreLog.collapse`), which the wrap leaves unread.
+    fn exactEnd(self: *MarkerRestores, at: usize) ?usize {
+        if (!std.mem.startsWith(u8, self.text[at..], reset)) return null;
+        self.readTo(at);
+        const before = self.text[0..at];
+        var end = at + reset.len;
+        var logged: usize = 0;
+        var index = self.log_start;
+        while (nextSgr(before, index)) |sgr| : (index = sgr.end) {
+            const escape = before[sgr.start..sgr.end];
+            logged += escape.len;
+            if (logged > assistant_pacer.max_restore_bytes) return null;
+            if (!std.mem.startsWith(u8, self.text[end..], escape)) return null;
+            end += escape.len;
+        }
+        return if (logged == 0) null else end;
+    }
+
+    /// Moves `log_start` to where the pacer's log begins at `at`: after the
+    /// line's last reset before it, or at that reset when it sets a style
+    /// too, as `RestoreLog.noteEscape` keeps it.
+    fn readTo(self: *MarkerRestores, at: usize) void {
+        if (at < self.read) {
+            self.log_start = self.line_start;
+            self.read = self.line_start;
+        }
+        var index = self.read;
+        while (nextSgr(self.text[0..at], index)) |sgr| : (index = sgr.end) {
+            switch (theme_retint.resetOf(self.text[sgr.start..sgr.end])) {
+                .none => {},
+                .reset_only => self.log_start = sgr.end,
+                .reset_then_sets => self.log_start = sgr.start,
+            }
+        }
+        self.read = at;
+    }
+};
+
+/// Skips one restore the wrap cannot read exactly: its reset and the SGRs
+/// after it up to the next reset or a character. A marker's close after it
+/// is in that run (`pacerMarkerCloseStart`).
+fn skipUnreadRestore(text: []const u8, start: usize) usize {
+    var i = start + MarkerRestores.reset.len;
+    while (!std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) i = sgrEnd(text, i) orelse break;
     return i;
 }
 
-/// Where a list or quote marker's close starts when the pacer's restores
-/// come before it at `start`. A restore ends with the marker's open, the
-/// reply's last SGR before the tick ended, and the marker's writer puts
-/// only the next marker's open between the close and a character
-/// (`block_render.zig` `writeListLine`, `writeTaskListMarker`), so the close
-/// is the run's last SGR in `closes`. `start` when no restore comes there.
-fn pacerMarkerCloseStart(text: []const u8, start: usize, closes: []const []const u8) usize {
-    const run_end = skipPacerMarkerReassertions(text, start);
+/// Where a list or quote marker's close starts when an unread restore
+/// comes before it at `start`. The restore ends with the reply's last SGRs
+/// before the tick ended, and the marker's writer puts only the next
+/// marker's open between the close and a character (`block_render.zig`
+/// `writeListLine`, `writeTaskListMarker`), so the close is the run's last
+/// `close`, read whole, since a theme's close can be several SGRs.
+/// `start` when no restore comes there.
+fn pacerMarkerCloseStart(text: []const u8, start: usize, close: []const u8) usize {
+    var run_end = start;
+    while (std.mem.startsWith(u8, text[run_end..], MarkerRestores.reset)) run_end = skipUnreadRestore(text, run_end);
     var close_start: ?usize = null;
     var i = start;
     while (i < run_end) {
-        for (closes) |close| {
-            if (close.len > 0 and std.mem.startsWith(u8, text[i..], close)) close_start = i;
+        if (std.mem.startsWith(u8, text[i..], close)) {
+            close_start = i;
+            i += close.len;
+            continue;
         }
         i = @max(display_width.ansiSequenceEnd(text, i), i + 1);
     }
     return close_start orelse run_end;
 }
 
-/// The closes of a list or quote marker's open (`markerCloseEnd`).
-fn markerCloses(themed: []const u8) [2][]const u8 {
-    return .{ "\x1b[22m", if (themed.len == 0) "" else shared_theme.closingFor(themed) };
+const SgrSpan = struct { start: usize, end: usize };
+
+/// The first SGR in `text` at or after `index`.
+fn nextSgr(text: []const u8, index: usize) ?SgrSpan {
+    var i = index;
+    while (std.mem.findScalarPos(u8, text, i, 0x1b)) |escape| {
+        if (sgrEnd(text, escape)) |end| return .{ .start = escape, .end = end };
+        i = @max(display_width.ansiSequenceEnd(text, escape), escape + 1);
+    }
+    return null;
 }
 
 /// The end of an SGR at `start`, one that turns styles on or off.
@@ -2873,6 +2983,33 @@ test "wrapAssistantText recognizes paced list and quote markers in a theme's col
     const blockquote = try wrapAssistantText(alloc, rail ++ "abcdefghij", 7);
     defer alloc.free(blockquote);
     try std.testing.expectEqualStrings(rail ++ "abcde\n\x1b[38;2;240;240;240m\xe2\x94\x82 \x1b[39mfghij", blockquote);
+}
+
+test "wrapAssistantText finds a theme's close of several SGRs after a restore it cannot read" {
+    // From #6084's deep review (FXC-4335): the wrap took the `ESC[22m` in
+    // a bold and italic close for the whole close, and missed the space
+    // after an ordered marker and the bullet after a rail.
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.list_marker_open = "\x1b[1;3;38;5;2m";
+    theme.quote_open = "\x1b[1;3;38;5;4;48;5;0m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+
+    // A collapsed log restores the state, not the line's own SGRs.
+    const list_restore = "\x1b[0m\x1b[1m\x1b[3m\x1b[38;5;2m";
+    const list_close = "\x1b[39m\x1b[22m\x1b[23m";
+    const ordered_marker = "\x1b[1;3;38;5;2m1" ++ list_restore ++ "2." ++ list_restore ++ list_close;
+    const ordered = try wrapAssistantText(alloc, ordered_marker ++ " abcdefgh", 10);
+    defer alloc.free(ordered);
+    try std.testing.expectEqualStrings(ordered_marker ++ " abcdef\n    gh", ordered);
+
+    const quote_restore = "\x1b[0m\x1b[1m\x1b[3m\x1b[38;5;4m\x1b[48;5;0m";
+    const rail = "\x1b[1;3;38;5;4;48;5;0m\xe2\x94\x82 " ++ quote_restore ++ "\x1b[39m\x1b[49m\x1b[22m\x1b[23m";
+    const bullet = "\x1b[1;3;38;5;2m\xe2\x80\xa2 " ++ list_close;
+    const quoted = try wrapAssistantText(alloc, rail ++ bullet ++ "abcdefgh", 9);
+    defer alloc.free(quoted);
+    try std.testing.expectEqualStrings(rail ++ bullet ++ "abcde\n\x1b[1;3;38;5;4;48;5;0m\xe2\x94\x82 \x1b[39m\x1b[49m\x1b[22m\x1b[23m  fgh", quoted);
 }
 
 test "wrapAssistantText indents paren-style ordered list continuations" {
@@ -4081,6 +4218,48 @@ test "the orphan rule reads the tabs and marks around a line's last word as the 
         const out = try wrapTranscriptAssistantTextInterruptible(alloc, text, 24, null);
         defer alloc.free(out);
         try std.testing.expectEqualStrings("  ghij  ghij\n  ghijghij      ghij", std.mem.trimEnd(u8, out, " "));
+    }
+}
+
+// From #6065's deep review (FXC-4323): when the orphan rule's wrap keeps no
+// space, it drops the tabs and marks before the last word with the space, so
+// they take no column on the new row. Its fit check still gave each tab up
+// to 8 columns, so a word that fits without them did not fit with them, the
+// rule gave up, and the plain wrap left the row's last space on it, with the
+// background or the link that the space was in.
+test "the orphan rule fits the last word without the tabs and marks that its wrap drops" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = link_rows.link_close;
+    const Case = struct { text: []const u8, cols: u16, gutter: bool, want: []const u8 };
+    for ([_]Case{
+        .{ .text = "a  \tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        .{ .text = "a  \t\u{301}cc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        .{ .text = "\x1b[41ma  \tcc\x1b[0m", .cols = 4, .gutter = true, .want = "  \x1b[41ma\x1b[0m\n  \x1b[41mcc\x1b[0m" },
+        .{ .text = link ++ "a  \t" ++ close ++ "cc", .cols = 4, .gutter = true, .want = "  " ++ link ++ "a" ++ close ++ "\n  cc" },
+        .{ .text = "aaaa bbbb  \tccc", .cols = 10, .gutter = false, .want = "aaaa bbbb\nccc" },
+        // A tab after a style or a mark among the dropped tabs goes too.
+        .{ .text = "a  \t\x1b[1m\tcc\x1b[22m", .cols = 4, .gutter = true, .want = "  a\n  \x1b[1mcc\x1b[22m" },
+        .{ .text = "a  \t\u{301}\tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        // From #6103's deep review (FXC-4364): a wide letter after the
+        // dropped tab, under an indent that leaves it one column. The
+        // row's first cell was read at the tab, as one column wide, so the
+        // indent seemed to fit, the letter did not, and the rule gave up.
+        .{ .text = "     \u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "     \n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "\x1b[41m     \u{4e16} aa  \t\u{4e16}\x1b[0m", .cols = 6, .gutter = false, .want = "\x1b[41m     \x1b[0m\n\x1b[41m\u{4e16} aa\x1b[0m\n\x1b[41m\u{4e16}\x1b[0m" },
+        .{ .text = "     \u{4e16} aa  \t\u{4e16}", .cols = 8, .gutter = true, .want = "       \n  \u{4e16} aa\n  \u{4e16}" },
+        .{ .text = "\x1b[2m100.\x1b[22m \u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "\x1b[2m100.\x1b[22m \n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "   \x1b[2m\u{2022} \x1b[22m\u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "   \x1b[2m\u{2022} \x1b[22m\n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "  \x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m\u{4e16} aaa  \t\u{4e16}", .cols = 7, .gutter = false, .want = "  \x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m\n\u{4e16} aaa\n\u{4e16}" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = if (case.gutter)
+            try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null)
+        else
+            try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+        try expectRetentionMapFindsLetters(alloc, case.text, case.cols);
     }
 }
 
@@ -5574,8 +5753,10 @@ fn expectDrawsText(wrapped: []const u8, want: []const u8) !void {
 // the row held no cell yet: after the tab and mark that the line's start
 // drops, or after a tab, a space, or a mark of the line's own. A marker too
 // wide for the row then went with its text, so `\t\u{301}` before fx's dim
-// footnote prefix drew nothing at 2 to 4 columns.
-test "a footnote prefix after a line's own blanks and marks keeps its text" {
+// footnote prefix drew nothing at 2 to 4 columns. #5901's review
+// (FXC-4293) added the definition prefix, a control byte, text in the plain
+// wrap, and a carriage return.
+test "a footnote or definition prefix after a line's own blanks, marks, or text keeps its text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, cols: u16, plain: []const u8, prose: []const u8 };
     for ([_]Case{
@@ -5593,6 +5774,18 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         // A line has one marker: after the wrap leaves one out, the same
         // bytes again are the line's text.
         .{ .text = "\x1b[2m[1] \x1b[22m\x1b[2m[2] \x1b[22m", .cols = 4, .plain = "\x1b[2m[2] \x1b[22m", .prose = "  \x1b[2m[2\x1b[0m\n  \x1b[2m] \x1b[22m" },
+        // A definition's prefix after a tab, after text, or after a prefix
+        // that the wrap left out is the line's text too. Its spaces draw, or
+        // go with a break, and the words on each side of it stay apart.
+        .{ .text = "\t\x1b[2m  \x1b[22mbc", .cols = 2, .plain = " \x1b[2m \x1b[0m\n\x1b[2m\x1b[22mbc", .prose = " \x1b[2m \x1b[0m\n \x1b[2m\x1b[22mb\n c" },
+        .{ .text = "a\x1b[2m  \x1b[22mbc", .cols = 2, .plain = "a\x1b[2m\x1b[0m\n\x1b[2m\x1b[22mbc", .prose = " a\x1b[2m\x1b[0m\n \x1b[2m\x1b[22mb\n c" },
+        .{ .text = "\x1b[2m  \x1b[22m\x1b[2m  \x1b[22mbc", .cols = 4, .plain = "\x1b[2m  \x1b[22m\x1b[2m  \x1b[22m\n  bc", .prose = "  \x1b[2m  \x1b[22m\n  bc" },
+        // A control byte of the line's own is not an escape, so a prefix
+        // after it is text.
+        .{ .text = "\x07\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "\x07\x1b[2m[1]\x1b[0m\n\x1b[2m\x1b[22mbc", .prose = "  \x1b[2m[1\x1b[0m\n  \x1b[2m]\x1b[0m\n  \x1b[2m\x1b[22mbc" },
+        // A carriage return starts a line, as a line feed does, so a marker
+        // after it that does not fit still goes.
+        .{ .text = "a\r\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "a\rbc", .prose = "  a\r  bc" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         const plain = try wrapAssistantText(alloc, case.text, case.cols);
@@ -5614,6 +5807,10 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         .{ .text = "\u{301}   \x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "\t\x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "   \x1b[2m[1] \x1b[22m", .want = "[1]" },
+        // The plain wrap starts no row with a gutter, so its row counts no
+        // cell after visible text, and only the line's start tells the
+        // prefix after the text from a marker.
+        .{ .text = "a\x1b[2m[1] \x1b[22m", .want = "a[1]" },
     }) |case| {
         var cols: u16 = 1;
         while (cols <= 12) : (cols += 1) {

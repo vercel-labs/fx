@@ -3052,6 +3052,10 @@ pub const Runtime = struct {
     secret_store: host.SecretStore = host.unavailable_secret_store,
     auth_mode: credentials.AuthMode = .local,
     selected_credential: ?credentials.Credential = null,
+    /// Held while `selected_credential` changes, and while a worker thread
+    /// reads it (`workerRefreshDecision`). The main thread is its only writer,
+    /// so its own reads need no lock.
+    selection_mutex: std.Io.Mutex = .init,
     /// The configured connection `selected_credential` was resolved for, or null. Every configured connection's
     /// credential has the source `.configured`, so only this says whose it is. `selectForProvider` sets it, and every
     /// other adoption clears it (R4.8).
@@ -3170,7 +3174,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 48) {
+            if (@typeInfo(Self).@"struct".field_names.len != 49) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3180,6 +3184,7 @@ pub const Runtime = struct {
         storage.secret_store = secret_store;
         storage.auth_mode = auth_mode;
         storage.selected_credential = null;
+        storage.selection_mutex = .init;
         storage.configured_for = null;
         storage.credential_failure = null;
         storage.source_inventory = .empty;
@@ -4650,9 +4655,12 @@ pub const Runtime = struct {
         if (change == .authority) _ = self.cancelProviderPreparation();
         self.cancelPromptCredentialRefresh();
         const source = credential.source;
-        if (self.selected_credential) |*selected| selected.deinit(alloc);
-
-        self.selected_credential = credential.*;
+        {
+            self.selection_mutex.lockUncancelable(io_mod.getIo());
+            defer self.selection_mutex.unlock(io_mod.getIo());
+            if (self.selected_credential) |*selected| selected.deinit(alloc);
+            self.selected_credential = credential.*;
+        }
         self.configured_for = null;
         self.credential_failure = null;
         credential.token = &.{};
@@ -4664,6 +4672,45 @@ pub const Runtime = struct {
         if (source == .fx_login) self.fx_login_session_available = true;
         if (source == .stored_key) self.stored_key_status = .not_attempted;
         return change;
+    }
+
+    /// Decides, on a worker thread, a credential that worker refreshed for
+    /// the request it sent with `job` (`auth_transition.decideWorkerRefresh`).
+    /// It reads the selection under `selection_mutex`, so a switch on the
+    /// main thread never changes it under the read.
+    pub fn workerRefreshDecision(
+        self: *Self,
+        job: auth_transition.WorkerSignIn,
+        refreshed: credentials.Credential,
+    ) auth_transition.WorkerRefresh {
+        self.selection_mutex.lockUncancelable(io_mod.getIo());
+        defer self.selection_mutex.unlock(io_mod.getIo());
+        const selected = if (self.selected_credential) |credential| credentialAuthorityFacts(credential) else null;
+        return auth_transition.decideWorkerRefresh(job, selected, credentialAuthorityFacts(refreshed));
+    }
+
+    /// What `adoptWorkerRefresh` did with a worker's refreshed credential.
+    pub const WorkerAdoption = enum {
+        /// The selection took it.
+        adopted,
+        /// The selection is on another provider, so it stays as it is.
+        other_provider,
+        /// The selection is on the same provider with another authority,
+        /// such as a team the person chose since the worker read it.
+        authority_changed,
+    };
+
+    /// Adopts, on the main thread, a credential a worker refreshed and sent
+    /// for the selection: only when the selection is on the credential's
+    /// provider and keeps its authority. A selection on another provider,
+    /// such as the fork on screen's while a hidden worker renews its own
+    /// sign-in, stays as it is.
+    pub fn adoptWorkerRefresh(self: *Self, alloc: Allocator, credential: *credentials.Credential) WorkerAdoption {
+        const selected = self.selected_credential orelse return .authority_changed;
+        if (!credentialAuthorityFacts(selected).provider.same_authority(credentialAuthorityFacts(credential.*).provider)) return .other_provider;
+        if (self.preparedCredentialChange(credential.*) == .authority) return .authority_changed;
+        _ = self.adoptPreparedCredential(alloc, credential);
+        return .adopted;
     }
 
     pub fn preparedCredentialChange(
@@ -4955,8 +5002,12 @@ pub const Runtime = struct {
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
     /// selection outlives it (R4.8).
     fn dropSelectedCredential(self: *Self, alloc: Allocator) void {
-        if (self.selected_credential) |*credential| credential.deinit(alloc);
-        self.selected_credential = null;
+        {
+            self.selection_mutex.lockUncancelable(io_mod.getIo());
+            defer self.selection_mutex.unlock(io_mod.getIo());
+            if (self.selected_credential) |*credential| credential.deinit(alloc);
+            self.selected_credential = null;
+        }
         self.configured_for = null;
         self.credential_failure = null;
     }
@@ -5318,6 +5369,79 @@ fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.
         .account_id = credential.accountId(),
         .team = credential.gatewayTeam(),
     };
+}
+
+test "a hidden worker's own refreshed sign-in passes when a sign-out left no selection, and nothing is selected" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // The fork on screen signed out of its fx login, which dropped the
+    // selection, and the person then signed in to Codex.
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    var other_account = try makeTestCredential(alloc, "codex-other", .chatgpt_subscription, null, null);
+    other_account.account_id = try alloc.dupe(u8, "acct_2");
+    defer other_account.deinit(alloc);
+    var fx_login = try makeTestCredential(alloc, "fx-new", .fx_login, "team_1", "team-one");
+    defer fx_login.deinit(alloc);
+
+    const codex_job: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(codex_job, codex));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job, other_account));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(.{ .source = .fx_login, .account_id = null }, fx_login));
+    // A refreshed credential the main thread receives selects nothing.
+    var copy = try codex.clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &copy));
+    try std.testing.expect(runtime.selected_credential == null);
+}
+
+test "a hidden worker's own refreshed sign-in passes another provider's selection, and the selection stays" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // The fork on screen sent a Gateway turn, so the selection is its key.
+    var gateway_key = try makeTestCredential(alloc, "gateway-key", .ai_gateway_api_key, null, null);
+    _ = runtime.adoptCredential(alloc, &gateway_key);
+
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    var google = try makeTestCredential(alloc, "google-new", .google_subscription, null, null);
+    google.account_id = try alloc.dupe(u8, "sub-1");
+    defer google.deinit(alloc);
+
+    const codex_job: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    const google_job: auth_transition.WorkerSignIn = .{ .source = .google_subscription, .account_id = "sub-1" };
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(codex_job, codex));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(google_job, google));
+    // Another provider's or another account's login is never the worker's.
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job, google));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(.{ .source = .chatgpt_subscription, .account_id = "acct_2" }, codex));
+
+    // The selection, on another provider, takes none of it.
+    var copy = try codex.clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.other_provider, runtime.adoptWorkerRefresh(alloc, &copy));
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, runtime.selected_credential.?.source);
+    try std.testing.expectEqualStrings("gateway-key", runtime.selected_credential.?.token);
+
+    // Once the selection is that provider's, it takes the renewed token.
+    var codex_old = try makeTestCredential(alloc, "codex-old", .chatgpt_subscription, null, null);
+    codex_old.account_id = try alloc.dupe(u8, "acct_1");
+    _ = runtime.adoptCredential(alloc, &codex_old);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.share, runtime.workerRefreshDecision(codex_job, codex));
+    var renewed = try codex.clone(alloc);
+    defer renewed.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.adopted, runtime.adoptWorkerRefresh(alloc, &renewed));
+    try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
+    // Another account's login does not replace that selection.
+    var other_account = try makeTestCredential(alloc, "codex-other", .chatgpt_subscription, null, null);
+    other_account.account_id = try alloc.dupe(u8, "acct_2");
+    defer other_account.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &other_account));
+    try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
 }
 
 fn makeTestCredential(

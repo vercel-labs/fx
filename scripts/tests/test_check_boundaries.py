@@ -2910,22 +2910,37 @@ def peak_kilobytes(command: list[str]) -> int:
     return peak // 1024 if sys.platform == "darwin" else peak
 
 
+def facts_peak_kilobytes(folder: str, name: str, text: str, *flags: str) -> int:
+    """The most memory zig_facts held, in KB, reading `text` as the file
+    `name`.zig in `folder` with `flags`. Each fact record it writes must have
+    no error: a run that stops at one of its limits, such as
+    max_joined_bytes, reads less than the file, so its memory would pass a
+    test that the whole run fails (#6116's review)."""
+    path = pathlib.Path(folder) / f"{name}.zig"
+    path.write_text(text)
+    listing = pathlib.Path(folder) / f"{name}.list"
+    listing.write_bytes(path.name.encode() + b"\0")
+    out = pathlib.Path(folder) / f"{name}.out"
+    peak = peak_kilobytes([str(zig_facts.tool()), folder, str(listing), str(out), *flags])
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert records, f"zig_facts wrote no fact for {name}.zig"
+    for record in records:
+        assert record["error"] is None, f"zig_facts gave {name}.zig an error: {zig_facts.text(record['error'])}"
+    return peak
+
+
 class ResolveMemoryTests(unittest.TestCase):
     """Source.resolve reuses one visited set and one field list for a file
     (#5518's review), so a file that names one long chain many times holds
     about as much memory as one that names it once."""
 
     def test_a_long_chain_named_many_times_holds_no_more_memory(self) -> None:
-        tool = str(zig_facts.tool())
         chain = 'const std = @import("std");\nconst p0 = std.process;\n' + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
         peaks = []
         with tempfile.TemporaryDirectory() as folder:
             for calls in (1, 1000):
-                path = pathlib.Path(folder) / f"calls_{calls}.zig"
-                path.write_text(chain + "fn f(io: std.Io) !void {\n" + "    _ = try p1999.spawn(io, .{});\n" * calls + "}\n")
-                listing = pathlib.Path(folder) / f"calls_{calls}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"calls_{calls}.out")]))
+                text = chain + "fn f(io: std.Io) !void {\n" + "    _ = try p1999.spawn(io, .{});\n" * calls + "}\n"
+                peaks.append(facts_peak_kilobytes(folder, f"calls_{calls}", text))
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
@@ -3279,16 +3294,12 @@ class FieldWalkMemoryTests(unittest.TestCase):
     about as much memory as one that names it once."""
 
     def test_a_long_branch_chain_named_by_many_fields_holds_no_more_memory(self) -> None:
-        tool = str(zig_facts.tool())
         chain = "const c = true;\nconst b0 = 0;\n" + "".join(f"const b{i} = if (c) b{i - 1} else {i};\n" for i in range(1, 2000))
         peaks = []
         with tempfile.TemporaryDirectory() as folder:
             for calls in (1, 6000):
-                path = pathlib.Path(folder) / f"fields_{calls}.zig"
-                path.write_text(chain + "fn f(w: anytype) void {\n" + "    _ = @field(w, b1999);\n" * calls + "}\n")
-                listing = pathlib.Path(folder) / f"fields_{calls}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"fields_{calls}.out")]))
+                text = chain + "fn f(w: anytype) void {\n" + "    _ = @field(w, b1999);\n" * calls + "}\n"
+                peaks.append(facts_peak_kilobytes(folder, f"fields_{calls}", text))
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
@@ -3429,16 +3440,8 @@ class JoinScratchMemoryTests(unittest.TestCase):
     file with little or nothing for them to read."""
 
     def growth(self, small: str, large: str) -> int:
-        tool = str(zig_facts.tool())
-        peaks = []
         with tempfile.TemporaryDirectory() as folder:
-            for name, text in (("small", small), ("large", large)):
-                path = pathlib.Path(folder) / f"{name}.zig"
-                path.write_text(text)
-                listing = pathlib.Path(folder) / f"{name}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out")]))
-        return peaks[1] - peaks[0]
+            return facts_peak_kilobytes(folder, "large", large) - facts_peak_kilobytes(folder, "small", small)
 
     def test_a_long_join_of_many_names_holds_no_more_memory(self) -> None:
         # Each part of a `++` built a new list of all the names so far.
@@ -3615,15 +3618,10 @@ class ObjectScratchMemoryTests(unittest.TestCase):
     def test_many_branch_objects_hold_no_more_memory_than_name_objects(self) -> None:
         # `(a orelse a).x` and `(a).x orelse a` parse to the same nodes and
         # give the same names; only the first walks a branch for x's object.
-        tool = str(zig_facts.tool())
         peaks = []
         with tempfile.TemporaryDirectory() as folder:
             for name, line in (("names", "    _ = (a).x orelse a;\n"), ("branches", "    _ = (a orelse a).x;\n")):
-                path = pathlib.Path(folder) / f"{name}.zig"
-                path.write_text("fn f(a: anytype) void {\n" + line * 150000 + "}\n")
-                listing = pathlib.Path(folder) / f"{name}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out"), "--names"]))
+                peaks.append(facts_peak_kilobytes(folder, name, "fn f(a: anytype) void {\n" + line * 150000 + "}\n", "--names"))
         self.assertLess(peaks[1] - peaks[0], 8 * 1024, peaks)
 
 
@@ -3648,22 +3646,43 @@ class TreeViewKeepTests(unittest.TestCase):
         self.assertIsNotNone(facts.code)
 
 
+# What each list of paths in a rule may hold, as each rule's docstring says
+# and in the order the scans read them: "file", a file only, or "place", a
+# folder or a file that ends in `.zig`. The test keeps its own copy, so a
+# wrong kind in check_boundaries fails it (#6098's review).
+RULE_PATH_KINDS = {
+    check_boundaries.NoReach: (("banned", "place"), ("step_banned", "place")),
+    check_boundaries.Scan: (("allowed", "place"), ("allowed_in", "file")),
+    check_boundaries.DoorScan: (("allowed", "place"), ("allowed_in", "file"), ("allowed_decls", "file")),
+    check_boundaries.FieldSwitchScan: (("allowed", "place"),),
+    check_boundaries.TargetPickScan: (("picks_allowed_in", "file"),),
+    check_boundaries.StartDoor: (("allowed", "file"), ("exceptions", "file")),
+}
+
+# The scan of each kind of rule above.
+RULE_SCANS = {
+    check_boundaries.NoReach: check_boundaries.no_reach,
+    check_boundaries.Scan: check_boundaries.scan,
+    check_boundaries.DoorScan: check_boundaries.door_scan,
+    check_boundaries.FieldSwitchScan: check_boundaries.field_switch_scan,
+    check_boundaries.TargetPickScan: check_boundaries.target_pick_scan,
+    check_boundaries.StartDoor: check_boundaries.start_door,
+}
+
+
+def entry_path(entry: str | tuple[str, ...]) -> str:
+    """The path of an entry of a list of paths: the entry, or its first item."""
+    return entry if isinstance(entry, str) else entry[0]
+
+
 class NeedOnceTests(unittest.TestCase):
     """Every scan needs each file and folder its rule's own lists name once,
-    in the rule's order, however many entries name it (#6060's review). The
-    files of its sources are needed by Tree.sources, which this leaves out."""
+    in the rule's order, each as its list may hold it (#6060's and #6098's
+    reviews). The files of its sources are needed by Tree.sources, which this
+    leaves out."""
 
-    def test_each_scan_needs_each_path_once(self) -> None:
+    def test_each_scan_needs_each_path_once_as_its_list_holds_it(self) -> None:
         cb = check_boundaries
-        # Each scan and the fields of paths it needs; each field is doubled.
-        kinds = {
-            cb.Scan: (cb.scan, ("allowed", "allowed_in")),
-            cb.NoReach: (cb.no_reach, ("banned", "step_banned")),
-            cb.DoorScan: (cb.door_scan, ("allowed", "allowed_in", "allowed_decls")),
-            cb.StartDoor: (cb.start_door, ("allowed", "exceptions")),
-            cb.FieldSwitchScan: (cb.field_switch_scan, ("allowed",)),
-            cb.TargetPickScan: (cb.target_pick_scan, ("picks_allowed_in",)),
-        }
         tree = cb.Tree(ROOT)
         real = tree.need
         real_sources = tree.sources
@@ -3680,15 +3699,23 @@ class NeedOnceTests(unittest.TestCase):
         seen: set[type] = set()
         for name, rules in cb.RULES.items():
             for rule in rules:
-                if type(rule) not in kinds:
+                if type(rule) not in RULE_PATH_KINDS:
                     continue
-                run, fields = kinds[type(rule)]
-                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field in fields})
-                needed: list[str] = []
+                kinds = RULE_PATH_KINDS[type(rule)]
+                # Each list doubled: each path must still be needed once.
+                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field, _kind in kinds})
+                expected = list(
+                    dict.fromkeys(
+                        (entry_path(entry), kind == "place" and not entry_path(entry).endswith(".zig"))
+                        for field, kind in kinds
+                        for entry in getattr(rule, field)
+                    )
+                )
+                needed: list[tuple[str, bool]] = []
 
                 def need(path: str, folder: bool = False) -> None:
                     if not listing:
-                        needed.append(path)
+                        needed.append((path, folder))
                     real(path, folder)
 
                 with (
@@ -3696,10 +3723,156 @@ class NeedOnceTests(unittest.TestCase):
                     mock.patch.object(tree, "need", need),
                     mock.patch.object(tree, "sources", sources),
                 ):
-                    run(tree, doubled)
-                    self.assertEqual(list(dict.fromkeys(needed)), needed)
+                    RULE_SCANS[type(rule)](tree, doubled)
+                    self.assertEqual(expected, needed)
                     seen.add(type(rule))
-        self.assertEqual(set(kinds), seen)
+        self.assertEqual(set(RULE_PATH_KINDS), seen)
+
+
+class PathKindTests(unittest.TestCase):
+    """A folder in a list of a rule that names files only fails the check,
+    as it did before #6098; a folder in a list that may hold folders does
+    not (#6098's review)."""
+
+    folder = "src/core/recovery"
+    # The entries of these lists are (path, name) or (path, function,
+    # reason); the others' entries are paths.
+    widths = {"allowed_in": 2, "allowed_decls": 2, "picks_allowed_in": 2, "exceptions": 3}
+
+    def with_folder(self, rule: object, field: str) -> object:
+        width = self.widths.get(field, 1)
+        entry = self.folder if width == 1 else (self.folder, *(["f"] * (width - 1)))
+        return dataclasses.replace(rule, **{field: (entry,)})
+
+    def rules(self) -> list[tuple[str, object]]:
+        found = {}
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                found.setdefault(type(rule), (name, rule))
+        self.assertTrue(set(RULE_PATH_KINDS) <= set(found))
+        return [found[kind] for kind in RULE_PATH_KINDS]
+
+    def test_a_folder_in_a_list_of_files_fails_the_check(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            for field, kind in RULE_PATH_KINDS[type(rule)]:
+                if kind != "file":
+                    continue
+                checked += 1
+                with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                        RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
+        self.assertEqual(6, checked)
+
+    def test_a_folder_named_as_a_place_and_as_a_file_fails_the_check(self) -> None:
+        # The same folder in a list of places and a list of files of one
+        # rule: it is needed once as each, and the file check fails.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            kinds = RULE_PATH_KINDS[type(rule)]
+            places = [field for field, kind in kinds if kind == "place"]
+            files = [field for field, kind in kinds if kind == "file"]
+            for place in places:
+                for field in files:
+                    checked += 1
+                    both = self.with_folder(self.with_folder(rule, place), field)
+                    with self.subTest(name, place=place, file=field):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                            RULE_SCANS[type(rule)](tree, both)
+        self.assertEqual(3, checked)
+
+    def test_a_folder_in_a_list_of_places_is_accepted(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            for field, kind in RULE_PATH_KINDS[type(rule)]:
+                if kind != "place":
+                    continue
+                checked += 1
+                with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
+                    RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
+        self.assertEqual(5, checked)
+
+
+class ScratchListMemoryTests(unittest.TestCase):
+    """The last lists zig_facts made for each call and dropped in the file's
+    arena (#6072's review): resolve's list of an import's parts, the `++`
+    each visit of a join names, each pass's copy of a cycle member's names,
+    and each pass's copies of the names a cycle joins again. Each file is
+    compared with one of the same size that does not use the list."""
+
+    def growth(self, base: str, variant: str) -> int:
+        with tempfile.TemporaryDirectory() as folder:
+            return facts_peak_kilobytes(folder, "variant", variant) - facts_peak_kilobytes(folder, "base", base)
+
+    def test_many_calls_through_an_import_hold_no_more_memory(self) -> None:
+        # Each call's callee is resolved; through an import, to a list of
+        # its parts, which resolve made for each call.
+        calls = "fn f() void {\n" + '    std.debug.print("", .{});\n' * 150000 + "}\n"
+        self.assertLess(self.growth("const std = struct {};\n" + calls, 'const std = @import("std");\n' + calls), 8 * 1024)
+
+    def test_joins_that_name_a_join_hold_no_more_memory(self) -> None:
+        # Each visit of a `++` whose part names another `++` made a list of
+        # them.
+        lines = "".join(f'    _ = @field(w, b ++ "x{i}");\n' for i in range(150000))
+        body = "fn f(w: anytype) void {\n" + lines + "}\n"
+        self.assertLess(self.growth('const b = "";\n' + body, 'const b = "" ++ "";\n' + body), 4 * 1024)
+
+    def test_a_ring_of_joins_holds_no_more_memory(self) -> None:
+        # Each pass over a ring of 140 `++` copied each member's names.
+        def ring(size: int) -> str:
+            joins = "".join(f'const j{i} = if (c) "n{i}" else j{(i + 1) % size} ++ "";\n' for i in range(size))
+            return "const c = true;\n" + joins + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
+
+        self.assertLess(self.growth(ring(2), ring(140)), 8 * 1024)
+
+    def test_names_a_cycle_joins_again_hold_no_more_memory(self) -> None:
+        # Each pass over a cycle copied again every name its hubs join,
+        # though each hub has them all from the first pass.
+        def cycle(hubs: int) -> str:
+            names = "".join(f'if (c) "n{i}" else ' for i in range(100))
+            ring = 'const j0 = if (c) "n0" else (if (c) j1 else h0) ++ "";\n'
+            ring += "".join(f'const j{i} = if (c) "n{i}" else j{(i + 1) % 100} ++ "";\n' for i in range(1, 100))
+            hub = "".join(f'const h{m} = ({names}if (c) j{m % 100} else h{(m + 1) % hubs}) ++ "";\n' for m in range(hubs))
+            return "const c = true;\n" + ring + hub + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
+
+        self.assertLess(self.growth(cycle(1), cycle(130)), 4 * 1024)
+
+
+class PlainRulePathTests(unittest.TestCase):
+    """A rule path written so that `inside` can never match it, such as one
+    that ends in `/`, fails the check: it guarded nothing while the folder
+    it names was there (#6145's gate, item 18)."""
+
+    def scan_rule(self) -> check_boundaries.Scan:
+        return next(rule for rule in check_boundaries.RULES["indexer"] if isinstance(rule, check_boundaries.Scan))
+
+    def test_a_place_that_ends_in_a_slash_fails_the_check(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        rule = dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery/",))
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^src/core/recovery/ is named in a boundary rule"):
+            check_boundaries.scan(tree, rule)
+
+    def test_each_path_inside_cannot_match_fails_wherever_a_rule_names_it(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        scan = self.scan_rule()
+        front = next(rule for rule in check_boundaries.RULES["recovery"] if isinstance(rule, check_boundaries.FrontDoor))
+        for written in ("src/core/recovery/", "./src/core/recovery", "src/core//recovery", "src/core/x/../recovery"):
+            cases = {
+                "Scan.allowed": (check_boundaries.scan, dataclasses.replace(scan, allowed=(written,))),
+                "Scan.sources": (check_boundaries.scan, dataclasses.replace(scan, sources=written)),
+                "FrontDoor.folder": (check_boundaries.front_door, dataclasses.replace(front, folder=written)),
+            }
+            for where, (run, rule) in cases.items():
+                with self.subTest(written=written, where=where):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule"):
+                        run(tree, rule)
+
+    def test_the_same_file_written_plainly_is_accepted(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        check_boundaries.scan(tree, dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery",)))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import textwrap
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 # GitHub runs every .github/workflows/*.yml and *.yaml file.
@@ -83,6 +84,54 @@ def step_or_empty(workflow: str, name_line: str) -> str:
     `name_line`, or an empty string when there is no such step, so a check
     reports a missing step as a problem instead of raising."""
     return workflow_step(workflow, name_line) if step_start(workflow, name_line) != -1 else ""
+
+
+def run_script(step: str, key_indent: str) -> str:
+    """Return the script of `step`'s `run: |` block, dedented: the lines
+    below the whole line `run: |` at `key_indent`, which may end in a
+    comment after whitespace, as `has_line` reads a comment (`run: |#note` is
+    no such line), up to the first line with content at that indent or less. A
+    deeper copy of the line, such as one in another key's block scalar, and a
+    commented-out one do not count, so a step that lost its `run:` raises
+    ValueError instead of reading another block. A line left of the block's
+    own indent but right of `key_indent`, which YAML refuses, raises too."""
+    header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|(?:[ \t]+(?:#.*)?)?\n", step)
+    if header is None:
+        raise ValueError(f"no step line {key_indent + 'run: |'!r}")
+    lines = []
+    block_indent: int | None = None
+    for line in step[header.end() :].splitlines():
+        if line.strip() and not line.startswith(f"{key_indent} "):
+            break
+        if line.strip():
+            indent = len(line) - len(line.lstrip(" "))
+            if block_indent is None:
+                block_indent = indent
+            elif indent < block_indent:
+                raise ValueError(f"a line left of the run block's indent: {line!r}")
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+def first_code_line(text: str, needle: str, start: int = 0, end: int | None = None) -> int:
+    """Return where the first line of `text[start:end]` that names `needle`
+    starts, or -1. A comment line, YAML's or the shell's, does not count; any
+    other line does, in any form or at any indent, so a second real use of a
+    step or command is found where a whole-line read would miss it. `start`
+    and `end` must each be a line start, such as a step's start from
+    `step_index`, or the text's end; any other offset raises ValueError,
+    since a line cut there could not be read as code or comment."""
+    stop = len(text) if end is None else end
+    for offset in (start, stop):
+        if offset not in (0, len(text)) and text[offset - 1] != "\n":
+            raise ValueError(f"offset {offset} is not a line start")
+    for found in re.finditer(r"(?m)^.*$", text[:stop]):
+        if found.start() < start:
+            continue
+        line = found.group(0)
+        if needle in line and not line.lstrip().startswith("#"):
+            return found.start()
+    return -1
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:

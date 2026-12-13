@@ -112,9 +112,11 @@ describe("pidWrittenTo", () => {
       const path = join(folder, name);
       if (text !== undefined) writeFileSync(path, text);
       await expect(pidWrittenTo(path, { timeoutMs: 100 })).rejects.toThrow(
-        `timed out waiting for a pid in ${path}; it holds ${JSON.stringify(text ?? "")}`,
+        `timed out waiting for a pid in ${path}; it holds ${JSON.stringify(text ?? "")}; its folder holds:\n`,
       );
     }
+    // The folder shows a pid file that went to another name (FXC-4302).
+    await expect(pidWrittenTo(join(folder, "missing"), { timeoutMs: 100 })).rejects.toThrow('\nempty (0 characters): ""\nfirst-process (2 characters): "1\\n"');
   });
 
   test("throws a read error other than a missing file", async () => {

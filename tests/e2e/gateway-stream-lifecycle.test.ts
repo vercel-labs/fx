@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { collectFiles, ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable, waitForPath } from "./fixtures/shared-helpers";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
 
@@ -9528,13 +9528,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     let targetPid: number | null = null;
     let helperPid: number | null = null;
     try {
-      const startDeadline = Date.now() + 10_000;
-      while (!existsSync(pidPath)) {
-        if (Date.now() >= startDeadline) {
-          throw new Error("active terminal command did not start");
-        }
-        await Bun.sleep(10);
-      }
+      // The command writes its pids once it runs.
+      await waitForPath(pidPath, 10_000, 10);
       const pids = readFileSync(pidPath, "utf8").trim().split(/\s+/).map(Number);
       expect(pids).toHaveLength(2);
       [targetPid, helperPid] = pids;
@@ -9627,13 +9622,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     );
 
     try {
-      const startDeadline = Date.now() + 10_000;
-      while (!existsSync(readyPath)) {
-        if (Date.now() >= startDeadline) {
-          throw new Error("cancellable terminal command did not start");
-        }
-        await Bun.sleep(10);
-      }
+      // The command writes its ready file once it runs.
+      await waitForPath(readyPath, 10_000, 10);
       proc.kill("SIGINT");
       const exitCode = await proc.exited;
       const stderr = await new Response(proc.stderr).text();

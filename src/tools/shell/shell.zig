@@ -6841,7 +6841,8 @@ fn caseFailsAfterStart(failure: EarlyFailure) !void {
     }
     // It left nothing behind: no registered terminal, no hidden one, no process.
     try std.testing.expect(t.runtime.stateFor(session_id) == null);
-    try std.testing.expect(!t.client.backend.?.store.is_starting(session_id));
+    const store = t.client.storeForTest() orelse return error.TestNoBackend;
+    try std.testing.expect(!store.is_starting(session_id));
     const shell = try recordedShell(&t, session_id);
     try std.testing.expect(shell.closed);
     try std.testing.expect(processGoneWithin(shell.pid, 5_000));

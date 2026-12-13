@@ -5043,6 +5043,18 @@ pub const Session = struct {
                 break;
             }
         }
+        // Every host with a session log saves a compaction only after the
+        // commit of each turn that finished before it
+        // (`tests/tla/subagent/MainMail.tla` CommitBeforeCompaction), so an
+        // open log turn is the running turn's own. The browser terminal has
+        // no session log. One another host turn owns means that order broke: a reload
+        // would show the finished turn after the summary that covers it
+        // (`tests/tla/session/HistoryReadBack.tla` readback-late-compact-first).
+        // The line only names it, since naming no turn instead breaks the
+        // reload (readback-late-owner-gate).
+        if (self.turn_open and !self.turn_stale and !self.openTurnTakesLocked()) {
+            debug_trace.logf("session", "event=sessions_v2_compaction_open_turn_not_owned session={s} host_turn={d} writer={d}", .{ self.id(), self.open_owner, self.writer_turn.load(.seq_cst) });
+        }
         // A failed turn left open is not the active turn: its fresh turn is
         // not on disk yet (D98).
         if (keep_from == null and active_prefix and self.turn_open and !self.turn_stale) {
@@ -13878,6 +13890,63 @@ test "a late commit of a turn that names it closes the next turn's log turn, nev
     try testing.expect(s.turn_open and s.open_owner == 2);
     try testing.expect(!marks.isFinal(2));
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+}
+
+test "a late commit that lands before the next turn's compaction, as every host orders them, leaves a reload with the summary and the next turn once" {
+    // The loop commits turn 1 after turn 2 began and wrote, then saves turn
+    // 2's compaction, which keeps only turn 2 (`tests/tla/subagent/MainMail.tla`
+    // CommitBeforeCompaction, `tests/tla/session/HistoryReadBack.tla`
+    // LiveIsReload, readback-late-fifo).
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    var summary = "summary".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const first: types.UserTurn = .{ .text = @constCast("first") };
+    const second: types.UserTurn = .{ .text = @constCast("second") };
+    s.turnBegins(1);
+    try s.appendProgress(first, .{}, .{});
+    s.turnBegins(2);
+    try s.appendProgress(second, .{}, .{});
+    try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
+    // The summary covers turn 1; turn 2 goes on.
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+    try s.appendProgress(second, .{}, .{});
+    try s.commitTurnOf(2, .{ .assistant = .{ .user = second, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    // Turn 1's end is in the log before the compaction line, and turn 2's after it.
+    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1000);
+    defer page.deinit();
+    var committed_before: usize = 0;
+    var committed_after: usize = 0;
+    var compacted = false;
+    for (page.entries) |entry| {
+        const body = entry.body orelse continue;
+        switch (body) {
+            .compacted => compacted = true,
+            .turn_committed => if (compacted) {
+                committed_after += 1;
+            } else {
+                committed_before += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(compacted);
+    try testing.expectEqual(@as(usize, 1), committed_before);
+    try testing.expectEqual(@as(usize, 1), committed_after);
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expect(restored.history[0] == .compacted_summary);
+    try testing.expectEqualStrings("second", restored.history[1].assistant.user.text);
 }
 
 /// Test only: cancels `turn` in the middle of the write whose batch opens a

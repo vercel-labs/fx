@@ -2290,6 +2290,25 @@ pub fn Runtime(comptime App: type) type {
             try resumePromptAfterPreparation(app, agent);
         }
 
+        /// Applies a finished preparation, and when it applied, continues the
+        /// prompt and the waits it was for, once: neither the switch nor the
+        /// team choice continues them itself (`finishTeamChoice`'s
+        /// `from_preparation`). Returns whether it applied.
+        fn applyPreparation(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
+            const applied = switch (task.input.intent) {
+                .provider => try finishProviderSwitch(app, agent, task),
+                .team => try finishTeamPreparation(app, agent, task),
+            };
+            if (!applied) return false;
+            try resumeAfterPreparation(app, agent, task);
+            return true;
+        }
+
+        /// Continues, once, what an applied preparation was for.
+        fn resumeAfterPreparation(app: *App, agent: *AppAgent, task: *const auth_runtime.ProviderPreparation) !void {
+            if (startedBySignIn(task)) try resumeOwnPromptAfterPreparation(app, agent) else try resumePromptAfterPreparation(app, agent);
+        }
+
         /// A prompt held for sign-in continues once a switch or sign-in applied.
         fn resumePromptAfterPreparation(app: *App, agent: *AppAgent) !void {
             retryPromptHeldForSignIn(app, agent);
@@ -2519,14 +2538,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const task = app.auth.takeProviderPreparation() orelse return;
             defer task.deinit();
-            const applied = switch (task.input.intent) {
-                .provider => try finishProviderSwitch(app, agent, task),
-                .team => try finishTeamPreparation(app, agent, task),
-            };
-            if (applied) {
-                if (startedBySignIn(task)) try resumeOwnPromptAfterPreparation(app, agent) else try resumePromptAfterPreparation(app, agent);
-                return;
-            }
+            if (try applyPreparation(app, agent, task)) return;
             if (task.input.intent == .provider) {
                 if (task.input.intent.provider.fallback) |target| {
                     try startProviderSwitch(app, agent, target, false, .manual, null, null);
@@ -2980,7 +2992,7 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 var validation = try validateTeamCredential(app, candidate);
                 defer validation.deinit(app.alloc);
-                return finishTeamChoice(app, agent, index, validation, null, false);
+                return finishTeamChoice(app, agent, index, validation, null, false, false);
             }
         }
 
@@ -3003,12 +3015,12 @@ pub fn Runtime(comptime App: type) type {
             // address, so the team is kept unchecked for when the setting is
             // removed, and the provider stays as it is.
             if (task.failure) |err| if (err == error.GatewayEndpointInUse) {
-                return finishTeamChoice(app, agent, request.index, .{ .accepted = .{} }, null, false);
+                return finishTeamChoice(app, agent, request.index, .{ .accepted = .{} }, null, false, true);
             };
             // No catalog means the request never ended with an answer.
             var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .{ .accepted = .{ .unanswered_status = 0 } };
             defer validation.deinit(app.alloc);
-            return finishTeamChoice(app, agent, request.index, validation, task, request.activate_gateway);
+            return finishTeamChoice(app, agent, request.index, validation, task, request.activate_gateway, true);
         }
 
         fn finishTeamChoice(
@@ -3018,6 +3030,9 @@ pub fn Runtime(comptime App: type) type {
             validation: TeamCatalogValidation,
             prepared: ?*auth_runtime.ProviderPreparation,
             activate_gateway: bool,
+            /// A preparation finished this choice, and continues the prompt
+            /// it applied for itself (`applyPreparation`).
+            from_preparation: bool,
         ) !bool {
             const selection = app.auth.loadedTeamSelection() orelse return false;
             if (index >= selection.teams.items.len) return false;
@@ -3153,7 +3168,7 @@ pub fn Runtime(comptime App: type) type {
             }, true);
             if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
             try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
-            try resumePromptAfterAuth(app, agent);
+            if (!from_preparation) try resumePromptAfterAuth(app, agent);
             return true;
         }
 
@@ -4290,7 +4305,7 @@ test "a sign-in for the provider a hidden agent waits on renews that wait, with 
 test "a hidden agent's wait for a sign-in does not let the fork on screen sign in past its own preparation, work, or admitted prompt" {
     const alloc = std.testing.allocator;
     const R = Runtime(SignInWaitersApp);
-    const Guard = enum { preparation, active_work, admitted_prompt };
+    const Guard = enum { preparation, active_work, queued_prompt, admitted_prompt };
     for (std.enums.values(Guard)) |guard| {
         var app = try SignInWaitersApp.init(alloc);
         defer app.deinit();
@@ -4305,6 +4320,8 @@ test "a hidden agent's wait for a sign-in does not let the fork on screen sign i
         switch (guard) {
             .preparation => app.auth.provider_preparation = .provider,
             .active_work => fork.agent.stream.active = true,
+            // The prompt borrows every field it names.
+            .queued_prompt => try fork.agent.worker.queued_prompts.append(alloc, .{ .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} }),
             .admitted_prompt => {
                 fork.agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
                 fork.agent.submission.pending.?.phase = .adopted;
@@ -4312,11 +4329,12 @@ test "a hidden agent's wait for a sign-in does not let the fork on screen sign i
             },
         }
         defer fork.agent.submission.pending = null;
+        defer fork.agent.worker.queued_prompts.deinit(alloc);
 
         try std.testing.expect(try R.refuseCredentialChange(&app, &fork.agent, .{ .sign_in = .gateway }));
         const refusal = switch (guard) {
             .preparation => "Provider preparation is still in progress.",
-            .active_work, .admitted_prompt => "Vercel sign-in is unavailable until active and queued work finishes.",
+            .active_work, .queued_prompt, .admitted_prompt => "Vercel sign-in is unavailable until active and queued work finishes.",
         };
         try std.testing.expect(std.mem.find(u8, app.transcript.items, refusal) != null);
         try std.testing.expect(!SignInWaitersApp.continued(&app.main_agent));
@@ -5591,6 +5609,8 @@ const TestApp = struct {
     /// Replaces the failure a refused catalog answers with.
     team_catalog_failure: ?model_catalog.Failure = null,
     team_catalog_fetches: usize = 0,
+    /// How many times a prompt and the waits for a sign-in were continued.
+    prompt_resumes: usize = 0,
     shell: struct {
         render_requests: TestRenderRequests = .{},
     } = .{},
@@ -5610,6 +5630,10 @@ const TestApp = struct {
 
     pub fn cancelPromptRetryAfterAuth(_: *TestApp, prompt_agent: anytype) void {
         prompt_agent.submission.retry_after_auth = false;
+    }
+
+    pub fn resumePromptAfterAuth(self: *TestApp, _: anytype) !void {
+        self.prompt_resumes += 1;
     }
 
     fn writeTranscriptClassified(self: *TestApp, text: []const u8, _: bool, _: anytype) !void {
@@ -6159,6 +6183,41 @@ test "team change from an environment source activates and remembers fx login" {
         "Changed Vercel team to Vercel Labs (vercel-labs).\n",
         app.transcript.items,
     );
+}
+
+test "a team choice that a preparation finished continues the waiting prompt once" {
+    const alloc = std.testing.allocator;
+    var app: TestApp = .{};
+    defer app.deinit();
+    // The agent already runs on the Gateway, so the team's preparation does
+    // not switch the provider.
+    app.auth.active_source = .fx_login;
+    var token = "candidate-token".*;
+    var team_id = "team_labs".*;
+    var task: auth_runtime.ProviderPreparation = .{
+        .alloc = alloc,
+        .input = .{
+            .intent = .{ .team = .{ .index = 0, .activate_gateway = false } },
+            .catalog_provider = app.providerCatalog(.gateway).?,
+            .models_path = "/models",
+        },
+        .transport = @import("../auth/oauth_transport.zig").unavailable_provider,
+        .secret_store = host.unavailable_secret_store,
+        .host_managed = false,
+        .credential = .{ .token = &token, .source = .fx_login, .team_id = &team_id },
+    };
+
+    // What `applyPreparation` does for a team preparation.
+    const R = Runtime(TestApp);
+    try std.testing.expect(try R.finishTeamPreparation(&app, (&app).agent(), &task));
+    try R.resumeAfterPreparation(&app, (&app).agent(), &task);
+
+    try std.testing.expectEqual(@as(usize, 1), app.auth.team_selection.select_count);
+    try std.testing.expectEqual(@as(usize, 1), app.prompt_resumes);
+    // A team choice with no preparation continues the prompt itself, once.
+    app.prompt_resumes = 0;
+    try std.testing.expect(try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
+    try std.testing.expectEqual(@as(usize, 1), app.prompt_resumes);
 }
 
 test "team change on an active fx login reloads and remembers the selected credential" {

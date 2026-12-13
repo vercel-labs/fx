@@ -576,12 +576,19 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            if (app.auth.preparedCredentialChange(refreshed) == .authority) {
-                return error.CredentialAuthorityChanged;
-            }
+            // The refreshed login must be the request's own source and account.
+            // The app's selection, read under its lock, also decides when it
+            // is on the same provider; a hidden agent's own provider can
+            // differ from the fork on screen's (R4.8).
+            const decision = app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
+            if (decision == .refuse) return error.CredentialAuthorityChanged;
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
+            // The selection is on another provider, such as the fork on
+            // screen's: only this request sends the login, and the selection
+            // stays as it is. Such a login names no team.
+            if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -1945,10 +1952,18 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
-            if (app.auth.preparedCredentialChange(owned) == .authority) {
-                return error.CredentialAuthorityChanged;
+            switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
+                .adopted => {},
+                // The selection moved to another provider after the worker
+                // read it, such as a switch that applied since; the request
+                // already sends its own login.
+                .other_provider => debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source}),
+                // The person signed out or chose another team or source on
+                // the same provider after the worker read the selection. The
+                // event is stale: the selection stays as the person left it,
+                // and the event loop goes on (R3.1).
+                .authority_changed => debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source}),
             }
-            _ = app.auth.adoptPreparedCredential(app.alloc, &owned);
         }
 
         fn workerBridgeCommandOutput(
@@ -2813,6 +2828,49 @@ test "worker credential publication adopts secret rotation on the app owner" {
 
     try std.testing.expectEqualStrings("fresh-token", app.auth.apiKey().?);
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
+}
+
+test "a worker credential event the selection no longer takes is dropped, and the drain goes on" {
+    const alloc = std.testing.allocator;
+    const Case = enum { signed_out, other_team, other_provider };
+    for (std.enums.values(Case)) |case| {
+        var app: CredentialRefreshApp = .{};
+        defer app.deinit();
+        // What the person did after the worker read the selection.
+        switch (case) {
+            .signed_out => {},
+            .other_team => {
+                var chosen = credentials.Credential{ .token = try alloc.dupe(u8, "team-two-token"), .source = .fx_login, .team_id = try alloc.dupe(u8, "team_456") };
+                defer chosen.deinit(alloc);
+                _ = app.auth.adoptCredential(alloc, &chosen);
+            },
+            .other_provider => {
+                var key = credentials.Credential{ .token = try alloc.dupe(u8, "gateway-key"), .source = .ai_gateway_api_key };
+                defer key.deinit(alloc);
+                _ = app.auth.adoptCredential(alloc, &key);
+            },
+        }
+        var refreshed = if (case == .other_provider)
+            credentials.Credential{ .token = try alloc.dupe(u8, "codex-token"), .source = .chatgpt_subscription, .account_id = try alloc.dupe(u8, "acct_1") }
+        else
+            credentials.Credential{ .token = try alloc.dupe(u8, "fresh-token"), .source = .fx_login, .team_id = try alloc.dupe(u8, "team_123") };
+        defer refreshed.deinit(alloc);
+
+        // The drain calls this with `try`, so no error is the loop going on.
+        try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+
+        switch (case) {
+            .signed_out => try std.testing.expect(app.auth.selected_credential == null),
+            .other_team => {
+                try std.testing.expectEqualStrings("team-two-token", app.auth.apiKey().?);
+                try std.testing.expectEqualStrings("team_456", app.auth.gatewayTeam().?);
+            },
+            .other_provider => {
+                try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.credentialSource().?);
+                try std.testing.expectEqualStrings("gateway-key", app.auth.apiKey().?);
+            },
+        }
+    }
 }
 
 test "a long TUI reply queues about one text event per model chunk, not one per word" {

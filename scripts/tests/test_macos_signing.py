@@ -13,8 +13,10 @@ import unittest
 
 from scripts.tests.workflow_text import (
     WORKFLOW_SUFFIXES,
+    first_code_line,
     has_line,
     read_workflow,
+    run_script,
     step_index,
     top_level_block,
     workflow_job,
@@ -569,7 +571,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         check_job = workflow_job(release, "check-version")
         check_step = workflow_step(check_job, "      - name: Check if release needed\n")
-        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
+        check_script = step_script(check_step)
         # A push starts a release only when it changes the version; a later
         # push under the same version skips, and a manual run still releases.
         for event, validate, tag_exists, previous, expected_needed, expected_publish in (
@@ -625,7 +627,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         # src/main.zig held before, so it does not release again.
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         check_step = workflow_step(workflow_job(release, "check-version"), "      - name: Check if release needed\n")
-        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
+        check_script = step_script(check_step)
         for previous, expected_needed in (("0.0.8", "false"), ("0.0.7", "true")):
             with self.subTest(previous=previous), tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
                 root = pathlib.Path(tmp)
@@ -864,7 +866,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
     def assert_libfx_publish_step_is_guarded(self, publish_libfx: str) -> None:
         publish_job = workflow_job(publish_libfx, "publish")
         publish_step = workflow_step(publish_job, LIBFX_PUBLISH_STEP_NAME)
-        _, step_script = publish_step.split("        run: |\n", 1)
+        script_text = step_script(publish_step)
 
         # Step keys sit at indent 8 and the run script at indent 10, so this also
         # finds a second env: after run: |.
@@ -904,7 +906,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             with self.subTest(env=name):
                 self.assertEqual([value], [v for key, v in env_keys if key == name], env_keys)
 
-        script_lines = [line.strip() for line in step_script.splitlines()]
+        script_lines = [line.strip() for line in script_text.splitlines()]
         # The guard must run before anything else in the step, so nothing can
         # publish or change CHANNEL or NPM_TAG before it decides.
         self.assertEqual("set -euo pipefail", script_lines[0])
@@ -987,16 +989,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
             sign_release,
         )
-        report_position = sign_release.index("python3 -m scripts.pgso report")
-        signing_position = sign_release.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"')
-        package_position = sign_release.index('tar -czf "$archive"')
-        self.assertLess(report_position, signing_position)
-        self.assertLess(signing_position, package_position)
-        intel_check = step_index(sign_release, "      - name: Confirm the Intel binary is the one the build made\n")
-        intel_signing = sign_release.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"')
-        intel_package = sign_release.index("tar -czf fx-macos-x86_64.tar.gz")
-        self.assertLess(intel_check, intel_signing)
-        self.assertLess(intel_signing, intel_package)
+        for order in SIGN_RELEASE_ORDERS:
+            self.assertTrue(in_code_order(sign_release, order), order)
         for secret_name in SECRET_NAMES:
             secret_reference = f"${{{{ secrets.{secret_name} }}}}"
             self.assertIn(secret_reference, release)
@@ -1097,13 +1091,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('test "$(uname -m)" = "$ARCH"', package)
         self.assertIn("artifact-ids: ${{ matrix.artifact-id }}", package)
         self.assertNotIn("environment:", package)
-        report = package.index("python3 -m scripts.pgso report")
-        digest = step_index(package, "      - name: Confirm the candidate is the qualified binary\n")
-        smoke = package.index('candidate/fx" --version')
-        archive = package.index("tar -czf")
-        self.assertLess(report, digest)
-        self.assertLess(digest, smoke)
-        self.assertLess(smoke, archive)
+        self.assertTrue(in_code_order(package, PACKAGE_LINUX_ORDER))
         self.assertIn("ARCHIVE: fx-${{ matrix.name }}.tar.gz", package)
         self.assertIn("          name: fx-${{ matrix.name }}\n", package)
 
@@ -1128,7 +1116,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
     def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
         package = self.release_job("package-linux")
         step = workflow_step(package, "      - name: Confirm the candidate is the qualified binary\n")
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        script = step_script(step)
         qualified = hashlib.sha256(b"qualified").hexdigest()
         for shipped, expected_exit in ((b"qualified", 0), (b"rebuilt", 1)):
             with self.subTest(shipped=shipped):
@@ -1338,6 +1326,33 @@ RELEASE_ARM64_COPIED_STEPS = (
 SIGN_FROM_RUN_GUARD_STEP = "      - name: Confirm the run is a Release push run on main\n"
 SIGN_FROM_RUN_HASH_STEP = "      - name: Confirm the candidate is the expected binary\n"
 SIGN_FROM_RUN_CANDIDATE = '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'
+# The sign-from-run job's checkout step, its artifact download, and its
+# signing command, each the start of a whole line at its indent.
+SIGN_FROM_RUN_CHECKOUT = "      - uses: actions/checkout@"
+SIGN_FROM_RUN_DOWNLOAD = "        uses: actions/download-artifact@"
+SIGN_FROM_RUN_SIGN = "        run: scripts/sign-and-notarize-macos.sh "
+
+
+def sign_from_run_fetches(job: str) -> tuple[int, int]:
+    """Where the job's checkout and artifact download start. A comment or a
+    deeper copy of either line is not the step, so a step that is gone
+    raises instead of matching a mention of its action."""
+    return step_index(job, SIGN_FROM_RUN_CHECKOUT), step_index(job, SIGN_FROM_RUN_DOWNLOAD)
+
+
+def sign_from_run_signs(job: str) -> int:
+    """Where the job's signing command starts, as the whole `run:` line of
+    its step. A comment or a deeper copy is not the command."""
+    return step_index(job, SIGN_FROM_RUN_SIGN)
+
+
+def signs_only_after_hash(job: str) -> bool:
+    """Whether the job signs only after its hash check: the signing step's
+    whole `run:` line comes after the hash step, and no other line before the
+    hash step names the signing script, in any form, such as a second sign
+    step in a `run: |` block. A comment line is not a use (R7.4)."""
+    hash_at = step_index(job, SIGN_FROM_RUN_HASH_STEP)
+    return hash_at < sign_from_run_signs(job) and first_code_line(job, "sign-and-notarize-macos.sh", 0, hash_at) == -1
 GOOD_RUN_FIELDS = (
     ".github/workflows/release.yml",
     "push",
@@ -1355,7 +1370,104 @@ def step_code(step: str) -> list[str]:
 
 
 def step_script(step: str) -> str:
-    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+    """The script of the step's `run: |` block, read from the whole line at
+    the step key indent. A step that lost its `run:` raises instead of
+    reading a deeper copy of the line in another key's block."""
+    return run_script(step, "        ")
+
+
+# The release's sign-macos job: each tuple's marks in the order they must run.
+SIGN_RELEASE_ORDERS = (
+    (
+        "python3 -m scripts.pgso report",
+        'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
+        'tar -czf "$archive"',
+    ),
+    (
+        "      - name: Confirm the Intel binary is the one the build made\n",
+        'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"',
+        "tar -czf fx-macos-x86_64.tar.gz",
+    ),
+)
+# The release's package-linux job, in the order its marks must run.
+PACKAGE_LINUX_ORDER = (
+    "python3 -m scripts.pgso report",
+    "      - name: Confirm the candidate is the qualified binary\n",
+    'candidate/fx" --version',
+    "tar -czf",
+)
+
+
+def in_code_order(job: str, marks: tuple[str, ...]) -> bool:
+    """Whether each mark is in `job` and they come in this order. A step's
+    whole name line (`      - name: ...\n`) is read with step_index, and
+    any other mark at the first line that names it and is not a comment, in
+    any form, so a comment left where a command was cannot stand in for it,
+    and a second real use of it still counts (R7.4)."""
+    positions = []
+    for mark in marks:
+        if mark.startswith("      - name: ") and mark.endswith("\n"):
+            positions.append(step_index(job, mark))
+            continue
+        found = first_code_line(job, mark)
+        if found == -1:
+            return False
+        positions.append(found)
+    return all(left < right for left, right in zip(positions, positions[1:]))
+
+
+def moved_after_with_comment(job: str, mark: str) -> str:
+    """`job` with the first code line that names `mark` commented out in place
+    and the line itself moved to the job's end: a test's broken workflow in
+    which only a comment is left where the command was."""
+    start = first_code_line(job, mark)
+    if start == -1:
+        raise AssertionError(f"no code line names {mark!r}")
+    end = job.index("\n", start) + 1
+    line = job[start:end]
+    indent = line[: len(line) - len(line.lstrip(" "))]
+    return job[:start] + f"{indent}# {line.lstrip(' ')}" + job[end:] + line
+
+
+class RawReadDecoyTests(unittest.TestCase):
+    """The deep review of #6122: these reads found a step's script or a
+    command by a raw substring, so a comment or a deeper copy could stand in
+    for the real line."""
+
+    def test_a_step_that_lost_its_run_block_is_found(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        publish = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        sign_from_run = SIGN_FROM_RUN_WORKFLOW_PATH.read_text(encoding="utf-8")
+        for workflow, job, name_line in (
+            (release, "check-version", "      - name: Check if release needed\n"),
+            (release, "package-linux", "      - name: Confirm the candidate is the qualified binary\n"),
+            (release, "sign-macos", "      - name: Confirm the Intel binary is the one the build made\n"),
+            (publish, "publish", LIBFX_PUBLISH_STEP_NAME),
+            (sign_from_run, "sign-macos-arm64", SIGN_FROM_RUN_GUARD_STEP),
+            (sign_from_run, "sign-macos-arm64", SIGN_FROM_RUN_HASH_STEP),
+        ):
+            with self.subTest(step=name_line.strip()):
+                step = workflow_step(workflow_job(workflow, job), name_line)
+                self.assertTrue(step_script(step))
+                # The `run:` key became another key whose block holds a
+                # deeper copy of the line above the same script.
+                broken = step.replace("        run: |\n", "        with:\n          script: |\n            run: |\n", 1)
+                self.assertNotEqual(step, broken)
+                with self.assertRaisesRegex(ValueError, "no step line"):
+                    step_script(broken)
+
+    def test_a_comment_left_where_a_command_was_is_not_the_command(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        sign_release = workflow_job(release, "sign-macos")
+        package = workflow_job(release, "package-linux")
+        for job, order, mark in (
+            (sign_release, SIGN_RELEASE_ORDERS[0], SIGN_RELEASE_ORDERS[0][0]),
+            (sign_release, SIGN_RELEASE_ORDERS[1], SIGN_RELEASE_ORDERS[1][1]),
+            (package, PACKAGE_LINUX_ORDER, PACKAGE_LINUX_ORDER[0]),
+        ):
+            with self.subTest(mark=mark):
+                self.assertTrue(in_code_order(job, order))
+                self.assertFalse(in_code_order(moved_after_with_comment(job, mark), order))
 
 
 class ReleaseWorkflowStructureTests(unittest.TestCase):
@@ -1461,12 +1573,38 @@ class SignFromRunWorkflowTests(unittest.TestCase):
     def test_the_run_guard_comes_before_checkout_and_download(self) -> None:
         guard = step_index(self.job, SIGN_FROM_RUN_GUARD_STEP)
         self.assertIsNone(re.search(r"(?m)^      - ", self.job[:guard]))
-        self.assertLess(guard, self.job.index("actions/checkout@"))
-        self.assertLess(guard, self.job.index("actions/download-artifact@"))
+        checkout, download = sign_from_run_fetches(self.job)
+        self.assertLess(guard, checkout)
+        self.assertLess(guard, download)
         step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
         self.assertIn("GH_TOKEN: ${{ github.token }}", step)
         self.assertIn("RUN_ID: ${{ inputs.run_id }}", step)
         self.assertIn("run-id: ${{ inputs.run_id }}", self.job)
+
+    def test_a_commented_out_checkout_download_or_signing_line_is_not_the_step(self) -> None:
+        for line, read in (
+            (SIGN_FROM_RUN_CHECKOUT, sign_from_run_fetches),
+            (SIGN_FROM_RUN_DOWNLOAD, sign_from_run_fetches),
+            (SIGN_FROM_RUN_SIGN, sign_from_run_signs),
+        ):
+            with self.subTest(line=line):
+                indent = line[: len(line) - len(line.lstrip(" "))]
+                broken = self.job.replace(line, f"{indent}# {line.lstrip(' ')}", 1)
+                self.assertNotEqual(self.job, broken)
+                with self.assertRaisesRegex(ValueError, "no step line"):
+                    read(broken)
+
+    def test_a_second_sign_step_before_the_hash_check_is_found(self) -> None:
+        hash_at = step_index(self.job, SIGN_FROM_RUN_HASH_STEP)
+        for early in (
+            '      - name: Sign early\n        run: |\n          scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/early"\n',
+            "      - name: Sign early\n        run: ./scripts/sign-and-notarize-macos.sh x\n",
+        ):
+            with self.subTest(early=early):
+                self.assertFalse(signs_only_after_hash(self.job[:hash_at] + early + self.job[hash_at:]))
+        # A comment that names the script before the hash check is no use.
+        note = "      # scripts/sign-and-notarize-macos.sh runs after the hash check\n"
+        self.assertTrue(signs_only_after_hash(self.job[:hash_at] + note + self.job[hash_at:]))
 
     def run_guard(self, fields: tuple[str, ...], run_id: str = "48386029908") -> subprocess.CompletedProcess[str]:
         script = step_script(workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP))
@@ -1542,7 +1680,7 @@ class SignFromRunWorkflowTests(unittest.TestCase):
         step = workflow_step(self.job, SIGN_FROM_RUN_HASH_STEP)
         self.assertIn("EXPECTED_SHA256: ${{ inputs.expected_sha256 }}", step)
         self.assertNotIn("manifest", step)
-        self.assertLess(step_index(self.job, SIGN_FROM_RUN_HASH_STEP), self.job.index("scripts/sign-and-notarize-macos.sh"))
+        self.assertTrue(signs_only_after_hash(self.job))
         script = step_script(step)
         expected = hashlib.sha256(b"qualified").hexdigest()
         for shipped, given, expected_exit in (

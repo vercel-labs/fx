@@ -6121,6 +6121,170 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a paced reply keeps a bold italic theme's markers, and level-6 headings that start as markers stay prose, wherever a tick ends",
+    async () => {
+      // From #6084's deep review (FXC-4335): with a quote and list marker
+      // color that sets bold and italic, the wrap took the ESC[22m in the
+      // marker's close for the whole close, and a tick between the close's
+      // SGRs dropped the marker. A level-6 heading that starts with "│ ",
+      // "• ", or "☐ " after earlier dim lines took a marker's indent,
+      // since the restore held their closed dim spans.
+      const root = mkdtempSync(join(tmpdir(), "fx-paced-themed-markers-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx", "themes"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "themes", "probe-marks.json"),
+        JSON.stringify({
+          type: "dark",
+          name: "probe-marks",
+          colors: {
+            quote: { fg: "#C86432", bg: "#0A141E", bold: true, italic: true },
+            list_marker: { fg: "#64C832", bold: true, italic: true },
+          },
+        }),
+      );
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ theme: "probe-marks" }));
+      writeFileSync(stderrPath, "");
+
+      const lines: string[] = [];
+      for (let index = 1; index <= 8; index += 1) {
+        const id = String(index).padStart(2, "0");
+        lines.push(`> - item${id} alpha beta gamma delta epsilon`);
+        lines.push(`> > - deep${id} alpha beta gamma delta`);
+        lines.push(`${index + 9}. numbered${id} alpha beta gamma`);
+        lines.push(`###### │ hrail${id} alpha beta gamma delta`);
+        lines.push(`###### • hbull${id} alpha beta gamma delta`);
+        lines.push(`###### ☐ hbox${id} alpha beta gamma delta`);
+      }
+      // Each item's rows after its first are under its text, and a
+      // heading's second row, its last two words, starts as prose does.
+      const badRows = (grid: string[]): string[] => {
+        const bad: string[] = [];
+        for (const [index, row] of grid.entries()) {
+          const next = grid[index + 1] ?? "";
+          if (/^ {2}│ • item\d\d /.test(row) && next !== "  │   delta epsilon") bad.push(`${row} / ${next}`);
+          if (/^ {2}│ │ • deep\d\d /.test(row) && next !== "  │ │   gamma delta") bad.push(`${row} / ${next}`);
+          if (/^ {3}\d\d\. numbered\d\d /.test(row) && next !== "       beta gamma") bad.push(`${row} / ${next}`);
+          if (/^ {2}[│•☐] h(rail|bull|box)\d\d /.test(row) && next !== "  gamma delta") bad.push(`${row} / ${next}`);
+        }
+        return bad;
+      };
+      const expectRows = (grid: string[]): void => {
+        expect(badRows(grid)).toEqual([]);
+        expect(grid.filter((row) => /^ {2}│ • item\d\d /.test(row)).length).toBe(8);
+        expect(grid.filter((row) => /^ {2}│ │ • deep\d\d /.test(row)).length).toBe(8);
+        expect(grid.filter((row) => /^ {3}\d\d\. numbered\d\d /.test(row)).length).toBe(8);
+        expect(grid.filter((row) => /^ {2}[│•☐] h(rail|bull|box)\d\d /.test(row)).length).toBe(24);
+      };
+
+      const held = heldFakeGatewayFinalText();
+      const gateway = startFakeGateway([() => held.response]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-paced-themed-markers-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "pacer,resize",
+        },
+        stderrPath,
+        width: 30,
+        height: 120,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Stream themed lists and headings.");
+      // Each part gets ticks of its own: the pacer shows a backlog within
+      // about 100 ms.
+      for (let index = 0; index < lines.length; index += 3) {
+        held.send(lines.slice(index, index + 3).join("\n") + "\n");
+        await Bun.sleep(150);
+      }
+      held.send("\n");
+      await session.waitForText("hbox08", TIMEOUT);
+      held.release("PACED_THEMED_DONE\n");
+      await session.waitForReplyAndTurnEnd("PACED_THEMED_DONE", TIMEOUT);
+      expectRows(await session.capturePaneGrid());
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+
+      // The transcript keeps the paced text, so a resize draws it again.
+      await session.resizeWindow(31, 120, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 1);
+      await session.resizeWindow(30, 120, 500);
+      await waitForTraceCount(tracePath, "settled_reset_committed", 2);
+      await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
+      expectRows(await session.capturePaneGrid());
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    90_000,
+  );
+
+  test(
+    "a quoted list item's link keeps no space before its close where the orphan rule drops a tab before a wide letter",
+    async () => {
+      // From #6103's deep review (FXC-4364): the orphan rule read the next
+      // row's first cell at the tab its wrap drops, as one column, so under
+      // a prefix that leaves one column it found the wide letter after the
+      // tab too wide, gave up, and the plain wrap left the link's last space
+      // inside the link, before its close.
+      const root = mkdtempSync(join(tmpdir(), "fx-orphan-wide-after-tab-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("> > > > - [\u4e16 bbbbbbb  \t](https://b.example)\u4e16\n\nOWDONE\n"),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-orphan-wide-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          COLORTERM: "truecolor",
+        },
+        stderrPath,
+        width: 13,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show a deep quoted link.");
+      await session.waitForReplyAndTurnEnd("OWDONE", TIMEOUT);
+      const escapes = await session.capturePaneEscapes();
+      expect(escapes).toContain("https://b.example");
+      const row = escapes.split("\n").find((line) => line.includes("bbbbbbb"));
+      expect(row).toBeDefined();
+      // The link closes right after its last letter on the row.
+      expect(row!.slice(row!.indexOf("bbbbbbb") + "bbbbbbb".length)).toMatch(/^\x1b\]8;;\x1b\\/);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "grow keeps the current composer at the wider terminal width",
     async () => {
       session = await launchAt(80, 30);
