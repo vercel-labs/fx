@@ -138,9 +138,15 @@ class FakeRunner:
             return self.rounds.pop(0)
         folder = cwd / "tests" / "fuzz" / "corpus" / TARGET.name
         saved = [path.read_bytes() for path in folder.iterdir()] if folder.is_dir() else []
+        saved += [pathlib.Path(path).read_bytes() for path in extra_inputs(command)]
         if self.bad_input is not None and self.bad_input in saved:
             return Outcome("error: replay failed\n", 1)
         return Outcome("", 0)
+
+
+def extra_inputs(command) -> list[str]:
+    """The files `command` replays as more saved inputs (`-Dfuzz-extra-input`)."""
+    return [arg.removeprefix("-Dfuzz-extra-input=") for arg in command if arg.startswith("-Dfuzz-extra-input=")]
 
 
 def add_runs(cache: pathlib.Path, runs: int) -> None:
@@ -321,6 +327,32 @@ class ConfirmReproducerTests(unittest.TestCase):
 
             self.assertEqual([], list(existing.iterdir()))
 
+    def test_a_candidate_is_never_in_the_source_corpus_so_a_stopped_run_leaves_none(self) -> None:
+        # FXC-4208: each candidate sat in tests/fuzz/corpus/<target>/ while its
+        # replay ran, and a run stopped then, by a kill that runs no cleanup,
+        # left it there for every later build and `zig build test` to replay.
+        # What is under the corpus while the replay runs is what a kill leaves.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            corpus = root / "tests" / "fuzz" / "corpus"
+            replays: list[tuple[list[pathlib.Path], list[bytes], bool]] = []
+
+            def stopped_in_the_replay(command, cwd, timeout):
+                extra = [pathlib.Path(path) for path in extra_inputs(command)]
+                left = [path for path in corpus.rglob("*") if path.is_file()] if corpus.exists() else []
+                replays.append((left, [path.read_bytes() for path in extra], any(path.is_relative_to(root) for path in extra)))
+                if extra or left:
+                    raise KeyboardInterrupt
+                return Outcome("", 0)
+
+            with self.assertRaises(KeyboardInterrupt):
+                confirm_reproducer(TARGET, root, [b"bad"], 60, stopped_in_the_replay)
+
+            # The replay without a candidate, then the candidate's: from a file
+            # outside the tree, with nothing under the corpus.
+            self.assertEqual([([], [], False), ([], [b"bad"], False)], replays)
+            self.assertFalse(corpus.exists())
+
     def test_no_candidate_is_blamed_when_the_replay_already_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             def always_fails(command, cwd, timeout):
@@ -439,7 +471,7 @@ class FuzzTargetTests(unittest.TestCase):
 
             result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
 
-            self.assertEqual(("build-error", 0, None), (result["status"], result["rounds"], result["saved_input"]))
+            self.assertEqual(("build-error", 0), (result["status"], result["rounds"]))
 
     def build_that_hangs(self, root: pathlib.Path) -> tuple[dict, list[list[str]], str]:
         """`fuzz_target` with a build that starts its test, which then hangs
@@ -456,33 +488,10 @@ class FuzzTargetTests(unittest.TestCase):
             result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
         return result, calls, printed.getvalue()
 
-    def test_a_saved_input_that_hangs_at_replay_in_the_build_is_a_hang_that_names_a_left_candidate(self) -> None:
+    def test_a_saved_input_that_hangs_at_replay_in_the_build_is_a_hang(self) -> None:
         # FXC-4124: the build's test replays the target's saved inputs first.
-        # A candidate that confirm_reproducer saved there, left by a run that
-        # was stopped, hung that replay, and the run said build-error, which
-        # says the target did not build.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            corpus = root / "tests" / "fuzz" / "corpus" / TARGET.name
-            corpus.mkdir(parents=True)
-            (corpus / "a-kept-one").write_bytes(b"fine")
-            (corpus / "nightly-0123456789ab").write_bytes(b"\xa7hangs")
-
-            result, calls, printed = self.build_that_hangs(root)
-
-            left = "tests/fuzz/corpus/sse_framing/nightly-0123456789ab"
-            self.assertEqual(("hang", 0, left), (result["status"], result["rounds"], result["saved_input"]))
-            self.assertEqual(result, json.loads((root / "out" / "result.json").read_text()))
-            self.assertIn(f"sse_framing: build: hang ({left})", printed)
-            # Only the build prints its commands, so only its output can say
-            # that the test started.
-            self.assertIn("--verbose", calls[0])
-            # A replay to confirm a reproducer would hang the same way before
-            # it tried one, so none runs.
-            self.assertEqual(1, len(calls))
-            self.assertIsNone(result["reproducer"])
-
-    def test_a_build_that_hangs_at_replay_with_no_left_candidate_is_a_hang_with_no_name(self) -> None:
+        # One that hung that replay made the run say build-error, which says
+        # the target did not build.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             corpus = root / "tests" / "fuzz" / "corpus" / TARGET.name
@@ -492,9 +501,16 @@ class FuzzTargetTests(unittest.TestCase):
 
             result, calls, printed = self.build_that_hangs(root)
 
-            self.assertEqual(("hang", 0, None), (result["status"], result["rounds"], result["saved_input"]))
+            self.assertEqual(("hang", 0), (result["status"], result["rounds"]))
+            self.assertEqual(result, json.loads((root / "out" / "result.json").read_text()))
             self.assertIn("sse_framing: build: hang\n", printed)
+            # Only the build prints its commands, so only its output can say
+            # that the test started.
+            self.assertIn("--verbose", calls[0])
+            # A replay to confirm a reproducer would hang the same way before
+            # it tried one, so none runs.
             self.assertEqual(1, len(calls))
+            self.assertIsNone(result["reproducer"])
 
     def test_failure_writes_the_confirmed_reproducer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -877,9 +893,6 @@ class UnreadableResultTests(unittest.TestCase):
             "reproducer as a number": json.dumps(
                 {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
             ).encode(),
-            "saved input as a number": json.dumps(
-                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 0, "saved_input": 5}
-            ).encode(),
             # The deep review of #4577: JSON's true and false load as bool,
             # which isinstance counts as int.
             "rounds as true": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": True}).encode(),
@@ -926,35 +939,21 @@ class StatusBodyTests(unittest.TestCase):
         self.assertIn("Nightly fuzzing of `url_policy` ran `url policy fuzz` with no coverage, so the fuzzer had nothing to guide its search.", body)
         self.assertNotIn("failed before it started fuzzing", body)
 
-    def test_a_saved_input_that_hangs_at_replay_names_the_file(self) -> None:
-        saved = "tests/fuzz/corpus/url_policy/nightly-0123456789ab"
-        body = issue_body({**self.RESULT, "status": "hang", "saved_input": saved}, "u", "c")
+    def test_a_build_hang_points_at_the_saved_inputs(self) -> None:
+        body = issue_body({**self.RESULT, "status": "hang"}, "u", "c")
         self.assertIn(
             "Nightly fuzzing of `url_policy` found that a saved input hangs `url policy fuzz`: "
             "the build's replay of the saved inputs ran past its time limit.",
             body,
         )
-        self.assertIn(f"- Saved input: `{saved}`", body)
+        self.assertIn("one of the files in `tests/fuzz/corpus/url_policy/` or one of the test's own seeds", body)
         self.assertIn("zig build fuzz -Dfuzz-target=url_policy", body)
         self.assertNotIn("a round ran past", body)
         self.assertNotIn("none of the recovered inputs", body)
 
-    def test_a_build_hang_with_no_left_candidate_points_at_the_saved_inputs(self) -> None:
-        body = issue_body({**self.RESULT, "status": "hang", "saved_input": None}, "u", "c")
-        self.assertIn("found that a saved input hangs `url policy fuzz`", body)
-        self.assertIn("one of the files in `tests/fuzz/corpus/url_policy/` or one of the test's own seeds", body)
-        self.assertIn("zig build fuzz -Dfuzz-target=url_policy", body)
-        self.assertNotIn("none of the recovered inputs", body)
-
-    def test_a_result_from_before_saved_input_still_reads_as_a_round_hang(self) -> None:
+    def test_a_hang_in_a_round_reads_as_a_round_hang(self) -> None:
         body = issue_body({**self.RESULT, "status": "hang", "rounds": 3}, "u", "c")
         self.assertIn("a round ran past 600 seconds", body)
-
-    def test_a_result_that_names_a_saved_input_reads_back(self) -> None:
-        result = {**self.RESULT, "status": "hang", "saved_input": "tests/fuzz/corpus/url_policy/x"}
-        with tempfile.TemporaryDirectory() as tmp:
-            (pathlib.Path(tmp) / "result.json").write_text(json.dumps(result))
-            self.assertEqual(result, fuzz_nightly.read_result(pathlib.Path(tmp), "url_policy"))
 
     def test_a_run_that_passed_touches_no_issue(self) -> None:
         action, calls = opened_issue({**self.RESULT, "status": "ok"})

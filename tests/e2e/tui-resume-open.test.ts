@@ -1910,6 +1910,35 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// A default tty is cooked and turns the typed Enter into a line feed before
+// fx sets raw mode; fx reads that line feed as the Enter it was
+// (`src/ui/terminal/cooked_typeahead.zig`).
+test.skipIf(!tmuxAvailable())(
+  "a /new and Enter typed in the cooked tty before fx sets raw mode run, and the launch prompt waits unsent in the new session (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await launchWithEarlyKeys(fixture, "/new\r");
+      await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.other);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test.skipIf(!tmuxAvailable())(
   "a folder restart after an update replaced the running fx on disk starts the installed fx in the session's folder (D112)",
   async () => {

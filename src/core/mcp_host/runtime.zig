@@ -178,14 +178,14 @@ fn noteSubmitCancel() void {
 }
 
 /// Test only: how many cancels a `submit` caught while it waited for the owner, for `submitCanceledSince`.
-pub fn submitCancels() u32 {
+fn submitCancels() u32 {
     if (!builtin.is_test) @compileError("submitCancels is for tests");
     return submit_cancels.load(.acquire);
 }
 
 /// Test only: waits until a `submit` caught a cancel while it waited for the owner after `submitCancels` was
 /// `count`, at most `limit_ms`; whether one did.
-pub fn submitCanceledSince(count: u32, limit_ms: i64) bool {
+fn submitCanceledSince(count: u32, limit_ms: i64) bool {
     if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
     const deadline = io_mod.milliTimestamp() + limit_ms;
     while (true) {
