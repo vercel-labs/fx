@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import has_line, header_line, step_end, step_index, top_level_block, workflow_job
+from scripts.tests.workflow_text import first_code_line, has_line, header_line, step_end, step_index, top_level_block, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -426,6 +426,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+RESOLVE_STEP = "      - name: Resolve channel and version\n"
+
+
+def checkout_reads_requested_tag(job: str) -> bool:
+    """Whether a line before the step that resolves the channel, and so in
+    the checkout, names `inputs.tag`. The step is read from its whole name
+    line, and a comment that names the input is not the checkout's ref."""
+    return first_code_line(job, "inputs.tag", 0, step_index(job, RESOLVE_STEP)) != -1
+
+
 class StableTagDispatchTests(unittest.TestCase):
     """A stable publish can run by hand from a release tag that is no longer
     main's newest commit, as when main moves on before libfx is published."""
@@ -462,7 +472,16 @@ class StableTagDispatchTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", self.script], cwd=self.repo, env=env, capture_output=True, text=True)
 
     def test_the_checkout_uses_the_requested_tag(self) -> None:
-        self.assertIn("inputs.tag", self.job.split("Resolve channel and version")[0])
+        self.assertTrue(checkout_reads_requested_tag(self.job))
+
+    def test_a_comment_that_names_the_tag_is_not_the_checkout_ref(self) -> None:
+        # The deep review of #6122: the checkout's ref lost the input, and a
+        # comment before the step still named it.
+        resolve = step_index(self.job, RESOLVE_STEP)
+        before, after = self.job[:resolve], self.job[resolve:]
+        broken = before.replace("inputs.tag", "github.ref") + "      # The checkout reads inputs.tag.\n" + after
+        self.assertNotIn("inputs.tag", before.replace("inputs.tag", "github.ref"))
+        self.assertFalse(checkout_reads_requested_tag(broken))
 
     def test_a_stable_publish_from_its_own_tag_passes(self) -> None:
         result = self.run_script("stable", f"v{VERSION}")

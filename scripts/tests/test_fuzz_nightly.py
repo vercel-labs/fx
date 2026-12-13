@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
-from scripts.tests.imported_helpers import imported_helpers, pull_request_paths
+from scripts.tests.imported_helpers import covered, imported_helpers, pull_request_paths, scripts_run_by
 from scripts.fuzz_nightly import (
     COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
@@ -1101,6 +1101,13 @@ class WorkflowPathTests(unittest.TestCase):
         for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
             with self.subTest(workflow=workflow):
                 self.assertEqual([], sorted(helpers - set(pull_request_paths(workflow))))
+
+    def test_each_fuzz_workflow_starts_for_every_script_it_runs(self) -> None:
+        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+            with self.subTest(workflow=workflow):
+                runs = scripts_run_by(workflow)
+                self.assertEqual({"scripts/fuzz_nightly.py"}, runs)
+                self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
 
 
 if __name__ == "__main__":

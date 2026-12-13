@@ -69,7 +69,8 @@
 # src/core/session_manager/log.zig and storage.zig, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
 # tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
-# tests/evals/eval-helpers.ts, and tests/e2e/fixtures/mcp-modern-http.ts.
+# tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts, and
+# tests/e2e/fixtures/shared-helpers.ts.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
@@ -103,8 +104,9 @@
 #
 # All seven run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, scripts/ci-diff-base.sh, which picks
-# the base it diffs against, or scripts/download-tla2tools.sh, which every one
-# of them runs to fetch TLC. A change to shared code the checks also run, such
+# the base it diffs against, or scripts/download-tla2tools.sh and the
+# scripts/download-verified.sh it runs, which every one of them uses to fetch
+# TLC. A change to shared code the checks also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
@@ -208,7 +210,7 @@ while IFS= read -r -d '' path; do
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;
-    scripts/download-tla2tools.sh)
+    scripts/download-tla2tools.sh | scripts/download-verified.sh)
       require_all "$path: the model checks' TLC download changed" ;;
     sdk/*)
       require_libfx "$path: libfx SDK changed" ;;
@@ -311,6 +313,8 @@ while IFS= read -r -d '' path; do
     tests/e2e/saved-sessions.ts)
       require_subagent "$path: a file the accepted-input driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
+    tests/e2e/fixtures/shared-helpers.ts)
+      require_subagent "$path: a file the subagent view waits driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac

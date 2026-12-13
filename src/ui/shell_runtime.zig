@@ -688,9 +688,10 @@ pub fn presentActiveToolCancelling(alloc: Allocator, shell: anytype) !bool {
 
 pub const CancelQuestion = transcript_runtime.CancelQuestion;
 
-pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !void {
-    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return;
-    try shell.writeTurnCancelling(alloc, metrics, question);
+/// The entry id of the "Cancelling…" line, or 0 when the shell writes none.
+pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !u32 {
+    if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return 0;
+    return shell.writeTurnCancelling(alloc, metrics, question);
 }
 
 pub fn writeTurnCancellation(

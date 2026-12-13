@@ -1698,6 +1698,21 @@ pub const WorkerRuntime = struct {
         return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
     }
 
+    /// The turn that began last, or 0 before any began.
+    pub fn lastBegunTurn(self: *WorkerRuntime) u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_begun_turn_id;
+    }
+
+    /// Whether turn `turn_id` runs now: it began and has not finished.
+    pub fn turnRuns(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_processing and self.active_turn_id == turn_id;
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
     fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
         self.active_turn_id = turn_id;
