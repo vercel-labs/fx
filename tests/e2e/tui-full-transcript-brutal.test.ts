@@ -1677,7 +1677,7 @@ test.skipIf(!tmuxAvailable())(
           minimumHistoryLines: 50_000,
           startupWaitMs: 0,
         });
-        await waitForTraceAfter(paths.resumedTracePath, 0, ["resumed history owed rows="]);
+        await waitForTraceAfter(paths.resumedTracePath, 0, ["unwritten flow owed rows="]);
         const traceStart = traceSize(paths.resumedTracePath);
         session.sendKeysImmediate(["C-o"]);
         const trace = await waitForTraceAfter(paths.resumedTracePath, traceStart, [
