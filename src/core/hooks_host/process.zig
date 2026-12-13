@@ -8,6 +8,7 @@ const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const live_groups = @import("live_groups.zig");
 const process_group = @import("../shared/process_group.zig");
 const close_latch = @import("../shared/close_latch.zig");
@@ -83,7 +84,7 @@ pub fn run(
         .pgid = 0,
     }, .{ .owner = owner }) catch |err| switch (err) {
         error.TooManyChildren => return refuseFull(alloc, request.argv),
-        else => return .{ .spawn_failed = try fmt_rt.allocPrint(alloc, "{s}: {s}", .{ request.argv[0], @errorName(err) }) },
+        else => return .{ .spawn_failed = try alloc.print("{s}: {f}", .{ request.argv[0], error_words.of(err) }) },
     };
     var child = spawned.child;
     const slot = spawned.slot;
@@ -950,7 +951,8 @@ test "a hook that cannot start says why" {
     });
     defer freeResult(alloc, result);
 
-    try std.testing.expect(std.mem.find(u8, result.spawn_failed, "/nonexistent/fx-hook") != null);
+    // The program and why it did not start, in words (`error_words`).
+    try std.testing.expectEqualStrings("/nonexistent/fx-hook: the file was not found", result.spawn_failed);
 }
 
 test "a hook that ignores a large input does not deadlock" {
