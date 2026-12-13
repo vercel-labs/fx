@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { shownFileState } from "./fixtures/shared-helpers";
 
 // Whether the process `pid` still runs, for tests that check one.
 //
@@ -68,7 +70,9 @@ export async function pidWrittenTo(path: string, options: { stale?: number; time
     const text = pidFileText(path);
     const pid = /^\d+\n$/.test(text) ? Number(text) : NaN;
     if (signalableProcessId(pid) && pid !== options.stale) return pid;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for a pid in ${path}; it holds ${JSON.stringify(text)}`);
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for a pid in ${path}; it holds ${JSON.stringify(text)}; its folder holds:\n${shownFileState(dirname(path))}`);
+    }
     await Bun.sleep(25);
   }
 }

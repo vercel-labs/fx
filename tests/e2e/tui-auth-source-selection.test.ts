@@ -44,6 +44,7 @@ import {
 import { spawnFx } from "./fx-spawn";
 import { completion } from "./fixtures/chat-completions";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1844,11 +1845,7 @@ async function waitForCodexRevocations(count: number): Promise<void> {
 
 /** Waits until `path` is gone, as a kept sign-out's record is once revoked. */
 async function waitForRemoval(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (existsSync(path)) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${path} to be removed`);
-    await Bun.sleep(20);
-  }
+  await waitForFileState(path, (state) => state === null, { timeoutMs: TIMEOUT, pollMs: 20, describe: "its removal" });
 }
 
 /** Writes a record of kept sign-outs, as `pending_revocation.zig` keeps it. */
@@ -7195,11 +7192,7 @@ tmuxTest(
     await pickModelFromCard(card);
     // Main's working line names the subagents it waits on, so the hook's own
     // file shows that the check runs.
-    const deadline = Date.now() + TIMEOUT;
-    while (!existsSync(join(workspace, "hook-started"))) {
-      if (Date.now() > deadline) throw new Error("the PreModelSwitch hook never started");
-      await Bun.sleep(25);
-    }
+    await waitForPath(join(workspace, "hook-started"), TIMEOUT);
 
     // The held pick stands where alpha's picker stood: beta's card is not lent
     // beside it, the footer names beta, and the keys reach the composer.
