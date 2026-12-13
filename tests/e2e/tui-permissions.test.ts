@@ -31,7 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
-import { stopBusyReader } from "./busy-terminal";
+import { NONBLOCKING_TTY, stopBusyReader } from "./busy-terminal";
 import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
@@ -2424,11 +2424,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     TIMEOUT,
   );
 });
-
-/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx, as a tty
-/// another program left that way is: when tmux does not read fast enough,
-/// fx's writes stop part way with `EAGAIN`.
-const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
 
 /// CPU seconds `pid` has used, from `/proc` on Linux and `ps` elsewhere.
 function cpuSeconds(pid: number): number {
