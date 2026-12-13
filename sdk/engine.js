@@ -2315,47 +2315,50 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return Promise.reject(new Error("no prompt is running"));
       }
       if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
-      // One open steer per id, as the native core queues them (`src/acp/libfx_steering.zig`).
-      const previous = steers.get(id);
-      if (previous?.open) return Promise.reject(new Error("Invalid or repeated input id"));
-      if (previous) forgetSteer(id);
-      const local = { sent: false, withdrawn: false, taken: false, calls: 0, open: true };
+      // A steer id names one input of the turn, as the journal folds a turn's
+      // inputs (`src/core/agent/runtime/journal.zig` input_accepted): open,
+      // taken, or withdrawn, it is free again only in the next turn.
+      if (steers.has(id)) return Promise.reject(new Error("Invalid or repeated input id"));
+      const bytes = resolvePromptStart ? encoder.encode(text).length : 0;
+      if (resolvePromptStart && (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes)) {
+        return Promise.reject(new Error("steering queue is full"));
+      }
+      const local = { sent: false, withdrawn: false, taken: false, calls: 0 };
       steers.set(id, local);
+      // A steer refused before the core accepted it holds no id in the turn.
+      const refused = (error) => {
+        if (steers.get(id) === local) steers.delete(id);
+        throw error;
+      };
       const apply = () => {
-        if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
         if (finished || cancelled || activeTurn !== turn) {
           return Promise.reject(new Error("no prompt is running"));
         }
         if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
+        local.sent = true;
+        let sent;
         try {
-          local.sent = true;
-          const sent = typeof runtime.steer === "function"
+          sent = typeof runtime.steer === "function"
             ? Promise.resolve(runtime.steer(text, id))
             : request("libfx/steer", { sessionId, text, id });
-          return readsInputs(id, local, sent.then(() => takenSteer(id, local)).then(
-            () => ({ id }),
-            (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
-          ));
         } catch (error) {
-          return Promise.reject(error);
+          sent = Promise.reject(error);
         }
+        return readsInputs(id, local, sent.then(() => takenSteer(id, local), refused).then(
+          () => ({ id }),
+          (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
+        ));
       };
-      const enqueue = () => {
-        if (!resolvePromptStart) return apply();
-        const bytes = encoder.encode(text).length;
-        if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-          return Promise.reject(new Error("steering queue is full"));
-        }
-        pendingSteeringCount++;
-        pendingSteeringBytes += bytes;
-        return promptStarted.then((started) => {
-          // Withdrawn during image preparation: it never reached the core.
-          if (local.withdrawn) return { id, withdrawn: true };
-          if (coreExitError && !cancelled) throw coreExitError;
-          return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
-        }).finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
-      };
-      return enqueue().finally(() => { local.open = false; });
+      if (!resolvePromptStart) return apply();
+      pendingSteeringCount++;
+      pendingSteeringBytes += bytes;
+      return promptStarted.then((started) => {
+        // Withdrawn during image preparation: it never reached the core.
+        if (local.withdrawn) return { id, withdrawn: true };
+        if (coreExitError && !cancelled) throw coreExitError;
+        return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
+      }).catch((error) => (local.sent ? Promise.reject(error) : refused(error)))
+        .finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
     };
     const toolControllers = new Set();
     let finished = false;
