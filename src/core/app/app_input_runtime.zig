@@ -23580,6 +23580,29 @@ test "app_input_runtime after an undone paste that started with a space, a typed
     try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
 }
 
+test "app_input_runtime an image path one byte longer than the room after an image is refused, as anywhere else" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "second.png");
+    const path = try realTmpPath(alloc, &tmp, "second.png");
+    defer alloc.free(path);
+
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    try stageImageWithItsSeparator(&app);
+    // The capture holds one byte more than the room after an image's own
+    // separator, for a leading space; this path has none.
+    try app.input_runtime.paste.buffer.appendSlice(alloc, path);
+
+    try Runtime(FakeSubmitApp).finalizePastedBlock(&app, (&app).agent(), "[Image #1] ".len + path.len - 1);
+
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try expectValidImageTokens(&app, 1);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.items.len);
+    try std.testing.expectEqualStrings("input", app.notice_topic.items);
+}
+
 test "app_input_runtime a bracketed paste that starts with a space after an image fits at the exact limit, and one byte past it does not" {
     const alloc = std.testing.allocator;
     const limit = "[Image #1] hello".len;

@@ -243,9 +243,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// The bytes a composer paste may hold: the draft's room, and one
         /// more right after an image's own separator, which takes the
-        /// paste's first space (`pastedTextAtCursor`). The insert checks the
-        /// limit again on the text that lands, so a paste without that space
-        /// cannot pass the limit by this byte.
+        /// paste's first space (`pastedTextAtCursor`). `finalizePastedBlock`
+        /// refuses a paste whose text without that space still passes the
+        /// room, so the byte serves only that space.
         fn composerPasteRoom(app: *App, agent: *AppAgent, max_input_len: usize) usize {
             const room = app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len);
             if (app.input_runtime.edit_state.selectionRange() != null) return room;
@@ -754,6 +754,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (pasted.len == 0) {
                 debug_trace.logf("input", "composer paste took the image separator bytes=1", .{});
                 app.input_runtime.paste.buffer.clearRetainingCapacity();
+                return;
+            }
+            // The capture's extra byte after an image's separator is only for
+            // the space that separator takes (`composerPasteRoom`).
+            if (pasted.len > app.input_runtime.replacementState(&agent.pending_images).availableBytesForSelectionOrInsertion(max_input_len)) {
+                const attempted_bytes = app.input_runtime.paste.buffer.items.len;
+                debug_trace.logf("input", "composer paste dropped bytes={d} reason=input_limit", .{attempted_bytes});
+                app.input_runtime.paste.buffer.clearRetainingCapacity();
+                try input_limit_feedback.report(App, app, .composer, attempted_bytes);
                 return;
             }
 
