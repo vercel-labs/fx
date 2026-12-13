@@ -533,6 +533,25 @@ fn parkEarlierCancelNotice(agent: anytype, notice: CancelNotice) void {
     debug_trace.logf("interrupt", "cancel notice waits below a later turn turn_id={d}", .{notice.turn_id});
 }
 
+test "a cancel takes the slot and parks the earlier turn's notice, but a second earlier notice keeps saying Cancelling while one already waits (D108)" {
+    var agent: struct { cancel_notice: ?CancelNotice = null, closing_cancel_notice: ?CancelNotice = null } = .{};
+    agent.cancel_notice = .{ .turn_id = 40, .shown_on = .line };
+    takeCancelNotice(&agent, .{ .turn_id = 41, .shown_on = .line });
+    try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notice.?.turn_id);
+    try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn_id);
+
+    // Turn 40's notice waits below the later turns, so turn 41's notice
+    // stays where its rows are and turn 40's is never replaced.
+    takeCancelNotice(&agent, .{ .turn_id = 42, .shown_on = .line });
+    try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notice.?.turn_id);
+    try std.testing.expectEqual(@as(u64, 42), agent.cancel_notice.?.turn_id);
+
+    // A second press for the same turn keeps that turn's notice.
+    takeCancelNotice(&agent, .{ .turn_id = 42, .shown_on = .tool_rows });
+    try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notice.?.turn_id);
+    try std.testing.expect(agent.cancel_notice.?.shown_on == .tool_rows);
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};

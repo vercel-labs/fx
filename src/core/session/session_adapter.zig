@@ -13670,8 +13670,9 @@ test "a cancel that comes while a turn's reopening write runs finds the turn not
 
 test "a side write of a turn never lands in another turn's open log turn (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` SideWrite, MarkOnlyCancelled:
-    // the request's record, the yield marker, a model recovery status, and a
-    // bridge call each go into the writer's own log turn or nowhere.
+    // the request's record, the yield marker, a model recovery status, a
+    // bridge call, and a start capture each go into the writer's own log
+    // turn or nowhere.
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -13689,7 +13690,11 @@ test "a side write of a turn never lands in another turn's open log turn (D108)"
     try testing.expect(!try s.markYielded());
     try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited }));
     try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
-    for ([_][]const u8{ recovery_type, yielded_type, model_recovery_type, bridge_call_type }) |item_type| {
+    // Turn 1's log turn opened before any capture token, so turn 2's token
+    // names it, yet turn 2's start capture still waits for its own turn.
+    const token = s.beginCaptureTurn();
+    try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
+    for ([_][]const u8{ recovery_type, yielded_type, model_recovery_type, bridge_call_type, workspace_capture_type }) |item_type| {
         try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), item_type));
     }
     // Turn 1's own writes still land in its log turn.
