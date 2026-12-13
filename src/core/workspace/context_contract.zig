@@ -287,10 +287,12 @@ pub const LaterContextInput = struct {
 
 /// The stamp (`InstructionFiles.sourceStamp`) of a rule file a selection
 /// delivered, taken before fx read it, so an edit made during the read still
-/// shows as a change later. Owns `path`.
+/// shows as a change later. A host file's stamp is a read of its own, so the
+/// gather keeps the text it sent instead, with stamp 0. Owns `path` and `text`.
 pub const RuleStamp = struct {
     path: []u8,
     stamp: u64,
+    text: ?[]u8 = null,
 };
 
 /// The copy of a rule file that a conversation holds. Borrowed.
@@ -620,7 +622,10 @@ fn freeRuleCopies(alloc: Allocator, copies: []RuleCopy) void {
 }
 
 fn freeRuleStamps(alloc: Allocator, stamps: []RuleStamp) void {
-    for (stamps) |entry| alloc.free(entry.path);
+    for (stamps) |entry| {
+        alloc.free(entry.path);
+        if (entry.text) |text| alloc.free(text);
+    }
     if (stamps.len > 0) alloc.free(stamps);
 }
 
@@ -629,11 +634,16 @@ fn dupeRuleStamps(alloc: Allocator, stamps: []const RuleStamp) Allocator.Error![
     const result = try alloc.alloc(RuleStamp, stamps.len);
     var initialized: usize = 0;
     errdefer {
-        for (result[0..initialized]) |entry| alloc.free(entry.path);
+        for (result[0..initialized]) |entry| {
+            alloc.free(entry.path);
+            if (entry.text) |text| alloc.free(text);
+        }
         alloc.free(result);
     }
     for (stamps, result) |entry, *copy| {
-        copy.* = .{ .path = try alloc.dupe(u8, entry.path), .stamp = entry.stamp };
+        const path = try alloc.dupe(u8, entry.path);
+        errdefer alloc.free(path);
+        copy.* = .{ .path = path, .stamp = entry.stamp, .text = if (entry.text) |text| try alloc.dupe(u8, text) else null };
         initialized += 1;
     }
     return result;

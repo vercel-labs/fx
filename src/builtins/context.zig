@@ -230,6 +230,11 @@ const StampedSource = struct {
     stamp: u64,
 };
 
+const StampedBody = struct {
+    source: []const u8,
+    body: []const u8,
+};
+
 const SelectionScratch = struct {
     arena: Allocator,
     remind_sources: []const []const u8 = &.{},
@@ -242,11 +247,18 @@ const SelectionScratch = struct {
     notices: std.ArrayList([]const u8) = .empty,
     omission_summary: context_contract.ContextOmissionSummaryBuilder = .{},
     read_stamps: std.ArrayList(StampedSource) = .empty,
+    /// The text the initial gather read from each host file, which stands in
+    /// for its stamp (`context_contract.RuleStamp`).
+    host_bodies: std.ArrayList(StampedBody) = .empty,
+
+    fn keepHostBody(self: *SelectionScratch, options: SelectionOptions, source: []const u8, body: []const u8) !void {
+        if (!options.initial or options.instruction_files != .host) return;
+        try self.host_bodies.append(self.arena, .{ .source = source, .body = body });
+    }
 
     /// Stamps a local `source` before the selection reads it, so an edit made
     /// during the read shows as a change at a later turn. A host file's stamp
-    /// is a read of its own, so it is stamped only once delivered
-    /// (`deliveredStamp`).
+    /// is a read of its own, so a host file gets none here (`keepHostBody`).
     fn stampBeforeRead(self: *SelectionScratch, options: SelectionOptions, source: []const u8) !void {
         if (options.instruction_files != .filesystem) return;
         for (self.read_stamps.items) |entry| {
@@ -438,6 +450,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null)) {
                 .body => |body| {
                     if (!try mayLoadInstruction(arena, &scratch, options, candidate.source, load_reason)) continue;
+                    try scratch.keepHostBody(options, candidate.source, body.text);
                     candidate.body = body.text;
                     candidate.observed_bytes = body.observed_bytes;
                     candidate.distance = minimumDistance(candidate.scope, scratch.ranking_endpoints.items);
@@ -534,9 +547,9 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         }
     }
     if (options.initial) {
-        result.rule_stamps = try deliveredRuleStamps(alloc, arena, options.instruction_files, scratch.delivered_sources.items, scratch.read_stamps.items);
+        result.rule_stamps = try deliveredRuleStamps(alloc, scratch.delivered_sources.items, scratch.read_stamps.items, scratch.host_bodies.items);
     } else {
-        result.delivered_rules = try deliveredRuleCopies(alloc, arena, options.instruction_files, selected, scratch.read_stamps.items);
+        result.delivered_rules = try deliveredRuleCopies(alloc, selected, scratch.read_stamps.items);
     }
     result.delivered_sources = try dupeOwnedStringSlice(alloc, scratch.delivered_sources.items);
     result.evaluated_endpoints = try dupeOwnedStringSlice(alloc, scratch.evaluated_endpoints.items);
@@ -565,24 +578,32 @@ fn renderRuleReminders(alloc: Allocator, root: []const u8, sources: []const []co
     return out.toOwnedSlice();
 }
 
-/// One stamp per delivered source, in the delivered order: the one taken
-/// before the read, or for a host file one taken now. Caller owns the result.
+/// One entry per delivered source, in the delivered order: the stamp taken
+/// before the read, or for a host file the text it read. Caller owns the
+/// result.
 fn deliveredRuleStamps(
     alloc: Allocator,
-    arena: Allocator,
-    files: context_contract.InstructionFiles,
     delivered: []const []const u8,
     stamps: []const StampedSource,
+    host_bodies: []const StampedBody,
 ) Allocator.Error![]context_contract.RuleStamp {
     if (delivered.len == 0) return &.{};
     const result = try alloc.alloc(context_contract.RuleStamp, delivered.len);
     var initialized: usize = 0;
     errdefer {
-        for (result[0..initialized]) |entry| alloc.free(entry.path);
+        for (result[0..initialized]) |entry| {
+            alloc.free(entry.path);
+            if (entry.text) |text| alloc.free(text);
+        }
         alloc.free(result);
     }
     for (delivered, result) |source, *entry| {
-        entry.* = .{ .path = try alloc.dupe(u8, source), .stamp = deliveredStamp(arena, files, source, stamps) };
+        const path = try alloc.dupe(u8, source);
+        errdefer alloc.free(path);
+        const text: ?[]u8 = for (host_bodies) |kept| {
+            if (std.mem.eql(u8, kept.source, source)) break try alloc.dupe(u8, kept.body);
+        } else null;
+        entry.* = .{ .path = path, .stamp = deliveredStamp(source, stamps), .text = text };
         initialized += 1;
     }
     return result;
@@ -592,8 +613,6 @@ fn deliveredRuleStamps(
 /// the result.
 fn deliveredRuleCopies(
     alloc: Allocator,
-    arena: Allocator,
-    files: context_contract.InstructionFiles,
     selected: []const *RuleCandidate,
     stamps: []const StampedSource,
 ) Allocator.Error![]context_contract.RuleCopy {
@@ -611,18 +630,19 @@ fn deliveredRuleCopies(
         const path = try alloc.dupe(u8, candidate.source);
         errdefer alloc.free(path);
         const text = try alloc.dupe(u8, candidate.body.?);
-        entry.* = .{ .path = path, .stamp = deliveredStamp(arena, files, candidate.source, stamps), .text = text };
+        entry.* = .{ .path = path, .stamp = deliveredStamp(candidate.source, stamps), .text = text };
         initialized += 1;
     }
     return result;
 }
 
-/// The stamp taken before `source` was read, or for a host file one taken now.
-fn deliveredStamp(arena: Allocator, files: context_contract.InstructionFiles, source: []const u8, stamps: []const StampedSource) u64 {
+/// The stamp taken before `source` was read, or 0 for a host file, which
+/// the selection does not stamp.
+fn deliveredStamp(source: []const u8, stamps: []const StampedSource) u64 {
     for (stamps) |stamped| {
         if (std.mem.eql(u8, stamped.source, source)) return stamped.stamp;
     }
-    return files.sourceStamp(arena, source);
+    return 0;
 }
 
 /// Where a rule file comes from, which decides its block, its hook reason,
@@ -738,6 +758,8 @@ fn selectRuleUpdatesWithHome(
                 continue;
             },
         };
+        // A folder swapped while the file was read is caught here too.
+        if (files == .filesystem and !try folderStillCanonical(arena, held.path)) continue;
         if (!try mayLoadInstruction(arena, &scratch, options, held.path, kind.loadReason())) continue;
         try copies.append(arena, .{ .path = held.path, .stamp = current, .text = body.text });
         switch (try rule_updates.planAfterRead(arena, view, current, body.text)) {
@@ -889,6 +911,7 @@ fn loadRuleForSelection(
                 if (!try mayLoadInstruction(arena, scratch, options, source, reason)) return null;
             }
             try scratch.addDelivered(source);
+            try scratch.keepHostBody(options, source, body.text);
             return .{ .source = source, .body = body.text, .observed_bytes = body.observed_bytes };
         },
         .missing, .blank => return null,
@@ -2853,9 +2876,6 @@ const FakeInstructionHost = struct {
 
     var files: []const File = &.{};
     var failure: ?context_contract.InstructionFileError = null;
-    /// Rule reads, and the length the last one asked for. A stamp read asks
-    /// for the reader's whole limit (`InstructionFiles.sourceStamp`) and
-    /// counts in neither.
     var reads: usize = 0;
     var last_max_bytes: usize = 0;
 
@@ -2866,10 +2886,8 @@ const FakeInstructionHost = struct {
     } };
 
     fn read(alloc: Allocator, path: []const u8, max_bytes: usize) context_contract.InstructionFileError!?context_contract.InstructionFile {
-        if (max_bytes != reader.max_read_bytes) {
-            reads += 1;
-            last_max_bytes = max_bytes;
-        }
+        reads += 1;
+        last_max_bytes = max_bytes;
         if (failure) |err| return err;
         for (files) |file| {
             if (!std.mem.eql(u8, file.path, path)) continue;
@@ -3183,6 +3201,27 @@ test "host instruction reads ask for no more than the host read bound" {
     )) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("RULE", rule.body);
     try std.testing.expectEqual(@as(usize, 64), FakeInstructionHost.last_max_bytes);
+}
+
+test "a host gather keeps each rule file's text instead of stamping it with a second read" {
+    const alloc = std.testing.allocator;
+    FakeInstructionHost.reset(&.{
+        .{ .path = "/home/visitor/.fx/AGENTS.md", .content = "GLOBAL_HOST_RULE\n" },
+        .{ .path = "/workspace/AGENTS.md", .content = "PROJECT_HOST_RULE\n" },
+    });
+    defer FakeInstructionHost.reset(&.{});
+
+    var context = try gatherProjectContext(alloc, .{
+        .workspace_root = "/workspace",
+        .instruction_files = FakeInstructionHost.instruction_files,
+    });
+    defer context.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), FakeInstructionHost.reads);
+    try std.testing.expectEqual(@as(usize, 2), context.rule_stamps.len);
+    try std.testing.expectEqualStrings("/home/visitor/.fx/AGENTS.md", context.rule_stamps[0].path);
+    try std.testing.expectEqual(@as(u64, 0), context.rule_stamps[0].stamp);
+    try std.testing.expectEqualStrings("GLOBAL_HOST_RULE", context.rule_stamps[0].text.?);
+    try std.testing.expectEqualStrings("PROJECT_HOST_RULE", context.rule_stamps[1].text.?);
 }
 
 test "host instruction files load scoped rules for later targets" {

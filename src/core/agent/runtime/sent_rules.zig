@@ -37,12 +37,13 @@ pub const SentRules = struct {
     }
 
     /// Keeps `text` as the instructions' project rules, and starts the
-    /// copies from the stamps the gather took. Copies `text` and the paths.
+    /// copies from what the gather recorded: each file's stamp, or for a host
+    /// file the text it sent. Copies `text` and the entries.
     pub fn take(self: *SentRules, alloc: Allocator, text: []const u8, stamps: []const context_contract.RuleStamp) Allocator.Error!void {
         self.clear(alloc);
         errdefer self.clear(alloc);
         self.instructions = try alloc.dupe(u8, text);
-        for (stamps) |entry| try self.put(alloc, entry.path, entry.stamp, null);
+        for (stamps) |entry| try self.put(alloc, entry.path, entry.stamp, entry.text);
     }
 
     pub fn holds(self: *const SentRules, path: []const u8) bool {

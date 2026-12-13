@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 /// The copy of a rule file that the conversation holds.
 pub const Held = struct {
     /// The file's stamp when fx read the copy (`InstructionFiles.sourceStamp`),
-    /// or 0 when the file did not exist.
+    /// or 0 when the file did not exist or fx has its text but no stamp.
     stamp: u64,
     /// The text fx sent, or null when fx knows the stamp but not the text.
     text: ?[]const u8,
@@ -26,7 +26,7 @@ pub const Check = enum {
 };
 
 pub fn check(held: Held, current_stamp: u64) Check {
-    if (current_stamp == 0) return if (held.stamp == 0) .keep else .deleted;
+    if (current_stamp == 0) return if (held.stamp == 0 and held.text == null) .keep else .deleted;
     if (current_stamp != held.stamp) return .read;
     // Same file, but fx has no text to diff against later.
     return if (held.text == null) .read else .keep;
@@ -113,6 +113,9 @@ test "check keeps a current copy and reads a changed or textless one" {
     try std.testing.expectEqual(Check.deleted, check(.{ .stamp = 7, .text = text }, 0));
     try std.testing.expectEqual(Check.keep, check(.{ .stamp = 0, .text = null }, 0));
     try std.testing.expectEqual(Check.read, check(.{ .stamp = 0, .text = null }, 5));
+    // A copy fx has the text of but no stamp, as a host file's.
+    try std.testing.expectEqual(Check.read, check(.{ .stamp = 0, .text = text }, 5));
+    try std.testing.expectEqual(Check.deleted, check(.{ .stamp = 0, .text = text }, 0));
 }
 
 test "planAfterRead sends nothing for the same text and a diff for a small change" {
@@ -142,6 +145,7 @@ test "planAfterRead without held text records an unchanged file and sends a chan
     try std.testing.expectEqual(Note.none, try planAfterRead(arena, .{ .stamp = 4, .text = null }, 4, "rules"));
     try std.testing.expectEqual(Note.whole, try planAfterRead(arena, .{ .stamp = 4, .text = null }, 5, "rules"));
     try std.testing.expectEqual(Note.whole, try planAfterRead(arena, .{ .stamp = 0, .text = null }, 5, "new file"));
+    try std.testing.expectEqual(Note.none, try planAfterRead(arena, .{ .stamp = 0, .text = "rules" }, 5, "rules"));
 }
 
 test "applying lineDiff to the old text gives the new text" {

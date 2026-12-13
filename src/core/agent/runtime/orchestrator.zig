@@ -4467,7 +4467,8 @@ fn commitRulesNote(
 }
 
 /// The stamp the selection took before it read `source`, so the saved note
-/// and the model's copy agree; one taken now when the selection has none.
+/// and the model's copy agree; one taken now when the selection has none, as
+/// for a host file.
 fn deliveredRuleStamp(
     arena: Allocator,
     instruction_files: context_contract.InstructionFiles,
@@ -4475,7 +4476,7 @@ fn deliveredRuleStamp(
     source: []const u8,
 ) u64 {
     for (delivered) |copy| {
-        if (std.mem.eql(u8, copy.path, source)) return copy.stamp;
+        if (std.mem.eql(u8, copy.path, source) and copy.stamp != 0) return copy.stamp;
     }
     return instruction_files.sourceStamp(arena, source);
 }
