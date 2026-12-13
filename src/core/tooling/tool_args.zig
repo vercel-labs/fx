@@ -104,6 +104,32 @@ pub fn nullablePlaceholderStringArg(args: std.json.ObjectMap, key: []const u8) ?
     return text;
 }
 
+/// The shell command a monitor start runs, or null when it starts a reminder:
+/// no command, a null placeholder such as "null" or " NULL ", or only spaces.
+/// The monitor tool runs by this reading, and admission, presentation, and
+/// preparation read a start the same way, so none of them can take a reminder
+/// for a command (`vercel-labs/fx/116`). Borrows from `args`.
+pub fn monitorStartCommand(args: std.json.ObjectMap) ?[]const u8 {
+    return monitorStartCommandText(optionalStringArg(args, "command") orelse return null);
+}
+
+/// The same reading of a start's command text, for a caller that holds the
+/// text, such as the transcript, which reads arguments without parsing them.
+pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
+    if (isNullPlaceholderText(command)) return null;
+    if (std.mem.trim(u8, command, " \t\r\n").len == 0) return null;
+    return command;
+}
+
+/// The input a shell `interact` call sends, as the shell reads it: none for
+/// no `chars`, an empty one, or a null placeholder, which the shell drops
+/// before it runs (src/tools/shell/shell.zig elideKnownNullFields). Borrows
+/// from `args`.
+pub fn shellInteractChars(args: std.json.ObjectMap) ?[]const u8 {
+    const chars = nullablePlaceholderStringArg(args, "chars") orelse return null;
+    return if (chars.len == 0) null else chars;
+}
+
 pub fn optionalBoolArg(args: std.json.ObjectMap, key: []const u8) ?bool {
     const value = args.get(key) orelse return null;
     if (value != .bool) return null;
@@ -253,6 +279,29 @@ test "null placeholder reads treat textual nulls as absent" {
     try std.testing.expectEqualStrings("echo null", nullablePlaceholderStringArg(args, "command").?);
     try std.testing.expectEqualStrings("nullify", nullablePlaceholderStringArg(args, "dir").?);
     try std.testing.expectEqualStrings("null", optionalStringArg(args, "cwd").?);
+}
+
+test "a monitor start's command and a shell interact's chars read as their tools read them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "null", " NULL ", "\tnull\n", "", "  ", "\r\n" }) |text| {
+        try std.testing.expectEqual(@as(?[]const u8, null), monitorStartCommandText(text));
+    }
+    // A vertical tab is no space the monitor tool trims, so it is a command.
+    try std.testing.expectEqualStrings("\x0b", monitorStartCommandText("\x0b").?);
+    try std.testing.expectEqualStrings("echo null", monitorStartCommandText("echo null").?);
+
+    const check = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\" null \"}");
+    try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(check));
+    const empty = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"\"}");
+    try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(empty));
+    // The shell trims a placeholder before it compares, so "null\n" sends nothing too.
+    const trimmed = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"null\\n\"}");
+    try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(trimmed));
+    const send = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"y\\n\"}");
+    try std.testing.expectEqualStrings("y\n", shellInteractChars(send).?);
 }
 
 test "only an empty string or false counts as an empty argument value" {

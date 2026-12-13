@@ -62,6 +62,9 @@ pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
+/// The format version from which a `compacted` line may leave a turn in
+/// progress without its text (`Session.raiseVersion`).
+pub const open_turn_version = schema.open_turn_version;
 /// Largest `data` or `value` accepted in one event; the adapter moves
 /// bodies above its own, smaller threshold into blobs.
 const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
@@ -579,6 +582,13 @@ pub const Session = struct {
         return s.inner.id();
     }
 
+    /// Writes this and every later line of the session with format version
+    /// `v` or newer, so an fx that knows only an older one opens it
+    /// read-only (`schema.version`). The raise outlives the handle.
+    pub fn raiseVersion(s: Session, v: u32) void {
+        s.inner.raiseVersion(v);
+    }
+
     /// Appends a batch and returns the seq of its last line. Returns after
     /// the fsync when the batch holds a durable-class event (D3).
     pub fn append(s: Session, events: []const Event) AppendError!u64 {
@@ -753,6 +763,17 @@ pub const Session = struct {
 pub fn testRecounts() u64 {
     return if (builtin.is_test) session_mod.test_recounts.load(.monotonic) else 0;
 }
+
+/// Test builds: the disk is full, or has room again: every session log
+/// refuses each batch that needs more blocks than it holds, and the open
+/// turn's cancel mark still lands in its reserve (D117).
+pub fn testDiskFull(full: bool) void {
+    if (builtin.is_test) storage.test_disk_full.store(full, .release);
+}
+
+/// Whether a session log keeps a reserve for the cancel mark on this system
+/// (D117).
+pub const reserve_supported = storage.reserve_supported;
 
 /// Test builds: a log whose snapshots read as an older fx wrote them.
 pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;

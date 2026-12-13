@@ -287,7 +287,7 @@ pub fn openPost(
 
     try refuseOnceCancelled(request.cancel_flag, request.cooperative_pulse);
     try request.admission.admit();
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     const handle = try transport.open("POST", endpoint, headers_json.writer.buffered(), payload);
     if (handle < 0) return error.HostStreamFailed;
     errdefer transport.close(handle);
@@ -302,6 +302,7 @@ pub fn openPost(
         if (status_result < 0) return error.HostStreamFailed;
         try pulse(request.cooperative_pulse);
     }
+    request.delivery.confirmDelivery();
     const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
     const retry_after: ?u64 = if (transport.retry_after_fn) |read| blk: {
         const seconds = read(transport.context, handle);
@@ -1370,6 +1371,7 @@ test "a key quoted in a gateway error never reaches the failure detail" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: expected {s}\n", .{case.expected});
         var fake: FakeTransport = .{ .body = case.body };
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
@@ -1630,6 +1632,7 @@ test "host provider sends AI Gateway's agent trace headers" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {?s}\n", .{case.session_id});
         var fake: FakeTransport = .{};
         defer if (fake.headers) |headers| std.testing.allocator.free(headers);
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{

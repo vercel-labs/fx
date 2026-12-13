@@ -8,8 +8,20 @@
 // stderr can be the terminal, or a terminal that is already hung up before fx
 // starts, so a run shows which descriptor a command waits on.
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { constants, tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+// How long the helper waits for fx to show the needle, and then for fx to exit
+// once its terminal closed, before it kills fx. They are the CLI hang-up
+// driver's bounds (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts`
+// NEEDLE_BOUND_S and CHILD_EXIT_BOUND_S): fx shows each needle here within
+// about a second and exits within milliseconds of a hang-up, so only fx that
+// never gets there or never ends reaches them, not a runner that stalls fx for
+// a few seconds. With the longest hold a caller asks for, 1.5 s, they add up
+// to 24.5 s, inside the callers' 30 s test timeouts, so a real hang fails in
+// the caller's check with fx killed and its waits printed (FXC-3856).
+const NEEDLE_BOUND_MS = 8_000;
+const EXIT_BOUND_MS = 15_000;
 
 const SCRIPT = [
   "import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time",
@@ -68,11 +80,14 @@ const SCRIPT = [
   "        return ''",
   "buf = bytearray()",
   "seen = False",
-  "deadline = time.monotonic() + cfg['timeoutMs'] / 1000",
+  "needle_ms = None",
+  "started_at = time.monotonic()",
+  "deadline = started_at + cfg['timeoutMs'] / 1000",
   "while not closed_master and time.monotonic() < deadline and proc.poll() is None:",
   "    read_chunk(0.05, buf)",
   "    if needle in buf or cfg['needle'] in file_text(cfg['stderrPath']):",
   "        seen = True",
+  "        needle_ms = round((time.monotonic() - started_at) * 1000)",
   "        break",
   "exited_while_live = False",
   "hold_until = time.monotonic() + cfg['holdMs'] / 1000",
@@ -81,7 +96,9 @@ const SCRIPT = [
   "        exited_while_live = True",
   "        break",
   "    read_chunk(0.05, buf)",
+  "ended_live = not closed_master and proc.poll() is not None",
   "if not closed_master: os.close(master)",
+  "closed_at = time.monotonic()",
   "killed = False",
   "try:",
   "    rc = proc.wait(timeout=cfg['exitMs'] / 1000)",
@@ -89,7 +106,8 @@ const SCRIPT = [
   "    proc.kill()",
   "    killed = True",
   "    rc = proc.wait()",
-  "print(json.dumps({'status': rc, 'stderr': file_text(cfg['stderrPath']), 'stdout': file_text(cfg['stdoutPath']), 'terminalOutput': buf.decode('utf-8', 'replace'), 'needleSeen': seen, 'exitedWhileLive': exited_while_live, 'killed': killed}))",
+  "wait_ms = round((time.monotonic() - closed_at) * 1000)",
+  "print(json.dumps({'status': rc, 'stderr': file_text(cfg['stderrPath']), 'stdout': file_text(cfg['stdoutPath']), 'terminalOutput': buf.decode('utf-8', 'replace'), 'needleSeen': seen, 'exitedWhileLive': exited_while_live, 'killed': killed, 'needleMs': needle_ms, 'waitMs': wait_ms, 'endedLive': ended_live}))",
 ].join("\n");
 
 export type HangupRun = {
@@ -104,6 +122,19 @@ export type HangupRun = {
   exitedWhileLive: boolean;
   killed: boolean;
 };
+
+/** What the helper prints: the run, and the waits that it logs. */
+type HelperResult = HangupRun & { needleMs: number | null; waitMs: number; endedLive: boolean };
+
+// Only the helper knows when it killed fx, so a signal from elsewhere is never
+// named as its kill.
+function endNote(run: HangupRun, exitMs: number): string {
+  if (run.killed) return `, killed: no exit within ${exitMs / 1000} s`;
+  const status = run.status;
+  if (status === null || status >= 0) return "";
+  const name = Object.entries(constants.signals).find(([, number]) => number === -status)?.[0] ?? "unknown";
+  return `, ended by signal ${-status} (${name}), which the helper did not send`;
+}
 
 export async function runUntilTerminalHangsUp(opts: {
   fxBin: string;
@@ -122,6 +153,7 @@ export async function runUntilTerminalHangsUp(opts: {
   timeoutMs?: number;
   exitMs?: number;
 }): Promise<HangupRun> {
+  const startedAt = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pty-hangup-")));
   try {
     const env: Record<string, string> = {};
@@ -137,8 +169,8 @@ export async function runUntilTerminalHangsUp(opts: {
       needle: opts.needle,
       stdin: opts.stdin,
       holdMs: opts.holdMs ?? 0,
-      timeoutMs: opts.timeoutMs ?? 15_000,
-      exitMs: opts.exitMs ?? 5_000,
+      timeoutMs: opts.timeoutMs ?? NEEDLE_BOUND_MS,
+      exitMs: opts.exitMs ?? EXIT_BOUND_MS,
     };
     const proc = Bun.spawn(["python3", "-c", SCRIPT, JSON.stringify(config)], {
       cwd: opts.cwd,
@@ -152,7 +184,19 @@ export async function runUntilTerminalHangsUp(opts: {
       proc.exited,
     ]);
     if (code !== 0) throw new Error(`pty helper exited ${code}: ${err}`);
-    return JSON.parse(out.trim().split("\n").at(-1) ?? "") as HangupRun;
+    const { needleMs, waitMs, endedLive, ...run } = JSON.parse(out.trim().split("\n").at(-1) ?? "") as HelperResult;
+    const command = [basename(opts.fxBin), ...opts.argv].join(" ");
+    const closedFirst = opts.stdin === "closed" || opts.stderr === "closed";
+    const needle = JSON.stringify(opts.needle);
+    if (needleMs !== null) console.log(`pty-hangup: ${command} showed ${needle} after ${needleMs} ms`);
+    else if (!closedFirst) console.log(`pty-hangup: ${command} did not show ${needle} ${endedLive ? "before it ended" : `within ${config.timeoutMs / 1000} s`}`);
+    const when = closedFirst
+      ? `${waitMs} ms after it started on a terminal that had hung up`
+      : endedLive
+        ? "before its terminal closed"
+        : `${waitMs} ms after its terminal closed`;
+    console.log(`pty-hangup: ${command} ended ${run.status} ${when}, ${Math.round(performance.now() - startedAt)} ms in all${endNote(run, config.exitMs)}`);
+    return run;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

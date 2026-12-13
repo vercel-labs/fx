@@ -1,8 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const composer_menu = @import("composer_menu.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -369,6 +371,10 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
+                .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
+                .deliver_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "deliverModelRequest")) agentDeliverModelRequest else null,
+                .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
+                .confirm_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "confirmModelRequest")) agentConfirmModelRequest else null,
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
@@ -392,6 +398,7 @@ pub fn Bindings(comptime App: type) type {
                 .describe_tool_action_denied = agentDescribeToolActionDenied,
                 .subagent_status_renderer = subagentStatusRenderer(agent),
                 .permission_target_for_call = agentPermissionTargetForCall,
+                .mcp_permission_for_call = if (comptime @hasDecl(App, "mcpPermissionForCallWithAdvertised")) agentMcpPermissionForCall else null,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
@@ -569,12 +576,19 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            if (app.auth.preparedCredentialChange(refreshed) == .authority) {
-                return error.CredentialAuthorityChanged;
-            }
+            // The refreshed login must be the request's own source and account.
+            // The app's selection, read under its lock, also decides when it
+            // is on the same provider; a hidden agent's own provider can
+            // differ from the fork on screen's (R4.8).
+            const decision = app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
+            if (decision == .refuse) return error.CredentialAuthorityChanged;
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
+            // The selection is on another provider, such as the fork on
+            // screen's: only this request sends the login, and the selection
+            // stays as it is. Such a login names no team.
+            if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -619,7 +633,7 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        pub fn pacerPausedByPrompt(app: *const App, agent: *const AppAgent) bool {
+        pub fn pacerPausedByPrompt(app: *App, agent: *const AppAgent) bool {
             const approval = if (comptime agents.hasAgentField(App, "approval_prompt"))
                 agent.approval_prompt.isActive()
             else
@@ -628,8 +642,10 @@ pub fn Bindings(comptime App: type) type {
                 agent.question_prompt.isActive()
             else
                 false;
+            // A key entry that a turn or the full transcript hides takes no
+            // keys, so the turn's text goes on.
             const api_key = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
-                app.auth.apiKeyEntryActive()
+                app.auth.apiKeyEntryActive() and composer_menu.Menus(App).signInPlace(app, agent) != .hidden
             else
                 false;
             return approval or question or api_key;
@@ -916,6 +932,26 @@ pub fn Bindings(comptime App: type) type {
             return if (waited) .delivered else .none;
         }
 
+        fn agentAdmitModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.admitModelRequest(turn_id);
+        }
+
+        fn agentDeliverModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.deliverModelRequest(turn_id);
+        }
+
+        fn agentWithdrawModelRequest(ctx: *anyopaque, turn_id: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.withdrawModelRequest(turn_id);
+        }
+
+        fn agentConfirmModelRequest(ctx: *anyopaque, turn_id: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.confirmModelRequest(turn_id);
+        }
+
         fn agentTakeSteeringBoundary(
             ctx: *anyopaque,
             arena: std.mem.Allocator,
@@ -1151,6 +1187,12 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
+        }
+
+        fn agentMcpPermissionForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.mcpPermissionForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names);
         }
 
         fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -1413,6 +1455,8 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             const owned_event = event;
+            // push_event takes the event, so it frees it on every return.
+            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned_event);
             if (event == .finish_prompt) {
                 // push_event hands the event over, so its box is ours to change.
                 const finished: *types.FinishedPrompt = @constCast(event.finish_prompt);
@@ -1428,7 +1472,6 @@ pub fn Bindings(comptime App: type) type {
                         try agent.worker.handoffActivePromptSnapshots(std.heap.c_allocator);
                 }
             }
-            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned_event);
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
         }
 
@@ -1844,18 +1887,18 @@ pub fn Bindings(comptime App: type) type {
                 // A card's picker owns the borrowed composer while a draft is
                 // stashed; seeding the inline "/model " flow there would
                 // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker. A
+                // picker already picks the screen agent's model for its worker. A
                 // worker's key prompt gives way, as its close below gives back
                 // its draft.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
-                // model, so the choice reaches the subagent that waits, not
-                // the one on screen (`tests/tla/subagent/ViewWaits.tla`
-                // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model". Main's own
-                // worker picks the model on screen.
-                const target: ?*AppAgent = if (agent.role == .subagent) agent else null;
-                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
+                // model, whichever agent is on screen, so the picker names it
+                // (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner); a
+                // picker with no target would change the screen's. The first
+                // instance's model is the app's selection
+                // (`provider_runtime.replaceModelFor`). A Ctrl+P picker gives
+                // its draft back first, as it does for a card's "Change model".
+                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
             }
         }
 
@@ -1868,7 +1911,7 @@ pub fn Bindings(comptime App: type) type {
             {
                 const reason = "worker_google_api_key_prompt";
                 // A picker opened for an agent's model holds the composer,
-                // and main's own Ctrl+P picker already serves main's worker.
+                // and a Ctrl+P picker already serves the screen agent's worker.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
                 // flow or an earlier key prompt gives its draft back as its
@@ -1879,14 +1922,17 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// Whether a picker that set the person's draft aside keeps the
-        /// composer from a picker or key prompt `agent`'s worker asks for.
+        /// composer from a picker or key prompt `agent`'s worker asks for. A
+        /// Ctrl+P picker changes the model of the agent the person sees, so
+        /// it already serves that agent's worker, and no other's, also while
+        /// a hidden agent's events run in its visit.
         fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             return switch (picker) {
                 .agent_choice => true,
-                .ctrl_p => agent.role != .subagent,
+                .ctrl_p => agent == input_completion_runtime.CompletionRuntime(App).composerAgentOf(app),
                 .google_api_key => false,
             };
         }
@@ -1906,10 +1952,14 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
-            if (app.auth.preparedCredentialChange(owned) == .authority) {
-                return error.CredentialAuthorityChanged;
+            switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
+                .adopted => {},
+                // The selection moved to another provider after the worker
+                // read it, such as a switch that applied since; the request
+                // already sends its own login.
+                .other_provider => debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source}),
+                .authority_changed => return error.CredentialAuthorityChanged,
             }
-            _ = app.auth.adoptPreparedCredential(app.alloc, &owned);
         }
 
         fn workerBridgeCommandOutput(
@@ -2010,6 +2060,7 @@ const FakeWorker = struct {
     fail_diff_push: bool = false,
     fail_semantic_push: bool = false,
     fail_command_output_push: bool = false,
+    fail_snapshot_handoff: bool = false,
     recovery_question: std.ArrayList(u8) = .empty,
     recovery_options: std.ArrayList([]u8) = .empty,
     recovery_reply: []const u8 = "",
@@ -2020,6 +2071,11 @@ const FakeWorker = struct {
         self.recovery_question.deinit(std.heap.c_allocator);
         for (self.recovery_options.items) |label| std.heap.c_allocator.free(label);
         self.recovery_options.deinit(std.heap.c_allocator);
+    }
+
+    pub fn handoffActivePromptSnapshots(self: *FakeWorker, _: std.mem.Allocator) !?types.SnapshotFileOwnership {
+        if (self.fail_snapshot_handoff) return error.OutOfMemory;
+        return null;
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(
@@ -2284,6 +2340,9 @@ const FakeShell = struct {
 };
 
 const FakeAgent = struct {
+    /// The app of an agent that is not the app's `main_agent`
+    /// (`app_agents_runtime.appOf`).
+    app: ?*anyopaque = null,
     role: agents.Role = .instance,
     change_tracker: change_tracker_mod.ChangeTracker = .{},
     total_input_tokens: u64 = 0,
@@ -2335,6 +2394,9 @@ const FakeApp = struct {
     selected_model: std.ArrayList(u8) = .empty,
     model_completion_values: []const []const u8 = &.{},
     main_agent: FakeAgent = .{},
+    /// A hosted agent: a subagent, or a later instance. `hosted` points it at
+    /// its app.
+    hosted_agent: FakeAgent = .{},
     model_choice_target: ?*FakeAgent = null,
     shell: FakeShell = .{},
     terminal: struct {
@@ -2371,6 +2433,8 @@ const FakeApp = struct {
 
     fn deinit(self: *FakeApp) void {
         self.agent().worker.deinit();
+        self.hosted_agent.worker.deinit();
+        self.hosted_agent.change_tracker.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.agent().change_tracker.deinit(self.alloc);
@@ -2378,6 +2442,13 @@ const FakeApp = struct {
         self.pacer.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
         self.last_notice_topic.deinit(self.alloc);
+    }
+
+    /// The hosted agent, as `role`, once the app is in place.
+    fn hosted(self: *FakeApp, role: agents.Role) *FakeAgent {
+        self.hosted_agent.app = self;
+        self.hosted_agent.role = role;
+        return &self.hosted_agent;
     }
 
     pub fn modelCompletions(self: *FakeApp, _: []const u8, out: *[32][]const u8) usize {
@@ -2643,7 +2714,7 @@ const NoOverridePersistentApp = struct {
         _ = prompt;
     }
 
-    fn writeDomainNotice(self: *NoOverridePersistentApp, notice: types.SemanticNotice, record: bool) !void {
+    pub fn writeDomainNotice(self: *NoOverridePersistentApp, notice: types.SemanticNotice, record: bool) !void {
         _ = self;
         _ = notice;
         _ = record;
@@ -2775,6 +2846,43 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
     const max_events_per_chunk = 2;
     const events = app.agent().worker.events.items.len;
     try std.testing.expect(events <= max_events_per_chunk * chunk_count + 2);
+}
+
+test "a finished prompt whose snapshot handoff fails is still freed" {
+    // From #5275's deep review: push_event frees the event when it fails,
+    // but a failed handoff returned before the free was set up.
+    if (comptime builtin.target.os.tag != .linux or !builtin.target.abi.isGnu()) return error.SkipZigTest;
+    const glibc = struct {
+        const Mallinfo2 = extern struct {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        };
+        extern "c" fn mallinfo2() Mallinfo2;
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.agent().worker.fail_snapshot_handoff = true;
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    // A summary past the malloc caches, so the C heap's count shows its free.
+    var summary: [4096]u8 = @splat('x');
+    const before = glibc.mallinfo2().uordblks;
+    const finished = try types.dupeFinishedPrompt(std.heap.c_allocator, .{ .turn = .{
+        .compacted_summary = .{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 },
+    } });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) }),
+    );
+    try std.testing.expect(glibc.mallinfo2().uordblks < before + summary.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
 }
 
 test "agent deps forward app callbacks through core types" {
@@ -3495,6 +3603,51 @@ test "worker bridge binds model picker callback to current completion selection"
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
+test "a worker's model picker that runs out of memory gives back the draft it set aside and lets go of its agent" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    // The main agent's worker opens the picker for the model in use, and a
+    // subagent's worker opens it for that subagent's model.
+    for ([_]bool{ false, true }) |subagent| {
+        // Each allocation the open makes is refused once, in turn.
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+            const alloc = once.allocator();
+            var app = FakeApp.init(alloc);
+            defer app.deinit();
+            app.model_completion_values = &completions;
+            try app.selected_model.appendSlice(alloc, current_model);
+            const asker = if (subagent) app.hosted(.subagent) else (&app).agent();
+            try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+            once.fail_index = once.index + fail_index;
+            const deps = Bindings(FakeApp).workerEventHandlers(asker);
+
+            const result = deps.open_model_picker(deps.ctx);
+            if (result) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+
+            // The draft waits aside only while the picker holds the composer,
+            // and is in the composer otherwise, with no agent the picker serves.
+            if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
+                try std.testing.expect(picker == .agent_choice);
+                try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            } else {
+                try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+                try std.testing.expect(app.model_choice_target == null);
+            }
+            if (!once.induced) {
+                try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+                try std.testing.expect(app.model_choice_target == asker);
+                break;
+            }
+        }
+    }
+}
+
 test "worker bridge model picker callback stays out of the borrowed composer" {
     const current_model = "anthropic/claude-opus-4.8";
     const completions = [_][]const u8{
@@ -3527,18 +3680,48 @@ test "worker bridge model picker callback over a Ctrl+P picker serves a subagent
     defer app.deinit();
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
-    app.agent().role = .subagent;
+    const subagent = app.hosted(.subagent);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
     app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
-    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+    const deps = Bindings(FakeApp).workerEventHandlers(subagent);
 
     try deps.open_model_picker(deps.ctx);
 
-    try std.testing.expect(app.model_choice_target == app.agent());
+    try std.testing.expect(app.model_choice_target == subagent);
     try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+}
+
+test "worker bridge model picker callback serves a later instance's worker, over a Ctrl+P picker too" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    for ([_]bool{ false, true }) |over_ctrl_p| {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        app.model_completion_values = &completions;
+        try app.selected_model.appendSlice(app.alloc, current_model);
+        // A later instance, not on screen, keeps its own model; the first
+        // instance's Ctrl+P picker serves only the agent on screen.
+        const later = app.hosted(.instance);
+        try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
+        if (over_ctrl_p) {
+            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+            try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
+        }
+        const deps = Bindings(FakeApp).workerEventHandlers(later);
+
+        try deps.open_model_picker(deps.ctx);
+
+        try std.testing.expect(app.model_choice_target == later);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+        try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+    }
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {
@@ -3752,7 +3935,7 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
         fn recordHistoryOutcome(_: *@This(), _: anytype, _: agent_runtime.HistoryOutcome) void {}
         fn writeUserPromptCard(_: *@This(), _: anytype, _: types.UserTurn) !void {}
         fn writeTranscript(_: *@This(), _: []const u8, _: bool) !void {}
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
         fn pacerCallbacks(_: *@This()) void {}
         fn writeCommandOutputChunk(_: *@This(), _: command_output_content.Stream, _: []const u8, _: bool) !void {}
         fn flushCommandOutputSummary(_: *@This(), _: bool) !void {}
@@ -3804,6 +3987,36 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+}
+
+const PacerKeyEntryApp = struct {
+    main_agent: struct {
+        stream: types.StreamState = .{},
+    } = .{},
+    auth: struct {
+        api_key_inline: bool = false,
+
+        pub fn apiKeyEntryActive(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn pickerView(self: *const @This()) struct { active: bool, stage: auth_runtime.PickerStage, api_key_inline: bool } {
+            return .{ .active = true, .stage = .api_key, .api_key_inline = self.api_key_inline };
+        }
+    } = .{},
+};
+
+test "pacerPausedByPrompt pauses for a key entry only while it shows" {
+    const pausedByPrompt = Bindings(PacerKeyEntryApp).pacerPausedByPrompt;
+    var app: PacerKeyEntryApp = .{};
+    try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
+    // A turn that does not wait for the sign-in hides the picker's key
+    // entry (`composer_menu.SignInPicker.place`), so the turn's text goes on.
+    app.main_agent.stream.active = true;
+    try std.testing.expect(!pausedByPrompt(&app, &app.main_agent));
+    // The composer's key field shows under any turn.
+    app.auth.api_key_inline = true;
+    try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
 }
 
 test "workerBridgeDrainAssistantText blocks while pacer has pending output" {

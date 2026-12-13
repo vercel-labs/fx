@@ -68,6 +68,9 @@ fn latestCheckpointHistoryIndex(history: []const session.HistoryTurn) usize {
 }
 
 pub const ResumableSessionContinuation = store_types.ResumableSessionContinuation;
+pub const list_cursor_max_bytes = summary_codec.list_cursor_max_bytes;
+pub const formatListCursor = summary_codec.formatListCursor;
+pub const parseListCursor = summary_codec.parseListCursor;
 pub const ResumableSessionPage = store_types.ResumableSessionPage;
 pub const SessionListScope = store_types.SessionListScope;
 pub const SessionListPage = store_types.SessionListPage;

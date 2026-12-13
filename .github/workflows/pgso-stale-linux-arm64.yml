@@ -12,6 +12,10 @@ on:
   pull_request:
     paths:
       - "scripts/pgso/**"
+      - scripts/child_process.py
+      - scripts/release_dry_run.py
+      - scripts/zig_imports.py
+      - scripts/zig_verbose.py
       - build.zig
       - .github/workflows/pgso-stale-linux-arm64.yml
   workflow_dispatch:
@@ -50,7 +54,7 @@ jobs:
         run: |
           run=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            checked=$(python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID") || checked=false
+            checked=$(python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --target aarch64-linux) || checked=false
             if [ "$checked" = true ]; then
               run=false
               printf 'main has not changed since the last check of %s\n' "$GITHUB_SHA"
@@ -143,3 +147,4 @@ jobs:
           --result "$RESULT"
           --run-url "$RUN_URL"
           --commit "$GITHUB_SHA"
+          --target aarch64-linux

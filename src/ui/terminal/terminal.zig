@@ -609,23 +609,26 @@ test "terminalGone returns true when a foreign foreground group owns the termina
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
     defer slave.close(io_mod.getIo());
 
-    const res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(res_pipe[1]);
-    }
-    const done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(done_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
-    }
+    // Each pipe end closes once: a closed end is -1, so the closes at the
+    // end of the test skip the ends that the code closed before.
+    const End = struct {
+        fn close(fd: *std.posix.fd_t) void {
+            if (fd.* < 0) return;
+            _ = std.c.close(fd.*);
+            fd.* = -1;
+        }
+    };
+    var res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&res_pipe) |*fd| End.close(fd);
+    var done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&done_pipe) |*fd| End.close(fd);
 
     const p1 = std.c.fork();
     if (p1 < 0) return error.Unexpected;
     if (p1 == 0) {
         _ = std.c.close(pty.master);
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
+        End.close(&res_pipe[0]);
+        End.close(&done_pipe[1]);
         _ = std.c.setsid();
         _ = std.c.ioctl(pty.slave, ioctl_sctty, @as(c_int, 0));
 
@@ -637,7 +640,7 @@ test "terminalGone returns true when a foreign foreground group owns the termina
             _ = std.c.write(res_pipe[1], msg.ptr, msg.len);
             std.c._exit(0);
         }
-        _ = std.c.close(res_pipe[1]);
+        End.close(&res_pipe[1]);
         child_wait.reapBlocking(p2);
         var wait_done: [1]u8 = undefined;
         while (true) {
@@ -646,12 +649,18 @@ test "terminalGone returns true when a foreign foreground group owns the termina
             if (r < 0 and std.posix.errno(r) == .INTR) continue;
             break;
         }
-        _ = std.c.close(done_pipe[0]);
+        End.close(&done_pipe[0]);
         std.c._exit(0);
     }
 
-    _ = std.c.close(res_pipe[1]);
-    _ = std.c.close(done_pipe[0]);
+    End.close(&res_pipe[1]);
+    End.close(&done_pipe[0]);
+    // On every way out of the test, the closed done pipe ends the middle
+    // child's wait, and the test reaps it.
+    defer {
+        End.close(&done_pipe[1]);
+        child_wait.reapBlocking(p1);
+    }
 
     var msg_buf: [16]u8 = undefined;
     var msg_len: usize = 0;
@@ -664,9 +673,6 @@ test "terminalGone returns true when a foreign foreground group owns the termina
         }
         msg_len += @intCast(n);
     }
-    _ = std.c.close(res_pipe[0]);
-    _ = std.c.close(done_pipe[1]);
-    child_wait.reapBlocking(p1);
 
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }

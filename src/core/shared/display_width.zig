@@ -213,6 +213,26 @@ pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
     return width;
 }
 
+/// Whether `text`, without its ANSI escape sequences, fits `max_width`
+/// columns: `visibleWidthIgnoringAnsi(text) <= max_width`. It stops at the
+/// first unit that does not fit, so it reads at most one unit past the
+/// columns, not the whole text.
+pub noinline fn fitsWidthIgnoringAnsi(text: []const u8, max_width: usize) bool {
+    var width: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = ansiSequenceEnd(text, i);
+            continue;
+        }
+        const unit = displayUnitAt(text, i);
+        if (unit.cell_width > max_width - width) return false;
+        width += unit.cell_width;
+        i += unit.byte_len;
+    }
+    return true;
+}
+
 // Returns the first variant whose visible width fits max_width, falling back
 // to the last (shortest) variant so callers always get something to clip.
 pub noinline fn widestFitting(variants: []const []const u8, max_width: usize) []const u8 {
@@ -320,13 +340,85 @@ pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
 
 /// Where the zero-width marks at `text[start..]` end: the ones that go with
 /// the character before them when a row draws it as `?` because it is wider
-/// than the row (`transcript_blocks.unitOnRow`). A mark is never ASCII, so a
-/// line break, a tab or a sequence ends them.
+/// than the row (`transcript_blocks.unitOnRow`). Such a row has one column
+/// for text, where a tab moves no column, so the terminal joins a mark after
+/// a tab to the character's cell, and the tabs before a mark go with the
+/// marks too (FXC-3789). A mark is never ASCII, so a line break, a sequence,
+/// or a tab that no mark follows ends them.
 pub fn marksRunEnd(text: []const u8, start: usize) usize {
-    const marks_end = zeroWidthMarksEnd(text, start);
     var end = start;
-    while (end < marks_end and text[end] >= 0x80) end += 1;
+    while (true) {
+        var marks_start = end;
+        while (marks_start < text.len and text[marks_start] == '\t') marks_start += 1;
+        const marks_end = nonAsciiMarksEnd(text, marks_start);
+        if (marks_end == marks_start) return end;
+        end = marks_end;
+    }
+}
+
+/// Whether the marks that `marksRunEnd` ended at `end` can go on in the text
+/// that comes after `text`: only tabs follow them, so a mark that starts the
+/// next piece still goes with the character. A writer that takes a text in
+/// pieces carries this to the next piece.
+pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
+    for (text[end..]) |byte| if (byte != '\t') return false;
+    return true;
+}
+
+/// The end of the zero-width units at `text[start..]` that are not ASCII. It
+/// stops at the first ASCII byte, such as a tab, a line break, or an escape,
+/// without reading past it, so `marksRunEnd` reads each unit of a run once
+/// (vercel-labs/fx/89).
+pub fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len and text[end] >= 0x80) {
+        const unit = displayUnitAt(text, end);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
+    }
     return end;
+}
+
+// Vercel security finding vercel-labs/fx/89: each tab-separated mark group
+// scanned the whole run after it, so command output of a wide character and
+// many tab and mark pairs took quadratic time at one column.
+test "the marks that go with a character drawn as ? read each unit of a long tab-separated run once" {
+    const alloc = std.testing.allocator;
+    const pairs = 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..pairs) |_| try text.appendSlice(alloc, "\t\u{301}");
+    const reads_before = unitReadsForTest();
+    try std.testing.expectEqual(text.items.len, marksRunEnd(text.items, 0));
+    try std.testing.expect(unitReadsForTest() - reads_before <= 2 * pairs + 2);
+}
+
+// FXC-3789: at one column a tab moves no column, so the terminal joins a mark
+// after it to the cell before: tmux 3.6 draws `?\t\u{301}` as one `?` with
+// the accent.
+test "the marks that go with a character drawn as ? go on past a tab that a mark follows" {
+    const Case = struct { text: []const u8, end: usize, goes_on: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{301}\u{302}x", .end = 4, .goes_on = false },
+        .{ .text = "\t\u{301}x", .end = 3, .goes_on = false },
+        .{ .text = "\t\t\u{301}\t\u{302}x", .end = 7, .goes_on = false },
+        .{ .text = "\u{301}\t\t", .end = 2, .goes_on = true },
+        .{ .text = "\t", .end = 0, .goes_on = true },
+        .{ .text = "", .end = 0, .goes_on = true },
+        // A tab that no mark follows, a line break, a space, and a sequence
+        // end the marks.
+        .{ .text = "\tx", .end = 0, .goes_on = false },
+        .{ .text = "\u{301}\tx", .end = 2, .goes_on = false },
+        .{ .text = "\u{301}\n\u{302}", .end = 2, .goes_on = false },
+        .{ .text = "\t \u{301}", .end = 0, .goes_on = false },
+        .{ .text = "\t\x1b[1m\u{301}", .end = 0, .goes_on = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const end = marksRunEnd(case.text, 0);
+        try std.testing.expectEqual(case.end, end);
+        try std.testing.expectEqual(case.goes_on, marksRunGoesOn(case.text, end));
+    }
 }
 
 /// The end of `text` that fits `max_width` columns. A cut leaves out the
@@ -477,6 +569,52 @@ noinline fn runeWidth(codepoint: u21) usize {
     if (isInRanges(codepoint, &wide_ranges) or
         isInRanges(codepoint, &emoji_presentation_ranges)) return max_cell_width;
     return 1;
+}
+
+// From #5539's ship gate (FXC-3837): a row `max_cell_width` columns wide
+// skips the check for a unit wider than itself, so no unit may be wider.
+test "no character, variation, or emoji sequence is wider than max_cell_width" {
+    // Each scalar alone, and with what can join it into one unit: text or
+    // emoji presentation, a keycap mark, a joiner, or a skin tone.
+    const joiners = [_][]const u8{ "", "\u{fe0e}", "\u{fe0f}", "\u{20e3}", "\u{200d}", "\u{1f3fb}" };
+    var buffer: [8]u8 = undefined;
+    var codepoint: u21 = 0;
+    while (codepoint <= 0x10ffff) : (codepoint += 1) {
+        if (codepoint >= 0xd800 and codepoint <= 0xdfff) continue;
+        errdefer std.debug.print("U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(runeWidth(codepoint) <= max_cell_width);
+        const len = try std.unicode.utf8Encode(codepoint, &buffer);
+        for (joiners) |joiner| {
+            @memcpy(buffer[len..][0..joiner.len], joiner);
+            try std.testing.expect(displayUnitAt(buffer[0 .. len + joiner.len], 0).cell_width <= max_cell_width);
+        }
+    }
+    // Every RGI emoji sequence, from the trie `matchRgiSequence` reads.
+    var sequence: [max_unit_bytes]u8 = undefined;
+    var sequences: usize = 0;
+    if (rgiSequenceThatDoesNotFit(0, &sequence, 0, &sequences)) |misfit| {
+        std.debug.print("RGI sequence {f}\n", .{std.zig.fmtString(misfit)});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(sequences > 0);
+}
+
+/// The first RGI sequence that ends at or below trie node `node_index` and is
+/// not one unit at most `max_cell_width` wide, or null. `sequence` holds the
+/// first `len` bytes of the path to the node, and `sequences` counts the
+/// sequences checked.
+fn rgiSequenceThatDoesNotFit(node_index: u32, sequence: []u8, len: usize, sequences: *usize) ?[]const u8 {
+    const node = unicode_data.rgi_trie_nodes[node_index];
+    if (node.terminal) {
+        sequences.* += 1;
+        const unit = displayUnitAt(sequence[0..len], 0);
+        if (unit.byte_len != len or unit.cell_width > max_cell_width) return sequence[0..len];
+    }
+    for (unicode_data.rgi_trie_edges[node.edge_start..][0..node.edge_len]) |edge| {
+        const codepoint_len = std.unicode.utf8Encode(edge.codepoint, sequence[len..]) catch return sequence[0..len];
+        if (rgiSequenceThatDoesNotFit(edge.child, sequence, len + codepoint_len, sequences)) |misfit| return misfit;
+    }
+    return null;
 }
 
 /// Returns whether width `w` at one-based `col` exceeds `cols` under DECAWM-OFF.
@@ -649,6 +787,126 @@ pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
     var index: usize = 0;
     while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
     return text[index..];
+}
+
+/// Whether `text` holds a zero-width character, such as a joiner or a
+/// combining mark, and nothing else but break spaces and tabs, so a row of
+/// it draws no cell of its own. Text with an escape sequence is not.
+pub fn onlyZeroWidthCharacters(text: []const u8) bool {
+    var zero_width = false;
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == ' ' or byte == '\t') {
+            index += 1;
+            continue;
+        }
+        if (byte == 0x1b) return false;
+        const unit = displayUnitAt(text, index);
+        if (unit.byte_len == 0 or unit.cell_width > 0) return false;
+        zero_width = true;
+        index += unit.byte_len;
+    }
+    return zero_width;
+}
+
+/// How many bytes at the start of `line`, a whole line from a row's start,
+/// are rows of only zero-width characters when `wrapCutIgnoringAnsi` cuts it
+/// into rows of `columns`, with the break spaces after them. A break can
+/// leave such characters alone, such as a combining mark between two spaces.
+/// tmux 3.6 draws such a character on the space before it, which the wrap
+/// drops at the break, so the characters go with that break and make no row
+/// of their own (FXC-3803). A line of only such characters keeps its last
+/// row, as an empty line keeps its row.
+pub fn zeroWidthRowsLenAtLineStart(line: []const u8, columns: usize) usize {
+    return zeroWidthRows(line, columns).len;
+}
+
+/// `zeroWidthRowsLenAtLineStart` for `rest`, the line after a break: a rest
+/// of only zero-width characters goes with the break too.
+pub fn zeroWidthRowsLenAfterBreak(rest: []const u8, columns: usize) usize {
+    const rows = zeroWidthRows(rest, columns);
+    return if (rows.only) rest.len else rows.len;
+}
+
+const ZeroWidthRows = struct {
+    /// The rows of only zero-width characters before the first row that
+    /// draws a cell, with the break spaces after each; when every row holds
+    /// only such characters, all but the last.
+    len: usize,
+    /// Whether every row holds only such characters.
+    only: bool,
+};
+
+fn zeroWidthRows(text: []const u8, columns: usize) ZeroWidthRows {
+    var skipped: usize = 0;
+    while (skipped < text.len) {
+        const row = wrapCutIgnoringAnsi(text[skipped..], columns);
+        if (!onlyZeroWidthCharacters(row)) return .{ .len = skipped, .only = false };
+        const after = trimBreakWhitespace(text[skipped + row.len ..]);
+        if (after.len == 0) return .{ .len = skipped, .only = true };
+        skipped = text.len - after.len;
+    }
+    return .{ .len = skipped, .only = false };
+}
+
+test "the rows of only zero-width characters that a break leaves alone make no row" {
+    // A mark or a zero-width space between two break spaces.
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAtLineStart("\u{301} cd", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{200b} ".len), zeroWidthRowsLenAfterBreak("\u{301} \u{200b} cd", 2));
+    // A row with a cell, or one that a zero-width character starts before
+    // its text with no break, stays.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("ab cd", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\u{301}cd", 2));
+    // After a break, a rest of only such characters goes with the break; a
+    // line of only them keeps its last row.
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLenAfterBreak("\u{301}", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301}", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLenAtLineStart("\u{301}  \u{302}", 1));
+    // An escape draws no cell, but it is no zero-width character.
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b[1m\u{301}"));
+    try std.testing.expect(!onlyZeroWidthCharacters(" \t"));
+    try std.testing.expect(onlyZeroWidthCharacters(" \u{301}\t"));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\x1b[1m\u{301} cd", 2));
+}
+
+// From #5639's deep review (FXC-4027): each guard of the rule has a case
+// that fails without it.
+test "each guard of the zero-width row rule has a case that fails without it" {
+    // An escape draws no cell, and it is a control character of no width,
+    // but it starts a sequence, so it is no zero-width character, alone or
+    // before a mark.
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b\u{301}"));
+    try std.testing.expect(!onlyZeroWidthCharacters(" \x1b \u{301} "));
+    // A character with a cell makes a row of its own, wherever it is.
+    try std.testing.expect(!onlyZeroWidthCharacters("a"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{301}a"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{301} \u{65e5}"));
+    // Nothing, or only break spaces, holds no zero-width character.
+    try std.testing.expect(!onlyZeroWidthCharacters(""));
+    try std.testing.expect(!onlyZeroWidthCharacters("  \t "));
+    try std.testing.expect(onlyZeroWidthCharacters("\t\u{200d}"));
+
+    // Nothing to skip.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("", 2));
+    // A row of no columns holds nothing, so nothing is skipped.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\u{301} cd", 0));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301} cd", 0));
+    // The skip stops at the first row that draws a cell, after one row or
+    // more, and takes the break spaces after each row it skips.
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAtLineStart("\u{301} ab \u{302} cd", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{302}\t".len), zeroWidthRowsLenAfterBreak("\u{301} \u{302}\tab", 1));
+    // A mark that a cut leaves alone before a character too wide for the
+    // row goes too, and the wide character stays.
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLenAtLineStart("\u{301}\u{65e5}", 1));
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAfterBreak("\u{301} \u{65e5}", 1));
+    // A whole line of only such rows keeps its last row, and one that fits
+    // in a row keeps it whole; after a break, they all go.
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLenAtLineStart("\u{301}  \u{302}", 1));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301} \u{302}", 1));
+    try std.testing.expectEqual(@as(usize, "\u{301}  \u{302}".len), zeroWidthRowsLenAfterBreak("\u{301}  \u{302}", 1));
 }
 
 fn isCombining(codepoint: u21) bool {
@@ -832,14 +1090,30 @@ fn isWordPieceWhitespace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
 
-pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool) usize {
+/// The end of the word piece at `start`, with the whitespace after it. A
+/// piece ends at whitespace or before a character two or more cells wide,
+/// which is a piece of its own. The bytes of an ANSI escape sequence count
+/// as text.
+pub fn nextWordPieceEnd(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .text);
+}
+
+/// `nextWordPieceEnd` for text with ANSI escape sequences in it: a sequence
+/// takes no cell, and a piece never ends inside one.
+pub fn nextWordPieceEndIgnoringAnsi(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .ignored);
+}
+
+const AnsiEscapes = enum { text, ignored };
+
+fn wordPieceEnd(bytes: []const u8, start: usize, escapes: AnsiEscapes) usize {
     if (start >= bytes.len) return bytes.len;
     var i = start;
     var saw_visible = false;
 
     while (i < bytes.len) {
         const byte = bytes[i];
-        if (skip_ansi_escapes and byte == 0x1b) {
+        if (escapes == .ignored and byte == 0x1b) {
             const end = ansiSequenceEnd(bytes, i);
             i = if (end > i) end else i + 1;
             continue;
@@ -847,7 +1121,7 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
         if (isWordPieceWhitespace(byte)) break;
         if (byte < 0x80) {
             const unit = displayUnitAt(bytes, i);
-            if (unit.cell_width == 2) {
+            if (unit.cell_width > 1) {
                 if (!saw_visible) i += unit.byte_len;
                 break;
             }
@@ -862,7 +1136,7 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
         };
         if (i + seq_len > bytes.len) return bytes.len;
         const unit = displayUnitAt(bytes, i);
-        if (unit.cell_width == 2) {
+        if (unit.cell_width > 1) {
             if (!saw_visible) i += unit.byte_len;
             break;
         }
@@ -976,6 +1250,53 @@ test "visibleWidthIgnoringAnsi skips CSI sequences" {
     try std.testing.expectEqual(@as(usize, 5), visibleWidthIgnoringAnsi("\x1b[1mhello\x1b[22m"));
     try std.testing.expectEqual(@as(usize, 3), visibleWidthIgnoringAnsi("\x1b[48;5;236mfoo\x1b[49m"));
     try std.testing.expectEqual(@as(usize, 7), visibleWidthIgnoringAnsi("\x1b[1mEnfoque\x1b[22m"));
+}
+
+// FXC-4044: the fit check takes the place of a whole-text measure, so it must
+// give the same answer for every text and width, at no columns too.
+test "fitsWidthIgnoringAnsi answers as the whole-text width does" {
+    const texts = [_][]const u8{
+        "",
+        "\x1b[1m\x1b[22m",
+        "\u{301}\u{200b}",
+        "\x1b[2m\u{301}\x1b[22m",
+        "hello",
+        "\x1b[1mhello\x1b[22m world",
+        "\u{65e5}\u{672c}a",
+        "a\u{65e5}",
+        "\u{1f469}\u{200d}\u{1f4bb}x",
+        "1\u{fe0f}\u{20e3}",
+        "e\u{301}e\u{301}",
+        "\xff\xfe a \xc3",
+        "ab\x1b[",
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+        "a\x00b\x07c\x7f",
+        "\tab\tc",
+        "one\ntwo",
+    };
+    for (texts) |text| {
+        const width = visibleWidthIgnoringAnsi(text);
+        for (0..width + 3) |max_width| {
+            errdefer std.debug.print("text {f} max_width {d}\n", .{ std.zig.fmtString(text), max_width });
+            try std.testing.expectEqual(width <= max_width, fitsWidthIgnoringAnsi(text, max_width));
+        }
+        try std.testing.expect(fitsWidthIgnoringAnsi(text, std.math.maxInt(usize)));
+    }
+}
+
+test "fitsWidthIgnoringAnsi reads a long text only up to the columns" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, &reads) |words, *read| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "\x1b[1mword\x1b[22m ");
+        const before = unitReadsForTest();
+        try std.testing.expect(!fitsWidthIgnoringAnsi(text.items, 20));
+        read.* = unitReadsForTest() - before;
+    }
+    try std.testing.expectEqual(reads[0], reads[1]);
+    try std.testing.expect(reads[0] <= 21);
 }
 
 test "shouldWrapAt is strictly overflow-based" {
@@ -1466,7 +1787,7 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         const unit = displayUnitAt(text, index);
         try std.testing.expect(unit.byte_len > 0);
         try std.testing.expect(unit.byte_len <= text.len - index);
-        try std.testing.expect(unit.cell_width <= 2);
+        try std.testing.expect(unit.cell_width <= max_cell_width);
         try std.testing.expectEqual(unit, displayUnitAt(text, index));
         expected_width +|= unit.cell_width;
         index += unit.byte_len;
@@ -1661,13 +1982,14 @@ fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, false));
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, true));
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len));
+    try std.testing.expectEqual(text.len, nextWordPieceEndIgnoringAnsi(text, text.len));
 
-    for ([_]bool{ false, true }) |skip_ansi| {
+    inline for (.{ .{ nextWordPieceEnd, false }, .{ nextWordPieceEndIgnoringAnsi, true } }) |case| {
+        const pieceEnd, const skip_ansi = case;
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = nextWordPieceEnd(text, pos, skip_ansi);
+            const end = pieceEnd(text, pos);
             try std.testing.expect(end > pos and end <= text.len);
             try std.testing.expect(isValidUtf8Boundary(text, end));
             if (skip_ansi) {

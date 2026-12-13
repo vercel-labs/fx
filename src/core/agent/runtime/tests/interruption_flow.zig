@@ -9,6 +9,8 @@ const debug_trace = @import("../../../shared/debug_trace.zig");
 const io_mod = @import("../../../shared/io.zig");
 
 const test_support = @import("support.zig");
+const runtime_deps = @import("../deps.zig");
+const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
@@ -920,13 +922,16 @@ test "processQueuedPrompt does not interrupt for an unconfirmed cancellation res
 }
 
 /// Sets the turn's cancel flag when it runs after the host's first tool call
-/// or permission request, as the browser terminal's pulse does once it reads
-/// a cancel that came while that host wait ran, which pulses nothing: input
-/// that `abort()` closed, or a Ctrl+C.
+/// or its first or second permission request, as the browser terminal's pulse
+/// does once it reads a cancel that came while that host wait ran, which
+/// pulses nothing: input that `abort()` closed, or a Ctrl+C.
 const LateCancelPulse = struct {
     cancel_flag: *std.atomic.Value(bool),
     hooks: *const FakeAgentRuntimeDeps,
-    after: enum { first_execution, first_permission },
+    after: enum { first_execution, first_permission, second_permission },
+    /// Pulses after that wait that still find no cancel, so the cancel
+    /// reaches a later check.
+    skip: usize = 0,
     runs: usize = 0,
 
     fn run(raw: *anyopaque) anyerror!void {
@@ -935,8 +940,14 @@ const LateCancelPulse = struct {
         const waited = switch (self.after) {
             .first_execution => self.hooks.executed_names.items.len > 0,
             .first_permission => self.hooks.permission_names.items.len > 0,
+            .second_permission => self.hooks.permission_names.items.len > 1,
         };
-        if (waited) self.cancel_flag.store(true, .seq_cst);
+        if (!waited) return;
+        if (self.skip > 0) {
+            self.skip -= 1;
+            return;
+        }
+        self.cancel_flag.store(true, .seq_cst);
     }
 };
 
@@ -1040,6 +1051,386 @@ test "FXC-3774: a cancel the pulse learns of after a tool's permission keeps the
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
+test "FXC-3795: a permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.permission_errors = &[_]?anyerror{error.Cancelled};
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_permission };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    // No raw error.Cancelled reaches the caller.
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
+test "FXC-3795: a cancel the pulse learns of after a permission answer keeps no grant and records no denial" {
+    const alloc = std.testing.allocator;
+    for ([_]types.ToolPermissionDecision{ .always, .deny }) |decision| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(decision)});
+        const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        const decisions = [_]types.ToolPermissionDecision{decision};
+        hooks.permission_decisions = &decisions;
+        var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_permission };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        // An "always" keeps no session grant, and a denial is neither recorded
+        // nor kept as the call's result.
+        try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items[0].interrupted.completed_tool_names.len);
+    }
+}
+
+/// A subagent's live authority that changes once, after the call's first
+/// permission answer, so fx asks again for the new authority.
+const AuthorityChangingOnce = struct {
+    calls: usize = 0,
+
+    fn resolve(raw: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+        const self: *AuthorityChangingOnce = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return .{
+            .authority = .{ .generation = @min(self.calls, 2), .root_id = "root", .tools = &.{"terminal"}, .integrations = &.{}, .rules = .{}, .grants = &.{}, .permission_mode = .ask },
+            .decision = .ask,
+        };
+    }
+};
+
+test "FXC-3795: a revalidation that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var authority: AuthorityChangingOnce = .{};
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityChangingOnce.resolve };
+    hooks.permission_errors = &[_]?anyerror{ null, error.Cancelled };
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .second_permission };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    // No raw error.Cancelled reaches the caller.
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
+test "FXC-3795: a cancel the pulse learns of after a revalidation answer keeps no grant and records no denial" {
+    const alloc = std.testing.allocator;
+    for ([_]types.ToolPermissionDecision{ .always, .deny }) |decision| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(decision)});
+        const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var authority: AuthorityChangingOnce = .{};
+        hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AuthorityChangingOnce.resolve };
+        const decisions = [_]types.ToolPermissionDecision{ .once, decision };
+        hooks.permission_decisions = &decisions;
+        var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .second_permission };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items[0].interrupted.completed_tool_names.len);
+    }
+}
+
+/// Two calls that run as one group, each with its own permission.
+const group_calls = [_]ToolCall{
+    toolCall("call_fetch_1", "web_fetch", "{\"url\":\"https://one.example\"}"),
+    toolCall("call_fetch_2", "web_fetch", "{\"url\":\"https://two.example\"}"),
+};
+
+/// Runs `group_calls` in auto mode, the only mode where read-only calls
+/// form a group.
+fn runGroupPrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fixture: *PromptFixture) !void {
+    var job = fixture.job();
+    job.permission_mode = .auto;
+    try runFakePrompt(gateway, hooks, fixture.config(), job);
+}
+
+test "FXC-4073: a group permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &group_calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.permission_errors = &[_]?anyerror{error.Cancelled};
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_permission };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    // No raw error.Cancelled reaches the caller.
+    try runGroupPrompt(&gateway, &hooks, &fixture);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // The check that took the cancel ends the turn at the call it asked
+    // about; an error that left the loop would end it naming no call.
+    try std.testing.expectEqualStrings("web_fetch", hooks.interrupted_tool_name orelse "");
+}
+
+test "FXC-4073: a cancel the pulse learns of after a group permission answer keeps no grant, records no denial, and asks no more" {
+    const alloc = std.testing.allocator;
+    for ([_]types.ToolPermissionDecision{ .always, .deny }) |decision| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(decision)});
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &group_calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        const decisions = [_]types.ToolPermissionDecision{ decision, .once };
+        hooks.permission_decisions = &decisions;
+        var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_permission };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+        try runGroupPrompt(&gateway, &hooks, &fixture);
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.propagated_grants.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    }
+}
+
+test "FXC-4073: a cancel the pulse learns of after a group's last answer starts none of its calls" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &group_calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The pulse after the last answer finds no cancel; the group's check
+    // before it runs is the first to find one.
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .second_permission, .skip = 1 };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+    var activity: StartedActivity = .{};
+    hooks.tool_activity_recorder = .{ .context = &activity, .record_fn = StartedActivity.record };
+
+    try runGroupPrompt(&gateway, &hooks, &fixture);
+
+    try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+    // A cancel this check missed would still mark each call started for a
+    // parent's activity row before the run itself read the cancel.
+    try std.testing.expectEqual(@as(usize, 0), activity.started);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
+/// Counts the calls a parent's activity row is told have started.
+const StartedActivity = struct {
+    started: usize = 0,
+
+    fn record(raw: *anyopaque, _: []const u8, _: []const u8, phase: runtime_deps.ToolActivityPhase) anyerror!void {
+        const self: *StartedActivity = @ptrCast(@alignCast(raw));
+        if (phase == .started) self.started += 1;
+    }
+};
+
+test "FXC-4073: a cancel the pulse learns of after a group ran sends no next request and settles no later call" {
+    const alloc = std.testing.allocator;
+    // After the group, a call with broken arguments, which the step would
+    // reject on its own before its next cancel check.
+    const calls = group_calls ++ [_]ToolCall{.{
+        .id = "call_after_group",
+        .name = "terminal",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_execution };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    try runGroupPrompt(&gateway, &hooks, &fixture);
+
+    try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // A cancel missed after the group would reject the broken call before
+    // the step looks at the flag again.
+    try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
+}
+
+/// A subagent's live authority whose read of the tool's names ends in
+/// error.Cancelled at its `cancelled_at`-th read, while the cancel itself
+/// waits in the one-thread host's pulse from that read on.
+const CancelledLiveAuthority = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    cancelled_at: usize,
+    reads: usize = 0,
+
+    fn resolve(raw: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) anyerror!runtime_deps.ResolvedLiveToolAuthority {
+        const self: *CancelledLiveAuthority = @ptrCast(@alignCast(raw));
+        self.reads += 1;
+        if (self.reads == self.cancelled_at) return error.Cancelled;
+        return .{
+            .authority = .{ .generation = 1, .root_id = "root", .tools = &.{"terminal"}, .integrations = &.{}, .rules = .{}, .grants = &.{}, .permission_mode = .ask },
+            .decision = .ask,
+        };
+    }
+
+    fn pulse(raw: *anyopaque) anyerror!void {
+        const self: *CancelledLiveAuthority = @ptrCast(@alignCast(raw));
+        if (self.reads >= self.cancelled_at) self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+fn expectLiveAuthorityReadCancelled(cancelled_at: usize) !void {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var authority: CancelledLiveAuthority = .{ .cancel_flag = &fixture.cancel_flag, .cancelled_at = cancelled_at };
+    hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = CancelledLiveAuthority.resolve };
+    hooks.cooperative_transport_pulse = .{ .ctx = &authority, .run = CancelledLiveAuthority.pulse };
+
+    // No raw error.Cancelled reaches the caller.
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(cancelled_at, authority.reads);
+    try std.testing.expectEqual(cancelled_at - 1, hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // The step itself keeps the cancelled call; a raw error.Cancelled would
+    // leave that to the turn, which keeps no call.
+    try std.testing.expectEqualStrings("terminal", hooks.interrupted_tool_name orelse "");
+}
+
+test "FXC-4073: a live authority read before the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+    try expectLiveAuthorityReadCancelled(1);
+}
+
+test "FXC-4073: a live authority read again after the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+    try expectLiveAuthorityReadCancelled(2);
+}
+
+/// Keeps the turn phase each pulse finds: a web host's steering reads it to
+/// decide whether a steer it holds cuts the step short.
+const PhaseAtPulse = struct {
+    hooks: *const FakeAgentRuntimeDeps,
+    phases: [8]?types.TurnPhase = @splat(null),
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *PhaseAtPulse = @ptrCast(@alignCast(raw));
+        if (self.runs < self.phases.len) self.phases[self.runs] = if (self.hooks.turn_phases.items.len == 0) null else self.hooks.turn_phases.items[self.hooks.turn_phases.items.len - 1];
+        self.runs += 1;
+    }
+};
+
+test "FXC-3794: a step whose tool calls came whole works on tools at each pulse before its calls" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}"),
+        toolCall("call_next", "terminal", "{\"action\":\"exec\",\"command\":\"second\"}"),
+    };
+    // Nothing streams the calls' arguments, which would publish the phase.
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Both ran." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const plans = [_]FakeExecPlan{ .{ .result = .{ .model_output = "first ran" } }, .{ .result = .{ .model_output = "second ran" } } };
+    hooks.exec_plans = &plans;
+    var pulse: PhaseAtPulse = .{ .hooks = &hooks };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = PhaseAtPulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // Each call pulses before its permission, after the answer, and again
+    // before it runs.
+    try std.testing.expectEqual(@as(usize, 6), pulse.runs);
+    for (pulse.phases[0..6]) |phase| try std.testing.expectEqual(@as(?types.TurnPhase, .running), phase);
+    try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+}
+
 test "processQueuedPrompt cancellation during permission persists active tool call" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_write", "write_file", "{\"path\":\"test.md\",\"content\":\"x\"}")};
@@ -1092,6 +1483,74 @@ test "processQueuedPrompt cancellation during permission persists active tool ca
     try expectBodyContains(&follow_gateway, 0, "\"toolName\":\"write_file\"");
     try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_write\"");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_gateway.request_bodies.items[0], "<turn_aborted>"));
+}
+
+test "a cancel while a subagent's live check reads a tool's names ends the call as cancelled and saves the turn as interrupted" {
+    // The live check reads an MCP tool's names, which a cancel can stop. The first resolve is the check before the
+    // call's permission; the second is the check again after it. Either cancel ends the call unrun, saves the turn as
+    // interrupted, and lets the next prompt go on.
+    const Provider = struct {
+        cancel_on: usize,
+        cancel_flag: *std.atomic.Value(bool),
+        calls: usize = 0,
+
+        fn resolve(raw: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == self.cancel_on) {
+                self.cancel_flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+            return .{
+                .authority = .{ .generation = self.calls, .root_id = "root", .tools = &.{"write_file"}, .integrations = &.{}, .rules = .{}, .grants = &.{}, .permission_mode = .ask },
+                .decision = .ask,
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |cancel_on| {
+        const calls = [_]ToolCall{toolCall("call_write", "write_file", "{\"path\":\"test.md\",\"content\":\"x\"}")};
+        const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.permission_decisions = &.{.once};
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var provider = Provider{ .cancel_on = cancel_on, .cancel_flag = &fixture.cancel_flag };
+        hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(cancel_on, provider.calls);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+        try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+        // The saved turn keeps the cancelled call, so the next prompt answers it.
+        const saved_call = hooks.history_turns.items[0].interrupted.tool_call orelse return error.TestExpectedSavedCancelledCall;
+        try std.testing.expectEqualStrings("call_write", saved_call.id);
+        if (hooks.lifecycle_events.items.len > 0) {
+            const last = hooks.lifecycle_events.items[hooks.lifecycle_events.items.len - 1];
+            try std.testing.expect(last == .terminal);
+            try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, last.terminal.outcome.kind);
+        }
+
+        const follow_completions = [_]FakeCompletion{.{ .content = "The file creation was interrupted." }};
+        var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+        defer follow_gateway.deinit();
+        var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer follow_hooks.deinit();
+        var follow_fixture = PromptFixture{};
+        var follow_job = follow_fixture.job();
+        follow_job.prompt = @constCast("are you stuck?");
+        follow_job.history = hooks.history_turns.items;
+
+        try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+
+        try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
+        try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_write\"");
+    }
 }
 
 test "interrupted write follow-up defers write_file until explicit continue" {
