@@ -424,12 +424,17 @@ pub fn statFileWithIo(
     return base.statFile(io, path, options);
 }
 
+/// Test only: answers `posixStatFile`'s cancel check for `path` first, so a test that plans a cancel or a failure at
+/// a stat reaches it where the stat skips the Io's own `dirStatFile`, as on macOS.
+pub var stat_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
+
 fn posixStatFile(
     io: std.Io,
     dir_fd: std.posix.fd_t,
     path: []const u8,
     follow_symlinks: bool,
 ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    if (comptime builtin.is_test) if (stat_check_for_test) |check| try check(path);
     try io.checkCancel();
     var buf: [std.posix.PATH_MAX]u8 = undefined;
     const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
@@ -1423,6 +1428,15 @@ const read_chunk_bytes: usize = 8192;
 pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
     var reader_err: ?anyerror = null;
     return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err);
+}
+
+/// `readFileToEnd`, except that a read a cancel ended fails with `error.Canceled`, not `error.ReadFailed`.
+pub fn readFileToEndPassingCancel(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
+    var reader_err: ?anyerror = null;
+    return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err) catch |err| {
+        if (err == error.ReadFailed) if (reader_err) |read_err| if (read_err == error.Canceled) return error.Canceled;
+        return err;
+    };
 }
 
 /// `readFileToEnd`, and on `error.ReadFailed` it stores the file reader's own
