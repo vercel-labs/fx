@@ -2780,3 +2780,103 @@ test "at exit, a sign-in after /mcp add that has not been taken ends, and its ho
     // The job's lease ended with it, so the host it held is gone too.
     try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
 }
+
+test "a sign-in after /mcp add that fails to start says so, though the add's own reload landed before it started" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const credentials = @import("../mcp_host/credentials.zig");
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(std.testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try std.testing.expect(try store.removeIfSame(std.testing.allocator, key, credentials.digest(credential), refused));
+    // Another app holds the server's fixed callback port, so its login fails to start.
+    const login = @import("../mcp_host/login.zig");
+    var taken = try login.Listener.open(std.testing.io, null);
+    defer taken.close(std.testing.io);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp", .auth = .{ .callback_port = taken.port } }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try state.host.?.runtime.statuses(arena.allocator());
+    const Woken = struct {
+        var event: std.Io.Event = .unset;
+        fn wake() void {
+            event.set(std.testing.io);
+        }
+    };
+    Woken.event = .unset;
+    state.wakeLoopOnReload(Woken.wake);
+    // In fx, the reload that loaded the server `/mcp add` added landed before the sign-in starts.
+    state.noteReloadLanded();
+    const sink = state.host_sink.?;
+    sink.signInWhenLoadedForTest("web");
+
+    state.signInAfterAdd();
+    try std.testing.expect(state.sign_in_job != null);
+    try Woken.event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    state.signInAfterAdd();
+    try std.testing.expect(state.sign_in_job == null);
+    // That reload came before the start, so the result is not stale: the failure shows.
+    var said: usize = 0;
+    for (sink.notices.items) |n| {
+        if (std.mem.eql(u8, n.text, "Couldn't start signing in to web. Try /mcp login web.")) said += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), said);
+}
+
+test "a host swap while the sign-in after /mcp add runs keeps the old host until its result is taken" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const credentials = @import("../mcp_host/credentials.zig");
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(std.testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try std.testing.expect(try store.removeIfSame(std.testing.allocator, key, credentials.digest(credential), refused));
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    {
+        var state: State = .{};
+        defer state.deinit();
+        try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        _ = try state.host.?.runtime.statuses(arena.allocator());
+        const Woken = struct {
+            var event: std.Io.Event = .unset;
+            fn wake() void {
+                event.set(std.testing.io);
+            }
+        };
+        Woken.event = .unset;
+        state.wakeLoopOnReload(Woken.wake);
+        state.host_sink.?.signInWhenLoadedForTest("web");
+        state.signInAfterAdd();
+        try std.testing.expect(state.sign_in_job != null);
+        const old = state.host.?;
+
+        // A reload swaps in a new host while the job may still run on the old one.
+        state.replaceHost(try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{}));
+        try Woken.event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+        // The job's lease keeps the old host: retired, not stopped, until the result is taken.
+        try std.testing.expect(old.retired);
+        try std.testing.expectEqual(@as(usize, 1), old.leases);
+        try std.testing.expect(!mcp_host.retiredGoneWithin(0));
+
+        // The take ends the lease, and the old host goes.
+        state.signInAfterAdd();
+        try std.testing.expect(state.sign_in_job == null);
+        try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    }
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+}
