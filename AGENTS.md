@@ -243,6 +243,8 @@ Use the `zig` skill (`.fx/skills/zig/SKILL.md`) when you write, review, or upgra
 
 * Return errors rather than panicking. `@panic` is for programmer bugs, not runtime conditions.
 
+* A struct literal never holds a field that allocates with `try` before another field with `try`: when the later one fails, nothing frees the first. Make each allocation a `const` with an `errdefer` before the literal. CI's `python3 -m scripts.check_alloc_literals` holds such literals in production code to the counts in `scripts/alloc_literal_baseline.json`; when you fix one, run it with `--write`. Test code is out of its scope, since a test helper leaks only under an allocation-failure test, which finds the leak itself.
+
 ### Strings and JSON
 
 * Zig 0.17 removed the `**` operator. Fill arrays with `@splat` and build repeated comptime strings with `text_utils.repeat` from `src/core/shared/text_utils.zig`.
