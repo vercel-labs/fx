@@ -278,15 +278,17 @@ fn isBlockScalarAt(text: []const u8, at: usize) bool {
     return rest >= text.len or lineBreakLenAt(text, rest) > 0;
 }
 
-/// The value of the secret field whose key starts at `at`, or null.
-fn secretFieldValueAt(text: []const u8, at: usize) ?FieldValue {
+/// A field's key and the separator after it.
+const FieldKey = struct { key: []const u8, separator: usize };
+
+/// The field whose key starts at `at`, whatever the key names, or null.
+fn fieldKeyAt(text: []const u8, at: usize) ?FieldKey {
     if (at > 0 and isFieldKeyByte(text[at - 1])) return null;
     const key_quote_len = quoteLenAt(text, at);
     const key_start = at + key_quote_len;
     var key_end = key_start;
     while (key_end < text.len and isFieldKeyByte(text[key_end])) key_end += 1;
     if (key_end == key_start or key_end - key_start > field_key_max_bytes) return null;
-    const key = text[key_start..key_end];
     var after_key = key_end;
     if (key_quote_len > 0) {
         if (!std.mem.eql(u8, text[at..key_start], text[key_end..@min(text.len, key_end + key_quote_len)])) return null;
@@ -294,8 +296,20 @@ fn secretFieldValueAt(text: []const u8, at: usize) ?FieldValue {
     }
     const separator = skipFieldSpace(text, after_key);
     if (separator >= text.len or (text[separator] != ':' and text[separator] != '=')) return null;
+    return .{ .key = text[key_start..key_end], .separator = separator };
+}
+
+fn startsSecretField(text: []const u8, at: usize) bool {
+    const field = fieldKeyAt(text, at) orelse return false;
+    return text_utils.isSecretKey(field.key);
+}
+
+/// The value of the secret field whose key starts at `at`, or null.
+fn secretFieldValueAt(text: []const u8, at: usize) ?FieldValue {
+    const field = fieldKeyAt(text, at) orelse return null;
+    const key = field.key;
     if (!text_utils.isSecretKey(key)) return null;
-    const value = fieldValueAfter(text, at, skipLineSpace(text, separator + 1)) orelse return null;
+    const value = fieldValueAfter(text, at, skipLineSpace(text, field.separator + 1)) orelse return null;
     if (std.ascii.startsWithIgnoreCase(text[value.start..], field_mask)) return null;
     if (isCountKey(key) and isDigits(text[value.start..value.end])) return null;
     return value;
@@ -343,29 +357,64 @@ fn fieldValueAt(text: []const u8, at: usize) ?FieldValue {
     return .{ .start = at, .end = end };
 }
 
-/// Where the string that `quote` opened before `start` closes. A YAML
-/// quoted value may run over lines, folded or after a backslash, so the
-/// closing quote is looked for across lines, within `text_max_bytes`. One
-/// that never closes there ends at its first line, so an open quote never
-/// takes the lines after it. A backslash escapes the byte after it.
+/// Where the string that `quote` opened before `start` closes. Its own
+/// line is read whole: a value that never closes on it masks to the text's
+/// end when no line ends it. A YAML quoted value may run over lines, folded
+/// or after a backslash, so the closing quote is looked for on the lines
+/// after, within `text_max_bytes` of the first line's end; one that never
+/// closes there, or meets a line that starts another secret field, ends at
+/// its first line, so it never takes another field. In `"` a backslash
+/// escapes the byte after it; in `'`, as YAML and TOML read it, a backslash
+/// is a byte and `''` is a quote.
 fn quotedEnd(text: []const u8, start: usize, quote: []const u8) usize {
     if (quote.len == 2) return innerQuotedEnd(text, start);
-    const limit = @min(text.len, start + text_max_bytes);
+    const quote_byte = quote[0];
     var first_line_end: ?usize = null;
     var end = start;
-    while (end < limit) {
+    while (end < text.len) {
+        if (first_line_end) |line_end| {
+            if (end - line_end > text_max_bytes) return line_end;
+        }
         const byte = text[end];
-        if (byte == quote[0]) return end;
-        if (byte == '\\' and end + 1 < text.len) {
-            const next = text[end + 1];
-            if ((next == '\n' or next == '\r') and first_line_end == null) first_line_end = end + 1;
-            end += 2;
+        if (byte == quote_byte) {
+            if (quote_byte == '\'' and end + 1 < text.len and text[end + 1] == '\'') {
+                end += 2;
+                continue;
+            }
+            return end;
+        }
+        if (quote_byte == '"' and byte == '\\' and end + 1 < text.len) {
+            if (!isLineBreakByte(text[end + 1])) {
+                end += 2;
+                continue;
+            }
+            if (first_line_end == null) first_line_end = end + 1;
+            end = continuationAfter(text, end + 1) orelse return first_line_end.?;
             continue;
         }
-        if ((byte == '\n' or byte == '\r') and first_line_end == null) first_line_end = end;
+        if (isLineBreakByte(byte)) {
+            if (first_line_end == null) first_line_end = end;
+            end = continuationAfter(text, end) orelse return first_line_end.?;
+            continue;
+        }
         end += 1;
     }
-    return first_line_end orelse end;
+    return first_line_end orelse text.len;
+}
+
+fn isLineBreakByte(byte: u8) bool {
+    return byte == '\n' or byte == '\r';
+}
+
+/// Where a quoted value goes on after the line break at `line_break`: the
+/// next line, past its line number. Null when that line starts a secret
+/// field, which the value must not swallow.
+fn continuationAfter(text: []const u8, line_break: usize) ?usize {
+    var at = line_break + 1;
+    if (text[line_break] == '\r' and at < text.len and text[at] == '\n') at += 1;
+    at += lineNumberLenAt(text, at);
+    if (startsSecretField(text, skipLineSpace(text, at))) return null;
+    return at;
 }
 
 /// Where a string inside a JSON string, opened by `\"`, closes. The outer
@@ -736,6 +785,42 @@ test "maskSecretFields hides a quoted value continued over lines to its closing 
     }
 }
 
+test "maskSecretFields hides a long quoted secret on one line whole, closed or not" {
+    const alloc = std.testing.allocator;
+    const long = text_utils.repeat("k", text_max_bytes + 904);
+    const cases = [_][]const u8{
+        "private_key: \"" ++ long ++ "\"\nname: demo\n",
+        "private_key: \"" ++ long,
+        "{\"private_key\": \"" ++ long ++ "\", \"name\": \"demo\"}",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "kkk") == null);
+    }
+    const shown = (try maskArguments(alloc, "write_file", "{\"path\":\"k.pem\",\"content\":\"private_key: \\\"" ++ long ++ "\\\"\\n\"}")).?;
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "kkk") == null);
+    const preview = try previewResult(alloc, "1\tprivate_key: \"" ++ long ++ "\"\n");
+    defer preview.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, preview.text, "kkk") == null);
+}
+
+test "maskSecretFields reads a YAML single-quoted value's backslash as a byte and never swallows the next secret field" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "secret_path: 'C:\\opaque-path\\'\napi_key: 'opaque-145'\nname: demo\n",
+        "1\tsecret_path: 'it''s opaque-quoted'\n2\tname: demo\n",
+        "client_secret: \"open\napi_key: \"opaque-next\"\nname: demo\n",
+    };
+    for (cases) |text| {
+        const masked = try maskSecretFields(alloc, text);
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
+    }
+}
+
 test "durationMs never overflows on clocks at the ends of i64" {
     try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), (CallTimes{ .started_ms = std.math.minInt(i64), .ended_ms = std.math.maxInt(i64) }).durationMs());
     try std.testing.expectEqual(@as(i64, 0), (CallTimes{ .started_ms = std.math.maxInt(i64), .ended_ms = std.math.minInt(i64) }).durationMs());
@@ -798,6 +883,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"api_token\":\"x\",\"env\":{\"AWS_SECRET_ACCESS_KEY\":\"y\"},\"max_tokens\":5}",
             "{\"output_delta\":\"{\\\"client_secret\\\":\\\"a\\\\\\\"b\\\"}\"}",
             "1\tapi_key: \"open\\\n2\tpublic: x\n",
+            "secret_path: 'C:\\x\\'\napi_key: 'y'\nclient_secret: \"a\\\n  b\"\nname: 'it''s'\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
