@@ -1834,10 +1834,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             return session_commands.Commands(App).fastModeOf(app, pickerTarget(app, agent));
         }
 
-        pub fn beginExactModelSelection(app: *App, agent: *AppAgent, model: []const u8) !void {
-            try beginModelPickerOptions(app, agent, model);
-        }
-
         /// What a pick of `model` in the model menu does next, read and
         /// staged before anything changes, so the menu can stay open with
         /// its query when the pick cannot allocate.

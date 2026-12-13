@@ -3541,10 +3541,10 @@ pub fn Runtime(comptime App: type) type {
             // the query's place. When the menu set a draft aside, the draft
             // comes back first and the skill goes at its end.
             const draft_back = !origin.isMention() and app_commands.Handlers(App).giveBackQueryMenuDraft(app, "skill_chosen");
-            const separated = draft_back and try appendBlankAfterDraft(app);
+            var blank_added = draft_back and try appendBlankAfterDraft(app);
             const draft_end = app.input_runtime.edit_state.input.items.len;
             // A skill that cannot join the draft leaves it as it came back.
-            errdefer if (separated) {
+            errdefer if (blank_added) {
                 _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
             };
             const target = if (draft_back)
@@ -3567,7 +3567,8 @@ pub fn Runtime(comptime App: type) type {
                 raw_len,
                 max_input_len,
             )) {
-                if (separated) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+                if (blank_added) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+                blank_added = false;
                 app.skills.closeMenu();
                 app.shell.render_requests.request(.footer);
                 try input_limit_feedback.report(App, app, .composer, raw_len);
@@ -6862,6 +6863,46 @@ fn checkSkillPickOverDraftIsAtomic(failing: *std.testing.FailingAllocator) !void
     try std.testing.expectEqualStrings("keep this $review ", app.input_runtime.edit_state.input.items);
 }
 
+fn checkSkillOverDraftPastTheLimitIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep this");
+    app.input_runtime.setDraftAsideForQueryMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
+    try feedRoutingBytes(&app, "rev");
+
+    // "keep this $review " does not fit in 12 bytes, so the skill is
+    // refused and the limit notice is written.
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', 12, 100) catch |err| {
+        try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        return err;
+    };
+    try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expect(!app.skills.menu.active);
+}
+
+test "a skill over a draft that does not fit leaves the draft as it came back, also when the limit notice cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkSkillOverDraftPastTheLimitIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    var failures: usize = 0;
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkSkillOverDraftPastTheLimitIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(failures > 0);
+}
+
 test "a skill picked over a draft adds no blank to it when the skill cannot allocate" {
     var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     try checkSkillPickOverDraftIsAtomic(&probe);
@@ -9829,10 +9870,13 @@ test "model picker pick of a model with no levels and no speed reads its capabil
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.setGatewayControls("acme/plain-1", &.{}, false);
+    try openRoutingModelMenu(&app, &.{"acme/plain-1"});
+    try app.input_runtime.textReplacementState().replace(alloc, "plain");
     app.capability_reads = 0;
 
     // With no effort or speed stage to open, the pick applies at once.
-    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).beginExactModelSelection(&app, (&app).agent(), "acme/plain-1");
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("acme/plain-1", app.selected_model.items);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
