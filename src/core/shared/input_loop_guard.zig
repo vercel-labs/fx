@@ -67,8 +67,6 @@ pub const KnownWait = enum {
     copy_command_clipboard,
     /// N904: a clipboard text read runs the clipboard tool.
     paste_clipboard_read,
-    /// N905: the sign-in after `/mcp add` waits for the MCP owner thread.
-    mcp_sign_in_after_add,
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).
