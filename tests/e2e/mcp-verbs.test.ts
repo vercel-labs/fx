@@ -17,12 +17,15 @@ const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.m
 const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
 let tui: TmuxSession | null = null;
+/** Fixture servers a test started, stopped after it. */
+const fixtureStops: (() => void)[] = [];
 
 afterEach(async () => {
   if (tui) await tui.kill();
   tui = null;
   gateway?.stop();
   gateway = null;
+  for (const stop of fixtureStops.splice(0)) stop();
   for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1183,11 +1186,15 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("the activity row counts the MCP servers fx connects at launch, and goes once they are ready", async () => {
+  test.skipIf(!tmuxAvailable())("the status line says nothing while healthy MCP servers connect at launch, and no activity row says it", async () => {
     // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
+    const wireDir = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-slow-wire-")));
+    cleanupRoots.push(wireDir);
+    const wireLog = join(wireDir, "wire.jsonl");
+    const listed = () => existsSync(wireLog) && readFileSync(wireLog, "utf8").includes('"method":"tools/list"');
     const root = createRoot({
       mcpServers: {
-        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000" } }),
+        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000", FX_MCP_WIRE_LOG: wireLog } }),
         quick: fixtureServer(),
       },
     });
@@ -1201,13 +1208,16 @@ describe("/mcp in the shell", () => {
     });
     try {
       await tui.waitForComposer(15_000);
-      // The row names the wait once it lasts the grace, with its seconds, as every wait does.
-      await tui.waitForPane((pane) => /Connecting 1 MCP server \(\d+s\)/.test(pane), 10_000);
-      // Once `slow` is ready, nothing is connecting, and the row goes.
-      await tui.waitForPane((pane) => !pane.includes("Connecting"), 15_000);
+      // Until `slow` answers and fx asks for its tools, no screen says anything about MCP: a server that connects
+      // needs nothing from the person.
+      let said = "";
+      await tui.waitForPane((pane) => {
+        if (/MCP|Connecting \d+ MCP server/.test(pane)) said = pane;
+        return listed();
+      }, 15_000);
+      expect(said).toBe("");
       await tui.sendText("/mcp");
-      const menu = await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
-      expect(menu).not.toContain("Connecting");
+      await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
     } finally {
       await tui?.kill();
       tui = null;
@@ -1235,20 +1245,31 @@ describe("/mcp in the shell", () => {
     return { root, starts };
   }
 
-  test.skipIf(!tmuxAvailable())("a server whose every attempt fails shows on the activity row in its first attempt only", async () => {
+  test.skipIf(!tmuxAvailable())("a server whose every attempt fails shows nothing in its first attempt, then the status line says it keeps failing", async () => {
     // Each attempt takes 2 s and fails; fx waits 1 s, then 2 s, before the next.
     const { starts } = await startWithFlakyServer('echo start >> "$1"\nsleep 2\nexit 1\n');
     try {
       await tui!.waitForComposer(15_000);
-      await tui!.waitForPane((pane) => /Connecting 1 MCP server \(\d+s\)/.test(pane), 10_000);
-      // The second attempt runs while the third has not started: the row stays off through all of it.
-      let shownAgain = "";
+      // In its first attempt the server may still connect, so the status line says nothing.
+      let early = "";
+      await tui!.waitForPane((pane) => {
+        if (pane.includes("MCP") && !pane.includes("keeps failing")) early = pane;
+        return pane.includes("flaky keeps failing · /mcp");
+      }, 10_000);
+      expect(early).toBe("");
+      // From the first failure on, the note stays through the second attempt and the wait before the third, and
+      // no later attempt is counted.
+      await tui!.waitForPane((pane) => pane.includes("flaky keeps failing · /mcp"), 10_000);
+      let counted = "";
+      let quiet = "";
       await tui!.waitForPane((pane) => {
         const attempt = starts();
-        if (attempt === 2 && pane.includes("Connecting")) shownAgain = pane;
+        if (attempt === 2 && pane.includes("MCP: connecting")) counted = pane;
+        if (attempt === 2 && !pane.includes("flaky keeps failing")) quiet = pane;
         return attempt >= 3;
       }, 20_000);
-      expect(shownAgain).toBe("");
+      expect(counted).toBe("");
+      expect(quiet).toBe("");
       await tui!.sendText("/mcp");
       await tui!.waitForPane((pane) => /flaky\s+(retrying|connecting)/.test(pane), 10_000);
     } finally {
@@ -1257,7 +1278,7 @@ describe("/mcp in the shell", () => {
     }
   }, 60_000);
 
-  test.skipIf(!tmuxAvailable())("a server that connects on its second try is not counted while it tries again", async () => {
+  test.skipIf(!tmuxAvailable())("a server that connects on its second try is never counted", async () => {
     // The first start fails at once; the second is the fixture, 2 s slow to answer.
     const { root, starts } = await startWithFlakyServer(
       'if [ -s "$1" ]; then echo start >> "$1"; exec "$2" "$3"; fi\necho start >> "$1"\nexit 1\n',
@@ -1270,10 +1291,12 @@ describe("/mcp in the shell", () => {
       let shown = "";
       // From the second start until the server answers and fx asks for its tools.
       await tui!.waitForPane((pane) => {
-        if (starts() >= 2 && pane.includes("Connecting")) shown = pane;
+        if (pane.includes("MCP: connecting")) shown = pane;
         return listed();
       }, 20_000);
       expect(shown).toBe("");
+      // Ready at last: nothing keeps failing.
+      await tui!.waitForPane((pane) => !pane.includes("keeps failing"), 10_000);
       await tui!.sendText("/mcp");
       await tui!.waitForPane((pane) => /flaky\s+ready/.test(pane), 10_000);
     } finally {
@@ -1552,10 +1575,15 @@ describe("/mcp in the shell", () => {
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp alone opens the menu, whose choices run the verbs", async () => {
+    // Every server works, as the menu's order is the subject: a server that keeps failing needs attention and
+    // sorts first, and whether a far address fails at once depends on the network.
+    const web = startModernMcpHttpFixture();
+    fixtureStops.push(() => web.stop());
     const root = createRoot(
-      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: "https://w.example/mcp" } } },
+      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: web.url } } },
       { mcpServers: { proj: { command: "node", args: ["proj.js", "--port", "4100"] } } },
     );
+    writeFileSync(join(root.workspace, "proj.js"), `import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`);
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
@@ -2681,7 +2709,8 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("the shell's status line counts a misspelled servers key as a config problem, and /mcp list gives the fix", async () => {
-    const root = fresh({ mcpServers: { a: { command: "true" } }, mcp_servers: { b: { command: "true" } } });
+    // `a` works: a server that keeps failing would take the status line first.
+    const root = fresh({ mcpServers: { a: { command: process.execPath, args: [MODERN_FIXTURE] } }, mcp_servers: { b: { command: "true" } } });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,

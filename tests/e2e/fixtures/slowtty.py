@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs a program on a terminal that answers late.
 
-Usage: slowtty.py [--delay-ms N] [--answers-only] [--log PATH] -- PROGRAM [ARG...]
+Usage: slowtty.py [--delay-ms N] [--answers-only] [--burst HEX] [--type-after OUT_HEX IN_HEX] [--log PATH] -- PROGRAM [ARG...]
 
 The program gets a pseudo-terminal of its own, the size of this one. What it
 writes reaches this terminal at once. Every byte this terminal sends, the
@@ -12,9 +12,16 @@ its exit status.
 
 --answers-only: only this terminal's cursor position reports are late; every
 other byte, such as a key or a paste, reaches the program at once.
+--burst HEX: holds every byte this terminal sends until it answers a device
+attributes query, then sends the bytes HEX stands for and every held byte in
+one write, as a slow link delivers what a person typed together with the
+terminal's answers. Bytes after that go at once.
+--type-after OUT_HEX IN_HEX: once the program has written the bytes OUT_HEX,
+sends it the bytes IN_HEX in a write of their own, as a key a person types at
+that moment.
 --log PATH: writes the line "answer" to PATH each time this terminal sends a
 cursor position report, so a test can wait until the terminal has read every
-byte the program wrote before its cursor query.
+byte the program wrote before its cursor query, and "burst" when --burst sends.
 """
 
 import errno
@@ -30,13 +37,16 @@ import time
 import tty
 
 
-USAGE = "usage: slowtty.py [--delay-ms N] [--answers-only] [--log PATH] -- PROGRAM [ARG...]"
+USAGE = "usage: slowtty.py [--delay-ms N] [--answers-only] [--burst HEX] [--type-after OUT_HEX IN_HEX] [--log PATH] -- PROGRAM [ARG...]"
 CURSOR_REPORT = re.compile(rb"\x1b\[\d+;\d+R")
+DEVICE_ATTRIBUTES_REPORT = re.compile(rb"\x1b\[\?[\d;]*c")
 
 
 def parse_args(argv):
     delay_ms = 600
     answers_only = False
+    burst = None
+    type_after = None
     log_path = None
     args = list(argv)
     while args and args[0] != "--":
@@ -46,6 +56,12 @@ def parse_args(argv):
         elif args[0] == "--answers-only":
             answers_only = True
             args = args[1:]
+        elif args[0] == "--burst" and len(args) > 1:
+            burst = bytes.fromhex(args[1])
+            args = args[2:]
+        elif args[0] == "--type-after" and len(args) > 2:
+            type_after = (bytes.fromhex(args[1]), bytes.fromhex(args[2]))
+            args = args[3:]
         elif args[0] == "--log" and len(args) > 1:
             log_path = args[1]
             args = args[2:]
@@ -53,7 +69,7 @@ def parse_args(argv):
             raise SystemExit(USAGE)
     if not args or len(args) < 2:
         raise SystemExit(USAGE)
-    return delay_ms, answers_only, log_path, args[1:]
+    return delay_ms, answers_only, burst, type_after, log_path, args[1:]
 
 
 def copy_size(source_fd, target_fd):
@@ -105,7 +121,7 @@ def split_answers(data):
     return parts
 
 
-def relay(delay_ms, answers_only, log_path, program):
+def relay(delay_ms, answers_only, burst, type_after, log_path, program):
     stdin = sys.stdin.fileno()
     stdout = sys.stdout.fileno()
     master, slave = pty.openpty()
@@ -123,6 +139,10 @@ def relay(delay_ms, answers_only, log_path, program):
         tty.setraw(stdin)
     # Each entry is (when it is due, in seconds of the monotonic clock, bytes).
     held = []
+    # What --burst holds until the terminal answers a device attributes query.
+    burst_held = b"" if burst is not None else None
+    # The end of what the program wrote, until --type-after finds its bytes.
+    written_tail = b"" if type_after is not None else None
     stdin_open = True
     try:
         while True:
@@ -148,6 +168,11 @@ def relay(delay_ms, answers_only, log_path, program):
                 if not data:
                     break
                 write_all(stdout, data)
+                if written_tail is not None:
+                    written_tail = (written_tail + data)[-(len(type_after[0]) + len(data)):]
+                    if type_after[0] in written_tail:
+                        write_all(master, type_after[1])
+                        written_tail = None
             if stdin_open and stdin in readable:
                 data = os.read(stdin, 65536)
                 if not data:
@@ -157,6 +182,18 @@ def relay(delay_ms, answers_only, log_path, program):
                 if log_path is not None and CURSOR_REPORT.search(data):
                     with open(log_path, "a") as log:
                         log.write("answer\n")
+                if burst_held is not None:
+                    burst_held += data
+                    if DEVICE_ATTRIBUTES_REPORT.search(burst_held):
+                        write_all(master, burst + burst_held)
+                        burst_held = None
+                        if log_path is not None:
+                            with open(log_path, "a") as log:
+                                log.write("burst\n")
+                    continue
+                if burst is not None:
+                    write_all(master, data)
+                    continue
                 if not answers_only:
                     held.append((now + delay_ms / 1000.0, data))
                     continue
@@ -175,8 +212,8 @@ def relay(delay_ms, answers_only, log_path, program):
 
 
 def main():
-    delay_ms, answers_only, log_path, program = parse_args(sys.argv[1:])
-    sys.exit(relay(delay_ms, answers_only, log_path, program))
+    delay_ms, answers_only, burst, type_after, log_path, program = parse_args(sys.argv[1:])
+    sys.exit(relay(delay_ms, answers_only, burst, type_after, log_path, program))
 
 
 if __name__ == "__main__":

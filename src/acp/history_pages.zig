@@ -186,10 +186,11 @@ fn replayRegion(ctx: Context, alloc: Allocator, region: *Region, stop: u64, limi
         alloc: Allocator,
         region: *Region,
         limit: ?usize,
+        scratch: *std.heap.ArenaAllocator,
 
         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
             try sessions.sendHistoryTurnAsUpdates(
-                .{ .state = self.ctx.state, .page = &self.region.updates },
+                .{ .state = self.ctx.state, .page = &self.region.updates, .scratch = self.scratch },
                 self.alloc,
                 self.ctx.session_id,
                 &self.region.sources,
@@ -198,7 +199,11 @@ fn replayRegion(ctx: Context, alloc: Allocator, region: *Region, stop: u64, limi
             if (self.limit) |most| if (self.region.updates.items.items.len >= most) return PageError.HistoryPageFull;
         }
     };
-    var visitor: Visitor = .{ .ctx = ctx, .alloc = alloc, .region = region, .limit = limit };
+    // Each turn's replay frames, cleared after the turn: the page arena keeps
+    // only the updates they make.
+    var scratch = std.heap.ArenaAllocator.init(ctx.state.alloc);
+    defer scratch.deinit();
+    var visitor: Visitor = .{ .ctx = ctx, .alloc = alloc, .region = region, .limit = limit, .scratch = &scratch };
     const from: ?LogCursor = if (region.start) |turn| turn.cursor else null;
     var turns = std.heap.ArenaAllocator.init(ctx.state.alloc);
     defer turns.deinit();
@@ -894,9 +899,10 @@ test "history pages joined from the top are a whole load's updates, at every pag
 }
 
 /// A server state with a saved chat from `seed` loaded whole, and that
-/// load's updates, for the tests below.
+/// load's updates, for the tests below. The state lives in `a` and never
+/// moves: the loaded session keeps a pointer to its store.
 const LoadedChat = struct {
-    state: server.ServerState,
+    state: *server.ServerState,
     whole: []const []const u8,
     id: []const u8,
     home: []const u8,
@@ -908,7 +914,8 @@ fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, c
     try tmp.dir.createDirPath(io, "workspace");
     const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
     const workspace = try io_mod.dirRealpathAlloc(a, tmp.dir, "workspace");
-    var state = try sessions.initAcpSessionTestState(a, workspace, first);
+    const state = try a.create(server.ServerState);
+    state.* = try sessions.initAcpSessionTestState(a, workspace, first);
     errdefer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
@@ -928,7 +935,7 @@ fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, c
         }
     };
     var load: Load = .{ .msg = &load_msg };
-    const whole_bytes = try capture(&state, a, tmp.dir, "whole.jsonl", &load);
+    const whole_bytes = try capture(state, a, tmp.dir, "whole.jsonl", &load);
     const whole = try normalized(a, try capturedUpdates(a, whole_bytes, &.{ "session_info_update", "available_commands_update" }));
     return .{ .state = state, .whole = whole, .id = id, .home = home };
 }
@@ -944,7 +951,10 @@ test "a history cursor keeps naming the same page while the chat grows" {
     defer first.close(io_mod.getIo());
     var chat = try loadChat(&tmp, a, first, 5, 20);
     defer chat.state.deinit();
-    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
+    // The loaded session reads its log through the store of the state the
+    // test holds, so a page read after the chat grows still finds it.
+    try testing.expect(chat.state.active_session.?.sink.v2.store == &chat.state.sessions_v2.?);
+    const ctx: Context = .{ .state = chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
     const end = (try ctx.sink.historyEnd()).at;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
@@ -974,7 +984,7 @@ test "a history cursor on a log rewritten since answers damaged, never other lin
     defer first.close(io_mod.getIo());
     var chat = try loadChat(&tmp, a, first, 9, 20);
     defer chat.state.deinit();
-    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
+    const ctx: Context = .{ .state = chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
     const end = (try ctx.sink.historyEnd()).at;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
@@ -1476,7 +1486,7 @@ test "a paged load posts the owed reports a whole load posts, and they change no
     server.stopSubagentsForSwitch(&state);
 }
 
-test "a paged load of a chat an older fx snapshotted reads its whole log twice the first time and once after, for its owed reports (D114)" {
+test "a paged load of a chat an older fx snapshotted reads its whole log twice the first time and not at all after (D114, D115)" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1552,6 +1562,7 @@ test "a paged load of a chat an older fx snapshotted reads its whole log twice t
         try server.releaseActiveSession(&state);
     }
     // The first counts the continued turns and the open inputs in one read
-    // and writes them back; then only the owed reports read the whole log.
-    try testing.expectEqualSlices(u64, &.{ 2, 1, 1 }, &reads);
+    // and writes them back, and its owed reports read from line 1 and keep
+    // where the owed one's work began; later ones read none of it again.
+    try testing.expectEqualSlices(u64, &.{ 2, 0, 0 }, &reads);
 }

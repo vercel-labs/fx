@@ -38,8 +38,11 @@
 // --busy starts fx on a terminal whose writes do not wait (O_NONBLOCK), so
 // they stop part way whenever tmux reads too slowly (FramePartial). A resize
 // or a theme change redraws the whole flow in one frame, which such a
-// terminal takes only part of, so in those walks fx must end with its busy
-// redraw message (ResizeCut) instead of redrawing again and again.
+// terminal takes only part of: fx owes it the redraw's tail, plans no frame
+// until the tail is out, and then goes on (ResizeCut, RedrawDrain). On every
+// busy walk the driver also checks OneFrameOwed (no frame planned while a cut
+// frame's tail is owed), and on one with a redraw that a redraw was cut, so
+// the walk drained one.
 //
 // --self-check also reruns the first walk with LiveShown's expectation
 // inverted (one hidden frame expected), which the driver must reject.
@@ -48,7 +51,8 @@
 
 import { existsSync } from "node:fs";
 import { FX_BIN } from "../../../evals/eval-helpers";
-import { BUSY_REDRAW_MESSAGE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, resetFrames, resumeWithLiveTurn, waitFor, type Scenario } from "../../../e2e/resume-fill-harness";
+import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, resetFrames, resumeWithLiveTurn, waitFor, type Scenario } from "../../../e2e/resume-fill-harness";
+import { owesTerminal } from "../../../e2e/busy-terminal";
 import type { TmuxSession } from "../../../e2e/tmux-helpers";
 import type { FillSteps } from "../../../e2e/resume-fill-harness";
 
@@ -114,14 +118,17 @@ function planWalk(next: (n: number) => number): Walk {
   };
 }
 
-/// Runs `change`, then waits for the one-frame replay it causes to commit,
-/// so the next step does not land inside that long frame.
+/// Runs `change`, then waits for the one-frame replay it causes to commit
+/// and, on a busy terminal that took only part of it, for its owed tail to
+/// go out (RedrawDrain), so the next step does not land inside that long
+/// frame. fx traces the commit when it cuts the frame, not when the tail is out.
 async function changeAndSettle(trace: () => string, change: () => void | Promise<void>, what: string) {
   const before = resetFrames(trace()).planned;
   await change();
   await waitFor(() => {
-    const frames = resetFrames(trace());
-    return frames.planned > before && frames.committed;
+    const now = trace();
+    const frames = resetFrames(now);
+    return frames.planned > before && frames.committed && !owesTerminal(now);
   }, `the replay after ${what}`, TIMEOUT);
 }
 
@@ -155,40 +162,6 @@ async function runAction(terminal: TmuxSession, trace: () => string, steps: Fill
 /// The actions that redraw the whole flow in one frame.
 const redraws: readonly Action[] = ["resize", "theme"];
 
-/// Starts `action`'s redraw on a busy terminal, without waiting for it: fx
-/// ends while it writes it.
-async function startRedraw(terminal: TmuxSession, steps: FillSteps, action: Action) {
-  await terminal.waitForComposer(TIMEOUT);
-  if (action === "resize") await terminal.resizeWindow(70, 30);
-  else if (action === "theme") steps.switchTheme();
-}
-
-/// On a busy terminal, a walk with a redraw: its steps up to the first
-/// redraw, then fx must end with its busy redraw message.
-async function checkBusyRedrawWalk(walk: Walk): Promise<string[]> {
-  const result = await resumeWithLiveTurn({
-    bin,
-    busyTerminal: true,
-    lines,
-    send: walk.send,
-    tool: walk.tool,
-    expectExit: true,
-    duringFill: async (terminal, trace, steps) => {
-      for (const action of walk.during) {
-        if (redraws.includes(action)) return startRedraw(terminal, steps, action);
-        await runAction(terminal, trace, steps, action);
-      }
-    },
-  });
-  const problems: string[] = [];
-  if (result.exit?.ended !== true) problems.push("ResizeCut: fx did not end after a redraw the busy terminal cut");
-  if ((result.exit?.reset_cuts ?? 0) === 0) problems.push("ResizeCut: no redraw was cut");
-  if (!result.exit?.stderr.startsWith(`fx: ${BUSY_REDRAW_MESSAGE}\n`)) {
-    problems.push(`ResizeCut: fx said ${JSON.stringify(result.exit?.stderr.slice(0, 200))}`);
-  }
-  return problems;
-}
-
 function describeWalk(walk: Walk): string {
   return `send=${walk.send} tool=${walk.tool} during=[${walk.during.join(",")}] esc=${walk.esc}`;
 }
@@ -196,7 +169,6 @@ function describeWalk(walk: Walk): string {
 /// The laws one walk must meet; `hiddenExpected` is 0 unless a self-check
 /// plants a wrong expectation.
 async function checkWalk(walk: Walk, hiddenExpected: number): Promise<string[]> {
-  if (busy && walk.during.some((action) => redraws.includes(action))) return checkBusyRedrawWalk(walk);
   const result = await resumeWithLiveTurn({
     bin,
     busyTerminal: busy,
@@ -218,8 +190,15 @@ async function checkWalk(walk: Walk, hiddenExpected: number): Promise<string[]> 
   if (!frames.shown || frames.hidden !== hiddenExpected) {
     problems.push(`LiveShown: shown=${frames.shown} hidden=${frames.hidden} first=${frames.first_hidden}`);
   }
-  if (!walk.during.includes("resize") && !walk.during.includes("theme") && frames.largest_write > FRAME_BYTES) {
+  const redraw = walk.during.some((action) => redraws.includes(action));
+  if (!redraw && frames.largest_write > FRAME_BYTES) {
     problems.push(`FrameBudget: a frame wrote ${frames.largest_write} bytes`);
+  }
+  if (busy) {
+    const tails = result.owed_tails;
+    if (tails.frames_while_owed > 0) problems.push(`OneFrameOwed: ${tails.frames_while_owed} frames were planned while a cut frame's tail was owed`);
+    if (tails.tail_left > 0) problems.push(`RedrawDrain: ${tails.tail_left} bytes of a cut frame's tail were never sent`);
+    if (redraw && tails.resets_cut === 0) problems.push("ResizeCut: no redraw was cut, so the walk drained none");
   }
   return problems;
 }
@@ -249,9 +228,7 @@ for (const [index, walk] of planned.entries()) {
   }
 }
 
-// The first walk whose frames are checked: on a busy terminal a walk with a
-// redraw ends fx instead.
-const selfCheckWalk = planned.find((walk) => !(busy && walk.during.some((action) => redraws.includes(action))));
+const selfCheckWalk = planned[0];
 if (selfCheck && selfCheckWalk) {
   // The same walk again, expecting one hidden frame that the design never
   // shows: the driver must report it.

@@ -10,6 +10,7 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -126,7 +127,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .request = request,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}) },
+        else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}), err),
     };
     return .{ .success = output };
 }

@@ -231,7 +231,11 @@
 //!   stopped); `team_sso`, a team's own
 //!   sign-in, such as its SAML single sign-on (`outcome` `opened`,
 //!   `signed_in` with the `plan`, `selected`, `revoke_failed`, `cancelled`,
-//!   or `failed` with `err`); or `prompt`, a prompt that stopped for its
+//!   or `failed` with `err`); `sign_in_start`, a sign-in the person asked
+//!   to open that fx refused (`outcome` `refused`, `provider`, and `reason`:
+//!   `prompt_waits` while a prompt that passed its credential check or is
+//!   queued waits to start, `work_active` while work runs or is queued, or
+//!   `preparation` while a provider's preparation runs); or `prompt`, a prompt that stopped for its
 //!   credential or went on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
 //!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
 //!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
@@ -328,8 +332,8 @@
 //!   a `skill` per skill fx found: `name` (masked), `source`; then a
 //!   `skill_problem` per skill or skills folder fx could not load: `scope`
 //!   (`candidate` or `root`), `path` (masked), `source`, `cause`
-//!   (`invalid_metadata`, `linked_candidate_unavailable`, `unreadable`, or
-//!   `oversized`), and for invalid metadata `metadata`, what is wrong with it.
+//!   (`invalid_metadata`, `linked_candidate_unavailable`, `link_not_followed`,
+//!   `unreadable`, or `oversized`), and for invalid metadata `metadata`, what is wrong with it.
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
@@ -873,24 +877,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
     return text_utils.dupeValidUtf8(arena, value);
 }
 
-pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
-    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
-    const secs: u64 = @intCast(@divFloor(ms, 1000));
-    const ms_part: u64 = @intCast(@mod(ms, 1000));
-    const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
-    const day_seconds = epoch_secs.getDaySeconds();
-    const year_day = epoch_secs.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        year_day.year,
-        month_day.month.numeric(),
-        month_day.day_index + 1,
-        day_seconds.getHoursIntoDay(),
-        day_seconds.getMinutesIntoHour(),
-        day_seconds.getSecondsIntoMinute(),
-        ms_part,
-    });
-}
+const formatUtc = local_time.formatUtc;
 
 /// `ms` as a UTC clock time to the minute, such as `2026-11-18 01:42 UTC`. The
 /// time must be one that `formatUtc` accepts, so check it first.
@@ -964,7 +951,7 @@ pub const Snapshot = struct {
     pub const Hole = struct { part: Part, at: Span };
     const max_holes = @typeInfo(Part).@"enum".field_names.len;
 
-    pub fn holesInOrder(self: *const Snapshot) []const Hole {
+    fn holesInOrder(self: *const Snapshot) []const Hole {
         return self.holes[0..self.hole_count];
     }
 
@@ -1049,7 +1036,7 @@ fn writePart(r: *Records, taken: *const Snapshot, part: Part, how: Fill) !void {
         .last_shutdown => try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReportIn(r.arena, taken.home)),
         .last_crash => try writeLastCrashRead(r, readLastCrashReportIn(r.arena, taken.home), taken.now_ms),
         .git => try writeGit(r, taken.workspace_root, how),
-        .settings => try writeSettings(r, taken.workspace_root),
+        .settings => try writeSettings(r, taken.home, taken.workspace_root),
         .shell => try writeShell(r, &taken.shell_view, shell_resolver.configuredLoginShellInto(try r.arena.alloc(u8, std.Io.Dir.max_path_bytes))),
         .trace_log => if (taken.trace_log_path) |path| try writeTraceLog(r, path),
     }
@@ -1095,13 +1082,15 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
+    // Read once, so the problems and the runtime context say the same of each server and of its login.
+    const mcp = if (comptime @hasDecl(App, "mcpHostStatusesForReport")) try mcpStatusesForReport(app, arena) else null;
     var holes: Holes = .{ .records = r };
 
     try writeHeader(r, App.app_version, io_mod.milliTimestamp());
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     holes.addSpan(.process, try writeCurrentState(r, app));
-    try writeProblems(r, app);
+    try writeProblems(r, app, mcp);
     holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) holes.add(.last_crash);
@@ -1118,7 +1107,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     holes.add(.git);
     holes.add(.settings);
     try writeSkills(r, app);
-    try writeRuntimeContext(r, app);
+    try writeRuntimeContext(r, mcp);
     try writeMcpSignIns(r, app);
     holes.add(.shell);
     // Prepared first: masking the transcript collects the secrets the visible rows need.
@@ -1473,7 +1462,8 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 }
 
 /// Writes the `problems` record and a `problem` record for each problem.
-noinline fn writeProblems(r: *Records, app: anytype) !void {
+/// `mcp` is the MCP servers' statuses the report read once (`mcpStatusesForReport`), or null with no MCP host.
+noinline fn writeProblems(r: *Records, app: anytype, mcp: anytype) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
     try writeActiveTurnProblem(p, app);
@@ -1483,7 +1473,7 @@ noinline fn writeProblems(r: *Records, app: anytype) !void {
     try writeOsErrorProblems(p);
     try writeToolProblems(p);
     try writeCompactionProblems(p);
-    try writeMcpHostProblems(p, app);
+    try writeMcpHostProblems(p, app, mcp);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
@@ -1624,14 +1614,18 @@ fn writeCompactionProblems(p: *Records) !void {
 /// every server reads as signed out, so the report says the logins were not
 /// read and states no server's login.
 fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesForReport(alloc)) {
+    if (comptime builtin.is_test) mcp_report_reads_for_test += 1;
     return app.mcpHostStatusesForReport(alloc);
 }
 
+/// Test-only: how many times a report read the MCP servers' statuses. Only the terminal's thread reads them.
+pub var mcp_report_reads_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
 /// The MCP servers that need someone to act: down, retrying, missing a
 /// variable, or, once fx read the saved logins, waiting for a login.
-fn writeMcpHostProblems(p: *Records, app: anytype) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesForReport")) return;
-    const report = (try mcpStatusesForReport(app, p.arena)) orelse return;
+fn writeMcpHostProblems(p: *Records, app: anytype, mcp: anytype) !void {
+    if (comptime @TypeOf(mcp) == @TypeOf(null)) return;
+    const report = mcp orelse return;
     for (report.statuses) |s| {
         const issue: McpIssue = switch (s.state) {
             .failed => .failed,
@@ -2903,7 +2897,43 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
 /// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
 /// break splits`).
 fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
+    return text_utils.maskToolSecrets(arena, text);
+}
+
+test "trace tool arguments mask netrc and password fields in double and single shell quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_][]const u8{
+        "{\"command\":\"echo \\\"machine h.example login alice password N3trcPassw0rd\\\" >> ~/.netrc\"}",
+        "{\"command\":\"echo 'machine h.example login alice password N3trcPassw0rd' >> ~/.netrc\"}",
+        "{\"command\":\"printf \\\"password: N3trcPassw0rd\\\" | app\"}",
+        "{\"command\":\"printf 'password: N3trcPassw0rd' | app\"}",
+        \\{"command":"curl -H \"Cookie: sid=\\\"N3trcPassw0rd\\\"\" https://example.com"}
+        ,
+    };
+    for (args) |arg| {
+        const masked = try maskToolText(arena, arg);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
+test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
+    const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const secret = "N3trcPassw0rdOpaque";
+    const head = "{\"command\":\"";
+    const flag = "psql --password \\\"";
+    const filler = try arena.alloc(u8, max_args_len - head.len - flag.len - secret.len);
+    @memset(filler, ' ');
+    const args = try std.mem.concat(arena, u8, &.{ head, filler, flag, secret, "\\\" -h db\"}" });
+    var call: diagnostics.ToolCallMetric = .{};
+    call.setArgs(args);
+    try std.testing.expect(std.mem.endsWith(u8, call.args(), secret));
+    const masked = try maskToolText(arena, call.args());
+    try std.testing.expect(std.mem.find(u8, masked, secret) == null);
 }
 
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
@@ -3145,8 +3175,11 @@ noinline fn writeGitLines(r: *Records, name: []const u8, text: ?[]const u8, max_
     }
 }
 
-fn writeSettings(r: *Records, workspace_root: []const u8) !void {
-    var paths = config_runtime.discoverPaths(r.arena, workspace_root) catch |err| {
+/// The settings under `home`, the home the snapshot took on the terminal's thread, so the job's thread does not
+/// look up `HOME`. The `FX_*` overrides it lists come from `io_mod.getenv`, which reads the environment fx started
+/// with; fx sets that before any thread starts, and no thread changes it.
+fn writeSettings(r: *Records, home: ?[]const u8, workspace_root: []const u8) !void {
+    var paths = config_runtime.discoverPathsFromHome(r.arena, home, workspace_root) catch |err| {
         return r.writeRecord("settings", .{ .@"error" = @errorName(err) });
     };
     defer paths.deinit(r.arena);
@@ -3243,9 +3276,10 @@ fn writeSkillRecords(
     }
 }
 
-fn writeRuntimeContext(r: *Records, app: anytype) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesForReport")) return writeTerminalContext(r, 0, null);
-    const report = (try mcpStatusesForReport(app, r.arena)) orelse return writeTerminalContext(r, 0, null);
+/// `mcp` as `writeProblems` takes it.
+fn writeRuntimeContext(r: *Records, mcp: anytype) !void {
+    if (comptime @TypeOf(mcp) == @TypeOf(null)) return writeTerminalContext(r, 0, null);
+    const report = mcp orelse return writeTerminalContext(r, 0, null);
     try writeTerminalContext(r, report.statuses.len, if (report.saved_logins_read) "read" else "not_read");
     for (report.statuses) |s| {
         if (report.saved_logins_read) {
@@ -3449,6 +3483,8 @@ noinline fn writeRendererState(
         // mask the pieces that a wrap leaves in a row.
         if (secrets.overflow) {
             masking.log(.visible_rows_overflow, "visible rows redacted: more than {d} secret values, so every row is [redacted]", .{text_utils.SecretValues.max_values});
+        } else if (secrets.inexact) {
+            masking.log(.visible_rows_inexact, "visible rows redacted: a secret value's edges are not known, so every row is [redacted]", .{});
         }
         try r.beginArray("visible_rows");
         var row: u16 = 1;
@@ -3462,10 +3498,10 @@ noinline fn writeRendererState(
             if (trimmed.len == 0) continue;
             try r.beginItem();
             try r.number("row", row);
-            if (secrets.overflow or budget_spent) {
+            if (secrets.overflow or secrets.inexact or budget_spent) {
                 try r.text("text", "[redacted]");
             } else if (try maskVisibleRow(r.arena, trimmed, secrets.values.items, masking, row)) |masked| {
-                try r.masked("text", masked);
+                try r.text("text", masked);
             } else {
                 budget_spent = true;
                 try r.text("text", "[redacted]");
@@ -3478,8 +3514,9 @@ noinline fn writeRendererState(
     try r.end();
 }
 
-/// Masks the pieces of one visible row with the trace's shared budget. Null when
-/// the budget is spent, so the row, and every row after it, reads `[redacted]`.
+/// Masks the secrets of one visible row and the pieces of `values` in it, with
+/// the trace's shared budget. Null when the budget is spent, so the row, and
+/// every row after it, reads `[redacted]`.
 fn maskVisibleRow(
     arena: std.mem.Allocator,
     text: []const u8,
@@ -3487,7 +3524,9 @@ fn maskVisibleRow(
     masking: *PieceMasking,
     row: u16,
 ) !?[]const u8 {
-    const masked = text_utils.maskSecretPieces(arena, text, values, &masking.budget) catch |err| {
+    // The row's secrets and its pieces of `values` are both found in the row
+    // itself (`maskSecretsAndPieces`).
+    const masked = text_utils.maskSecretsAndPieces(arena, text, values, &masking.budget, null) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at visible row {d}: it and the rows after it read [redacted]", .{row});
         return null;
@@ -3527,7 +3566,7 @@ const PieceMasking = struct {
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
 
-    const Drop = enum { no_line, own_values_overflow, budget_spent, visible_rows_overflow };
+    const Drop = enum { no_line, own_values_overflow, own_values_inexact, budget_spent, visible_rows_overflow, visible_rows_inexact };
 
     /// Writes `detail` to the trace log the first time `reason` happens.
     fn log(self: *PieceMasking, reason: Drop, comptime detail: []const u8, args: anytype) void {
@@ -3702,15 +3741,31 @@ fn commandOutputBody(
         masking.log(.no_line, "command output entry {d} written as [redacted]: no shown or folded block keeps its line", .{id});
         return "[redacted]";
     };
+    // The lines are read as one text, since a password can run on past a
+    // line break, as after a shell line continuation. Escape codes go first:
+    // a key right after one has a token byte before it, so findSecretSpan
+    // would not match it.
+    // Each line's own values are kept too: a password across lines can hold
+    // a key's value, which a wrapped row can show a piece of.
+    var joined: std.ArrayList(u8) = .empty;
     var own: text_utils.SecretValues = .{};
-    for (lines.items) |line| {
-        // Escape codes go first: a key right after one has a token byte before it, so findSecretSpan would not match it.
+    for (lines.items, 0..) |line, index| {
         const stripped = try stripAnsiEscapes(arena, line);
+        if (index > 0) try joined.append(arena, '\n');
+        try joined.appendSlice(arena, stripped);
         try own.collect(arena, stripped);
         try secrets.collect(arena, stripped);
     }
+    try own.collect(arena, joined.items);
+    try secrets.collect(arena, joined.items);
     if (own.overflow) {
         masking.log(.own_values_overflow, "command output entry {d} written as [redacted]: its line holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
+        return "[redacted]";
+    }
+    // A value whose edges are not known can leave a piece in a wrapped row
+    // that matches no edge of it.
+    if (own.inexact) {
+        masking.log(.own_values_inexact, "command output entry {d} written as [redacted]: the edges of a secret value in its line are not known", .{id});
         return "[redacted]";
     }
     const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
@@ -3746,6 +3801,10 @@ fn entryBody(
         masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
         return "[redacted]";
     }
+    if (own.inexact) {
+        masking.log(.own_values_inexact, "transcript entry {d} written as [redacted]: the edges of a secret value in it are not known", .{id});
+        return "[redacted]";
+    }
     return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
@@ -3764,9 +3823,9 @@ const RowPieces = struct {
 /// with obvious secrets masked, joined by line breaks. The secret values that
 /// are masked are collected in `secrets`. When `pieces` is given, which is only
 /// for the rows of a command output entry, the pieces of its values are masked
-/// first: a wrap splits a secret, so only those rows can hold a piece of one.
-/// The pieces go first so that no `[redacted]` marker is ever split by a piece
-/// match. A piece mask that runs out of budget returns
+/// too: a wrap splits a secret, so only those rows can hold a piece of one.
+/// The pieces and the secrets are found in the same text and masked at once
+/// (`maskSecretsAndPieces`). A piece mask that runs out of budget returns
 /// `error.SecretPieceBudgetSpent`.
 fn timelineText(
     arena: std.mem.Allocator,
@@ -3775,20 +3834,25 @@ fn timelineText(
     pieces: ?RowPieces,
 ) ![]const u8 {
     const stripped = try stripAnsiEscapes(arena, text);
-    var out: std.ArrayList(u8) = .empty;
+    var kept: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, stripped, '\n');
     while (it.next()) |line| {
         const trimmed = std.mem.trimEnd(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         if (isBannerNoiseLine(trimmed)) continue;
-        if (out.items.len > 0) try out.append(arena, '\n');
-        const piece_masked = if (pieces) |p|
-            try text_utils.maskSecretPieces(arena, trimmed, p.values, &p.masking.budget)
-        else
-            trimmed;
-        try out.appendSlice(arena, try text_utils.maskSecretsCutShortCollect(arena, piece_masked, secrets));
+        if (kept.items.len > 0) try kept.append(arena, '\n');
+        try kept.appendSlice(arena, trimmed);
     }
-    return out.items;
+    // The kept lines are masked once, with the secrets found in them as one
+    // text, where a password can run on past a line break, as after a shell
+    // line continuation or inside quotes, and in each line as a text of its
+    // own, as a JSON line after a line of prose is read, and with the pieces,
+    // all found in the kept text itself (`maskSecretsAndPieces`). Each line's
+    // own values are collected too, since a password across lines can hold
+    // a key's value, which a wrapped visible row can show a piece of.
+    if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, &p.masking.budget, secrets);
+    var no_compares: usize = 0;
+    return text_utils.maskSecretsAndPieces(arena, kept.items, &.{}, &no_compares, secrets);
 }
 
 fn thematicRuleText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -3835,10 +3899,11 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch return;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return;
-    const total_size: usize = @intCast(stat.size);
+    // The size is the file system's, so it stays in its own type: a `usize` of 32 bits cannot hold every size.
+    const total_size: u64 = stat.size;
     if (total_size == 0) return;
 
-    const read_size = @min(total_size, trace_tail_bytes);
+    const read_size: usize = @intCast(@min(total_size, trace_tail_bytes));
     const offset: u64 = total_size - read_size;
     const buf = try r.arena.alloc(u8, read_size);
     const n = file.readPositionalAll(io_mod.getIo(), buf, offset) catch return;
@@ -3908,10 +3973,10 @@ pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace 
 }
 
 /// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
-/// `dir` that a closed fx left, which never fails the write.
+/// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
 pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
     const now_ms = io_mod.milliTimestamp();
-    removeStalePartialTraces(dir, now_ms);
+    try removeStalePartialTraces(dir, now_ms);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
@@ -3956,8 +4021,7 @@ pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const
         };
         defer file.close(io_mod.getIo());
         // A write that fails, or that a cancelled job's task stops, leaves no part of a trace behind.
-        errdefer std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), temp_path) catch |delete_err|
-            debug_trace.logf("core", "partial trace file left err={s}", .{@errorName(delete_err)});
+        errdefer deleteTraceFile(temp_path, "partial trace file left");
         try file.writeStreamingAll(io_mod.getIo(), contents);
         try file.sync(io_mod.getIo());
         return .{ .temp_path = temp_path, .final_path = final_path };
@@ -3973,38 +4037,59 @@ pub fn publishTrace(written: *const WrittenTrace) !void {
 /// Removes `written`, which a cancelled or closing job did not publish. The delete is blocked from a cancel, so
 /// the shutdown that cancels the job's task cannot leave the temporary file behind.
 pub fn discardTrace(written: *const WrittenTrace) void {
+    deleteTraceFile(written.temp_path, "unpublished trace file left");
+}
+
+/// Deletes the trace file at `path`, blocked from a cancel: shutdown cancels the job's task, and a cancel still
+/// pending must not stop the delete and leave the file. A failure leaves the file and the trace line `left_line`.
+fn deleteTraceFile(path: []const u8, comptime left_line: []const u8) void {
     const io = io_mod.getIo();
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    std.Io.Dir.deleteFileAbsolute(io, written.temp_path) catch |err|
-        debug_trace.logf("core", "unpublished trace file left err={s}", .{@errorName(err)});
+    std.Io.Dir.deleteFileAbsolute(io, path) catch |err|
+        debug_trace.logf("core", left_line ++ " err={s}", .{@errorName(err)});
 }
 
 /// Removes the `fx-trace-*.jsonl.partial` files in `dir` older than `stale_partial_trace_age_ms`: traces that an fx
 /// which ended in the middle of the write left. It runs in the trace job, never on the terminal's thread, and a
-/// failure leaves the files and a trace line.
-fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) void {
+/// failure leaves the files and a trace line. It returns only shutdown's cancel of the job, so the job stops before
+/// it writes a trace no one will read.
+fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) error{Canceled}!void {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
         return;
     };
     defer dir.close(io_mod.getIo());
     var entries = dir.iterate();
     while (entries.next(io_mod.getIo()) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
         return;
     }) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.startsWith(u8, entry.name, "fx-trace-") or !std.mem.endsWith(u8, entry.name, ".jsonl" ++ partial_trace_suffix)) continue;
-        const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch continue;
-        const modified_ms: i64 = @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms));
-        if (now_ms - modified_ms < stale_partial_trace_age_ms) continue;
+        const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            continue;
+        };
+        if (!partialTraceIsStale(stat.mtime.nanoseconds, now_ms)) continue;
         dir.deleteFile(io_mod.getIo(), entry.name) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
             debug_trace.logf("core", "stale trace file left err={s}", .{@errorName(err)});
             continue;
         };
         debug_trace.logf("core", "stale trace file removed", .{});
     }
+}
+
+/// Whether a `.partial` trace last changed at `mtime_ns`, the file system's own time, is stale at `now_ms`. The time
+/// comes from outside fx and can be anything its type holds, so the check compares in that type, with no cast or
+/// subtraction that can fail (R3.1). A time before 1970, which no trace fx writes has, or one after the cutoff, also
+/// one in the future, keeps the file.
+fn partialTraceIsStale(mtime_ns: i96, now_ms: i64) bool {
+    const cutoff_ns = @as(i96, now_ms -| stale_partial_trace_age_ms) * std.time.ns_per_ms;
+    return mtime_ns >= 0 and mtime_ns <= cutoff_ns;
 }
 
 /// A saved crash report: its absolute path, which the caller owns and frees with
@@ -4788,13 +4873,6 @@ test "trace time to the minute reads as a UTC clock time" {
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
 }
 
-test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
-    var buf: [40]u8 = undefined;
-    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
-    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
-    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
-}
-
 test "trace last crash record shows a crash one hour old" {
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms - 60 * 60 * 1000;
@@ -5312,6 +5390,133 @@ test "trace transcript masks whole secrets in answered questions of any length" 
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[redacted]"));
 }
 
+test "trace masks a password that runs on after a line break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell line continuation, and a line break inside a quoted password,
+    // keep the password going on the next line.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 3, "mysql -uroot -pabcS3c\\");
+    try putCommandLine(arena, &command_lines, 3, "retSuffixC prod");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran mysql -uroot -pabcS3c\\\nretSuffixA prod" } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Run:\nmysql -p\"ReplySecretLine1\nReplySecretLine2\" db\nML_DONE" } },
+        .{ .raw_bytes = .{
+            .id = 3,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ mysql -uroot -pabcS3c\\\n│ retSuffixC prod",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    for (0..3) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        for ([_][]const u8{ "S3c", "retSuffix", "ReplySecret" }) |piece| {
+            try std.testing.expect(std.mem.find(u8, text, piece) == null);
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 1), "text"), "ML_DONE") != null);
+}
+
+test "trace keeps each line's own secret values beside a password that runs across lines" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The quoted password runs over three lines and holds a key's value of
+    // its own, which a wrapped visible row can show a piece of.
+    const key_value = "S3cretApiKeyValue12345";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 2, "mysql -p\"abc");
+    try putCommandLine(arena, &command_lines, 2, "API_KEY=" ++ key_value);
+    try putCommandLine(arena, &command_lines, 2, "xyz\" db");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "mysql -p\"abc\nAPI_KEY=" ++ key_value ++ "\nxyz\" db" } },
+        .{ .raw_bytes = .{
+            .id = 2,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ mysql -p\"abc\n│ API_KEY=" ++ key_value ++ "\n│ xyz\" db",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var found = false;
+    for (secrets.values.items) |value| {
+        if (std.mem.eql(u8, value, key_value)) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "trace masks a password whose context a piece of another value would hide" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // `API_KEY=mysql` makes `mysql` a secret value, and a piece of it is the
+    // client name that makes the first line's `-p` a password.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 4, "mysql -p\"pw word");
+    try putCommandLine(arena, &command_lines, 4, "API_KEY=mysql");
+    try putCommandLine(arena, &command_lines, 4, "[x\" db");
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 4,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ mysql -p\"pw word\n│ API_KEY=mysql\n│ [x\" db",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "pw word") == null);
+    try std.testing.expect(std.mem.find(u8, text, "word") == null);
+}
+
+test "trace masks a JSON line's password after a line of plain text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The JSON line's member name is written with an escape, which only a
+    // read of that line as JSON decodes.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 2, "Here is the config:");
+    try putCommandLine(arena, &command_lines, 2, "{\"\\u0070assword\":\"S3cretEscapedPwB\"}");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "Here is the config:\n{\"\\u0070assword\":\"S3cretEscapedPwA\"}" } },
+        .{ .raw_bytes = .{
+            .id = 2,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ Here is the config:\n│ {\"\\u0070assword\":\"S3cretEscapedPwB\"}",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    for (0..2) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, text, "S3cretEscapedPw") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Here is the config:") != null);
+    }
+}
+
 test "trace transcript masks a secret that a line break splits" {
     // The person typed a line break inside each secret, so no line holds one whole.
     const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
@@ -5529,6 +5734,68 @@ test "trace command output entry is written as redacted when its own line holds 
     defer trace.deinit();
     try std.testing.expectEqualStrings("[redacted]", try testString(try trace.one("transcript_entry"), "text"));
     try std.testing.expect(masking.logged.contains(.own_values_overflow));
+}
+
+test "trace command output entry shows no piece of a quoted password joined to the rest of its word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell joins the quoted part and the text after it into one word, so
+    // the value holds a quote. The second row starts with the quoted part's
+    // tail, the quote, and the rest of the word, which match no edge of it.
+    const line = "psql --password \"S3cretPre\"FixSuf9 -h db.example -U app";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 16, line);
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 16,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ psql --password \"S3\n│ cretPre\"FixSuf9 -h db.example\n│ -U app",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "cretPre") == null);
+    try std.testing.expect(std.mem.find(u8, text, "FixSuf9") == null);
+    try std.testing.expect(secrets.inexact);
+}
+
+test "trace command output entry shows no piece of a quoted password longer than the closing-quote search" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The closing quote is past the bound that masking looks for it in, so the
+    // value it reads runs on into the arguments after the password.
+    const head = "S3cret" ++ text_utils.repeat("q", 600);
+    const tail = text_utils.repeat("w", 494) ++ "PwTail9z";
+    const line = "psql --password \"" ++ head ++ tail ++ "\" -h db.example -U app";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 15, line);
+    // The second row holds the password's tail and the arguments after it,
+    // and the line goes on in the third row.
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 15,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ psql --password \"" ++ head ++ "\n│ " ++ tail ++ "\" -h db.example\n│ -U app",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "PwTail9z") == null);
+    try std.testing.expect(std.mem.find(u8, text, "qqqq") == null);
+    try std.testing.expect(std.mem.find(u8, text, "wwww") == null);
+    try std.testing.expect(masking.logged.contains(.own_values_inexact));
 }
 
 test "trace command output entry is written as redacted once the piece compare budget is spent" {
@@ -8091,8 +8358,8 @@ test "a report does not say an MCP server is signed out before fx has read the s
     } };
     const before = try TestWriter.create();
     defer before.destroy();
-    try writeRuntimeContext(&before.records, &stub);
-    try writeMcpHostProblems(&before.records, &stub);
+    try writeRuntimeContext(&before.records, try mcpStatusesForReport(&stub, (&before.records).arena));
+    try writeMcpHostProblems(&before.records, &stub, try mcpStatusesForReport(&stub, (&before.records).arena));
     var unread = try before.trace();
     defer unread.deinit();
     try std.testing.expectEqualStrings("not_read", try testString(try unread.one("runtime_context"), "mcp_saved_logins"));
@@ -8107,8 +8374,8 @@ test "a report does not say an MCP server is signed out before fx has read the s
     stub.logins_read = true;
     const after = try TestWriter.create();
     defer after.destroy();
-    try writeRuntimeContext(&after.records, &stub);
-    try writeMcpHostProblems(&after.records, &stub);
+    try writeRuntimeContext(&after.records, try mcpStatusesForReport(&stub, (&after.records).arena));
+    try writeMcpHostProblems(&after.records, &stub, try mcpStatusesForReport(&stub, (&after.records).arena));
     var read = try after.trace();
     defer read.deinit();
     try std.testing.expectEqualStrings("read", try testString(try read.one("runtime_context"), "mcp_saved_logins"));
@@ -8149,8 +8416,8 @@ test "trace permissions and MCP servers become records with errors masked" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writePermissions(&w.records, &grants);
-    try writeRuntimeContext(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeRuntimeContext(&w.records, try mcpStatusesForReport(&stub, (&w.records).arena));
+    try writeMcpHostProblems(&w.records, &stub, try mcpStatusesForReport(&stub, (&w.records).arena));
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -8187,11 +8454,10 @@ test "trace permissions and MCP servers become records with errors masked" {
     try std.testing.expectEqualStrings("missing_env", try testString(env, "issue"));
     try std.testing.expectEqualStrings("API_TOKEN", try testString(env, "variable"));
 
-    const NoHost = struct {};
-    var no_host: NoHost = .{};
+    // An app with no MCP host gives the report no statuses.
     const bare = try TestWriter.create();
     defer bare.destroy();
-    try writeRuntimeContext(&bare.records, &no_host);
+    try writeRuntimeContext(&bare.records, null);
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
@@ -8263,7 +8529,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     const w = try TestWriter.create();
     defer w.destroy();
     try writeMcpSignIns(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeMcpHostProblems(&w.records, &stub, try mcpStatusesForReport(&stub, (&w.records).arena));
     try std.testing.expect(std.mem.find(u8, w.out.written(), "\x1b") == null);
     var trace = try w.trace();
     defer trace.deinit();
@@ -9058,7 +9324,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app);
+    try writeProblems(&w.records, &app, null);
     try writeCompaction(&w.records);
     try writeNetwork(&w.records);
     try writeModelCatalog(&w.records, &struct {}{});
@@ -9148,7 +9414,7 @@ test "crash-mode problems do not wait while a worker holds its lock" {
             try r.begin("current_state");
             try writeWorkerState(r, &self.app.main_agent.worker);
             try r.end();
-            try writeProblems(r, self.app);
+            try writeProblems(r, self.app, null);
         }
     };
     const w = try TestWriter.create();
@@ -9233,11 +9499,15 @@ test "MCP records do not wait for saved logins to be read" {
         fn report(self: *@This()) void {
             defer self.finished.set(io_mod.getIo());
             const r = &self.records.records;
-            writeProblems(r, self.app) catch |err| {
+            const mcp = mcpStatusesForReport(self.app, r.arena) catch |err| {
                 self.failure = err;
                 return;
             };
-            writeRuntimeContext(r, self.app) catch |err| {
+            writeProblems(r, self.app, mcp) catch |err| {
+                self.failure = err;
+                return;
+            };
+            writeRuntimeContext(r, mcp) catch |err| {
                 self.failure = err;
             };
         }
@@ -9252,7 +9522,8 @@ test "MCP records do not wait for saved logins to be read" {
     if (!finished) return error.CrashReportWaitedForMcpLogins;
     try std.testing.expect(probe.failure == null);
     try std.testing.expectEqual(@as(u32, 0), app.waiting_reads.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+    // One read serves the problems and the runtime context.
+    try std.testing.expectEqual(@as(u32, 1), app.immediate_reads.load(.monotonic));
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -9291,8 +9562,9 @@ test "a report lists no MCP server for an app with only the status read that wai
     } };
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeRuntimeContext(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    // `takeSnapshot` gives such an app's report no statuses.
+    try writeRuntimeContext(&w.records, null);
+    try writeMcpHostProblems(&w.records, &stub, null);
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("runtime_context"), "mcp_servers"));
@@ -9641,4 +9913,153 @@ test "a cancelled /trace job stops while it reads a long saved crash report" {
     var trace = try read.trace();
     defer trace.deinit();
     try std.testing.expectEqualStrings("recorded", try testString(try trace.one("last_crash"), "status"));
+}
+
+test "a partial trace with a far future, far past, or future mtime is left, and an old one is still removed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // tmpfs keeps a 64-bit tv_sec as it is, where most disk file systems clamp it, so the test runs in /dev/shm
+    // when there is one.
+    var shm = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return error.SkipZigTest;
+    defer shm.close(io);
+    var random_bytes: [6]u8 = undefined;
+    io.random(&random_bytes);
+    const sub = std.fmt.bytesToHex(random_bytes, .lower);
+    var name_buf: [64]u8 = undefined;
+    const sub_name = try std.mem.print(&name_buf, "fx-trace-mtime-test-{s}", .{&sub});
+    shm.createDir(io, sub_name, .default_dir) catch return error.SkipZigTest;
+    // A defer cannot return the error; a folder left here holds only the test's empty files.
+    defer shm.deleteTree(io, sub_name) catch {};
+    var dir = try shm.openDir(io, sub_name, .{});
+    defer dir.close(io);
+    const dir_path = try std.mem.concat(alloc, u8, &.{ "/dev/shm/", sub_name });
+    defer alloc.free(dir_path);
+
+    const now_ms = io_mod.milliTimestamp();
+    const Case = struct { name: []const u8, mtime_ns: i96, removed: bool };
+    const cases = [_]Case{
+        .{ .name = "fx-trace-far-future.jsonl.partial", .mtime_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s, .removed = false },
+        .{ .name = "fx-trace-far-past.jsonl.partial", .mtime_ns = @as(i96, -10_000_000_000_000_000) * std.time.ns_per_s, .removed = false },
+        .{ .name = "fx-trace-future.jsonl.partial", .mtime_ns = @as(i96, now_ms + std.time.ms_per_day) * std.time.ns_per_ms, .removed = false },
+        .{ .name = "fx-trace-old.jsonl.partial", .mtime_ns = @as(i96, now_ms - stale_partial_trace_age_ms - 60_000) * std.time.ns_per_ms, .removed = true },
+    };
+    for (cases) |case| {
+        try dir.writeFile(io, .{ .sub_path = case.name, .data = "{" });
+        var file = try dir.openFile(io, case.name, .{ .mode = .read_write });
+        defer file.close(io);
+        const at: std.Io.Timestamp = .{ .nanoseconds = case.mtime_ns };
+        try file.setTimestamps(io, .{ .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
+        // A file system that clamps the time does not hold the case.
+        if ((try file.stat(io)).mtime.nanoseconds != case.mtime_ns) return error.SkipZigTest;
+    }
+
+    try removeStalePartialTraces(dir_path, now_ms);
+
+    for (cases) |case| {
+        const left = if (dir.access(io, case.name, .{})) |_| true else |_| false;
+        try std.testing.expectEqual(!case.removed, left);
+    }
+}
+
+test "a partial trace is stale only between 1970 and the cutoff, for any time the file system gives" {
+    const now_ms: i64 = 1_800_000_000_000;
+    const cutoff_ns = @as(i96, now_ms - stale_partial_trace_age_ms) * std.time.ns_per_ms;
+    try std.testing.expect(partialTraceIsStale(0, now_ms));
+    try std.testing.expect(partialTraceIsStale(cutoff_ns, now_ms));
+    try std.testing.expect(!partialTraceIsStale(cutoff_ns + 1, now_ms));
+    try std.testing.expect(!partialTraceIsStale(@as(i96, now_ms) * std.time.ns_per_ms, now_ms));
+    try std.testing.expect(!partialTraceIsStale(-1, now_ms));
+    for ([_]i96{ std.math.minInt(i96), @as(i96, -10_000_000_000_000_000) * std.time.ns_per_s }) |far_past| {
+        try std.testing.expect(!partialTraceIsStale(far_past, now_ms));
+    }
+    for ([_]i96{ std.math.maxInt(i96), @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s }) |far_future| {
+        try std.testing.expect(!partialTraceIsStale(far_future, now_ms));
+    }
+    // A clock at either end of its type holds the cutoff instead of overflowing.
+    try std.testing.expect(!partialTraceIsStale(0, std.math.minInt(i64)));
+    try std.testing.expect(partialTraceIsStale(std.math.maxInt(i64), std.math.maxInt(i64)));
+}
+
+/// Waits for the test's cancel, then writes the trace with the cancel still pending, as a job's write that
+/// shutdown cancelled before it began (R7.3).
+fn writeTraceInTask(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) anyerror!WrittenTrace {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return writeTraceIn(alloc, dir, contents);
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a trace write that shutdown cancels before it starts writes no partial trace" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    var task = try io.concurrent(writeTraceInTask, .{ io, alloc, dir, "{\"type\":\"end\",\"records\":0}\n" });
+    // The write begins with the cancel pending and meets it at its first wait: the scan for stale partial traces.
+    if (task.cancel(io)) |written| {
+        var left = written;
+        discardTrace(&left);
+        left.deinit(alloc);
+        return error.TestExpectedCanceled;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(std.testing.io));
+}
+
+fn deleteWhileCancelRequested(io: std.Io, path: []const u8) error{Canceled}!void {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            deleteTraceFile(path, "test trace file left");
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a trace file's delete runs though a cancel is pending, for the failed write and the discard alike" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fx-trace-x.jsonl.partial", .data = "{" });
+    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx-trace-x.jsonl.partial");
+    defer alloc.free(path);
+
+    var task = try io.concurrent(deleteWhileCancelRequested, .{ io, path });
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fx-trace-x.jsonl.partial", .{}));
+}
+
+test "the trace's settings come from the home its snapshot took, not the one the job's thread reads later" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/.fx/settings.json", .data = "{ not json" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    // The snapshot owns both; the process's own HOME is another folder.
+    var taken: Snapshot = .{ .bytes = try alloc.dupe(u8, ""), .workspace_root = workspace, .home = home };
+    defer taken.deinit(alloc);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writePart(&w.records, &taken, .settings, .crash_report);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const settings = try trace.one("settings");
+    try expectEndsWith(try testString(settings, "unreadable"), "settings.json");
 }

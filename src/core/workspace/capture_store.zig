@@ -404,7 +404,7 @@ const Run = struct {
             error.Canceled => return self.ioFail("lock_stat", path, err),
             else => return self.fail(.unavailable, .capture_locked),
         };
-        const age_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds() - stat.mtime.toMilliseconds();
+        const age_ms = io_mod.fileAgeMs(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), stat.mtime);
         if (age_ms < stale_lock_ms) return self.fail(.unavailable, .capture_locked);
         std.Io.Dir.deleteFileAbsolute(self.io, path) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -1321,7 +1321,7 @@ fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, n
         return;
     };
     if (stat.kind != .file) return;
-    const age_ms = now_ms - stat.mtime.toMilliseconds();
+    const age_ms = io_mod.fileAgeMs(now_ms, stat.mtime);
     if (age_ms < stale_lock_ms) return;
     if (dir.deleteFile(io, name)) {
         debug_trace.logf("workspace", "event=workspace_capture_temp_pack_removed dir={s} name={s} age_ms={d}", .{ pack_dir, name, age_ms });
@@ -2322,6 +2322,7 @@ const worktree_progress_name = "index.progress";
 // ---- Tests below this line ----
 
 const testing = std.testing;
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 
 /// Plain git for fixtures and oracles. The capture itself finds its own git.
 const test_git = "/usr/bin/git";
@@ -4128,6 +4129,46 @@ test "capture store: a fresh capture index lock is reported, and one older than 
     try testing.expect(!try TestRepos.existsAbsolute(stale_lock));
     try testing.expectEqualStrings("one\nmore", try repos.storedFile(repo, third.tree.?, "a.txt"));
     try testing.expectEqualStrings(third.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "l"))).?);
+}
+
+test "capture store: a capture index lock with a far time is no panic: far future is fresh, far past is removed (R3.1)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-lock-mtime");
+    defer home.deinit(testing.allocator, testing.io);
+    const repos = try TestRepos.init(arena_state.allocator(), home.dir);
+    defer repos.deinit();
+    try repos.makeShapes("repo");
+    const repo = try repos.repository("repo");
+    _ = try expectStored(try repos.captureRepo(repo, "l"));
+    const worktree_dir = try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir);
+    const lock = try std.Io.Dir.path.join(repos.arena, &.{ worktree_dir, "index.lock" });
+    try TestRepos.writeAbsolute(lock, "");
+    const lock_from_home = lock[home.path.len + 1 ..];
+
+    try home.setTimes(testing.io, lock_from_home, testing_tmpfs.far_future_ns);
+    try repos.append("repo/a.txt", "more\n");
+    const locked = try repos.captureRepo(repo, "l");
+    try testing.expectEqual(policy.Reason.capture_locked, locked.reason.?);
+    try testing.expect(try TestRepos.existsAbsolute(lock));
+
+    try home.setTimes(testing.io, lock_from_home, testing_tmpfs.far_past_ns);
+    _ = try expectComplete(try repos.captureRepo(repo, "l"));
+    try testing.expect(!try TestRepos.existsAbsolute(lock));
+}
+
+test "a temporary pack with a far time is no panic: far past is removed, far future is kept (R3.1)" {
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-pack-mtime");
+    defer home.deinit(testing.allocator, testing.io);
+    try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_past", .data = "x" });
+    try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_future", .data = "x" });
+    try home.setTimes(testing.io, "tmp_pack_past", testing_tmpfs.far_past_ns);
+    try home.setTimes(testing.io, "tmp_pack_future", testing_tmpfs.far_future_ns);
+    const now_ms = std.Io.Timestamp.now(testing.io, .real).toMilliseconds();
+    removeStaleTemporaryPack(testing.io, home.dir, home.path, "tmp_pack_past", now_ms);
+    removeStaleTemporaryPack(testing.io, home.dir, home.path, "tmp_pack_future", now_ms);
+    try testing.expectError(error.FileNotFound, home.dir.access(testing.io, "tmp_pack_past", .{}));
+    try home.dir.access(testing.io, "tmp_pack_future", .{});
 }
 
 test "capture store: a fresh session ref lock is reported, and one older than any capture is removed" {

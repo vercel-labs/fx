@@ -19,6 +19,13 @@ const session_codec = @import("../../session/session_codec.zig");
 const Allocator = std.mem.Allocator;
 const SessionSink = session_sink.SessionSink;
 
+/// Traces a store the host did not keep, as `event`. A cancel that refuses
+/// the store is not a failed save, so it is not traced.
+fn traceStoreFailed(sink: SessionSink, comptime event: []const u8, err: anyerror) void {
+    if (err == error.Cancelled) return;
+    debug_trace.logf("session", "event=" ++ event ++ " store={s} session={s} err={s}", .{ @tagName(sink), sink.traceId(), @errorName(err) });
+}
+
 /// The callbacks for a host whose runtime context is a `*Host`. `Access`
 /// declares:
 /// - `fn writeMutex(host: *Host) ?*std.Io.Mutex`: the lock that orders the
@@ -35,13 +42,6 @@ const SessionSink = session_sink.SessionSink;
 ///   lock; `fn yieldRequested(host: *Host) bool`, whether the host asked the
 ///   turn to stop at its next safe point; and `fn turnEnding(host: *Host) !void`,
 ///   called under the lock before a cleared checkpoint ends the open turn.
-/// Traces a store the host did not keep, as `event`. A cancel that refuses
-/// the store is not a failed save, so it is not traced.
-fn traceStoreFailed(sink: SessionSink, comptime event: []const u8, err: anyerror) void {
-    if (err == error.Cancelled) return;
-    debug_trace.logf("session", "event=" ++ event ++ " store={s} session={s} err={s}", .{ @tagName(sink), sink.traceId(), @errorName(err) });
-}
-
 pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
     return struct {
         fn hostOf(raw: *anyopaque) *Host {
@@ -72,7 +72,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
                     .{ .calls = progress.running_calls, .assistant = progress.running_assistant, .waits = waits },
                     progress.recovery_record,
                 ) catch |err| {
-                    debug_trace.logf("session", "event=turn_progress_save_failed store={s} session={s} err={s}", .{ @tagName(sink), sink.traceId(), @errorName(err) });
+                    traceStoreFailed(sink, "turn_progress_save_failed", err);
                     return err;
                 };
                 if (intent == .stored) {
@@ -111,7 +111,11 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
                 defer mutex.unlock(io_mod.getIo());
                 const sink = Access.sink(host);
                 if (!sink.keeps(.checkpoints)) return error.SessionPersistenceUnavailable;
-                break :saved .{ sink, try sink.requestCheckpoint(checkpoint, Access.model(host), stop_requested, io_mod.milliTimestamp()) };
+                const saved = sink.requestCheckpoint(checkpoint, Access.model(host), stop_requested, io_mod.milliTimestamp()) catch |err| {
+                    traceStoreFailed(sink, "checkpoint_save_failed", err);
+                    return err;
+                };
+                break :saved .{ sink, saved };
             };
             // A journal's host answers on the reader thread, which takes the
             // lock too, so the wait runs outside it.
@@ -465,6 +469,24 @@ test "a store the host fails is traced with the store's name, and a cancel's ref
         host.cancel_stores = true;
         try std.testing.expectError(error.Cancelled, JournalHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{}, .running_calls = &calls }));
     }
+    {
+        // A checkpoint the journal fails to append.
+        var host: JournalHost = .{};
+        try host.init();
+        defer host.deinit();
+        host.fail_appends = true;
+        host.journal().startTurn();
+        try std.testing.expectError(error.BrokenPipe, JournalHost.Callbacks.requestCheckpoint(&host, checkpoint));
+    }
+    {
+        // Nor is a cancel that refuses a checkpoint's store.
+        var host: JournalHost = .{};
+        try host.init();
+        defer host.deinit();
+        host.cancel_stores = true;
+        host.journal().startTurn();
+        try std.testing.expectError(error.Cancelled, JournalHost.Callbacks.requestCheckpoint(&host, checkpoint));
+    }
     debug_trace.resetForTest();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
@@ -472,6 +494,7 @@ test "a store the host fails is traced with the store's name, and a cancel's ref
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=turn_progress_save_failed store=journal session=session err=JournalFlushFailed"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=checkpoint_save_failed store=journal session=session err=JournalFlushFailed"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=checkpoint_save_failed store=journal session=session err=BrokenPipe"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "err=Cancelled"));
 }
 

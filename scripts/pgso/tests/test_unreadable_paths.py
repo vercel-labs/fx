@@ -2086,12 +2086,23 @@ class UnreadablePathTests(unittest.TestCase):
         )
         failed = corpus.CorpusRunError("training corpus scenario failed: a: boom", corpus._result([], 0))
         failed.add_note(self.NOTED)
+        selected = corpus.Corpus(
+            repo_root=self.root,
+            manifest_path=self.root / "corpus.json",
+            manifest_sha256="c" * 64,
+            scenarios=(corpus.Scenario(
+                name="a", argv=("{binary}", "help"), cwd=".", env_set=(), env_unset=(), timeout_seconds=60.0,
+                requires_tmux=False, allow_keychain=False, test_file=None,
+            ),),
+            intentional_exclusions=(),
+        )
 
         def common():
             return (
                 mock.patch.object(distributed, "load_corpus"),
                 mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")),
-                mock.patch.object(distributed, "select_corpus"),
+                mock.patch.object(distributed, "select_corpus", return_value=selected),
+                mock.patch.object(distributed, "load_shard_weights", return_value=distributed.ShardWeights(scenarios={"a": 1}, measurements={})),
             )
 
         cases = (
@@ -2111,7 +2122,7 @@ class UnreadablePathTests(unittest.TestCase):
                 output = self.root / phase
                 arguments = argparse.Namespace(
                     output_dir=output, corpus=self.root / "corpus.json", seed_dir=self.root / "seed", candidate_dir=self.root / "candidate",
-                    zig="zig", llvm_bin="/llvm", bun="bun", scenarios="a", shard_id="1",
+                    zig="zig", llvm_bin="/llvm", bun="bun", scenarios="a", shard_id="1", weights=self.root / "weights.json",
                 )
                 with contextlib.ExitStack() as stack:
                     for patch in (*common(), *patches()):
@@ -2119,7 +2130,7 @@ class UnreadablePathTests(unittest.TestCase):
                     with self.assertRaises(corpus.CorpusRunError):
                         run(arguments)
                 record = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-                self.assertEqual(("failed", f"training corpus scenario failed: a: boom\n{self.NOTED}"), (record["status"], record["error"]))
+                self.assertEqual(("failed", f"1: training corpus scenario failed: a: boom\n{self.NOTED}"), (record["status"], record["error"]))
 
     def test_a_failed_stage_record_and_line_keep_the_notes(self) -> None:
         import io
@@ -2197,7 +2208,11 @@ class UnreadablePathTests(unittest.TestCase):
         def discover():
             return toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
 
-        scripts = (("IR_SIZE_SCRIPT", "IR size passes"), ("IR_MERGE_SIMILAR_SCRIPT", "IR merge-similar pass"))
+        scripts = (
+            ("IR_SIZE_SCRIPT", "IR size passes"),
+            ("IR_MERGE_SIMILAR_SCRIPT", "IR merge-similar pass"),
+            ("IR_COLD_PRE_MINSIZE_SCRIPT", "IR cold pre-minsize pass"),
+        )
         with patches:
             for attribute, what in scripts:
                 script = getattr(toolchain, attribute)
@@ -2944,7 +2959,10 @@ class UnreadablePathTests(unittest.TestCase):
         not for the items before it. Each Path is_file(), is_dir() and
         exists() counts even inside a handler: on 3.14 they say False for a
         path in a folder that cannot be searched, and raise nothing, so a
-        handler cannot name it (model.checked_is_file does). PipelinePaths.open opens no file. A
+        handler cannot name it (model.checked_is_file does). Each glob() and
+        rglob() counts even inside a handler too: they give no names for a
+        folder they cannot list, and raise nothing (model.matching_names
+        and raw_profiles_under do). PipelinePaths.open opens no file. A
         replace with one positional argument and no keywords is
         Path.replace: str.replace takes two or three, and dataclasses.replace
         takes keywords. `Path(__file__).resolve()` (own_file_path) names
@@ -2992,6 +3010,7 @@ class UnreadablePathTests(unittest.TestCase):
             return named and any(isinstance(kind, ast.Name) and kind.id in catching for kind in call.args)
 
         checks = ("is_file", "is_dir", "exists")
+        listings = ("glob", "rglob")
         found: list[str] = []
 
         def visit(node: ast.AST, guarded: bool, function: str) -> None:
@@ -3020,6 +3039,8 @@ class UnreadablePathTests(unittest.TestCase):
                     visit(child, inner, function)
                 return
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in checks and not node.args:
+                found.append(f"{function}: {ast.unparse(node)}")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in listings:
                 found.append(f"{function}: {ast.unparse(node)}")
             if not guarded:
                 if isinstance(node, ast.Call) and is_file_call(node):
@@ -3088,6 +3109,23 @@ class UnreadablePathTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path):\n    {body}\n"))
+
+    def test_the_scan_finds_each_glob_also_inside_a_handler(self) -> None:
+        # The deep review of #5154, FOLLOW-UP 1: the stale-profile cleanup's
+        # probe_dir.glob(...) gave no names for a folder it could not list,
+        # so the old profiles stayed and the probe ran before the error.
+        for body, wanted in (
+            ("for stale in path.glob('a-*.profraw'):\n        pass", ["f: path.glob('a-*.profraw')"]),
+            ("found = sorted(path.rglob('*.profraw'))", ["f: path.rglob('*.profraw')"]),
+            ("try:\n        found = list(path.glob('*'))\n    except OSError:\n        pass", ["f: path.glob('*')"]),
+            ("with contextlib.suppress(OSError):\n        path.rglob('*')", ["f: path.rglob('*')"]),
+            ("glob.glob(pattern)", ["f: glob.glob(pattern)"]),
+            ("matching_names(path, 'a-*.profraw')", []),
+            ("raw_profiles_under(path, 'raw profile folder')", []),
+            ("fnmatch.fnmatchcase(name, 'a-*')", []),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(wanted, self.bare_file_calls_in(f"def f(path, name, pattern):\n    {body}\n"))
 
     def test_the_scan_knows_the_modules_own_file_by_its_meaning(self) -> None:
         # The #5081 gate: only the text `pathlib.Path(__file__)` was taken
@@ -4030,7 +4068,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", mock.patch.object(pgso_main, "parse_args", side_effect=error), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", mock.patch.object(corpus, "load_corpus", side_effect=error), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", mock.patch.object(distributed, "run_plan", side_effect=error), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", mock.patch.object(distributed, "run_plan", side_effect=error), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
             ("[pgso] error: ", mock.patch.object(addon, "_run_command", side_effect=error), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
         )
         for label, patch, run in cases:
@@ -4060,7 +4098,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=self.noted_error()), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=self.noted_error()), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=self.noted_error()), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=self.noted_error()), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
             ("[pgso] error: ", lambda: mock.patch.object(addon, "_run_command", side_effect=self.noted_error()), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
         )
         for label, patch, run in cases:

@@ -26,6 +26,9 @@ const Allocator = std.mem.Allocator;
 pub const Request = struct {
     observer: ?*observation.Observer = null,
     purpose: observation.ModelPurpose = .auxiliary,
+    /// Sent for the first step of a main turn the person started
+    /// (`agent_stream_provider.ModelRequest.starts_user_turn`).
+    starts_user_turn: bool = false,
     stream_provider: agent_stream_provider.Provider,
     cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     credential: agent_stream_provider.CredentialLease,
@@ -124,6 +127,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
         .{
             .observer = request.observer,
             .purpose = request.purpose,
+            .starts_user_turn = request.starts_user_turn,
             .credential = request.credential,
             .session_id = request.session_id,
             .agent_trace = request.agent_trace,
@@ -238,6 +242,70 @@ fn sameMessage(a: types.ChatMessage, b: types.ChatMessage) bool {
     return true;
 }
 
+/// How many of the `sent` messages hold the request's first `older_count`
+/// source messages (`ChatMessage.request_source`). A sent message with no
+/// source was added by the request's projection and goes with the side it
+/// sits in. Null when the sent messages do not keep the source order, or
+/// when one with no source sits right at the cut, where its side is unknown.
+fn sentPrefixEnd(sent: []const types.ChatMessage, older_count: usize) ?usize {
+    var end: usize = 0;
+    var kept_seen = false;
+    for (sent, 0..) |message, index| {
+        const source = message.request_source orelse continue;
+        if (source >= older_count) {
+            kept_seen = true;
+            continue;
+        }
+        if (kept_seen) return null;
+        end = index + 1;
+    }
+    if (end == 0) return null;
+    if (end < sent.len and sent[end].request_source == null) return null;
+    return end;
+}
+
+test "the sent prefix ends after the last message of the compacted turns" {
+    const tool = types.ChatMessage{ .role = .tool, .content = "result and rules", .request_source = 2 };
+    const sent = [_]types.ChatMessage{
+        .{ .role = .user, .content = "read", .request_source = 0 },
+        .{ .role = .assistant, .content = "reading", .request_source = 1 },
+        // Source 3, a context note, joined the tool result before it.
+        tool,
+        .{ .role = .user, .content = "kept", .request_source = 4 },
+        .{ .role = .user, .content = "now", .request_source = 5 },
+    };
+    try std.testing.expectEqual(@as(?usize, 3), sentPrefixEnd(&sent, 4));
+    try std.testing.expectEqual(@as(?usize, 3), sentPrefixEnd(&sent, 3));
+    try std.testing.expectEqual(@as(?usize, 1), sentPrefixEnd(&sent, 1));
+}
+
+test "a sent message with no source goes with the compacted turns only inside them" {
+    const inside = [_]types.ChatMessage{
+        .{ .role = .user, .content = "read", .request_source = 0 },
+        .{ .role = .user, .content = "added" },
+        .{ .role = .assistant, .content = "done", .request_source = 1 },
+        .{ .role = .user, .content = "kept", .request_source = 2 },
+    };
+    try std.testing.expectEqual(@as(?usize, 3), sentPrefixEnd(&inside, 2));
+    const at_cut = [_]types.ChatMessage{
+        .{ .role = .user, .content = "read", .request_source = 0 },
+        .{ .role = .user, .content = "added" },
+        .{ .role = .user, .content = "kept", .request_source = 1 },
+    };
+    try std.testing.expectEqual(@as(?usize, null), sentPrefixEnd(&at_cut, 1));
+}
+
+test "the sent prefix is unknown when the sent messages leave the source order or name none of it" {
+    const reordered = [_]types.ChatMessage{
+        .{ .role = .user, .content = "read", .request_source = 0 },
+        .{ .role = .user, .content = "kept", .request_source = 2 },
+        .{ .role = .assistant, .content = "late", .request_source = 1 },
+    };
+    try std.testing.expectEqual(@as(?usize, null), sentPrefixEnd(&reordered, 2));
+    const untagged = [_]types.ChatMessage{ .{ .role = .user, .content = "a" }, .{ .role = .user, .content = "b" } };
+    try std.testing.expectEqual(@as(?usize, null), sentPrefixEnd(&untagged, 1));
+}
+
 fn failed(alloc: Allocator, reason: Reason, comptime fmt: []const u8, args: anytype) Error!Outcome {
     return .{ .failed = .{ .reason = reason, .detail = try alloc.print(fmt, args) } };
 }
@@ -273,7 +341,7 @@ fn onEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
             capture.failed = true;
         },
         .tool_started => capture.saw_tool_call = true,
-        .reasoning_delta, .tool_input_delta, .tool_input_progress, .provider_tool_result => {},
+        .reasoning_delta, .reasoning_started, .tool_input_delta, .tool_input_progress, .provider_tool_result => {},
     }
 }
 
@@ -295,6 +363,10 @@ pub const CompactorCaller = struct {
     gateway_team: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     agent_trace: ?agent_stream_provider.AgentTrace = null,
+    /// The compaction makes room for the first step of a main turn the
+    /// person started, so it is part of that turn's first request
+    /// (`agent_stream_provider.ModelRequest.starts_user_turn`).
+    starts_user_turn: bool = false,
     retry_count: usize,
     provider_options: model_capabilities.ResolvedProviderOptions = .{},
     max_output_tokens: ?u32 = null,
@@ -304,6 +376,10 @@ pub const CompactorCaller = struct {
     /// The request the agent was about to send. A request after the
     /// conversation repeats it unchanged before its own message. Borrowed.
     conversation: ?agent_stream_provider.RequestData = null,
+    /// That request's messages before its own projection, each tagged with
+    /// its index (`ChatMessage.request_source`); `conversation.messages` were
+    /// made from them. Borrowed.
+    conversation_source: []const types.ChatMessage = &.{},
     /// Takes each request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
     /// Accumulates reported token usage across compaction model calls when set.
@@ -375,8 +451,9 @@ pub const CompactorCaller = struct {
             // The session's projection of the compacted turns must be where
             // the request starts, or the block would stand for something the
             // provider never read before the kept turns.
-            if (older.len > sent.messages.len) return providerFailed(alloc, .provider, "kind=prefix_mismatch older={d} sent={d}", .{ older.len, sent.messages.len });
-            for (older, sent.messages[0..older.len], 0..) |projected, message, index| {
+            const source = self.conversation_source;
+            if (older.len > source.len) return providerFailed(alloc, .provider, "kind=prefix_mismatch older={d} sent={d}", .{ older.len, source.len });
+            for (older, source[0..older.len], 0..) |projected, message, index| {
                 if (!sameMessage(projected, message)) {
                     const left = projected.content orelse "";
                     const right = message.content orelse "";
@@ -387,7 +464,12 @@ pub const CompactorCaller = struct {
                     });
                 }
             }
-            conversation.messages = sent.messages[0..older.len];
+            // The provider compacts what the request sent for those turns,
+            // with any context note joined to its tool result
+            // (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction).
+            const end = sentPrefixEnd(sent.messages, older.len) orelse
+                return providerFailed(alloc, .provider, "kind=cut_unknown older={d} sent={d}", .{ older.len, sent.messages.len });
+            conversation.messages = sent.messages[0..end];
         }
         conversation.provider_options.compaction = kind;
         conversation.provider_options.ultrafast = false;
@@ -455,6 +537,7 @@ pub const CompactorCaller = struct {
             .{
                 .observer = self.observer,
                 .purpose = .compaction,
+                .starts_user_turn = self.starts_user_turn,
                 .credential = if (self.credential_source == .host_managed) .host_managed else .{ .direct = .{
                     .secret_bytes = self.api_key,
                     .source = self.credential_source,
@@ -541,6 +624,7 @@ pub const CompactorCaller = struct {
         return complete(alloc, .{
             .observer = self.observer,
             .purpose = .compaction,
+            .starts_user_turn = self.starts_user_turn,
             .stream_provider = self.stream_provider,
             .cooperative_pulse = self.cooperative_transport_pulse,
             .credential = if (self.credential_source == .host_managed) .host_managed else .{ .direct = .{
@@ -730,6 +814,49 @@ test "a compactor request after the conversation sends it unchanged, then the re
     const other = try caller.vtable.send(caller.context, testing.allocator, call);
     defer testing.allocator.free(other.failed.detail);
     try testing.expect(other.failed.reason == .provider);
+}
+
+test "a compaction for the first step of the person's turn is sent as that turn's request, and any other is not" {
+    const testing = std.testing;
+    const Fake = struct {
+        starts_user_turn: ?bool = null,
+        purpose: ?observation.ModelPurpose = null,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.starts_user_turn = request.starts_user_turn;
+            self.purpose = request.purpose;
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "notes"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    for ([_]bool{ true, false }) |starts_user_turn| {
+        var fake: Fake = .{};
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "fixture-key",
+            .retry_count = 1,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .starts_user_turn = starts_user_turn,
+        };
+        const caller = summary_model.caller();
+        var cancel = std.atomic.Value(bool).init(false);
+        const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "the compactor's instructions", .user = "write the notes", .after_conversation = false, .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        defer testing.allocator.free(reply.text);
+        try testing.expectEqual(@as(?bool, starts_user_turn), fake.starts_user_turn);
+        try testing.expectEqual(@as(?observation.ModelPurpose, .compaction), fake.purpose);
+    }
 }
 
 test "a compactor reply that came back whole stands after a cancel, and a cut one is cancelled" {
@@ -1206,6 +1333,92 @@ test "a provider compaction request whose effort updates a fallback refuses goes
             },
         }
     }
+}
+
+test "a provider compaction sends the request's own messages for the compacted turns, with a folder's rules joined to its tool result" {
+    const testing = std.testing;
+    const Fake = struct {
+        sent: [8]types.ChatMessage = undefined,
+        sent_len: usize = 0,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.sent_len = request.messages.len;
+            @memcpy(self.sent[0..request.messages.len], request.messages);
+            return .{ .completed = .{
+                .completion = .{
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"custom\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .openai;
+        }
+
+        fn holdsBlock(_: Allocator, _: []const u8) bool {
+            return true;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const read = [_]types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"sub/notes.txt\"}" }};
+    var source = [_]types.ChatMessage{
+        .{ .role = .user, .content = "read the notes" },
+        .{ .role = .assistant, .tool_calls = &read },
+        .{ .role = .tool, .content = "notes", .tool_call_id = "call_1" },
+        .{ .role = .system, .content = "<scoped-rules>Keep files short.</scoped-rules>", .context_note = true },
+        .{ .role = .assistant, .content = "Read." },
+        .{ .role = .user, .content = "continue" },
+    };
+    for (&source, 0..) |*message, index| message.request_source = @intCast(index);
+    const sent = try agent_stream_provider.carryContextNotes(arena, &source);
+    try testing.expectEqual(source.len - 1, sent.len);
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    var fake: Fake = .{};
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{
+            .context = &fake,
+            .stream_fn = Fake.stream,
+            .provider_compaction_fn = Fake.providerCompaction,
+            .holds_compaction_block_fn = Fake.holdsBlock,
+        },
+        .provider = .gateway,
+        .model = "openai/gpt-6.3-astra",
+        .api_key = "key",
+        .retry_count = 0,
+        .capabilities_context = &fake,
+        .capabilities_fn = Fake.capabilities,
+        .conversation = .{ .model = "openai/gpt-6.3-astra", .instructions = &instructions, .messages = sent, .tools = .{ .advertised_names = &.{"read_file"} }, .tool_choice = .auto, .provider_options = .{} },
+        .conversation_source = &source,
+    };
+    defer summary_model.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    const caller = summary_model.caller();
+    const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = source[0..5], .cancel_flag = &cancel, .trace_ctx = .{} });
+    switch (reply) {
+        .block => |block| {
+            testing.allocator.free(block.provider);
+            testing.allocator.free(block.text);
+            testing.allocator.free(block.parts_json);
+        },
+        .failed => |failure| {
+            defer testing.allocator.free(failure.detail);
+            std.debug.print("provider compaction failed: {s}\n", .{failure.detail});
+            return error.TestUnexpectedResult;
+        },
+    }
+    try testing.expectEqual(@as(usize, 4), fake.sent_len);
+    try testing.expectEqualStrings("Read.", fake.sent[3].content.?);
+    try testing.expect(std.mem.find(u8, fake.sent[2].content.?, "Keep files short.") != null);
 }
 
 test "the summary caller asks its route's stream which replies bind their reasoning, even one that writes no compaction block" {

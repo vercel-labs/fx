@@ -18,9 +18,11 @@ if (backend === "wasm" && !supportsJspi()) {
 // Claude signs its reasoning for the exact messages it was written after. When
 // fx writes its own summary, the summary replaces those messages, so no turn
 // that holds Claude's signed reasoning may stay after it unchanged.
-// Claude 4.6 and later binds its reasoning. fx gives this one a context window
-// of 200,000 tokens, so a few large replies fill it.
-const model = "anthropic/claude-opus-5.5";
+// Claude 4.6 and later binds its reasoning. libfx uses the fallback context
+// window on a default-option text turn without loading the catalog; Haiku keeps
+// a 200,000-token fallback window (Opus, Sonnet, and Fable 4.6+ get 1,000,000),
+// so a few large replies fill it.
+const model = "anthropic/claude-haiku-5.5";
 const catalog = { object: "list", data: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 200_000, max_tokens: 8192 }] };
 const encoded = new TextEncoder();
 const signature = /SIG_[A-Za-z0-9_]+/g;

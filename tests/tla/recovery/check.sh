@@ -22,6 +22,10 @@
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
+#   schedule-never-ends a capped request keeps resending past its own
+#                       waits                                              ScheduleEnds
+#   schedule-on-uncapped  every 5xx ends on the provider's waits, on a
+#                       host that can ask too                              NeverGivesUp
 #   updates-return      a send after a wait carries the refused effort
 #                       updates again                                      DropsUpdatesOnce
 #
@@ -240,6 +244,8 @@ Recovery recovery-mutation-asking-host-resends AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
+Recovery recovery-mutation-schedule-never-ends ScheduleEnds
+Recovery recovery-mutation-schedule-on-uncapped NeverGivesUp
 Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded

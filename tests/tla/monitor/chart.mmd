@@ -1,0 +1,30 @@
+stateDiagram-v2
+    [*] --> Running : monitor start (mints mon-N, validates until)
+
+    Running --> Reading : 1s poll sees output or exit
+    Reading --> Running : inside 10s gap (buffered) or blank/repeat/queue full
+    Reading --> Running : due ordinary event posted (.message, count < 100)
+
+    Reading --> EndedUntil : whole line matches until (posts .report, bg stop)
+    Reading --> EndedLimit : 100th event posted (.report, bg stop)
+    Reading --> EndedCommand : command exited (posts .report)
+
+    Running --> EndedStop : agent calls monitor stop (silent, stops command)
+    Reading --> EndedStop : concurrent monitor stop (reservation cancelled)
+
+    EndedUntil --> [*] : removed from registry
+    EndedLimit --> [*] : removed from registry
+    EndedCommand --> [*] : removed from registry
+    EndedStop --> [*] : removed from registry
+
+    note right of EndedUntil
+        Precedence: until beats 10s gap,
+        repeat check, queue full, and
+        the 100-event tie (UntilWinsTie).
+    end note
+    note right of Running
+        Left out of chart: clock ticks,
+        subagent messages sharing QueueCap,
+        partial line splits across reads,
+        and async background process stop.
+    end note

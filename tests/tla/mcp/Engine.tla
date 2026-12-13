@@ -377,12 +377,14 @@ RetryOnlyAfterFailure ==
 StayedBeforeFreshTries == \A s \in Servers: phase[s] = "ready" /\ attempts[s] = 0 => stayed[s]
 
 \* A server that gave up still takes every new call and tool list need, and
-\* each makes it try once more, so it is never refused for a failure that
-\* may be over (Rejoin).
+\* each makes it try exactly once more, so it is never refused for a failure
+\* that may be over, and a demand never starts a new round of tries in a row
+\* (Rejoin, R3.3).
 GaveUpTakesDemand ==
     \A s \in Servers: phase[s] = "failed" =>
-        /\ ENABLED (Need(s) /\ phase'[s] = "idle")
-        /\ \A c \in Calls: (Owner(c) = s /\ call[c] = "none") => ENABLED (Ask(c, TRUE) /\ call'[c] = "waiting" /\ phase'[s] = "idle")
+        /\ ENABLED (Need(s) /\ phase'[s] = "idle" /\ attempts'[s] = MaxAttempts - 1)
+        /\ \A c \in Calls: (Owner(c) = s /\ call[c] = "none") =>
+               ENABLED (Ask(c, TRUE) /\ call'[c] = "waiting" /\ phase'[s] = "idle" /\ attempts'[s] = MaxAttempts - 1)
 
 \* At most MaxAttempts tries in a row, and a failed server has used them all.
 BoundedReconnect ==
