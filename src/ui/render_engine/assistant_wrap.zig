@@ -5610,8 +5610,10 @@ fn expectDrawsText(wrapped: []const u8, want: []const u8) !void {
 // the row held no cell yet: after the tab and mark that the line's start
 // drops, or after a tab, a space, or a mark of the line's own. A marker too
 // wide for the row then went with its text, so `\t\u{301}` before fx's dim
-// footnote prefix drew nothing at 2 to 4 columns.
-test "a footnote prefix after a line's own blanks and marks keeps its text" {
+// footnote prefix drew nothing at 2 to 4 columns. #5901's review
+// (FXC-4293) added the definition prefix, a control byte, text in the plain
+// wrap, and a carriage return.
+test "a footnote or definition prefix after a line's own blanks, marks, or text keeps its text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, cols: u16, plain: []const u8, prose: []const u8 };
     for ([_]Case{
@@ -5629,6 +5631,18 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         // A line has one marker: after the wrap leaves one out, the same
         // bytes again are the line's text.
         .{ .text = "\x1b[2m[1] \x1b[22m\x1b[2m[2] \x1b[22m", .cols = 4, .plain = "\x1b[2m[2] \x1b[22m", .prose = "  \x1b[2m[2\x1b[0m\n  \x1b[2m] \x1b[22m" },
+        // A definition's prefix after a tab, after text, or after a prefix
+        // that the wrap left out is the line's text too. Its spaces draw, or
+        // go with a break, and the words on each side of it stay apart.
+        .{ .text = "\t\x1b[2m  \x1b[22mbc", .cols = 2, .plain = " \x1b[2m \x1b[0m\n\x1b[2m\x1b[22mbc", .prose = " \x1b[2m \x1b[0m\n \x1b[2m\x1b[22mb\n c" },
+        .{ .text = "a\x1b[2m  \x1b[22mbc", .cols = 2, .plain = "a\x1b[2m\x1b[0m\n\x1b[2m\x1b[22mbc", .prose = " a\x1b[2m\x1b[0m\n \x1b[2m\x1b[22mb\n c" },
+        .{ .text = "\x1b[2m  \x1b[22m\x1b[2m  \x1b[22mbc", .cols = 4, .plain = "\x1b[2m  \x1b[22m\x1b[2m  \x1b[22m\n  bc", .prose = "  \x1b[2m  \x1b[22m\n  bc" },
+        // A control byte of the line's own is not an escape, so a prefix
+        // after it is text.
+        .{ .text = "\x07\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "\x07\x1b[2m[1]\x1b[0m\n\x1b[2m\x1b[22mbc", .prose = "  \x1b[2m[1\x1b[0m\n  \x1b[2m]\x1b[0m\n  \x1b[2m\x1b[22mbc" },
+        // A carriage return starts a line, as a line feed does, so a marker
+        // after it that does not fit still goes.
+        .{ .text = "a\r\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "a\rbc", .prose = "  a\r  bc" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         const plain = try wrapAssistantText(alloc, case.text, case.cols);
@@ -5650,6 +5664,10 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         .{ .text = "\u{301}   \x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "\t\x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "   \x1b[2m[1] \x1b[22m", .want = "[1]" },
+        // The plain wrap starts no row with a gutter, so its row counts no
+        // cell after visible text, and only the line's start tells the
+        // prefix after the text from a marker.
+        .{ .text = "a\x1b[2m[1] \x1b[22m", .want = "a[1]" },
     }) |case| {
         var cols: u16 = 1;
         while (cols <= 12) : (cols += 1) {
