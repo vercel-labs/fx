@@ -214,7 +214,10 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelR
     return codec.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
 }
 
-/// The same for an Anthropic Messages reply.
+/// The same for an Anthropic Messages reply. Its failures do carry detail:
+/// an error event's whole data, or a fixed message in place of data past
+/// the local limit, never a cut of it. So it masks no secret itself, and
+/// `configured_transport` masks the whole detail after it returns.
 fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: anthropic_messages.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);

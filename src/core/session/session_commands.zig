@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
 const app_session_runtime = @import("../app/app_session_runtime.zig");
+const app_commands = @import("../app/app_commands.zig");
 const app_agent_runtime = @import("../app/app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("../app/app_hook_gate_runtime.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
@@ -16,10 +17,12 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
 const io_mod = @import("../shared/io.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -33,10 +36,16 @@ const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const session_persistence = @import("session_persistence.zig");
 const info_panel = @import("../input/info_panel.zig");
+const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
 const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
+
+/// The Gateway endpoint's address for `/status` while the setting is on.
+fn gatewayEndpointBase(provider: model_provider.ProviderId) ?[]const u8 {
+    return if (provider == .gateway) gateway_endpoint.shownBaseUrl() else null;
+}
 
 pub fn reportUserSettingsCommit(
     app: anytype,
@@ -183,6 +192,7 @@ fn postCommitResolutionError(
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
+            .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
             .manual_backup_available,
@@ -344,9 +354,9 @@ pub fn Commands(comptime App: type) type {
                 .model = provider_runtime.modelOf(app, agent),
                 .provider = provider,
                 .provider_endpoint = if (comptime @hasField(App, "provider_selection"))
-                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else null
+                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else gatewayEndpointBase(provider)
                 else
-                    null,
+                    gatewayEndpointBase(provider),
                 .update_channel = update_channel_label(app),
                 .build_channel = if (@hasDecl(App, "build_update_channel")) App.build_update_channel.label() else "stable",
                 .build_revision = if (@hasDecl(App, "build_revision")) App.build_revision else "",
@@ -393,8 +403,10 @@ pub fn Commands(comptime App: type) type {
             const alloc = arena.allocator();
             var mcp_permission_names: []const []const u8 = &.{};
             var mcp_permission_only_names: []const []const u8 = &.{};
+            var mcp_servers: []const []const u8 = &.{};
             if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "permissionNames")) {
                 mcp_permission_names = try app.mcp.permissionNames(alloc);
+                mcp_servers = try app.mcp.serverNames(alloc);
                 const exact_allows = try @import("../mcp/tool_names.zig").exactAllowNames(alloc, app.permission_engine.rules);
                 mcp_permission_only_names = try app.mcp.permissionOnlyNames(alloc, exact_allows);
             }
@@ -406,6 +418,8 @@ pub fn Commands(comptime App: type) type {
                 .saved_rules = try savedPermissionRules(app, agent, alloc),
                 .mcp_permission_names = mcp_permission_names,
                 .mcp_permission_only_names = mcp_permission_only_names,
+                .tools = if (comptime @hasDecl(App, "baseToolSet")) app.baseToolSet().registry else null,
+                .mcp_servers = mcp_servers,
             };
             const rows = try snapshot.panelRows(alloc);
             return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };
@@ -895,11 +909,11 @@ pub fn Commands(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showNamedOn(app, .{
                 .topic = "ultrafast",
                 .tone = .neutral,
                 .body = if (agent.worker.ultrafastMode()) "requested: on" else "requested: off",
-            }, true);
+            });
         }
 
         /// Says why `/ultrafast on` left Ultrafast off, from the availability the refusal was decided on. Only a
@@ -964,7 +978,7 @@ pub fn Commands(comptime App: type) type {
                 .loading => "Fast mode availability for this model is still loading; try /fast again in a moment.",
                 .unconfirmed => "fx cannot confirm that this model has a fast mode, so fast mode stays off.",
             };
-            try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = body }, true);
+            try status_note.showNamedOn(app, .{ .topic = "fast", .tone = .neutral, .body = body });
             app.shell.render_requests.request(.footer);
             return false;
         }
@@ -1053,7 +1067,7 @@ pub fn Commands(comptime App: type) type {
 
             if (announce) {
                 const label = if (fastModeOf(app, agent)) "on" else "off";
-                try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = label }, true);
+                try status_note.showNamedOn(app, .{ .topic = "fast", .tone = .neutral, .body = label });
                 const model = provider_runtime.modelOf(app, agent);
                 if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and availability == .available) {
                     try warnTokenPassFast(app);
@@ -1081,7 +1095,7 @@ pub fn Commands(comptime App: type) type {
                 // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
                     if (agent.worker.ultrafastMode()) {
-                        try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
+                        try status_note.showNamedOn(app, .{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" });
                     } else {
                         try writeUltrafastOnRefused(app, refused.?);
                     }
@@ -1128,11 +1142,11 @@ pub fn Commands(comptime App: type) type {
             }
 
             if (announce) {
-                try app.writeDomainNotice(.{
+                try status_note.showNamedOn(app, .{
                     .topic = "ultrafast",
                     .tone = .neutral,
                     .body = if (enabled) "requested on" else "requested off",
-                }, true);
+                });
                 if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
             }
             app.shell.render_requests.request(.footer);
@@ -1260,7 +1274,7 @@ pub fn Commands(comptime App: type) type {
             else
                 try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
         }
 
         /// What `/effort` asks of the shell once its arguments are handled.
@@ -1303,7 +1317,7 @@ pub fn Commands(comptime App: type) type {
             else
                 try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
             return .done;
         }
 
@@ -1418,7 +1432,7 @@ pub fn Commands(comptime App: type) type {
         fn endPickerOnSubmit(app: *App) void {
             clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+            _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -1905,19 +1919,27 @@ pub fn Commands(comptime App: type) type {
             app.token_pass_check.settle("model_choice");
         }
 
-        /// Puts `agent` on `model` at `fast_mode` for this run, without a
-        /// notice and without saving either: the model a new session starts
-        /// on for its team (`src/core/app/token_pass_runtime.zig`).
-        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
+        /// Puts `agent` on `model` at `speeds` for this run, without a notice
+        /// and without saving any of them: the model a new session starts on
+        /// for its team, at the speeds `token_pass.runSpeeds` gives it
+        /// (`src/core/app/token_pass_runtime.zig`). The launch's flags stay
+        /// the person's choice.
+        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, speeds: token_pass.Speeds) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (fastModeOf(app, agent) != fast_mode) try changeFastModeFrom(app, agent, fast_mode, fastAvailabilityOf(app, agent), false, false);
+            if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
+            if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
+                agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
+                app.shell.render_requests.request(.footer);
+            }
         }
 
         /// The line a model change writes: the view's own for the agent on
-        /// screen, and the subagent's name for a change a view made for a
-        /// subagent, since that choice never reaches the agent on screen.
-        /// `effort_stands` is `PickerChoice.effort_stands`. Caller owns the returned text.
+        /// screen, and the agent's name for a change made for another agent,
+        /// since that choice never reaches the agent on screen. A subagent
+        /// continues its waiting request with the model; another instance
+        /// takes it for its next turn. `effort_stands` is
+        /// `PickerChoice.effort_stands`. Caller owns the returned text.
         fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) ![]u8 {
             const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
@@ -1930,24 +1952,33 @@ pub fn Commands(comptime App: type) type {
             // A level that stands with no model list read shows as typed:
             // its fit is known only once the list loads.
             const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
+            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
-                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                var name_buf: [32]u8 = undefined;
+                const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
+                const verb: []const u8 = if (subagent)
+                    " continues with "
+                else if (active_response)
+                    "'s next turn will use "
+                else
+                    " switched to ";
+                return app.alloc.print("{f}{s}{f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(agentNameOf(app, agent, &name_buf)),
+                    verb,
                     text_utils.terminalSafe(selected),
                     runs_at.displayLabel(),
                     speed,
                 });
             }
-            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
             return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
-        /// The view's name for `agent`, when the app names its subagents.
-        fn subagentNameOf(app: *App, agent: *AppAgent) []const u8 {
-            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent);
+        /// The view's name for `agent`, when the app names its agents. May use `buf`.
+        fn agentNameOf(app: *App, agent: *AppAgent, buf: []u8) []const u8 {
+            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent, buf);
             return "";
         }
 
@@ -2482,7 +2513,7 @@ const FakeHistoryCommandApp = struct {
         self.* = undefined;
     }
 
-    fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
         self.last_tone = notice.tone;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
@@ -3881,7 +3912,7 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     persistence.launch_choices = .{ .fast_mode = true, .ultrafast_mode = false };
 
     // fx picks the start model for the person at standard speed.
-    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", false);
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", .{ .fast_mode = false, .ultrafast_mode = false });
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
     try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
@@ -3894,6 +3925,22 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
 }
 
+test "session_commands adoptStartModel turns ultrafast mode off for the start model without a notice or a save" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // Ultrafast mode from the settings, which no flag set.
+    app.main_agent.worker.syncQueuedPromptUltrafastMode(true);
+
+    try Commands(FakeApp).adoptStartModel(&app, &app.main_agent, "zai/glm-5.3", .{ .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expect(!app.main_agent.worker.ultrafastMode());
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(std.mem.find(u8, app.text(), "ltrafast") == null);
+}
+
 test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
@@ -3904,7 +3951,7 @@ test "session_commands adoptStartModel keeps a hidden subagent's fast mode when 
     app.hidden_fast_mode = true;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", .{ .fast_mode = true, .ultrafast_mode = false });
 
     try std.testing.expect(!app.fast_mode);
     try std.testing.expect(app.hidden_fast_mode);
@@ -3923,7 +3970,7 @@ test "session_commands adoptStartModel changes only the hidden subagent's fast m
     app.hidden_fast_mode = false;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", .{ .fast_mode = true, .ultrafast_mode = false });
 
     try std.testing.expect(app.fast_mode);
     try std.testing.expect(app.hidden_fast_mode);
@@ -4806,14 +4853,15 @@ const ModelNoticeFakeApp = struct {
         return if (who == &self.main_agent) self.fast_mode else self.child_fast;
     }
 
-    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent) []const u8 {
-        return if (who == &self.main_agent) "main" else "payer";
+    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent, _: []u8) []const u8 {
+        return if (who == &self.main_agent) "main" else if (who.role == .subagent) "payer" else "fx 2";
     }
 };
 
 test "wait card: a model change for a subagent is told in its name and its own speed" {
     const alloc = std.testing.allocator;
     var app = ModelNoticeFakeApp{ .alloc = alloc };
+    app.child_agent.role = .subagent;
     const model = "openai/gpt-5-mini";
 
     // The subagent's choice is not the screen's: the line names it, and the
@@ -4827,6 +4875,23 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model change for another instance names it and says it switched, or that its next turn will use the model" {
+    const alloc = std.testing.allocator;
+    var app = ModelNoticeFakeApp{ .alloc = alloc };
+    const model = "openai/gpt-5-mini";
+    const C = Commands(ModelNoticeFakeApp);
+
+    // An instance's request ended, so it does not continue: it switched.
+    const idle_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    defer alloc.free(idle_line);
+    try std.testing.expectEqualStrings("fx 2 switched to openai/gpt-5-mini (effort: default, speed: fast)", idle_line);
+
+    app.child_agent.stream.active = true;
+    const running_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    defer alloc.free(running_line);
+    try std.testing.expectEqualStrings("fx 2's next turn will use openai/gpt-5-mini (effort: default, speed: fast)", running_line);
 }
 
 test "a model change's line draws escapes in the model id and the subagent's name as text" {
@@ -4844,11 +4909,12 @@ test "a model change's line draws escapes in the model id and the subagent's nam
             return false;
         }
 
-        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent, _: []u8) []const u8 {
             return "pay\x1b[2Jer";
         }
     };
     var app = HostileApp{ .alloc = alloc };
+    app.child_agent.role = .subagent;
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
 
     const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);

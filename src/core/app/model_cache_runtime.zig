@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
@@ -493,6 +494,24 @@ pub fn modelProviderFilterKeeps(item: ModelMenuItem, filter: ModelProviderFilter
     return providerMatchesFilter(item.provider, filter);
 }
 
+/// One catalog fetch, an owned `std.Io` task. Its worker reads only its own
+/// copies and its own cancel flag, and reaches the runtime only through
+/// `completeFetch`, which drops the result of a fetch a cancel retired, so a
+/// late fetch never lands in a newer catalog.
+const Fetch = struct {
+    /// The runtime's `fetch_generation` when the fetch started.
+    generation: u64,
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// Set as the task's last step, so the await that frees it finds it done.
+    done: std.atomic.Value(bool) = .init(false),
+    future: std.Io.Future(void) = undefined,
+    /// The next fetch on `Runtime.retired_fetches`.
+    next: ?*Fetch = null,
+
+    /// Any thread that frees a fetch may reap it.
+    const alloc = std.heap.c_allocator;
+};
+
 pub const Runtime = struct {
     const Self = @This();
 
@@ -500,7 +519,14 @@ pub const Runtime = struct {
     models_path: []const u8,
     catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty,
     mutex: std.Io.Mutex = .init,
-    thread: ?std.Thread = null,
+    /// The running fetch. Guarded by `mutex`, like the two fields below.
+    fetch: ?*Fetch = null,
+    /// Fetches a cancel stopped, which may still run. Each is freed once it
+    /// ended (`reapFetches`), and `deinit` awaits the rest.
+    retired_fetches: ?*Fetch = null,
+    /// Changes on every cancel, so `completeFetch` drops a result from a
+    /// fetch that started before it.
+    fetch_generation: u64 = 0,
     state: ModelCacheState = .idle,
     /// A fetch is running. The first load sets `.loading`. A retry keeps
     /// `.failed`, so a request waits only `catalog_fetch_wait_ms` for
@@ -516,7 +542,6 @@ pub const Runtime = struct {
     staged: ?model_catalog.FetchResult = null,
     completion_pending: bool = false,
     last_attempt_ms: i64 = 0,
-    cancel_requested: std.atomic.Value(bool) = .init(false),
     requested_access: ?model_catalog.AccessMetadata = null,
     outcome: CatalogOutcome = .{},
     from_profile_settings: bool = false,
@@ -554,7 +579,13 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Self) void {
         self.dropHeldModelQuery("shutdown");
-        self.cancelAndJoin();
+        self.retireFetch();
+        // The app's end, off the input loop: the fetches read through `self`.
+        while (self.retired_fetches) |fetch| {
+            self.retired_fetches = fetch.next;
+            fetch.future.await(io_mod.getIo());
+            Fetch.alloc.destroy(fetch);
+        }
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
@@ -603,7 +634,7 @@ pub const Runtime = struct {
         self.from_profile_settings = provider.provider_id == .configured;
         self.shows_display_names = provider.shows_display_names;
         self.catalog_provider = provider.provider_id;
-        if (!self.beginLoad(access, provider.refresh_interval_ms, trigger)) return;
+        const generation = self.beginLoad(access, provider.refresh_interval_ms, trigger) orelse return;
 
         const failed_to_copy: model_catalog.FetchResult = .{ .failed = .{
             .access = .init(access),
@@ -611,16 +642,16 @@ pub const Runtime = struct {
             .failure = .{ .category = .resource_exhausted },
         } };
         var owned_access = OwnedCatalogAccess.init(self.alloc, access) catch {
-            self.completeFetch(failed_to_copy);
+            self.completeFetch(generation, failed_to_copy);
             return;
         };
         const owned_sign_in: ?OwnedSignIn = if (shared_sign_in) |value| OwnedSignIn.init(self.alloc, value) catch {
             owned_access.deinit(self.alloc);
-            self.completeFetch(failed_to_copy);
+            self.completeFetch(generation, failed_to_copy);
             return;
         } else null;
 
-        const thread = std.Thread.spawn(.{}, preloadThreadMain, .{ self, provider, owned_access, owned_sign_in }) catch {
+        const fetch = self.startFetch(generation, provider, owned_access, owned_sign_in) orelse {
             var failed_access = owned_access;
             const failure = model_catalog.FailedOutcome{
                 .access = .init(failed_access.access),
@@ -632,12 +663,30 @@ pub const Runtime = struct {
                 var failed_sign_in = value;
                 failed_sign_in.deinit(self.alloc);
             }
-            self.completeFetch(.{ .failed = failure });
+            self.completeFetch(generation, .{ .failed = failure });
             return;
         };
         self.mutex.lockUncancelable(io_mod.getIo());
-        self.thread = thread;
+        self.fetch = fetch;
         self.mutex.unlock(io_mod.getIo());
+    }
+
+    /// Starts `fetchTask`, which takes the copies. Null when it could not
+    /// start; the copies are still the caller's then.
+    fn startFetch(
+        self: *Self,
+        generation: u64,
+        provider: model_catalog.Provider,
+        owned_access: OwnedCatalogAccess,
+        owned_sign_in: ?OwnedSignIn,
+    ) ?*Fetch {
+        const fetch = Fetch.alloc.create(Fetch) catch return null;
+        fetch.* = .{ .generation = generation };
+        fetch.future = io_mod.getIo().concurrent(fetchTask, .{ self, fetch, provider, owned_access, owned_sign_in }) catch {
+            Fetch.alloc.destroy(fetch);
+            return null;
+        };
+        return fetch;
     }
 
     /// Loads the catalog inline for cooperative single-threaded hosts.
@@ -649,23 +698,25 @@ pub const Runtime = struct {
         self.from_profile_settings = provider.provider_id == .configured;
         self.shows_display_names = provider.shows_display_names;
         self.catalog_provider = provider.provider_id;
-        if (!self.beginLoad(access, provider.refresh_interval_ms, .activity)) return;
+        const generation = self.beginLoad(access, provider.refresh_interval_ms, .activity) orelse return;
 
-        self.completeFetch(model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
+        var cancel: std.atomic.Value(bool) = .init(false);
+        self.completeFetch(generation, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
             .access = access,
             .endpoint = self.models_path,
-            .cancel_flag = &self.cancel_requested,
+            .cancel_flag = &cancel,
             .view = .picker,
         }));
     }
 
+    /// Returns the new fetch's generation, or null when none should start.
     fn beginLoad(
         self: *Self,
         access: credentials.CatalogAccess,
         refresh_interval_ms: ?i64,
         trigger: LoadTrigger,
-    ) bool {
-        self.finishThreadIfDone();
+    ) ?u64 {
+        self.reapFetches();
 
         const requested_access = model_catalog.AccessMetadata.init(access);
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -695,7 +746,7 @@ pub const Runtime = struct {
             }
         }
         self.mutex.unlock(io_mod.getIo());
-        if (reused_public_catalog) return false;
+        if (reused_public_catalog) return null;
         if (access_changed) self.reset();
 
         const now = model_catalog.clockMs();
@@ -708,16 +759,16 @@ pub const Runtime = struct {
         const retry_due = if (self.outcome.last_failure) |failed| failed.failure.retryable else false;
         const backoff_over = now < self.last_attempt_ms or now >= self.retry_not_before_ms;
         // A staged revalidation is newer than anything a fetch would start now.
-        // A fetch that finished after the join above still holds its thread;
-        // the next trigger joins it before starting another.
-        const should_load = !self.fetch_in_flight and self.staged == null and self.thread == null and backoff_over and switch (self.state) {
+        // A fetch that finished after the reap above is still held; the next
+        // trigger frees it before starting another.
+        const should_load = !self.fetch_in_flight and self.staged == null and self.fetch == null and backoff_over and switch (self.state) {
             .idle, .failed => true,
             .ready => expired or picker_due or retry_due,
             .loading => false,
         };
         if (!should_load) {
             self.mutex.unlock(io_mod.getIo());
-            return false;
+            return null;
         }
         // A first load, and a failed catalog's retry, holds request
         // resolution for at most `catalog_fetch_wait_ms`. A revalidation
@@ -728,20 +779,20 @@ pub const Runtime = struct {
         self.last_attempt_ms = now;
         self.requested_access = requested_access;
         const failure_streak = self.failure_streak;
+        const generation = self.fetch_generation;
         self.mutex.unlock(io_mod.getIo());
-        self.cancel_requested.store(false, .seq_cst);
         debug_trace.logf("catalog", "model catalog load begin trigger={s} first_load={s} expired={s} failure_streak={d}", .{
             @tagName(trigger),
             boolLabel(first_load),
             boolLabel(expired),
             failure_streak,
         });
-        return true;
+        return generation;
     }
 
     pub fn reset(self: *Self) void {
         self.markHeldModelQueryStale();
-        self.cancelAndJoin();
+        self.retireFetch();
 
         self.mutex.lockUncancelable(io_mod.getIo());
         self.discardStagedLocked();
@@ -763,7 +814,6 @@ pub const Runtime = struct {
         self.retry_not_before_ms = 0;
         self.requested_access = null;
         self.mutex.unlock(io_mod.getIo());
-        self.cancel_requested.store(false, .seq_cst);
         if (self.token_pass.status != .unknown) {
             debug_trace.logf("catalog", "token pass status reset reason=credential_changed", .{});
         }
@@ -821,7 +871,7 @@ pub const Runtime = struct {
         provider_id: model_provider.ProviderId,
     ) void {
         self.markHeldModelQueryStale();
-        self.cancelAndJoin();
+        self.retireFetch();
 
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -843,7 +893,6 @@ pub const Runtime = struct {
         self.failure_streak = 0;
         self.retry_not_before_ms = 0;
         self.requested_access = model_catalog.AccessMetadata.init(access);
-        self.cancel_requested.store(false, .seq_cst);
         const entries = self.catalog.items.len;
         diagnostics.recordModelCatalogEvent(false, .load, "outcome=adopted entries={d}", .{entries});
     }
@@ -852,7 +901,7 @@ pub const Runtime = struct {
     /// or a retry of a failed catalog. A revalidation of a ready catalog is not
     /// loading, so readers keep showing the models they have.
     pub fn isLoading(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return switch (self.state) {
@@ -863,7 +912,7 @@ pub const Runtime = struct {
     }
 
     pub fn openMenu(self: *Self) !void {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
 
@@ -883,7 +932,7 @@ pub const Runtime = struct {
     /// models `menu_query`, the composer text, lists. Call it where no
     /// borrowed catalog id is held.
     pub fn pollLoadTransition(self: *Self, menu_query: []const u8) !bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.staged) |staged| {
@@ -899,14 +948,14 @@ pub const Runtime = struct {
 
     /// Whether a catalog has loaded, so it names each listed model's levels.
     pub fn isReady(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.state == .ready;
     }
 
     pub fn isFailed(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.state == .failed;
@@ -915,7 +964,7 @@ pub const Runtime = struct {
     /// Why the catalog is down, or null while it loads, after it loaded, or
     /// when a failed refresh kept the earlier catalog.
     pub fn downFailure(self: *Self) ?model_catalog.FailureCategory {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .failed) return null;
@@ -964,7 +1013,7 @@ pub const Runtime = struct {
     }
 
     pub fn snapshotCachedModelIds(self: *Self, alloc: Allocator) !?std.ArrayList([]u8) {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready or self.catalog.items.len == 0) return null;
@@ -973,7 +1022,7 @@ pub const Runtime = struct {
     }
 
     pub fn metadataForModel(self: *Self, model: []const u8) ?model_capabilities.GatewayMetadata {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
@@ -996,7 +1045,7 @@ pub const Runtime = struct {
     /// Point-in-time catalog state for the /trace report; the returned struct
     /// owns no memory and stays valid after the lock is released.
     pub fn snapshotForTrace(self: *Self) TraceSnapshot {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const failure = self.outcome.last_failure;
@@ -1021,7 +1070,7 @@ pub const Runtime = struct {
         // It polls, as `resolveForRequest` does: the wait also ends on the
         // turn's cancel flag, which nothing signals.
         while (true) {
-            self.finishThreadIfDone();
+            self.reapFetches();
             self.mutex.lockUncancelable(io_mod.getIo());
             const state = self.state;
             const fetching = self.fetch_in_flight;
@@ -1051,7 +1100,7 @@ pub const Runtime = struct {
     /// Whether a request's read of the catalog would wait for a fetch now
     /// (`resolveForRequest`), so the turn can say it waits for the list.
     pub fn fetchPending(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return fetchPendingLocked(self.state, self.fetch_in_flight);
@@ -1065,7 +1114,7 @@ pub const Runtime = struct {
     /// is due or running. A request's read does not wait for a load that has
     /// not started (`fetchPending`).
     pub fn launchEffortWaitPending(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return launchEffortWaitsLocked(self.state, self.fetch_in_flight);
@@ -1082,7 +1131,7 @@ pub const Runtime = struct {
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
         var wait_until_ms: ?i64 = null;
         while (true) {
-            self.finishThreadIfDone();
+            self.reapFetches();
             self.mutex.lockUncancelable(io_mod.getIo());
             const state = self.state;
             if (state == .ready) {
@@ -1138,7 +1187,7 @@ pub const Runtime = struct {
     }
 
     pub fn catalogModelCompletion(self: *Self, model: []const u8) ?[]const u8 {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
@@ -1150,7 +1199,7 @@ pub const Runtime = struct {
     /// Fills `out` with catalog ids that match `query`, ranked like the model
     /// menu, and returns how many it wrote. The ids borrow catalog storage.
     pub fn modelCompletions(self: *Self, query: []const u8, out: [][]const u8) usize {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return 0;
@@ -1168,12 +1217,16 @@ pub const Runtime = struct {
         return count;
     }
 
-    fn preloadThreadMain(
+    fn fetchTask(
         self: *Self,
+        fetch: *Fetch,
         provider: model_catalog.Provider,
         owned_access: OwnedCatalogAccess,
         owned_sign_in: ?OwnedSignIn,
     ) void {
+        // Runs last, after the copies below are freed.
+        defer if (comptime @import("builtin").is_test) FetchesEnded.note();
+        defer fetch.done.store(true, .release);
         var access = owned_access;
         defer access.deinit(self.alloc);
         var sign_in = owned_sign_in;
@@ -1196,10 +1249,10 @@ pub const Runtime = struct {
             }
         }
 
-        self.completeFetch(model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
+        self.completeFetch(fetch.generation, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
             .access = fetch_access,
             .endpoint = self.models_path,
-            .cancel_flag = &self.cancel_requested,
+            .cancel_flag = &fetch.cancel,
             .view = .picker,
             .renew_after_rejection = if (stored) |*active| active.hook() else null,
         }));
@@ -1210,9 +1263,23 @@ pub const Runtime = struct {
     /// none holds catalog memory. A revalidation waits in `staged` for
     /// `pollLoadTransition`, because UI readers borrow entry ids across calls
     /// within one frame.
-    fn completeFetch(self: *Self, result: model_catalog.FetchResult) void {
+    fn completeFetch(self: *Self, generation: u64, result: model_catalog.FetchResult) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        if (generation != self.fetch_generation) {
+            // A cancel retired this fetch: a reset, a provider change, an
+            // adopted catalog, or shutdown. The catalog it read is not the
+            // one readers now see.
+            debug_trace.logf("catalog", "model catalog dropped late fetch outcome={t}", .{std.meta.activeTag(result)});
+            switch (result) {
+                .loaded => |loaded| {
+                    var catalog = loaded.catalog;
+                    model_catalog.freeModelCatalog(self.alloc, &catalog);
+                },
+                .failed => {},
+            }
+            return;
+        }
         self.fetch_in_flight = false;
         self.completion_pending = true;
         debug_trace.logf("catalog", "model catalog load end outcome={t} elapsed_ms={d}", .{ std.meta.activeTag(result), model_catalog.clockMs() - self.last_attempt_ms });
@@ -1290,28 +1357,51 @@ pub const Runtime = struct {
         }
     }
 
-    fn cancelAndJoin(self: *Self) void {
-        self.cancel_requested.store(true, .seq_cst);
-        // The worker thread can join through `finishThreadIfDone`, so the
-        // handle changes hands only under the mutex.
+    /// Asks the running fetch to stop and returns at once, so the input loop
+    /// never waits for it (R2.1). A new generation starts, so whatever the
+    /// fetch read is dropped when it ends (`completeFetch`), and the fetch
+    /// waits on `retired_fetches` until `reapFetches` frees it.
+    fn retireFetch(self: *Self) void {
         self.mutex.lockUncancelable(io_mod.getIo());
-        const thread = self.thread;
-        self.thread = null;
-        self.mutex.unlock(io_mod.getIo());
-        if (thread) |handle| handle.join();
+        defer self.mutex.unlock(io_mod.getIo());
+        self.fetch_generation +%= 1;
+        self.fetch_in_flight = false;
+        const fetch = self.fetch orelse return;
+        self.fetch = null;
+        fetch.cancel.store(true, .seq_cst);
+        fetch.next = self.retired_fetches;
+        self.retired_fetches = fetch;
     }
 
-    fn finishThreadIfDone(self: *Self) void {
+    /// Frees each fetch that ended: the running one once it published its
+    /// result, and each retired one. Their awaits find them done. Any thread
+    /// that reads the cache may call it.
+    fn reapFetches(self: *Self) void {
+        var ended: ?*Fetch = null;
         self.mutex.lockUncancelable(io_mod.getIo());
-        const should_join = !self.fetch_in_flight and self.thread != null;
-        const thread = if (should_join) self.thread.? else null;
-        if (should_join) self.thread = null;
-        self.mutex.unlock(io_mod.getIo());
-        if (thread) |handle| {
-            handle.join();
-            self.mutex.lockUncancelable(io_mod.getIo());
+        if (self.fetch) |fetch| if (fetch.done.load(.acquire)) {
+            self.fetch = null;
+            fetch.next = ended;
+            ended = fetch;
             self.completion_pending = true;
-            self.mutex.unlock(io_mod.getIo());
+        };
+        var link = &self.retired_fetches;
+        while (link.*) |fetch| {
+            if (!fetch.done.load(.acquire)) {
+                link = &fetch.next;
+                continue;
+            }
+            link.* = fetch.next;
+            fetch.next = ended;
+            ended = fetch;
+        }
+        self.mutex.unlock(io_mod.getIo());
+        while (ended) |fetch| {
+            ended = fetch.next;
+            const finished_wait = input_loop_guard.beginFinishedWait(true);
+            fetch.future.await(io_mod.getIo());
+            finished_wait.end();
+            Fetch.alloc.destroy(fetch);
         }
     }
 
@@ -1584,8 +1674,11 @@ const StaleCatalog = struct {
         const self: *StaleCatalog = @ptrCast(@alignCast(raw.?));
         const cancel_flag = input.cancel_flag orelse return .{ .failure = .{ .category = .runtime } };
         self.started.store(true, .seq_cst);
-        while (!cancel_flag.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
-        self.observed_cancel.store(true, .seq_cst);
+        // Bounded, so a load that is never cancelled fails its test instead
+        // of hanging it.
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+        while (!cancel_flag.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) io_mod.sleep(std.time.ns_per_ms);
+        self.observed_cancel.store(cancel_flag.load(.seq_cst), .seq_cst);
         return .{ .catalog = try testCatalog(alloc, "public/stale") };
     }
 
@@ -1739,6 +1832,132 @@ const GatedCatalog = struct {
         return .{ .context = self, .fetch_fn = fetch, .refresh_interval_ms = self.refresh_interval_ms };
     }
 };
+
+/// Tests only: counts the fetch tasks that ended, after each one's `done`.
+const FetchesEnded = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn note() void {
+        _ = count.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+    }
+
+    /// Returns once `target` fetches ended in all, or after 5 s.
+    fn waitFor(target: u32) !void {
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (true) {
+            const now = count.load(.seq_cst);
+            if (now >= target) return;
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return error.TestFetchNeverEnded;
+            io.futexWaitTimeout(u32, &count.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+};
+
+/// Answers only once released, however the fetch is cancelled, as an
+/// endpoint that stalls does.
+const HeldCatalog = struct {
+    model_id: []const u8,
+    calls: std.atomic.Value(usize) = .init(0),
+    released: std.atomic.Value(bool) = .init(false),
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        const self: *HeldCatalog = @ptrCast(@alignCast(raw.?));
+        _ = self.calls.fetchAdd(1, .seq_cst);
+        // A failed yield only spins once more.
+        while (!self.released.load(.seq_cst)) std.Thread.yield() catch {};
+        return .{ .catalog = try testCatalog(alloc, self.model_id) };
+    }
+
+    fn provider(self: *HeldCatalog) model_catalog.Provider {
+        return .{ .context = self, .fetch_fn = fetch };
+    }
+
+    fn waitCalled(self: *HeldCatalog) void {
+        // A failed yield only spins once more.
+        while (self.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    }
+
+    /// Releases the fetch after `give_up_ms`, or once `stop` is set, so a
+    /// build whose cancel waits for the fetch returns, late. For a thread of
+    /// its own.
+    fn releaseLater(self: *HeldCatalog, stop: *const std.atomic.Value(bool), give_up_ms: i64) void {
+        const deadline_ms = io_mod.awakeMilliTimestamp() + give_up_ms;
+        // A failed yield only spins once more.
+        while (!stop.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) std.Thread.yield() catch {};
+        self.released.store(true, .seq_cst);
+    }
+};
+
+test "model cache: a provider change on the input loop retires a held catalog fetch without waiting for it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var held = HeldCatalog{ .model_id = "old" };
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldCatalog.releaseLater, .{ &held, &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+
+    runtime.startWarmup(held.provider(), public, .activity);
+    held.waitCalled();
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    runtime.resetForProviderChange();
+    input_loop_guard.leave();
+    try std.testing.expect(!held.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(!fetchInFlight(&runtime));
+    try std.testing.expect(!runtime.isLoading());
+}
+
+test "model cache: a catalog fetch that ends after a cancel never lands in the newer catalog" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    var held = HeldCatalog{ .model_id = "old" };
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldCatalog.releaseLater, .{ &held, &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+    const ended_before = FetchesEnded.count.load(.seq_cst);
+
+    runtime.startWarmup(held.provider(), public, .activity);
+    held.waitCalled();
+    // Team preparation hands over a catalog it already fetched.
+    var newer = try testCatalog(alloc, "new");
+    defer model_catalog.freeModelCatalog(alloc, &newer);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    runtime.adoptOwnedCatalog(public, &newer, false, .gateway);
+    input_loop_guard.leave();
+    try std.testing.expect(!held.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+
+    // The old fetch ends with its catalog; the loop frees it and keeps the
+    // newer one.
+    stop.store(true, .seq_cst);
+    try FetchesEnded.waitFor(ended_before + 1);
+    input_loop_guard.enter();
+    const loading = runtime.isLoading();
+    const transitioned = runtime.pollLoadTransition("");
+    input_loop_guard.leave();
+    try std.testing.expect(!loading);
+    _ = try transitioned;
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(runtime.retired_fetches == null);
+    try std.testing.expect(runtime.isReady());
+    try std.testing.expectEqual(@as(usize, 1), runtime.catalog.items.len);
+    try std.testing.expectEqualStrings("new", runtime.catalog.items[0].id);
+}
 
 test "model cache serves the cached catalog while it revalidates and adopts the refresh at the next poll" {
     const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
@@ -2361,12 +2580,16 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     }
     try std.testing.expect(stale.started.load(.seq_cst));
 
+    const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
-    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     var current = RefreshCatalog{ .fallback_model = "private/current" };
     runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", "team_current"), .activity);
     try waitForWarmup(&runtime);
+    // The stale load ends after the reset returned; its catalog is dropped.
+    try FetchesEnded.waitFor(ended_before + 2);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.outcome.loaded.?.access.level);
     var snapshot = (try runtime.snapshotCachedModelIds(std.testing.allocator)).?;
@@ -2428,14 +2651,18 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     }
     try std.testing.expect(stale.started.load(.seq_cst));
 
+    const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
-    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     const model_id = if (iteration % 2 == 0) "private/repeated-a" else "private/repeated-b";
     const team = if (iteration % 2 == 0) "team_a" else "team_b";
     var current = RefreshCatalog{ .fallback_model = model_id };
     runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", team), .activity);
     try waitForWarmup(&runtime);
+    // The stale load ends after the reset returned; its catalog is dropped.
+    try FetchesEnded.waitFor(ended_before + 2);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     try std.testing.expectEqual(@as(usize, 1), current.calls);
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.outcome.loaded.?.access.level);
@@ -2445,7 +2672,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     try std.testing.expectEqualStrings(model_id, snapshot.items[0]);
 }
 
-test "model cache repeated auth changes join stale loads before publication" {
+test "model cache repeated auth changes drop stale loads before publication" {
     for (0..128) |iteration| try runRepeatedAuthChangeCycle(iteration);
 }
 

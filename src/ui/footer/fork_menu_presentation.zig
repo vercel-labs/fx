@@ -524,7 +524,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
     }
 }
 
-test "fork menu lists prompts oldest first and opens on the row below the newest, which forks as the session stands (D116)" {
+test "fork menu lists prompts oldest first and opens on the row below the newest, which forks as the session stands (D119)" {
     const points = [_]ForkPoint{
         .{ .turn = 1, .prompt = @constCast("first") },
         .{ .turn = 2, .prompt = @constCast("second") },
@@ -603,7 +603,7 @@ test "fork menu asks once about the subagents under the chosen prompt" {
     try std.testing.expectEqualStrings("  Bring 1 subagent into the fork?", only.text);
 }
 
-test "fork menu asks about the subagents under the row below the newest prompt with that row's words (D116)" {
+test "fork menu asks about the subagents under the row below the newest prompt with that row's words (D119)" {
     const points = [_]ForkPoint{.{ .turn = 1, .prompt = @constCast("first") }};
     const projection: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = 0, .question = 1 };
     const chosen = try testRow(projection, 2, 40, max_inline_rows);

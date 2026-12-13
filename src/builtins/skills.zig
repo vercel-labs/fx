@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const process_group = @import("../core/shared/process_group.zig");
 const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
@@ -277,6 +278,11 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     defer alloc.free(git_url);
 
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
+    // N987: `/skills install` runs here on the input loop and waits for the
+    // clone, from its start through its end.
+    const known = input_loop_guard.beginKnownWait(.skills_install_clone, &.{.process_spawn});
+    var known_open = true;
+    defer if (known_open) known.end();
     const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stderr = .pipe,
@@ -290,6 +296,8 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
 
     try drainCloneOutput(alloc, &child);
     const term = try child.wait(io_mod.getIo());
+    known_open = false;
+    known.end();
     // Reaped, so its id is free: the listing ends before the install copies
     // the files.
     process_group.release(spawned.slot);

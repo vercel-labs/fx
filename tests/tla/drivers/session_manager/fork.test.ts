@@ -131,7 +131,7 @@ async function settled(app: App): Promise<string> {
 }
 
 /// Opens /fork, moves `up` rows up from the row below the newest prompt,
-/// where the menu opens (D116), and forks there: 0 forks the session as it
+/// where the menu opens (D119), and forks there: 0 forks the session as it
 /// stands, 1 before the newest prompt.
 /// When the session had subagents there, fx asks whether the fork takes
 /// copies of them (D97); `bring` answers.
@@ -209,7 +209,7 @@ scenario("a fork of a fork is a third session, titled with one fork mark", async
   requireAccepted(await f.judge(["turns", "wiring", "fork"]));
 });
 
-// D116: the row below the newest prompt forks the session as it stands:
+// D119: the row below the newest prompt forks the session as it stands:
 // every turn with its reply, and the title set after the last one. The
 // copied lines still end where no turn is open (ForkLog AtBoundary), and
 // the composer stays empty.

@@ -161,8 +161,12 @@ async function waitForTrace(fixture: Fixture, needle: string, count = 1): Promis
 
 /// Runs one chat with one prompt, then `steps`, then quits. Returns the
 /// screen and scrollback from just before the quit.
-async function runChat(fixture: Fixture, steps: (session: TmuxSession) => Promise<void>): Promise<string> {
-  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER));
+async function runChat(
+  fixture: Fixture,
+  steps: (session: TmuxSession) => Promise<void>,
+  titleResponses: Response[] = [],
+): Promise<string> {
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER), { titleResponses });
   const session = await launchFx(fixture, gateway);
   try {
     await session.waitForStableComposer(15_000);
@@ -205,6 +209,23 @@ test.skipIf(!tmuxAvailable())(
       expect(renameCalls(fixture)).toEqual([`session rename -- ${BLOCK} ${PROMPT}`, `session rename -- ${BLOCK} Release checklist`]);
       // Every session call names this pane's block, so no other session is touched.
       for (const line of rexCalls(fixture).filter((call) => call.startsWith("session "))) expect(line).toContain(BLOCK);
+      expect(readText(fixture.stderr)).toBe("");
+    }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a bare /rename renames the Rex session to the title the model names from the chat",
+  () =>
+    withFixture({}, async (fixture) => {
+      await runChat(fixture, async (session) => {
+        await waitForTrace(fixture, RENAMED);
+        await session.sendText("/rename");
+        await session.waitForText('renamed to "Login redirect fix"', TIMEOUT);
+        await waitForTrace(fixture, RENAMED, 2);
+        expect(sessionLabel(fixture)).toBe("Login redirect fix");
+      }, [fakeGatewayFinalText("Login redirect fix")]);
+      expect(renameCalls(fixture)).toEqual([`session rename -- ${BLOCK} ${PROMPT}`, `session rename -- ${BLOCK} Login redirect fix`]);
       expect(readText(fixture.stderr)).toBe("");
     }),
   TEST_TIMEOUT,

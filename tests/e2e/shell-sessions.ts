@@ -329,7 +329,7 @@ export class Shell {
 
   /// `/fork` with the prompt `up` rows above the newest selected, and the
   /// fork it opened. The menu opens on the row below the newest prompt
-  /// (D116), so that takes one more Up. The fork's prompt is left out of the
+  /// (D119), so that takes one more Up. The fork's prompt is left out of the
   /// composer.
   async fork(up: number): Promise<string> {
     return this.switching(async () => {
