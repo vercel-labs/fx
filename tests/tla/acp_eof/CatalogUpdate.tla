@@ -91,7 +91,6 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
           turnAdopting   \* the turn's thread replaces the catalog
 
 vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
-lockVars == <<adoptLock, readingReply, turnAdopting>>
 
 Kinds == {"setup", "prompt", "cancel", "eof", "mode"}
 Options == {"none", "current", "full"}

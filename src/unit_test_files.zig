@@ -407,6 +407,7 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
+    _ = @import("core/monitor/id.zig");
     _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
@@ -893,6 +894,7 @@ test {
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/image_protocol.zig");
     _ = @import("ui/terminal/inline_images.zig");
+    _ = @import("ui/terminal/late_answers.zig");
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
     _ = @import("ui/terminal/owed_replies.zig");
