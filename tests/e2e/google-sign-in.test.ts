@@ -577,6 +577,7 @@ async function holdGoogleAuthLock(home: string): Promise<{ release: () => Promis
     "print('locked', flush=True)",
     "sys.stdin.read()",
   ].join("\n");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   const lockPath = join(home, ".fx", "google-auth.lock");
   // fx uses only a private lock file, so the holder opens one fx would make.
   writeFileSync(lockPath, "", { mode: 0o600 });
