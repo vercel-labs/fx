@@ -453,6 +453,7 @@ describe("fx ask gives back the colors its theme set", () => {
       const { root, session, wire, wireHas } = await themedAskShell(gateway);
       const trace = join(root.root, "trace.log");
       const pidFile = join(root.root, "leader.pid");
+      // The pid goes in as a whole line, which pidWrittenTo waits for.
       // A shell's job leads its process group, which setsid(2) refuses, so
       // a child of it leads the new session: the kernel then discards a stop
       // sent to fx, as it does for fx under setsid(1).
@@ -461,7 +462,7 @@ describe("fx ask gives back the colors its theme set", () => {
         "pid = os.fork()",
         "if pid == 0:",
         "    os.setsid()",
-        "    open(sys.argv[1], 'w').write(str(os.getpid()))",
+        "    open(sys.argv[1], 'w').write(f'{os.getpid()}\\n')",
         "    os.execv(sys.argv[2], sys.argv[2:])",
         "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))",
       ].join("\n");
