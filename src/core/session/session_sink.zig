@@ -779,18 +779,14 @@ pub const SessionSink = union(enum) {
             },
             .snapshot_store => |handle| {
                 var next = live;
+                var speed: ?session_codec.SpeedChoice = null;
                 switch (change) {
                     .provider => return error.SessionPersistenceUnavailable,
                     .model => |model| next.model = .{ .value = model, .source = .flag },
                     .effort => |effort| next.effort = .{ .value = effort, .source = .flag },
-                    .fast_mode => |fast| next.fast_mode = .{ .value = fast, .source = .flag },
-                    .ultrafast_mode => |ultrafast| next.ultrafast_mode = .{ .value = ultrafast, .source = .flag },
+                    .fast_mode => |fast| speed = .{ .fast_mode = fast },
+                    .ultrafast_mode => |ultrafast| speed = .{ .ultrafast_mode = ultrafast },
                 }
-                const speed: ?session_codec.SpeedChoice = switch (change) {
-                    .fast_mode => |fast| .{ .fast_mode = fast },
-                    .ultrafast_mode => |ultrafast| .{ .ultrafast_mode = ultrafast },
-                    .provider, .model, .effort => null,
-                };
                 try saveWholeSession(handle.stored(), runtime, next, speed);
             },
         }
@@ -1421,9 +1417,9 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
 }
 
 /// Saves the whole session with `runtime`'s history and `live`'s choices.
-/// For a speed the client chose (`speed`), the saved speeds are first the
-/// session's own pair with that choice (`withSpeedChoice`), so both change
-/// together, as the session log saves them.
+/// For a speed the client chose (`speed`), the saved speeds are the session's
+/// own saved pair with that choice (`withSpeedChoice`), as the session log
+/// saves them: both change together, and no speed of `live` changes them.
 fn saveWholeSession(stored: *SnapshotStored, runtime: *session_runtime.SessionRuntime, live: LiveSession, speed: ?session_codec.SpeedChoice) !void {
     const alloc = stored.alloc;
     var next = try stored.state.dupe(alloc);
@@ -1432,8 +1428,12 @@ fn saveWholeSession(stored: *SnapshotStored, runtime: *session_runtime.SessionRu
     const history = try runtime.snapshotHistory(alloc);
     types.freeHistoryTurnSlice(alloc, next.history);
     next.history = history;
-    if (speed) |choice| next.preferences = next.preferences.withSpeedChoice(choice);
     try takeLive(alloc, &next, runtime, live);
+    if (speed) |choice| {
+        const chosen = stored.state.preferences.withSpeedChoice(choice);
+        next.preferences.fast_mode = chosen.fast_mode;
+        next.preferences.ultrafast_mode = chosen.ultrafast_mode;
+    }
     try saveWhole(stored, next);
     next_owned = false;
 }
