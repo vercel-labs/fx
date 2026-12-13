@@ -3408,6 +3408,64 @@ fn logRestoreAfter(text: []const u8, buf: *[RestoreLog.max_bytes]u8) []const u8 
     return buf[0..pacer.restore_log.writeRestore(buf)];
 }
 
+// From #6019's deep review (FXC-4307): a tick that ended inside a quote's
+// rail or a list's marker made the next one start with a reset and the
+// restore log, whose closed dim spans from the lines before ended the
+// wrap's skip of the restore early. So the wrap took a close inside the
+// restore for the rail's, missed the list marker after it, and drew the
+// item's rows as plain quote rows: rows that start under the rail, a
+// bullet alone on its row, and a mark on a tab's blanks.
+test "a paced quoted list draws the rows of the text it paces wherever a tick ends" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    const bullet = "\x1b[2m\xe2\x80\xa2 \x1b[22m";
+    const box = "\x1b[2m\xe2\x98\x90 \x1b[22m";
+    const text = rail ++ bullet ++ "first item alpha beta gamma\n" ++
+        rail ++ "\x1b[2m12.\x1b[22m " ++ box ++ "task alpha beta gamma\n" ++
+        rail ++ bullet ++ "superlongwordthatwr more words here\n" ++
+        rail ++ bullet ++ "\t\u{301}abc def ghi";
+    for ([_]u16{ 14, 22 }) |cols| {
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        for (1..text.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text[0..split]) != split) continue;
+            var pacer: AssistantPacer = .{};
+            defer pacer.deinit(alloc);
+            var cap: TestCapture = .{};
+            defer cap.deinit();
+            try pacer.enqueue(alloc, text);
+            try pacer.emitLen(cap.callbacks(), split);
+            try pacer.emitLen(cap.callbacks(), text.len - split);
+            const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+            defer alloc.free(got);
+            const got_cells = try cellsWithoutEscapes(alloc, got);
+            defer alloc.free(got_cells);
+            errdefer std.debug.print("tick ends after {f} at {d} columns\n", .{ std.zig.fmtString(text[0..split]), cols });
+            try std.testing.expectEqualStrings(want_cells, got_cells);
+        }
+    }
+}
+
+/// `rows` without their escapes: the characters and marks they draw, and
+/// their line breaks. Test helper; the caller owns it.
+fn cellsWithoutEscapes(alloc: Allocator, rows: []const u8) ![]u8 {
+    var cells: std.ArrayList(u8) = .empty;
+    errdefer cells.deinit(alloc);
+    var index: usize = 0;
+    while (index < rows.len) {
+        if (rows[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(rows, index), index + 1);
+            continue;
+        }
+        try cells.append(alloc, rows[index]);
+        index += 1;
+    }
+    return cells.toOwnedSlice(alloc);
+}
+
 test "a user link or inline code style with an attribute retints on a live theme flip" {
     // From #4835's ship gate: the foreground kept only its own parameters,
     // so it no longer matched a theme style that also sets bold or italic,
