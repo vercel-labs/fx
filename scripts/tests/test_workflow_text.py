@@ -212,6 +212,15 @@ class RunScriptTests(unittest.TestCase):
 
     def test_a_run_line_may_end_in_a_comment(self) -> None:
         self.assertEqual("echo one", run_script("        run: |  # note\n          echo one\n", "        "))
+        self.assertEqual("echo one", run_script("        run: | \n          echo one\n", "        "))
+
+    def test_a_hash_glued_to_the_bar_is_no_comment(self) -> None:
+        # YAML reads a `#` with no whitespace before it as part of the value,
+        # and so does has_line, so this is no `run: |` line.
+        step = "        run: |#note\n          echo one\n"
+        self.assertFalse(has_line(step, "run: |", "        "))
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            run_script(step, "        ")
 
     def test_a_line_left_of_the_block_indent_is_refused(self) -> None:
         # YAML refuses this block; the old reads stopped at the line, so the
@@ -234,6 +243,14 @@ class FirstCodeLineTests(unittest.TestCase):
 
     def test_a_comment_line_does_not_count_and_any_other_line_does(self) -> None:
         self.assertEqual(self.TEXT.index("          ./scripts"), first_code_line(self.TEXT, "scripts/sign.sh"))
+
+    def test_an_offset_inside_a_line_is_refused(self) -> None:
+        # The deep review of #6122: a start inside a line skipped that line.
+        with self.assertRaisesRegex(ValueError, "not a line start"):
+            first_code_line("foo bar\n", "bar", 4)
+        with self.assertRaisesRegex(ValueError, "not a line start"):
+            first_code_line("foo bar\nbaz\n", "baz", 0, 3)
+        self.assertEqual(0, first_code_line("foo bar\n", "bar", 0, 8))
 
     def test_it_reads_only_between_start_and_end(self) -> None:
         sign = self.TEXT.index("      - name: Sign")
