@@ -628,14 +628,18 @@ pub fn composeHintRow(
     // freeform draft mid-question uses the same double-Esc contract as the
     // composer and needs the same cue. The armed interrupt indicator outranks
     // both: it guards an irreversible cancel of active work.
+    const cue_shown = ctx.esc_interrupt_armed or ctx.esc_clear_armed;
+    // A note can tell of input typed into the question, such as an edit over the input limit, so it shows on the
+    // question's row too, beside the whole hint, as on a menu's row (`addStatusNote`), never cutting the hint.
+    const question_note = !cue_shown and question_hint != null and shows_note;
+    // The right side holds the status parts: a status, a note of either tone, the count, and the agent label.
+    const right_is_status = !cue_shown and question_hint == null and danger_text.len == 0;
     var right: HintRowRight = if (ctx.esc_interrupt_armed)
         .{ .text = esc_interrupt_hint, .kind = .cue }
     else if (ctx.esc_clear_armed)
         .{ .text = "esc again to clear", .kind = .cue }
     else if (question_hint != null)
-        // A note can tell of input typed into the question, such as an edit over the input limit, so it shows
-        // here too.
-        (if (shows_note) .{ .text = status_text, .kind = if (ctx.status_note_warns) .warning else .status } else .{ .text = "", .kind = .cue })
+        .{ .text = "", .kind = .cue }
     else if (danger_text.len > 0)
         .{ .text = danger_text, .kind = .warning }
     else if (shows_note and ctx.status_note_warns)
@@ -644,9 +648,10 @@ pub fn composeHintRow(
         .{ .text = indicated_text, .kind = .status };
     var beside_buf: [max_status_line_len]u8 = undefined;
     var layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
-    if (right.kind == .status and (!layout.right_shown or layout.left_cut)) {
+    // The count gives way first, whatever the tone of the status beside it: a warning note keeps its place.
+    if (right_is_status and (!layout.right_shown or layout.left_cut)) {
         if (without_count) |text| {
-            right = .{ .text = text, .kind = .status };
+            right = .{ .text = text, .kind = right.kind };
             layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
         }
     }
@@ -665,6 +670,7 @@ pub fn composeHintRow(
         try row.appendSlice(alloc, right.text);
         try row.appendSlice(alloc, ui_render.reset_style);
     }
+    if (question_note) try addStatusNote(alloc, &row, ctx, width, false);
 
     return row;
 }
@@ -2546,6 +2552,36 @@ test "compose hint row cuts a status note to leave room for the agent label and 
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
 }
 
+test "a warning status note shows while a subagent works: the subagents' count gives way, not the note" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    // A note too long to fit beside the count, and one that fits only by crushing the model line.
+    const notes = [_][]const u8{
+        "Copy target not found. Type /copy followed by a space to see targets.",
+        "Failed to copy to clipboard. Paste it by hand from the reply.",
+    };
+    for (notes) |note| {
+        var ctx = testRenderContext(&input);
+        ctx.status_note = note;
+        ctx.status_note_warns = true;
+        ctx.agent_label = "main ↓";
+        ctx.working_note = "1 subagent working";
+        var left_buf: [256]u8 = undefined;
+        var right_buf: [512]u8 = undefined;
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
+        defer row.deinit(std.testing.allocator);
+        const right = hintRowRightText(row.items, &right_buf);
+        const shown_note = right[0 .. std.mem.find(u8, right, " · main ↓") orelse return error.TestUnexpectedResult];
+        try std.testing.expect(shown_note.len > "Copy".len);
+        try std.testing.expect(std.mem.startsWith(u8, note, std.mem.trimEnd(u8, shown_note, "…")));
+        try std.testing.expect(std.mem.find(u8, right, "subagent working") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, ui_render.red_style) != null);
+        // The model name stays whole.
+        try std.testing.expect(std.mem.find(u8, hintRowLeftText(row.items, &left_buf), "gpt-5.1") != null);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 80);
+    }
+}
+
 test "compose hint row prioritizes red yolo warning with compact fallback" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
@@ -2700,6 +2736,48 @@ test "question hint row shows a status note beside the hint" {
     try std.testing.expectEqualStrings("That edit exceeds the input limit and was not applied.", hintRowRightText(row.items, &right_buf));
     try std.testing.expect(std.mem.find(u8, row.items, ui_render.red_style) != null);
     try std.testing.expect(std.mem.find(u8, row.items, "esc cancel") != null);
+}
+
+test "an 80-column question row keeps its whole hint and shows a status note beside it, neutral or warning" {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try syncHintTestQuestion(&prompt);
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const hint = "1–4 choose now    ↑↓ options    enter answer    esc cancel";
+    const note = "No assistant reply to copy right now.";
+    for ([_]bool{ false, true }) |warns| {
+        var ctx = testRenderContext(&input);
+        ctx.question = prompt.projection();
+        ctx.agent_label = "main ↓";
+        ctx.status_note = note;
+        ctx.status_note_warns = warns;
+        var left_buf: [256]u8 = undefined;
+        var right_buf: [256]u8 = undefined;
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(hint, hintRowLeftText(row.items, &left_buf));
+        const right = hintRowRightText(row.items, &right_buf);
+        try std.testing.expect(right.len > "No assistant".len);
+        try std.testing.expect(std.mem.startsWith(u8, note, std.mem.trimEnd(u8, right, "…")));
+        try std.testing.expectEqual(warns, std.mem.find(u8, row.items, ui_render.red_style) != null);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 80);
+    }
+}
+
+test "a question row too narrow for its hint and a note gives the note the row for its few seconds" {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try syncHintTestQuestion(&prompt);
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.question = prompt.projection();
+    ctx.status_note = "No assistant reply to copy right now.";
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 40);
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, row.items, "No assistant reply") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 40);
 }
 
 test "question hint row keeps batch progress while the hint narrows" {

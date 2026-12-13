@@ -10419,8 +10419,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
 
         fn deinit(self: *@This()) void {
             for (self.grants.items) |grant| {
-                self.alloc.free(grant.tool_name);
-                self.alloc.free(grant.target_path);
+                types.freePermissionGrant(self.alloc, grant);
             }
             self.grants.deinit(self.alloc);
         }

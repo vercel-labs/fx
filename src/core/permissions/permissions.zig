@@ -122,8 +122,7 @@ pub fn permissionDecisionFromIndex(index: u8) ToolPermissionDecision {
 
 pub fn clearAllowedTools(alloc: std.mem.Allocator, grants: *std.ArrayList(types.PermissionGrant)) void {
     for (grants.items) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        types.freePermissionGrant(alloc, grant);
     }
     grants.clearRetainingCapacity();
 }
@@ -1756,8 +1755,7 @@ fn appendNormalizedFileGrant(
         }
         if (directoryTreePatternContains(pattern, current.target_path)) {
             const removed = grants.orderedRemove(index);
-            alloc.free(removed.tool_name);
-            alloc.free(removed.target_path);
+            types.freePermissionGrant(alloc, removed);
             continue;
         }
         index += 1;
@@ -2332,8 +2330,7 @@ fn expectGrant(grant: types.PermissionGrant, permission: []const u8, pattern: []
 
 fn freeGrants(alloc: std.mem.Allocator, grants: []types.PermissionGrant) void {
     for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        types.freePermissionGrant(alloc, grant);
     }
     alloc.free(grants);
 }
@@ -3748,15 +3745,12 @@ test "generic session matcher retains wildcard tree semantics" {
 test "formatPermissionsStatus adapts core grants and rules without taking field ownership" {
     const alloc = std.testing.allocator;
 
-    var grants = [_]types.PermissionGrant{.{
+    var grants = [_]types.PermissionGrant{try types.dupePermissionGrant(alloc, .{
         .shell_epoch = 0,
-        .tool_name = try alloc.dupe(u8, "edit"),
-        .target_path = try alloc.dupe(u8, "/tmp/workspace/src/main.zig"),
-    }};
-    defer {
-        alloc.free(grants[0].tool_name);
-        alloc.free(grants[0].target_path);
-    }
+        .tool_name = @constCast("edit"),
+        .target_path = @constCast("/tmp/workspace/src/main.zig"),
+    })};
+    defer types.freePermissionGrant(alloc, grants[0]);
 
     var rules = types.PermissionRuleSet{
         .rules = try alloc.alloc(types.PermissionRule, 1),

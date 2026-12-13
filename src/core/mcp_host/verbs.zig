@@ -1494,7 +1494,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
 /// Starts signing in to `server`. Null once it has started; else the exit
 /// code, having said why it couldn't.
 fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config.zig").Server, name: []const u8, open: bool) !?u8 {
-    host.runtime.login(name, open) catch |err| switch (err) {
+    host.runtime.login(name, open, null) catch |err| switch (err) {
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
             try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });

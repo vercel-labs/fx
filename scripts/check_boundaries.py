@@ -205,12 +205,13 @@ class TargetPickScan:
     picks far more than the store by the target. A pick is a name in
     `picks`, or the name of a `const` or `var` outside a test whose value
     holds a pick and, read through parentheses, `comptime`, and `@as`, is one
-    of `alias_kinds`, or, written in parentheses or `comptime`, is any kind
-    but `wrapped_not_alias_kinds`, as the old check took such a value; until
-    no new name comes. A value of `field_name_kinds`, an @field call, holds a
-    pick only in the names it gives itself, not in its object. Store
-    work is a name in `store_calls`, or a field and its object in
-    `store_fields`, such as `open` of `Store`. Zig's own parser reads every
+    of `alias_kinds`, or, written in parentheses or `comptime`, also inside
+    `@as`, is any kind but `wrapped_not_alias_kinds`, as the old check took
+    such a value; until no new name comes. A value of `field_name_kinds`, an
+    @field call, holds a pick only in the names it gives itself, not in its
+    object. Store work is a name in `store_calls`, or a field and its object in
+    `store_fields`, such as `open` of `Store`, with the object read through
+    each side of an `if`, `orelse`, or `catch`. Zig's own parser reads every
     name (zig_facts' `names`): a quoted name is decoded, an @field call's
     name is read through a constant, a branch, `++`, or a multiline string,
     and a comment or another string is no name. Not read, as before: an
@@ -983,7 +984,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # code change.
             alias_kinds=(
                 "identifier", "field_access", "bool_not", "bool_and", "bool_or", "equal_equal", "bang_equal",
-                "call_one", "call_one_comma", "call", "call_comma", "orelse", "catch", "@field",
+                "call_one", "call_one_comma", "call", "call_comma", "try", "unwrap_optional", "orelse", "catch", "@field",
                 "switch", "switch_comma", "block", "block_semicolon", "block_two", "block_two_semicolon",
             ),
             # The old check took any value in parentheses or `comptime` that
