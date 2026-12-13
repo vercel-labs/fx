@@ -17,7 +17,7 @@
   { "file": "gateway-endpoint.test.ts", "weight": 6 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 359 },
   { "file": "google-provider.test.ts", "weight": 24 },
-  { "file": "google-sign-in.test.ts", "weight": 39 },
+  { "file": "google-sign-in.test.ts", "weight": 42 },
   { "file": "hooks-ask.test.ts", "weight": 2 },
   { "file": "hooks-cli.test.ts", "weight": 1 },
   { "file": "host-managed-auth.test.ts", "weight": 2 },
