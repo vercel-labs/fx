@@ -737,17 +737,24 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 return rejectFilteredPaste(app, .composer, .footer);
             }
 
+            const pasted = pastedTextAtCursor(app);
+            if (pasted.len == 0) {
+                debug_trace.logf("input", "composer paste took the image separator bytes=1", .{});
+                app.input_runtime.paste.buffer.clearRetainingCapacity();
+                return;
+            }
+
             // Inline image paths create pending attachments, not pasted-text blocks.
-            if (image_attachments.hasImagePathToken(app.input_runtime.paste.buffer.items)) {
+            if (image_attachments.hasImagePathToken(pasted)) {
                 if (!composerBorrowedAsQuery(app)) {
-                    try handlePastedBytes(app, agent, app.input_runtime.paste.buffer.items, max_input_len);
+                    try handlePastedBytes(app, agent, pasted, max_input_len);
                     app.input_runtime.paste.buffer.clearRetainingCapacity();
                     return;
                 }
                 debug_trace.logf("input", "image path paste kept as text reason=menu_borrows_composer", .{});
             }
 
-            const text = try app.alloc.dupe(u8, app.input_runtime.paste.buffer.items);
+            const text = try app.alloc.dupe(u8, pasted);
             var text_owned_by_block = false;
             errdefer if (!text_owned_by_block) app.alloc.free(text);
 
@@ -809,6 +816,20 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 app.input_runtime.historyBoundary(app.alloc);
             }
             app.input_runtime.paste.buffer.clearRetainingCapacity();
+        }
+
+        /// The paste buffer as the composer inserts it: without its first
+        /// space right after an image's own separator, which stands in for
+        /// it. Every later step, from the size check to the image tokens'
+        /// offsets, measures this text. Borrows the paste buffer.
+        fn pastedTextAtCursor(app: *App) []const u8 {
+            const pasted = app.input_runtime.paste.buffer.items;
+            if (app.input_runtime.edit_state.selectionRange() != null) return pasted;
+            return app.input_runtime.entities.textToPasteAt(
+                app.input_runtime.edit_state.input.items,
+                app.input_runtime.edit_state.cursor,
+                pasted,
+            );
         }
 
         /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
