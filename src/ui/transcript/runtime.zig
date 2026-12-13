@@ -12676,8 +12676,7 @@ pub const TranscriptRuntime = struct {
             return null;
         };
         if (kept.offset > anchor.flow.len or kept.offset > target_flow.len) return null;
-        const plain_base = base.history_replay == null and base.flow_len == anchor.flow.len;
-        if (!plain_base and !std.mem.eql(u8, target_flow[0..kept.offset], anchor.flow[0..kept.offset])) {
+        if (!isPlainStableAppendBase(anchor, base) and !std.mem.eql(u8, target_flow[0..kept.offset], anchor.flow[0..kept.offset])) {
             if (debug_trace.isScopeEnabled("render")) debug_trace.logf("render", "kept boundary prefix changed base={d} kept={d} target_flow={d} anchor_flow={d} first_diff={?d}", .{
                 base.flow_len,
                 kept.offset,
@@ -12688,6 +12687,16 @@ pub const TranscriptRuntime = struct {
             return null;
         }
         return kept;
+    }
+
+    /// Whether `base` is the stable anchor's own append base, which starts
+    /// where the anchor's cursor stands in its flow (`anchorCursorFlowOffset`)
+    /// and replays no history: `resolveTransitionAppendBase` already checked
+    /// that the target flow starts with the anchor's flow.
+    fn isPlainStableAppendBase(anchor: CommittedTranscriptAnchor, base: TransitionAppendBase) bool {
+        if (base.history_replay != null) return false;
+        const cursor_offset = anchorCursorFlowOffset(anchor) orelse return false;
+        return base.flow_len == cursor_offset;
     }
 
     /// The kept presentation state the projection resume can advance from:
@@ -18734,6 +18743,24 @@ test "an append from a stable anchor starts where its cursor stands in the flow"
     // A folded last row with no line feed in the flow has none to start before.
     anchor.flow = @constCast("row 5\n\nfolded");
     try std.testing.expectEqual(@as(?usize, null), TranscriptRuntime.anchorCursorFlowOffset(anchor));
+}
+
+test "a stable base at a line end the cursor owes is the anchor's plain append base" {
+    // The append base starts before the owed line feed (FXC-4077), so a
+    // check against the flow's end read it as another base and compared the
+    // kept prefix again.
+    var anchor: CommittedTranscriptAnchor = undefined;
+    anchor.flow = @constCast("row 5\n\nrow 6\n");
+    anchor.cursor_line_end_owed = true;
+    var base: TranscriptRuntime.TransitionAppendBase = .{ .flow_len = anchor.flow.len - 1, .visual_offset = 0, .visual_rows = 0, .cursor_row = 1, .cursor_col = 1 };
+    try std.testing.expect(TranscriptRuntime.isPlainStableAppendBase(anchor, base));
+    base.flow_len = anchor.flow.len;
+    try std.testing.expect(!TranscriptRuntime.isPlainStableAppendBase(anchor, base));
+    anchor.cursor_line_end_owed = false;
+    try std.testing.expect(TranscriptRuntime.isPlainStableAppendBase(anchor, base));
+    const replay: TranscriptRuntime.TransitionHistoryReplay = undefined;
+    base.history_replay = replay;
+    try std.testing.expect(!TranscriptRuntime.isPlainStableAppendBase(anchor, base));
 }
 
 test "a frame that resets the terminal gets no append base from a stable anchor whose invalidation waits on its publication" {
