@@ -4,6 +4,7 @@
 const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const sort_utils = @import("../core/shared/sort_utils.zig");
 const Allocator = std.mem.Allocator;
 
 /// Whole characters of generated text: JSON escapes and UTF-8 of every
@@ -158,7 +159,7 @@ pub fn heldKeyText(alloc: Allocator, smith: *std.testing.Smith, max_filler: usiz
     var at: [3]usize = undefined;
     const copies = at[0..smith.valueRangeAtMost(u8, 0, at.len)];
     for (copies) |*point| point.* = smith.valueRangeAtMost(u32, 0, @intCast(filler.len));
-    std.mem.sort(usize, copies, {}, std.sort.asc(usize));
+    sort_utils.sort(usize, copies, {}, std.sort.asc(usize));
     var text: std.ArrayList(u8) = .empty;
     var start: usize = 0;
     for (copies) |point| {
