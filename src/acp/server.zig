@@ -5644,6 +5644,11 @@ fn handleUserCancel(state: *ServerState) bool {
         }
     }
     handleCancel(state, true);
+    // A libfx host leaves the turn's open request to fx. It ends only now,
+    // after the mark and the cancel flags, so it can only end the turn as
+    // cancelled (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
+    // AbortFirst).
+    if (state.cfg.host_fetch_abort) |fetch| fetch.abort();
     return true;
 }
 
@@ -8262,6 +8267,81 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     try std.testing.expect(!session.turn_marks.requested(session.prompt_turn));
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+}
+
+// `tests/tla/sdk/CancelMark.tla` `HearCancel` and `CancelEnd`: planted bug
+// AbortFirst.
+test "a host's cancel aborts its open request only after fx marks the turn cancelling and sets its cancel flags" {
+    const alloc = std.testing.allocator;
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    // The host's journal and its fetch bridge: an abort records what the
+    // host held then.
+    const Host = struct {
+        appended: std.ArrayList(u8) = .empty,
+        session: ?*const ActiveSessionState = null,
+        aborts: usize = 0,
+        marked_at_abort: bool = false,
+        cancelled_at_abort: bool = false,
+
+        fn append(raw: *anyopaque, _: Allocator, params_json: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.appended.appendSlice(std.testing.allocator, params_json);
+        }
+
+        fn flush(_: *anyopaque, _: Allocator, _: []const u8) !void {}
+
+        fn abortFetch(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.aborts += 1;
+            self.marked_at_abort = std.mem.find(u8, self.appended.items, "\"type\":\"turn_cancelling\"") != null;
+            const session = self.session.?;
+            self.cancelled_at_abort = session.cancel_flag.load(.seq_cst) and session.turn_cancel.load(.seq_cst);
+        }
+    };
+    var host: Host = .{};
+    defer host.appended.deinit(alloc);
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+    };
+    state.cfg.minimal_kernel = true;
+    state.cfg.host_fetch_abort = .{ .context = &host, .abort_fn = Host.abortFetch };
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "default",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    defer session.steering.deinit(alloc);
+    try session.sink.openJournalForTest(alloc, "session", .{ .context = &host, .append_fn = Host.append, .flush_fn = Host.flush }, false);
+    defer session.sink.close();
+    // The turn's progress is on record, so its mark goes.
+    session.sink.openProgressForTest();
+    host.session = session;
+    // Only its presence is read.
+    var prompt: ActivePrompt = undefined;
+    state.active_prompt = &prompt;
+    closer.resetForTest();
+    defer closer.resetForTest();
+
+    try std.testing.expect(handleUserCancel(&state));
+    try std.testing.expectEqual(@as(usize, 1), host.aborts);
+    try std.testing.expect(host.marked_at_abort);
+    try std.testing.expect(host.cancelled_at_abort);
 }
 
 test "a session/cancel request after a close was taken gets an error that fx is closing, never success" {
