@@ -1359,6 +1359,7 @@ fn unavailableReviewExplanation(
 ) ![]const u8 {
     const ask = "Allow or reject this action yourself.";
     const last = if (log) |value| value.last() else null;
+    const gateway_reason: []const u8 = if (last) |*attempt| attempt.gateway_reason.text() else "";
     var cause_buf: [64]u8 = undefined;
     const cause: []const u8 = if (last) |attempt|
         if (attempt.http_status != 0)
@@ -1374,7 +1375,12 @@ fn unavailableReviewExplanation(
             "Safety review unavailable: no answer after {d} tries ({s}). {s}",
             .{ if (log) |value| value.sends() else 1, cause, ask },
         ),
-        .transport_permanent, .transport_call_failed => arena.print(
+        // The prompt shows this on one row and cuts what does not fit, so the
+        // reason comes first.
+        .transport_permanent, .transport_call_failed => if (gateway_reason.len > 0) arena.print(
+            "Safety review unavailable: {s}. {s}",
+            .{ gateway_reason, ask },
+        ) else arena.print(
             "Safety review unavailable: the reviewer refused the request ({s}). {s}",
             .{ cause, ask },
         ),
@@ -1541,6 +1547,7 @@ fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewReq
         attempt.elapsed_ms,
         attempt.error_name,
         attempt.http_status,
+        attempt.gateway_reason.text(),
     );
     return out;
 }
@@ -7234,6 +7241,23 @@ test "an unavailable review asks a person who can answer, and says why" {
     const caution = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, caution.denial_reason.?);
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
+
+test "a refused review tells the person AI Gateway's reason, not only the status" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var log: permission_auto_classifier.AttemptLog = .{};
+    log.items[0] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 402, .gateway_reason = .init("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)") };
+    log.len = 1;
+    const text = try unavailableReviewExplanation(arena_state.allocator(), .transport_permanent, &log);
+    try std.testing.expectEqualStrings(
+        "Safety review unavailable: User budget exceeded. (HTTP 402 · quota_for_entity_exceeded). Allow or reject this action yourself.",
+        text,
+    );
+    // A refusal without a reason still names its status.
+    log.items[0].gateway_reason = .{};
+    const bare = try unavailableReviewExplanation(arena_state.allocator(), .transport_permanent, &log);
+    try std.testing.expectEqualStrings("Safety review unavailable: the reviewer refused the request (HTTP 402). Allow or reject this action yourself.", bare);
 }
 
 test "an unavailable review of a file change asks a person who can answer, and says why" {
