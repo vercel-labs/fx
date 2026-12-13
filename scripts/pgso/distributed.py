@@ -57,8 +57,10 @@ from scripts.pgso.pipeline import (
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
     verify_candidate,
 )
+from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
     STARTUP_COMMANDS,
@@ -1268,28 +1270,44 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         instrumented_binary=seed_paths.instrumented_binary,
         repo_root=REPO_ROOT,
     )
-    apply_profile(
-        toolchain,
-        paths,
-        identity.bitcode_sha256,
-        opt_size_functions=paths.startup_exempt if startup_scenarios else None,
-        no_outline_functions=paths.startup_order if startup_scenarios else None,
-        no_merge_functions=no_merge_functions,
-        cold_rodata_exclude_functions=cold_rodata_exclude,
-    )
-    link_candidate(toolchain, paths)
+    control = _mapping(seed_evidence.get("control"), "seed control evidence")
+    control_identity = toolchain.platform.control_identity_from_evidence(control)
+
+    def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
+        extra_kwargs: dict[str, object] = (
+            {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+        )
+        apply_profile(
+            toolchain,
+            paths,
+            identity.bitcode_sha256,
+            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
+            no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
+            cold_rodata_exclude_functions=cold_rodata_exclude,
+            **extra_kwargs,
+        )
+        link_candidate(toolchain, paths)
+        verified = verify_candidate(toolchain, paths, control_identity)
+        if not verified.artifact.preferred_headroom_met:
+            raise PgsoError(
+                "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
+            )
+        ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
+        for linked in linked_benchmarks.values():
+            verify_supplement_functions(
+                ir_text,
+                linked.supplement.function_names,
+                production_module="fx",
+            )
+        return verified, ir_text
+
+    candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
     linked_benchmarks = relink_profile_linked_benchmarks(
         toolchain,
         paths,
         linked_benchmarks,
     )
-    control = _mapping(seed_evidence.get("control"), "seed control evidence")
-    control_identity = toolchain.platform.control_identity_from_evidence(control)
-    candidate = verify_candidate(toolchain, paths, control_identity)
-    if not candidate.artifact.preferred_headroom_met:
-        raise PgsoError(
-            "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
-        )
     artifacts = {
         "control": {
             **hash_and_size(paths.control_binary, "candidate control binary"),
@@ -1311,7 +1329,6 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         instrumented.get("smoke_profile"),
         "seed smoke profile evidence",
     )
-    production_ir = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
     supplement_evidence = profile_linked_benchmark_evidence(
         linked_benchmarks,
         production_ir,

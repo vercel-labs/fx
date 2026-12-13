@@ -12,7 +12,9 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 from scripts.pgso.model import (
     ArtifactEvidence,
@@ -2636,6 +2638,45 @@ def _refine_cold_pre_minsize(
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _cold_pre_minsize_applied(logs_dir: pathlib.Path) -> tuple[bool, int]:
+    """Return `(applied_without_fallback, attempts)` from `cold-pre-minsize.json`."""
+    summary_path = logs_dir / "cold-pre-minsize.json"
+    try:
+        if not checked_is_file(summary_path):
+            return False, 0
+        raw = json.loads(read_text(summary_path, "cold pre-minsize summary"))
+    except (OSError, PgsoError, ValueError, TypeError):
+        return False, 0
+    if not isinstance(raw, Mapping):
+        return False, 0
+    applied = bool(raw.get("applied")) and not bool(raw.get("fallback"))
+    attempts = raw.get("attempts")
+    return applied, attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0
+
+
+def run_with_cold_pre_minsize_fallback(
+    paths: PipelinePaths,
+    build_and_verify: Callable[[bool], T],
+) -> T:
+    """Run `build_and_verify(True)` with cold pre-minsize enabled; if any
+    downstream build-time check fails with `PgsoError` while cold pre-minsize
+    was applied, rebuild once with `build_and_verify(False)` and record the
+    fallback reason. Cancellation or a failure that also occurs without cold
+    pre-minsize propagates unchanged."""
+    try:
+        return build_and_verify(True)
+    except PipelineCancelled:
+        raise
+    except PgsoError as error:
+        applied, attempts = _cold_pre_minsize_applied(paths.logs)
+        if not applied:
+            raise
+        reason = f"downstream verification failed: {error}"
+        result = build_and_verify(False)
+        _record_cold_pre_minsize_fallback(paths, reason, attempts=attempts)
+        return result
+
+
 def apply_profile(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -2648,6 +2689,7 @@ def apply_profile(
     cold_rodata_exclude_functions: pathlib.Path | None = None,
     production_flags: bool = False,
     stderr_check: Callable[[str], None] | None = None,
+    enable_cold_pre_minsize: bool = True,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
@@ -2733,7 +2775,7 @@ def apply_profile(
         if no_outline_functions is not None:
             _require_nonempty_file(no_outline_functions, "no-outline function list")
         hot_no_outline: tuple[str, ...] = ()
-        if production_flags or paths.selector == "fx":
+        if enable_cold_pre_minsize and (production_flags or paths.selector == "fx"):
             hot_no_outline = _refine_cold_pre_minsize(
                 toolchain,
                 paths,

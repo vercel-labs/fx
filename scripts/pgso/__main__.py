@@ -25,9 +25,12 @@ from scripts.pgso.pipeline import (
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
+    run_with_cold_pre_minsize_fallback,
     verify_candidate,
 )
+from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
+    BENCHMARK_PLANS,
     EvidenceRecorder,
     REQUIRED_EVIDENCE,
     build_profile_linked_benchmarks,
@@ -484,31 +487,46 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             instrumented_binary=paths.instrumented_binary,
             repo_root=REPO_ROOT,
         )
-        apply_profile(
-            toolchain,
-            paths,
-            bitcode_sha256,
-            opt_size_functions=paths.startup_exempt if startup_scenarios else None,
-            no_outline_functions=paths.startup_order if startup_scenarios else None,
-            no_merge_functions=no_merge_functions,
-            cold_rodata_exclude_functions=cold_rodata_exclude,
-        )
-        link_candidate(toolchain, paths)
+        def build_and_verify_fx(enable_cold_pre_minsize: bool) -> tuple[object, str]:
+            extra_kwargs: dict[str, object] = (
+                {} if enable_cold_pre_minsize else {"enable_cold_pre_minsize": False}
+            )
+            apply_profile(
+                toolchain,
+                paths,
+                bitcode_sha256,
+                opt_size_functions=paths.startup_exempt if startup_scenarios else None,
+                no_outline_functions=paths.startup_order if startup_scenarios else None,
+                no_merge_functions=no_merge_functions,
+                cold_rodata_exclude_functions=cold_rodata_exclude,
+                **extra_kwargs,
+            )
+            link_candidate(toolchain, paths)
+            verified = verify_candidate(
+                toolchain,
+                paths,
+                control_identity,
+            )
+            if not verified.artifact.preferred_headroom_met:
+                raise PgsoError(
+                    "candidate meets the hard size ceiling but lacks "
+                    "0.250 MiB preferred adoption headroom"
+                )
+            ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
+            for linked in linked_benchmarks.values():
+                verify_supplement_functions(
+                    ir_text,
+                    linked.supplement.function_names,
+                    production_module="fx",
+                )
+            return verified, ir_text
+
+        candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
         linked_benchmarks = relink_profile_linked_benchmarks(
             toolchain,
             paths,
             linked_benchmarks,
         )
-        candidate = verify_candidate(
-            toolchain,
-            paths,
-            control_identity,
-        )
-        if not candidate.artifact.preferred_headroom_met:
-            raise PgsoError(
-                "candidate meets the hard size ceiling but lacks "
-                "0.250 MiB preferred adoption headroom"
-            )
         artifacts = {
             "control": {
                 "path": str(control),
@@ -532,7 +550,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         }
         supplement_evidence = profile_linked_benchmark_evidence(
             linked_benchmarks,
-            read_text(paths.profile_use_ir, "production profile-use IR", errors="replace"),
+            production_ir,
         )
         profile = {
             "path": str(paths.merged_profile),

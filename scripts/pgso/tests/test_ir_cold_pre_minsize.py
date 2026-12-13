@@ -2851,6 +2851,202 @@ elif cmd == "inspect":
         self.assertIn("TranscriptEntry.id", str(summary["fallback_reason"]))
         self.assertIn("cold pre-minsize fallback (approval_review):", out)
 
+    def _run_relink_downstream_case(
+        self,
+        case: str,
+        *,
+        fail_base_too: bool = False,
+        cancel_on_verify: bool = False,
+    ) -> tuple[dict[str, object], dict[str, list[bool]], str]:
+        from scripts.pgso import qualify
+        from scripts.pgso.profile_supplement import MappedProfile, ProfileSupplement
+        from scripts.pgso.runner import PipelineCancelled
+
+        run_root = self.root / case
+        paths = PipelinePaths.create(run_root, selector="fx")
+        paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        paths.merged_profile.write_bytes(b"merged-prof")
+
+        linked: dict[str, qualify.ProfileLinkedBenchmark] = {}
+        for plan in qualify.BENCHMARK_PLANS:
+            pair_paths = PipelinePaths.create(run_root / "heavy" / plan.selector, selector=plan.selector)
+            pair_paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+            pair_paths.bitcode.write_bytes(b"BC\xc0\xde" + plan.selector.encode())
+            pair_paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            pair_paths.control_binary.write_bytes(b"ctrl")
+            pair_paths.candidate_binary.parent.mkdir(parents=True, exist_ok=True)
+            pair_paths.candidate_binary.write_bytes(b"cand")
+            pair_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+            pair_paths.merged_profile.write_bytes(b"bench-prof")
+            supp_path = run_root / "profiles" / f"{plan.selector}.proftext"
+            supp_path.parent.mkdir(parents=True, exist_ok=True)
+            supp_path.write_text(":ir\n", encoding="utf-8")
+            fn_name = (
+                "fx;ui.render_engine.transcript_blocks.TranscriptEntry.id"
+                if plan.selector == "approval_review"
+                else "fx;core.output.diff.compute"
+            )
+            linked[plan.selector] = qualify.ProfileLinkedBenchmark(
+                pair=qualify.BenchmarkPair(
+                    selector=plan.selector,
+                    control_binary=pair_paths.control_binary,
+                    candidate_binary=pair_paths.candidate_binary,
+                    bitcode_sha256="deadbeef",
+                    merged_profile=pair_paths.merged_profile,
+                    merged_raw_profiles=1,
+                ),
+                supplement_path=supp_path,
+                supplement=ProfileSupplement(
+                    text=":ir\n",
+                    function_names=(fn_name,),
+                    total_counter_value=100,
+                ),
+            )
+
+        calls: dict[str, list[bool]] = {p.selector: [] for p in qualify.BENCHMARK_PLANS}
+
+        def fake_map(_toolchain, **kwargs):
+            kwargs["output_text"].write_text(":ir\n", encoding="utf-8")
+            kwargs["output_profile"].write_bytes(b"mapped")
+            selector = kwargs["log_dir"].parents[1].name
+            fn = (
+                "ui.render_engine.transcript_blocks.TranscriptEntry.id"
+                if selector == "approval_review"
+                else "core.output.diff.compute"
+            )
+            return MappedProfile(text=":ir\n", compatible_function_names=(fn,), total_counter_value=100)
+
+        def fake_apply(_toolchain, pair_paths, _sha, **kwargs):
+            enabled = kwargs.get("enable_cold_pre_minsize", True)
+            calls[pair_paths.selector].append(enabled)
+            if enabled:
+                (pair_paths.logs / "cold-pre-minsize.json").write_text(
+                    json.dumps(
+                        {
+                            "applied": True,
+                            "fallback": False,
+                            "fallback_reason": None,
+                            "attempts": 7,
+                            "marked_cold": 1500,
+                            "cold_only_survivors": 2,
+                            "hash_warnings": 0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            if pair_paths.selector == "approval_review" and (enabled or fail_base_too):
+                ir = (
+                    'define void @"ui.render_engine.transcript_blocks.TranscriptEntry.id"() #0 {\n'
+                    "  ret void\n}\n"
+                    "attributes #0 = { cold minsize nounwind }\n"
+                )
+            else:
+                ir = (
+                    'define void @"ui.render_engine.transcript_blocks.TranscriptEntry.id"() #0 {\n'
+                    "  ret void\n}\n"
+                    'define void @"core.output.diff.compute"() #0 {\n'
+                    "  ret void\n}\n"
+                    "attributes #0 = { nounwind }\n"
+                )
+            pair_paths.profile_use_ir.parent.mkdir(parents=True, exist_ok=True)
+            pair_paths.profile_use_ir.write_text(ir, encoding="utf-8")
+            return pair_paths.profile_use_bitcode
+
+        def fake_link(_toolchain, pair_paths, **_kwargs):
+            if cancel_on_verify and pair_paths.selector == "approval_review":
+                raise PipelineCancelled("pipeline cancelled by SIGTERM")
+            return pair_paths.candidate_binary
+
+        buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(buf),
+            mock.patch("scripts.pgso.qualify.create_mapped_benchmark_profile", side_effect=fake_map),
+            mock.patch("scripts.pgso.qualify.apply_profile", side_effect=fake_apply),
+            mock.patch("scripts.pgso.qualify.link_candidate", side_effect=fake_link),
+        ):
+            relinked = qualify.relink_profile_linked_benchmarks(object(), paths, linked)
+        return relinked, calls, buf.getvalue()
+
+    def test_downstream_supplement_failure_rebuilds_without_cold_pre_minsize_and_records_fallback(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        relinked, calls, out = self._run_relink_downstream_case("downstream_fb")
+        self.assertEqual([True], calls["file_index"])
+        self.assertEqual([True], calls["ui_activity"])
+        self.assertEqual([True, False], calls["approval_review"])
+        summary_path = self.root / "downstream_fb" / "heavy" / "approval_review" / "logs" / "cold-pre-minsize.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertTrue(summary["fallback"])
+        self.assertFalse(summary["applied"])
+        self.assertEqual(7, summary["attempts"])
+        self.assertIn(
+            "supplement function remained size-shaped: ui.render_engine.transcript_blocks.TranscriptEntry.id",
+            str(summary["fallback_reason"]),
+        )
+        self.assertIn("cold pre-minsize fallback (approval_review):", out)
+        evidence = mod.summarize_cold_pre_minsize_evidence(
+            self.root / "downstream_fb" / "logs",
+            heavy_root=self.root / "downstream_fb" / "heavy",
+        )
+        self.assertTrue(evidence["any_fallback"])
+        self.assertEqual(["approval_review"], evidence["fallbacks"])
+        self.assertIn("approval_review", relinked)
+
+    def test_downstream_failure_that_also_fails_without_cold_pre_minsize_still_raises(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "supplement function remained size-shaped"):
+            self._run_relink_downstream_case("downstream_base_fail", fail_base_too=True)
+
+    def test_downstream_fallback_propagates_pipeline_cancelled_without_rebuilding(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
+            self._run_relink_downstream_case("downstream_cancel", cancel_on_verify=True)
+
+    def test_fx_downstream_fallback_helper_rebuilds_once_and_propagates_base_failure(self) -> None:
+        from scripts.pgso.pipeline import run_with_cold_pre_minsize_fallback
+
+        paths = PipelinePaths.create(self.root / "fx_downstream_ok", selector="fx")
+        seen: list[bool] = []
+
+        def build_recover(enable_cold_pre_minsize: bool) -> str:
+            seen.append(enable_cold_pre_minsize)
+            if enable_cold_pre_minsize:
+                (paths.logs / "cold-pre-minsize.json").write_text(
+                    json.dumps({"applied": True, "fallback": False, "attempts": 4}),
+                    encoding="utf-8",
+                )
+                raise PgsoError("candidate smoke check failed")
+            return "base-ok"
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            result = run_with_cold_pre_minsize_fallback(paths, build_recover)
+        self.assertEqual("base-ok", result)
+        self.assertEqual([True, False], seen)
+        summary = json.loads((paths.logs / "cold-pre-minsize.json").read_text(encoding="utf-8"))
+        self.assertTrue(summary["fallback"])
+        self.assertFalse(summary["applied"])
+        self.assertEqual(4, summary["attempts"])
+        self.assertIn("candidate smoke check failed", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", buf.getvalue())
+
+        paths_fail = PipelinePaths.create(self.root / "fx_downstream_fail", selector="fx")
+        seen_fail: list[bool] = []
+
+        def build_both_fail(enable_cold_pre_minsize: bool) -> str:
+            seen_fail.append(enable_cold_pre_minsize)
+            if enable_cold_pre_minsize:
+                (paths_fail.logs / "cold-pre-minsize.json").write_text(
+                    json.dumps({"applied": True, "fallback": False, "attempts": 2}),
+                    encoding="utf-8",
+                )
+                raise PgsoError("candidate smoke check failed")
+            raise PgsoError("base smoke check also failed")
+
+        with self.assertRaisesRegex(PgsoError, "base smoke check also failed"):
+            run_with_cold_pre_minsize_fallback(paths_fail, build_both_fail)
+        self.assertEqual([True, False], seen_fail)
+
 
 if __name__ == "__main__":
     unittest.main()
