@@ -182,6 +182,11 @@ const Bridge = struct {
     /// (`stopLocked`), awaited by the next start or by the end of the
     /// bridge's owner (`leaveStopForExit`).
     closer: ?std.Io.Future(void) = null,
+    /// Whether the bridge's owner has collected its stop (`leaveStopForExit`)
+    /// since the last registration. A registration that ends after that
+    /// starts no stop, since nothing would collect its task (`stopLocked`).
+    /// The next registration clears it, and its owner collects at its own end.
+    owner_ended: bool = false,
     /// One task per open connection, cancelled and awaited when the bridge
     /// stops. Only the accept loop adds to it.
     connection_tasks: std.Io.Group = .init,
@@ -256,6 +261,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .{ .name = wire.token_env, .value = &registration.token_hex },
     };
     bridge.registrations.appendAssumeCapacity(registration);
+    bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
     return registration;
 }
@@ -443,26 +449,46 @@ pub const clean_end_stop_ms: i64 = 2_000;
 /// socket, or until `deadline_ms` on the awake clock, then awaits the task,
 /// which has ended. Returns false when the deadline came first: the stop is
 /// left, the next start awaits it, and its sweep removes the folder
-/// (`sweep.zig`). A bridge that still runs a command is left as it is. Never
-/// called on the terminal's input loop.
+/// (`sweep.zig`). A bridge that still runs a command is left as it is, and
+/// that command's end starts no stop (`owner_ended`): the bridge stays open
+/// with no command until the next registration uses it or the process ends.
+/// Never called on the terminal's input loop.
 pub fn leaveStopForExit(deadline_ms: i64) bool {
+    return collectStop(deadline_ms, .owner_end);
+}
+
+/// Whose end `collectStop` serves: the bridge's owner's, after which no end
+/// starts a stop (`owner_ended`), or a test's wait for its command's end
+/// (`settle`), after which the test can end another command.
+const CollectFor = enum { owner_end, test_wait };
+
+/// `leaveStopForExit`'s wait and collect, for `collect_for`.
+fn collectStop(deadline_ms: i64, collect_for: CollectFor) bool {
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
-    while (!settledLocked()) {
+    const owner_end = collect_for == .owner_end;
+    const settled = while (true) {
+        if (settledLocked()) break true;
         const remaining = deadline_ms - io_mod.awakeMilliTimestamp();
-        if (remaining <= 0) {
-            bridge.mutex.unlock(io);
-            debug_trace.logf("mcp-call", "the bridge's stop did not end by its owner's deadline; the next start awaits it and removes its folder", .{});
-            return false;
-        }
+        if (remaining <= 0) break false;
         bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => {},
             error.Canceled => {
+                if (owner_end) bridge.owner_ended = true;
                 bridge.mutex.unlock(io);
                 io.recancel();
                 return false;
             },
         };
+    };
+    // A registration that ends from here on, such as a command whose thread
+    // a bounded join at exit missed and the exit's stop of every child ends
+    // later, starts no stop: its task would outlive its owner.
+    if (owner_end) bridge.owner_ended = true;
+    if (!settled) {
+        bridge.mutex.unlock(io);
+        debug_trace.logf("mcp-call", "the bridge's stop did not end by its owner's deadline; the next start awaits it and removes its folder", .{});
+        return false;
     }
     var closer = bridge.closer;
     bridge.closer = null;
@@ -539,10 +565,16 @@ fn endUnusedLocked(io: std.Io, registration: *Registration) void {
 /// every connection. No caller can wait for
 /// them: a request's task is one of those connections, and an agent that
 /// closes on the terminal's input loop ends its commands' registrations
-/// there (`agentEnded`, RULES.md R2.1). When that task cannot start, the
-/// bridge stays open with no command, and the next registration uses it.
-/// Called with `bridge.mutex` held.
+/// there (`agentEnded`, RULES.md R2.1). When that task cannot start, or the
+/// bridge's owner has collected its stop already (`owner_ended`), so nothing
+/// would collect a new one, the bridge stays open with no command, and the
+/// next registration uses it; a folder the process's end leaves is removed
+/// by the next start's sweep (`sweep.zig`). Called with `bridge.mutex` held.
 fn stopLocked(io: std.Io) void {
+    if (bridge.owner_ended) {
+        debug_trace.logf("mcp-call", "the bridge stays open with no command: its owner has ended, so no task may stop it", .{});
+        return;
+    }
     const closer = std.Io.concurrent(io, closeBridge, .{}) catch |err| {
         debug_trace.logf("mcp-call", "the bridge stays open with no command: its stop could not start err={s}", .{@errorName(err)});
         return;
@@ -1597,12 +1629,12 @@ fn endCommandAndUnfollow(registration: *Registration) void {
     settle() catch |err| std.debug.panic("the bridge did not settle after a command's end: {t}", .{err});
 }
 
-/// The end of a test that registered a command: waits, for at most 5 s,
-/// until the bridge settles and collects the task that stopped it
-/// (`leaveStopForExit`), so the next test starts with nothing of this one
-/// left.
+/// The end of a test's command: waits, for at most 5 s, until the bridge
+/// settles and collects the task that stopped it, as `leaveStopForExit`
+/// does, so the next test starts with nothing of this one left. It is no
+/// owner's end, since the test can end another command after it.
 fn settle() !void {
-    if (!leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000)) return error.TestTimedOut;
+    if (!collectStop(io_mod.awakeMilliTimestamp() + 5_000, .test_wait)) return error.TestTimedOut;
 }
 
 test "a shell call's command reaches its MCP tool, and a forged token reaches nothing" {
@@ -1890,6 +1922,29 @@ test "the bridge removes its socket after the last command ends" {
     commandEnded(id2);
     // The bridge's own task removes it.
     try settle();
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
+}
+
+test "a command that ends after its owner collected the bridge's stop starts no stop, and the next command uses the open bridge" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tool: FakeTool = .{};
+    // A command still runs at its owner's end, as one whose thread a bounded
+    // join at exit missed.
+    const late = try register(tool.agentCapability(), null, "", null);
+    const late_id = commandId(late);
+    const socket_path = try arena_state.allocator().dupe(u8, late.environment()[0].value);
+    unfollow(late);
+    try std.testing.expect(leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000));
+    // The exit's stop of every child ends it after the collect.
+    commandEnded(late_id);
+    try std.testing.expect(!closerLeftForTest());
+    try std.Io.Dir.cwd().access(io, socket_path, .{});
+    const next = try register(tool.agentCapability(), null, "", null);
+    try std.testing.expectEqualStrings(socket_path, next.environment()[0].value);
+    endCommandAndUnfollow(next);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }
 
