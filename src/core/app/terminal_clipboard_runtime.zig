@@ -114,9 +114,22 @@ pub fn Runtime(comptime App: type) type {
                 });
                 return;
             }
+            // A bracketed paste may have begun while the terminal answered;
+            // the placeholder would land among its bytes, as #5841's text
+            // rule says of a reply's text (`pasteArriving`).
+            const paste_rt = input_paste_runtime.PasteEditRuntime(App);
+            if (outcome == .image and paste_rt.pasteArriving(app)) {
+                debug_trace.logf(
+                    "clipboard",
+                    "clipboard image dropped bytes={d} open_paste_owner={s} reason=paste_arriving",
+                    .{ outcome.image.items.len, @tagName(app.input_runtime.paste.owner) },
+                );
+                try paste_rt.noticePasteArriving(app);
+                return;
+            }
             // A menu or the model picker may have taken the composer while the
             // terminal answered; an image placeholder would land in its query.
-            if (outcome == .image and input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app)) {
+            if (outcome == .image and paste_rt.composerBorrowedAsQuery(app)) {
                 debug_trace.logf(
                     "clipboard",
                     "clipboard image dropped bytes={d} reason=menu_borrows_composer",
@@ -164,6 +177,7 @@ pub fn Runtime(comptime App: type) type {
             switch (outcome) {
                 .text => |bytes| {
                     const agent = agents.screenAgentOf(app);
+                    const revision = app.input_runtime.edit_state.text_revision;
                     try input_paste_runtime.PasteEditRuntime(App).pasteDecodedText(
                         app,
                         agent,
@@ -171,7 +185,10 @@ pub fn Runtime(comptime App: type) type {
                         bytes.items,
                         kept.max_input_len,
                     );
-                    app_input_runtime.Runtime(App).syncCatalogMenus(app, agent);
+                    // Only text that changed the composer gives a menu new
+                    // text to filter with, as a bracketed paste's end does
+                    // (`app_input_runtime.settleTerminalPasteDeliveryEpochWithLimits`).
+                    if (app.input_runtime.edit_state.text_revision != revision) app_input_runtime.Runtime(App).syncCatalogMenus(app, agent);
                     app_input_runtime.Runtime(App).settleModelPickerDraft(app);
                 },
                 .no_text => try status_note.showOn(app, .{
@@ -258,9 +275,21 @@ pub fn Runtime(comptime App: type) type {
             event: *clipboard_protocol.PasteEvent,
             now_ms: i64,
         ) !void {
+            const paste_rt = input_paste_runtime.PasteEditRuntime(App);
+            // While a bracketed paste arrives, the terminal's input belongs to
+            // it: a read request's reply would land inside the paste's text.
+            // The paste event changes nothing on screen and asks for nothing.
+            if (paste_rt.pasteArriving(app)) {
+                debug_trace.logf(
+                    "clipboard",
+                    "paste event dropped mimes_bytes={d} open_paste_owner={s} reason=paste_arriving",
+                    .{ event.mimes.items.len, @tagName(app.input_runtime.paste.owner) },
+                );
+                try paste_rt.noticePasteArriving(app);
+                return;
+            }
             const input_rt = app_input_runtime.Runtime(App);
             input_rt.closeAgentsMenuForPaste(app);
-            const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
             // As with a bracketed paste, a sign-in that takes a code opens its
             // code entry for the paste, unless a prompt or a turn hides it.

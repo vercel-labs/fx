@@ -2030,6 +2030,82 @@ test(
   TIMEOUT,
 );
 
+// The deep review of #5841 found these two overlaps (PROBE3 and PROBE4):
+// a paste event's listing, or the terminal's image reply, in the same read
+// as the start of a bracketed paste (`input_paste_runtime.pasteArriving`).
+test(
+  "a paste event that comes while a bracketed paste is still arriving asks the terminal for nothing, and the paste arrives whole",
+  async () => {
+    await startFxOnPty();
+    const before = ptyOutput.length;
+    const readRequest = "\x1b]5522;type=read:pw=c2VjcmV0MTIz";
+    writeToFx(
+      "\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~userA",
+    );
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(before)).includes(PASTE_ARRIVING_NOTICE) || ptyOutput.slice(before).includes(readRequest),
+      "the notice or a read request",
+    );
+    const asked = ptyOutput.slice(before).includes(readRequest);
+    // A terminal answers a read request at once, so its reply would land
+    // inside the paste that is still arriving.
+    if (asked) {
+      writeToFx(
+        "\x1b]5522;type=read:status=OK\x1b\\" +
+          `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("cliptext").toString("base64")}\x1b\\` +
+          "\x1b]5522;type=read:status=DONE\x1b\\",
+      );
+    }
+    writeToFx("userB\x1b[201~");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("userB"), "the end of the paste");
+
+    const screen = visibleText(ptyOutput.slice(before));
+    expect(asked).toBe(false);
+    expect(screen).toContain(PASTE_ARRIVING_NOTICE);
+    expect(screen).toContain("userAuserB");
+    expect(screen).not.toContain("5522");
+    expect(screen).not.toContain("cliptext");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl+V over SSH: an image the terminal sends while a bracketed paste is still arriving stays out of the composer, and the paste arrives whole",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    const before = ptyOutput.length;
+    writeToFx(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~imgA",
+    );
+    await waitForOutput(
+      () => {
+        const screen = visibleText(ptyOutput.slice(before));
+        return screen.includes(PASTE_ARRIVING_NOTICE) || screen.includes("[Image");
+      },
+      "the notice or the image badge",
+    );
+    writeToFx("imgB\x1b[201~");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("imgB"), "the end of the paste");
+
+    const screen = visibleText(ptyOutput.slice(before));
+    expect(screen).not.toContain("[Image");
+    expect(screen).toContain(PASTE_ARRIVING_NOTICE);
+    expect(screen).toContain("imgAimgB");
+    expect(screen).not.toContain("status=");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
 test(
   "Ctrl+V puts one space between the clipboard image and the text typed after it",
   async () => {

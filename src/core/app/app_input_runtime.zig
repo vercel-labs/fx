@@ -16485,6 +16485,83 @@ test "app_input_runtime a key a hidden key field drops after the last note went 
     try std.testing.expectEqualStrings("", HiddenPickerEntry.key_field.field(&app));
 }
 
+/// A paste still open when decoded text lands: a key field's, a prompt's
+/// that takes no text, or the composer's, past its end marker and waiting
+/// for the rest of a start marker that may continue it.
+const OpenPasteForDecoded = enum { auth_picker, decision_prompt, end_candidate };
+
+/// Where decoded text enters: Ctrl+V's text read, or a terminal's reply.
+const DecodedEntry = enum { insert_clipboard_text, paste_decoded_text };
+
+test "app_input_runtime decoded text that lands while another paste is open keeps that paste, says so, and traces none of the dropped text" {
+    const alloc = std.testing.allocator;
+    const paste_rt = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
+    const dropped = "SECRETCLIPTEXT";
+    for (std.enums.values(OpenPasteForDecoded)) |open| {
+        for (std.enums.values(DecodedEntry)) |entry| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+            defer alloc.free(tmp_path);
+            const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+            defer alloc.free(trace_path);
+            debug_trace.resetForTest();
+            defer debug_trace.resetForTest();
+            try debug_trace.configureForTest(alloc, trace_path);
+
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            defer app.auth.closePicker(alloc);
+            try app.input_runtime.textReplacementState().replace(alloc, "draft");
+            switch (open) {
+                .auth_picker => {
+                    app.auth.openApiKeyPicker(alloc);
+                    for ("\x1b[200~sk-open") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+                },
+                .decision_prompt => app.input_runtime.paste.begin(.decision_prompt, RoutingFakeApp.input_byte_limit),
+                .end_candidate => try feedRoutingBytes(&app, "\x1b[200~open\x1b[201~\x1b"),
+            }
+            const paste = &app.input_runtime.paste;
+            const owner_before = paste.owner;
+            const boundary_before = paste.boundary;
+            try std.testing.expectEqual(switch (open) {
+                .auth_picker => paste_framing.Owner.auth_picker,
+                .decision_prompt => paste_framing.Owner.decision_prompt,
+                .end_candidate => paste_framing.Owner.composer,
+            }, owner_before);
+            try std.testing.expectEqual(open == .end_candidate, paste.afterEndMarker());
+            const buffer_before = try alloc.dupe(u8, paste.buffer.items);
+            defer alloc.free(buffer_before);
+
+            switch (entry) {
+                .insert_clipboard_text => try paste_rt.insertClipboardText(&app, (&app).agent(), dropped, RoutingFakeApp.input_byte_limit),
+                .paste_decoded_text => {
+                    const target = paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
+                    try paste_rt.pasteDecodedText(&app, (&app).agent(), target, dropped, RoutingFakeApp.input_byte_limit);
+                },
+            }
+
+            try std.testing.expectEqual(owner_before, paste.owner);
+            try std.testing.expectEqual(boundary_before, paste.boundary);
+            try std.testing.expectEqualStrings(buffer_before, paste.buffer.items);
+            try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+            // Ctrl+V's text is for the composer, which the shown key field
+            // holds, so the key field's rule drops it first; anything else
+            // meets the open paste.
+            const key_field_first = open == .auth_picker and entry == .insert_clipboard_text;
+            try std.testing.expectEqualStrings(
+                if (key_field_first) input_paste_runtime.key_field_paste_notice else input_paste_runtime.paste_arriving_notice,
+                app.notice_body.items,
+            );
+            debug_trace.shutdown();
+            const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+            defer alloc.free(trace);
+            try std.testing.expect(std.mem.find(u8, trace, dropped) == null);
+            try std.testing.expect(std.mem.find(u8, trace, if (key_field_first) "reason=entry_holds_composer" else "reason=paste_arriving") != null);
+        }
+    }
+}
+
 test "app_input_runtime Ctrl+V a hidden key field drops under the full transcript shows the paste note" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
