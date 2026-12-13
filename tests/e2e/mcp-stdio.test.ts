@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive as isProcessAlive } from "./process-alive";
+import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
 import {
   existsSync,
   linkSync,
@@ -7375,7 +7375,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   test("the bridge's live file is locked while fx runs, and a kill -9 of fx frees it with a child of the command alive, so a call exits 3 at once", async () => {
     const root = bridgeRoot("bridge-live-kill");
     // The child detaches with setsid, as in the test above, so it outlives fx.
-    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 60 > /dev/null 2>&1 & echo $! > child.pid; while true; do sleep 0.2; done`;
+    // It writes its pid only once it has its own session: a kill of fx before
+    // that would take it too.
+    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; open(my $f, ">", "child.pid") or die; print $f "$$\\n"; close $f; exec @ARGV' sleep 60 > /dev/null 2>&1 & while true; do sleep 0.2; done`;
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     gateway = startFakeGateway([
@@ -7395,8 +7397,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     try {
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
-      pids.push(Number(await waitForFileValue(join(root.workspace, "command.pid"), 5_000)));
-      const childPid = Number(await waitForFileValue(join(root.workspace, "child.pid"), 5_000));
+      // The shell creates each pid file before it writes the pid: wait for
+      // the whole line (FXC-4311).
+      pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
+      const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
       const livePath = join(dirname(socketPath), "live");
       expect(statSync(livePath).mode & 0o777).toBe(0o600);
@@ -7421,7 +7425,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       release();
       if (fx.exitCode === null) fx.kill("SIGKILL");
       await fx.exited;
-      for (const pid of pids) if (pid > 0 && isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (isProcessAlive(pid)) signalProcess(pid, "SIGKILL");
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 60_000);
@@ -7496,13 +7500,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
-        const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
+        const clientPid = await pidWrittenTo(join(root.workspace, "client.pid"), { timeoutMs: 5_000 });
         // The bridge's trace says when the call waits for room.
         waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         try {
-          // Only the call's own pid: a pid below 1 would signal a whole process group.
-          if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
-          process.kill(clientPid, "SIGKILL");
+          signalProcess(clientPid, "SIGKILL");
         } catch (error) {
           killError = String(error);
         }
@@ -7882,7 +7884,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async (body: string) => {
         const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
         await review.start;
-        terminalPid = Number(await waitForFileValue(join(root.workspace, "term.pid"), 10_000));
+        terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
         return fakeGatewayToolCall("stop_1", "shell", { action: "stop", session_id: sessionId, force: true });
       },
