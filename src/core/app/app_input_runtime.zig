@@ -841,7 +841,8 @@ pub fn Runtime(comptime App: type) type {
             if (terminalInputWaiting(app)) return;
             // A paste with nowhere to go, such as one over a device sign-in,
             // gets the notice it gets when it ends: pasting again won't help.
-            const takes_text = paste_rt.captureTakesText(app, app.input_runtime.paste.owner);
+            const owner = app.input_runtime.paste.owner;
+            const takes_text = paste_rt.captureTakesText(app, owner);
             app.input_runtime.paste.resetWithTrace(.stalled);
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
@@ -849,7 +850,7 @@ pub fn Runtime(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
-                .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
+                .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.droppedPasteNotice(owner),
             });
         }
 
@@ -3147,17 +3148,10 @@ pub fn Runtime(comptime App: type) type {
             return app.input_runtime.usage_menu.active;
         }
 
-        const CompactCommandMenuKind = enum {
-            statusline,
-            info_panel,
-            workspace,
-        };
+        const CompactCommandMenuKind = core_input_runtime.CompactCommandMenu;
 
         fn activeCompactCommandMenu(app: *App) ?CompactCommandMenuKind {
-            if (app.input_runtime.statusline_menu.active) return .statusline;
-            if (app.input_runtime.info_panel.active) return .info_panel;
-            if (app.input_runtime.workspace_menu.active) return .workspace;
-            return null;
+            return app.input_runtime.activeCompactCommandMenu();
         }
 
         // A space never extends a mention token, so it ends the mention and
@@ -20113,6 +20107,76 @@ test "a press on the old composer row before a compact command menu draws closes
             .info_panel => try std.testing.expect(app.input_runtime.info_panel.active),
             .workspace => try std.testing.expect(app.input_runtime.workspace_menu.active),
         }
+    }
+}
+
+const RoutingCompactMenu = enum { statusline, info_panel, workspace };
+
+fn openRoutingCompactMenu(app: *RoutingFakeApp, menu: RoutingCompactMenu) void {
+    switch (menu) {
+        .statusline => app.input_runtime.statusline_menu.open(),
+        .info_panel => app.input_runtime.info_panel.active = true,
+        .workspace => app.input_runtime.workspace_menu.open(),
+    }
+}
+
+fn routingCompactMenuOpen(app: *const RoutingFakeApp, menu: RoutingCompactMenu) bool {
+    return switch (menu) {
+        .statusline => app.input_runtime.statusline_menu.active,
+        .info_panel => app.input_runtime.info_panel.active,
+        .workspace => app.input_runtime.workspace_menu.active,
+    };
+}
+
+test "a bracketed paste over a compact command menu changes no draft and closes no /fork list, and says so once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const payload = "PASTED_BEHIND_MENU";
+    for (std.enums.values(RoutingCompactMenu)) |menu| {
+        errdefer std.log.err("menu={t}", .{menu});
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, @tagName(menu) });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+        const cursor = app.input_runtime.edit_state.cursor;
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points };
+        openRoutingCompactMenu(&app, menu);
+        const notices_before = app.notice_write_count;
+
+        try feedRoutingBytes(&app, "\x1b[200~" ++ payload ++ "\x1b[201~");
+
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+        try std.testing.expect(routingCompactMenuOpen(&app, menu));
+        try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+        try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+        try std.testing.expectEqualStrings("paste not added while a menu is open; paste again", app.notice_body.items);
+
+        // Ctrl+V is a key the menu drops, so it reads no clipboard either.
+        app.clipboard_text = "CLIPBOARD_BEHIND_MENU";
+        try feedRoutingBytes(&app, "\x16");
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+
+        debug_trace.shutdown();
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        const needle = try alloc.print("compact menu paste dropped bytes={d} reason=compact_menu_active", .{payload.len});
+        defer alloc.free(needle);
+        try std.testing.expect(std.mem.find(u8, trace, needle) != null);
+        try std.testing.expect(std.mem.find(u8, trace, payload) == null);
     }
 }
 

@@ -45,6 +45,7 @@ const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_
 const SEARCH_NO_TEXT_NOTICE = "the search takes only text, and the clipboard holds no text";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const STALLED_PASTE_NOTICE = "The paste stopped before it finished, so fx dropped it. Paste again.";
+const COMPACT_MENU_PASTE_NOTICE = "paste not added while a menu is open; paste again";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
 
@@ -568,6 +569,41 @@ tmuxTest(
     const pane = await active.waitForText(UNSUPPORTED_BYTES_NOTICE, TIMEOUT);
     expect(hasEmptyComposer(pane)).toBe(true);
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+// `/statusline` draws in the composer's place and takes no text, so a paste
+// there is dropped with a notice and never reaches the draft behind it.
+tmuxTest(
+  "a bracketed paste while /statusline is open adds nothing to the composer behind it",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const payload = "PASTED_BEHIND_STATUSLINE";
+
+    await active.sendText("/statusline");
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await pasteExact(active, payload);
+    // The note shows for five seconds; the composer check below says more
+    // when it never comes.
+    const noticePane = await active
+      .waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), 10_000)
+      .catch(() => "");
+
+    await active.sendKeys("Escape");
+    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    // Input is handled in order, so the key that follows shows what the
+    // composer held behind the menu.
+    await active.sendLiteralText("Z");
+    const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+    const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+    expect(composer?.trimEnd()).toBe("┃ Z");
+    expect(noticePane).toContain(COMPACT_MENU_PASTE_NOTICE);
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`compact menu paste dropped bytes=${payload.length} reason=compact_menu_active`);
+    expect(trace).not.toContain(payload);
+    expect(gateway!.requests).toHaveLength(0);
     expectCleanRuntime(active);
   },
   TIMEOUT,

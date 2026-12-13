@@ -156,6 +156,12 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
 
 pub const no_text_notice = "this prompt doesn't take pasted text";
+pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
+
+/// What fx says when a paste for `owner`, which takes no text, is dropped.
+pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
+    return if (owner == .compact_menu) compact_menu_paste_notice else no_text_notice;
+}
 
 /// The notices for clipboard text or an image that ends after a masked key
 /// field opened: it is dropped, never held, so it can neither mix with the
@@ -220,7 +226,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// field, drops it.
         pub fn captureTakesText(app: *const App, owner: paste_framing.Owner) bool {
             return switch (owner) {
-                .none, .decision_prompt => false,
+                .none, .decision_prompt, .compact_menu => false,
                 .auth_picker => apiKeyEntryActive(app),
                 .composer, .question_freeform, .approval_amendment, .auth_code => true,
             };
@@ -257,7 +263,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .composer => composerPasteRoom(app, agent, max_input_len),
                 .auth_code => login_flow.max_manual_code_bytes,
                 .auth_picker => apiKeyRoom(app),
-                .none, .decision_prompt, .question_freeform, .approval_amendment => max_input_len,
+                .none, .decision_prompt, .question_freeform, .approval_amendment, .compact_menu => max_input_len,
             };
             return .{
                 .owner = owner,
@@ -308,6 +314,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .decision_prompt
             else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
+                // It draws in the composer's place, so the paste reaches
+                // neither the composer nor a menu it covers.
+            else if (app.input_runtime.activeCompactCommandMenu() != null)
+                .compact_menu
             else
                 .composer;
             return captureTargetForOwner(app, agent, owner, max_input_len);
@@ -540,7 +550,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     .composer => .composer,
                     .question_freeform => .question_freeform,
                     .approval_amendment => .approval_amendment,
-                    .none, .decision_prompt, .auth_code, .auth_picker => unreachable,
+                    .none, .decision_prompt, .auth_code, .auth_picker, .compact_menu => unreachable,
                 };
                 app.input_runtime.paste.resetWithTrace(.{ .input_limit = switch (owner) {
                     .composer => .composer,
@@ -566,6 +576,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
             if (app.input_runtime.paste.owner != .none and
                 app.input_runtime.paste.owner != .decision_prompt and
+                app.input_runtime.paste.owner != .compact_menu and
                 !text_utils.isModelSafeText(app.input_runtime.paste.buffer.items))
             {
                 const render_reason: render_request.Reason = switch (app.input_runtime.paste.owner) {
@@ -579,6 +590,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             switch (app.input_runtime.paste.owner) {
                 .none => {},
                 .decision_prompt => app.input_runtime.paste.resetWithTrace(.decision_prompt_active),
+                .compact_menu => try dropCompactMenuPaste(app),
                 .question_freeform => {
                     if (comptime agents.hasAgentField(App, "question_prompt")) {
                         if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .question_freeform, .modal);
@@ -762,6 +774,18 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .topic = "input",
                 .tone = .neutral,
                 .body = body,
+            });
+        }
+
+        fn dropCompactMenuPaste(app: *App) !void {
+            const paste = &app.input_runtime.paste;
+            debug_trace.logf("input", "compact menu paste dropped bytes={d} reason=compact_menu_active", .{paste.byteCount()});
+            paste.finishHandled();
+            app.shell.render_requests.request(.footer);
+            try status_note.showOn(app, .{
+                .topic = "input",
+                .tone = .neutral,
+                .body = compact_menu_paste_notice,
             });
         }
 

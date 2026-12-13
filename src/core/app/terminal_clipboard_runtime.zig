@@ -14,6 +14,7 @@ const image_commands = @import("../images/image_commands.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const paste_framing = @import("../input/paste_framing.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 
@@ -213,7 +214,7 @@ pub fn Runtime(comptime App: type) type {
                 .composer => .composer,
                 .question_freeform => .question_freeform,
                 .approval_amendment => .approval_amendment,
-                .none, .decision_prompt, .auth_code, .auth_picker => {
+                .none, .decision_prompt, .auth_code, .auth_picker, .compact_menu => {
                     debug_trace.logf(
                         "clipboard",
                         "clipboard text dropped bytes={d} owner={s} reason=unsupported_too_large_owner",
@@ -269,7 +270,7 @@ pub fn Runtime(comptime App: type) type {
             const limits = inputLimitsForApp(App);
             const capture = paste_rt.pasteCaptureTarget(app, agent, limits.composer_bytes);
             if (!paste_rt.captureTakesText(app, capture.owner)) {
-                try dropPasteEvent(app, @tagName(capture.owner));
+                try dropPasteEvent(app, capture.owner);
                 return;
             }
             // Only a paste into the composer closes the menus over it. A
@@ -338,12 +339,12 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn dropPasteEvent(app: *App, reason: []const u8) !void {
-            debug_trace.logf("clipboard", "paste event dropped reason={s}", .{reason});
+        fn dropPasteEvent(app: *App, owner: paste_framing.Owner) !void {
+            debug_trace.logf("clipboard", "paste event dropped reason={t}", .{owner});
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .neutral,
-                .body = input_paste_runtime.no_text_notice,
+                .body = input_paste_runtime.droppedPasteNotice(owner),
             });
         }
 
@@ -604,6 +605,39 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+}
+
+test "terminal clipboard paste event over a compact command menu reads nothing, keeps the draft and the /fork list, and says so once" {
+    const alloc = TestStd.testing.allocator;
+    const Menu = enum { statusline, info_panel, workspace };
+    for (TestStd.enums.values(Menu)) |menu| {
+        errdefer TestStd.log.err("menu={t}", .{menu});
+        var app = ClipboardTestFakeApp{ .alloc = alloc };
+        defer app.deinit();
+        app.attachWriteSink();
+        try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+        try openTestForkMenu(&app);
+        switch (menu) {
+            .statusline => app.input_runtime.statusline_menu.open(),
+            .info_panel => app.input_runtime.info_panel.active = true,
+            .workspace => app.input_runtime.workspace_menu.open(),
+        }
+
+        try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+        try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+        try TestStd.testing.expectEqualStrings("", app.writtenBytes());
+        try TestStd.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try TestStd.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
+        switch (menu) {
+            .statusline => try TestStd.testing.expect(app.input_runtime.statusline_menu.active),
+            .info_panel => try TestStd.testing.expect(app.input_runtime.info_panel.active),
+            .workspace => try TestStd.testing.expect(app.input_runtime.workspace_menu.active),
+        }
+        try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
+        try TestStd.testing.expectEqualStrings("paste not added while a menu is open; paste again", app.notice_body.items);
+    }
 }
 
 /// A device sign-in waiting on its browser step. With `accepts_manual_code`,
