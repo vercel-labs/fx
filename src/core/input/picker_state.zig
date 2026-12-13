@@ -257,11 +257,6 @@ pub const State = struct {
     /// and their save; this holds until both end or the column's line leaves
     /// the composer (`provider_picker_runtime.closeKeyColumn`).
     key_field_open: bool = false,
-    /// A key field that something hides, such as the full transcript,
-    /// dropped a typed key and said so, once for the stretch it stays
-    /// hidden (`app_input_runtime` `dropKeyOverKeyField`). The stretch ends
-    /// when the field shows again or closes (`closeKeyColumn`).
-    hidden_key_field_noticed: bool = false,
     /// The provider whose method column asked for the team list that is
     /// loading. The text can name another provider by the time the list
     /// arrives, and the list applies only to this one.
