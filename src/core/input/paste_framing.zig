@@ -23,15 +23,85 @@ pub const Owner = enum {
 };
 
 /// How long a paste may wait for its next read. A paste that waits longer has
-/// lost its end marker, so it ends and the person's keys are their own again.
-/// Every owner's paste ends so (`State.stalled`): one that kept waiting would
-/// take every later key, Esc and Ctrl+C included, as paste bytes.
+/// lost its end marker, or its sender paused. Every owner's paste ends so
+/// (`State.stalled`): one that kept waiting would take every later key, Esc
+/// and Ctrl+C included, as paste bytes. What it still sends is dropped
+/// (`LateRest`) until its late end marker or as long again with no bytes.
 const paste_stall_ms: i64 = 1000;
 
 /// Whether `owner` holds a secret, which the paste wipes when it ends.
 fn holdsSecret(owner: Owner) bool {
     return owner == .auth_code or owner == .auth_picker;
 }
+
+/// What is left of a paste that a stall ended. Its sender may only have
+/// paused, and the bytes it still sends must never run as keys: an Enter in
+/// them would answer a prompt, approve an action, amend an approval, or send
+/// the draft. So they are dropped and counted, up to and including the
+/// paste's late end marker. A new paste, or `paste_stall_ms` with no bytes,
+/// ends the drop too, so a key after a quiet gap is the person's. The caller
+/// still lets Esc and Ctrl+C act as keys while it drops, so a person can
+/// always get out. Its trace has the count and the reason, never the text.
+pub const LateRest = struct {
+    /// The owner of the paste that stalled, or `.none` when nothing is dropped.
+    owner: Owner = .none,
+    /// When the last byte came, from the caller's clock.
+    last_byte_ms: i64 = 0,
+    /// Bytes that came since the last event the decoder made of them.
+    undecided_bytes: usize = 0,
+    dropped_bytes: usize = 0,
+
+    pub const End = enum { late_end_marker, new_paste, stalled };
+
+    pub fn active(self: *const LateRest) bool {
+        return self.owner != .none;
+    }
+
+    /// The paste owned by `owner` stalled at `now_ms`.
+    pub fn begin(self: *LateRest, owner: Owner, now_ms: i64) void {
+        std.debug.assert(owner != .none);
+        self.* = .{ .owner = owner, .last_byte_ms = now_ms };
+    }
+
+    /// A byte came at `now_ms`, before the decoder makes it into an event.
+    pub fn noteByte(self: *LateRest, now_ms: i64) void {
+        if (!self.active()) return;
+        self.last_byte_ms = @max(self.last_byte_ms, now_ms);
+        self.undecided_bytes +|= 1;
+    }
+
+    /// The decoder made the bytes since the last event into an event that
+    /// is dropped.
+    pub fn dropEvent(self: *LateRest) void {
+        self.dropped_bytes +|= self.undecided_bytes;
+        self.undecided_bytes = 0;
+    }
+
+    /// The decoder made them into a key the person keeps, Esc or Ctrl+C.
+    pub fn keepEvent(self: *LateRest) void {
+        self.undecided_bytes = 0;
+    }
+
+    /// Whether no byte came for `paste_stall_ms` up to `now_ms`.
+    pub fn quiet(self: *const LateRest, now_ms: i64) bool {
+        return self.active() and now_ms - self.last_byte_ms >= paste_stall_ms;
+    }
+
+    /// Ends the drop for `reason`, traces it, and returns how many bytes it
+    /// dropped. The bytes of a late end marker are not counted.
+    pub fn end(self: *LateRest, reason: End) usize {
+        std.debug.assert(self.active());
+        if (reason == .stalled) self.dropEvent();
+        const dropped = self.dropped_bytes;
+        debug_trace.logf(
+            "input",
+            "{s} paste late input dropped bytes={d} reason={t}",
+            .{ ownerLabel(self.owner), dropped, reason },
+        );
+        self.* = .{};
+        return dropped;
+    }
+};
 
 pub const InputLimits = struct {
     composer_bytes: usize = 8 * 1024 * 1024,
@@ -1269,6 +1339,37 @@ test "a stalled paste traces every byte it brought, also for an owner that only 
     try std.testing.expect(std.mem.find(u8, trace, "compact menu paste dropped bytes=8 reason=stalled") != null);
     try std.testing.expect(std.mem.find(u8, trace, "composer paste dropped bytes=8 reason=stalled") != null);
     try std.testing.expect(std.mem.find(u8, trace, "TEXTWORD") == null);
+}
+
+test "a stalled paste's late rest counts the bytes it drops, not a kept key or the end marker, and ends after a quiet stall" {
+    var late: LateRest = .{};
+    try std.testing.expect(!late.active());
+    late.noteByte(5);
+    try std.testing.expect(!late.quiet(60_000));
+
+    late.begin(.decision_prompt, 1_000);
+    // `part2` and an Enter are dropped.
+    for (0..6) |_| late.noteByte(1_200);
+    late.dropEvent();
+    // A Kitty Esc is the person's key.
+    for (0..6) |_| late.noteByte(1_300);
+    late.keepEvent();
+    try std.testing.expect(!late.quiet(1_300 + paste_stall_ms - 1));
+    try std.testing.expect(late.quiet(1_300 + paste_stall_ms));
+    // An earlier clock never moves the last byte back.
+    late.noteByte(900);
+    try std.testing.expect(late.quiet(1_300 + paste_stall_ms));
+    // Its end marker is not counted.
+    for (0..6) |_| late.noteByte(1_400);
+    late.keepEvent();
+    try std.testing.expectEqual(@as(usize, 6), late.end(.late_end_marker));
+    try std.testing.expect(!late.active());
+
+    // A quiet end counts the bytes no event took yet.
+    late.begin(.composer, 0);
+    late.noteByte(10);
+    late.noteByte(11);
+    try std.testing.expectEqual(@as(usize, 2), late.end(.stalled));
 }
 
 test "a sign-in paste that kept no bytes still traces every byte it brought when it is dropped" {

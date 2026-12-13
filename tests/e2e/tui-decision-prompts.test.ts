@@ -2848,6 +2848,36 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // A paste whose bytes stop for longer than a stall ends there, and what it
+  // sends late, an Enter included, never answers the approval.
+  test(
+    "the late rest of a paste that stalled over an approval answers nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late paste rest");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("part2"), ["0d"], textHex("part3"), PASTE_END));
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=11 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("part2");
+      expect(trace).not.toContain("part3");
+      // The footer cuts the note after its first words at this width.
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late paste rest handled", TIMEOUT);
+      expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   test(
     "false paste starts do not pin ownership under approval or question prompts",
     async () => {

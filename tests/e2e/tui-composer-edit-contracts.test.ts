@@ -481,6 +481,8 @@ tmuxTest(
     const pane = await active.waitForText(STALLED_PASTE_NOTICE, TIMEOUT);
     expect(pane).not.toContain("keephello");
     await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+    // What the paste sends late is dropped until a second quiet stall.
+    await waitForTraceOrExit(active, "composer paste late input dropped bytes=0 reason=stalled");
 
     // The keys after the stall are the person's again, and a new paste lands whole.
     await active.sendLiteralText("x");
@@ -624,8 +626,11 @@ tmuxTest(
     const noticePane = await active.waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), TIMEOUT);
     expect(noticePane).toContain("↑↓ navigate");
 
+    // Esc is a key even while what the paste sends late is dropped, and a
+    // typed key is the person's once a second quiet stall ends that drop.
     await active.sendKeys("Escape");
     await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    await waitForTraceOrExit(active, "compact menu paste late input dropped bytes=0 reason=stalled");
     await active.sendLiteralText("Z");
     const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
     const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));

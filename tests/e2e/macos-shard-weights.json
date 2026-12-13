@@ -55,7 +55,7 @@
   { "file": "tui-composer-edit-contracts.test.ts", "weight": 122 },
   { "file": "tui-control-dir.test.ts", "weight": 102 },
   { "file": "tui-custom-connection-errors.test.ts", "weight": 18 },
-  { "file": "tui-decision-prompts.test.ts", "weight": 231 },
+  { "file": "tui-decision-prompts.test.ts", "weight": 234 },
   { "file": "tui-direct-write-audit.test.ts", "weight": 7 },
   { "file": "tui-effort-menu.test.ts", "weight": 221 },
   { "file": "tui-file-picker.test.ts", "weight": 95 },
