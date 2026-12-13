@@ -307,10 +307,17 @@ pub fn Commands(comptime App: type) type {
             if (!composer.insertionState().canInsert(placeholder.len, max_input_len)) {
                 return .input_full;
             }
+            // The image matters more than the space after it: a draft with
+            // room for only the placeholder gets the placeholder alone.
+            const separator: []const u8 = if (registered_entities.imageSeparatorNeeded(
+                composer.edit_state.input.items,
+                composer.edit_state.cursor,
+            ) and composer.insertionState().canInsert(placeholder.len + 1, max_input_len)) " " else "";
+            const inserted_len = placeholder.len + separator.len;
 
             try composer.edit_state.input.ensureUnusedCapacity(
                 app.alloc,
-                placeholder.len,
+                inserted_len,
             );
             try agents.screenAgentOf(app).pending_images.ensureUnusedCapacity(app.alloc, 1);
             if (comptime @hasField(@TypeOf(composer.*), "entities")) {
@@ -333,6 +340,7 @@ pub fn Commands(comptime App: type) type {
                 app.alloc,
                 placeholder,
             );
+            composer.insertionState().insertSliceAssumeCapacity(app.alloc, separator);
             if (comptime @hasField(@TypeOf(composer.*), "entities")) {
                 composer.entities.registerImageTokenAssumeCapacity(.{
                     .id = id,
@@ -340,6 +348,7 @@ pub fn Commands(comptime App: type) type {
                         .raw_start = raw_start,
                         .raw_end = raw_start + placeholder.len,
                     },
+                    .owns_trailing_separator = separator.len > 0,
                 });
             }
             if (agents.screenAgentOf(app).pending_images.items.len > 0) {
@@ -586,8 +595,9 @@ test "attachPath inserts placeholder at cursor and tracks the attachment" {
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqualStrings("image/png", app.agent().pending_images.items[0].media_type);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, "[Image #1]".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "[Image #1] ".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expect(app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expectEqual(
         entity_spans.Span{ .raw_start = 0, .raw_end = "[Image #1]".len },
@@ -651,8 +661,8 @@ test "attachPath keeps image ids stable across turns" {
 
     try Commands(FakeApp).attachPath(&app, one);
     try Commands(FakeApp).attachPath(&app, two);
-    try std.testing.expectEqualStrings("[Image #1][Image #2]", app.input_runtime.edit_state.input.items);
-    try expectBadgeProjection(alloc, &app, "[Image 1][Image 2]");
+    try std.testing.expectEqualStrings("[Image #1] [Image #2] ", app.input_runtime.edit_state.input.items);
+    try expectBadgeProjection(alloc, &app, "[Image 1] [Image 2] ");
 
     // Submitting the turn releases the draft; the session id counter survives it.
     app.clearPendingImages(app.agent());
@@ -662,8 +672,8 @@ test "attachPath keeps image ids stable across turns" {
     try Commands(FakeApp).attachPath(&app, three);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);
-    try std.testing.expectEqualStrings("[Image #3]", app.input_runtime.edit_state.input.items);
-    try expectBadgeProjection(alloc, &app, "[Image 3]");
+    try std.testing.expectEqualStrings("[Image #3] ", app.input_runtime.edit_state.input.items);
+    try expectBadgeProjection(alloc, &app, "[Image 3] ");
 }
 
 test "attachPath after a resumed session badges the next collision-free id" {
@@ -687,7 +697,7 @@ test "attachPath after a resumed session badges the next collision-free id" {
     try Commands(FakeApp).attachPath(&app, path);
 
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);
-    try expectBadgeProjection(alloc, &app, "[Image 3]");
+    try expectBadgeProjection(alloc, &app, "[Image 3] ");
 }
 
 test "the /image and /images notices draw a file name terminal-safe" {
@@ -735,7 +745,7 @@ test "a PNG path over 20 MiB attaches as a smaller JPEG copy, and the notice say
     defer app.deinit();
     try Commands(FakeApp).attachPath(&app, path);
 
-    try std.testing.expectEqualStrings("[Image #6]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #6] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqualStrings("image/jpeg", app.agent().pending_images.items[0].media_type);
     try expectTranscriptContains(&app, "Image #6 (CleanShot 2026-12-10.png) is a 300×200 PNG of 20.0 MiB, more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a 300×200 JPEG copy of ");
@@ -953,7 +963,7 @@ fn checkImageInsertionAllocationFailureIsAtomic(
     };
 
     allocation_count.* = failing.alloc_index - start_alloc_index;
-    try std.testing.expectEqualStrings("[Image #7]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #7] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 8), app.next_image_id_counter);
@@ -1140,9 +1150,29 @@ test "attachPath inserts at the cursor position with surrounding text" {
 
     try Commands(FakeApp).attachPath(&app, path);
 
-    try std.testing.expectEqualStrings("ab[Image #1]XY", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, "ab[Image #1]".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqualStrings("ab[Image #1] XY", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "ab[Image #1] ".len), app.input_runtime.edit_state.cursor);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.history_boundary_count);
+}
+
+test "attachPath adds no space before whitespace that already follows the cursor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "shot.png");
+    const path = try realTmpPath(alloc, &tmp, "shot.png");
+    defer alloc.free(path);
+
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "ab XY");
+    app.input_runtime.edit_state.cursor = 2;
+
+    try Commands(FakeApp).attachPath(&app, path);
+
+    try std.testing.expectEqualStrings("ab[Image #1] XY", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "ab[Image #1]".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expect(!app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
 }
 
 test "attachPath at distinct cursor positions assigns ids in order of attachment" {
@@ -1168,7 +1198,7 @@ test "attachPath at distinct cursor positions assigns ids in order of attachment
     app.input_runtime.edit_state.cursor = 0;
     try Commands(FakeApp).attachPath(&app, path_b);
 
-    try std.testing.expectEqualStrings("[Image #2]hello[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #2] hello[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items[1].id);
@@ -1360,7 +1390,7 @@ test "a terminal clipboard image is inserted at the cursor as a snapshot" {
 
     try Commands(FakeApp).attachTerminalClipboardOutcome(&app, outcome);
 
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     const pending = app.agent().pending_images.items[0];
     try std.testing.expectEqualStrings("image/png", pending.media_type);
@@ -1479,7 +1509,7 @@ test "attachClipboard returns while the clipboard export blocks and refuses a se
     try std.testing.expectEqual(@as(?*const anyopaque, app.agent()), finished.requester);
     try Commands(FakeApp).finishClipboard(&app, &finished.outcome);
 
-    try std.testing.expectEqualStrings("typed [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("typed [Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
