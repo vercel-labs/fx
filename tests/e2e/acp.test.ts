@@ -22,9 +22,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { shownFileState } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -2946,12 +2947,11 @@ function createPromptPermissionBoundary(root: string) {
 }
 
 async function waitForPath(path: string, timeoutMs = 3_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(20);
+  try {
+    await waitForCondition(path, () => existsSync(path), timeoutMs);
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; its folder holds:\n${shownFileState(dirname(path))}`);
   }
-  throw new Error(`timed out waiting for ${path}`);
 }
 
 async function waitForCondition(
