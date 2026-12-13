@@ -1631,6 +1631,64 @@ test "a session log keeps Fast and Ultrafast as their own field, and never the e
     try std.testing.expect(kept.ultrafast_mode);
 }
 
+test "a snapshot store saves a speed change as the session log does, whatever the live speeds' sources" {
+    const alloc = std.testing.allocator;
+    const Saves = struct {
+        fn commit(a: Allocator, _: session_codec.DurableSessionState, _: ?[]const u8) anyerror![]u8 {
+            return a.dupe(u8, "revision");
+        }
+    };
+    const Speeds = session_codec.Speeds;
+    const Case = struct {
+        name: []const u8,
+        saved: Speeds,
+        live_fast: session_codec.Sourced(bool),
+        live_ultrafast: session_codec.Sourced(bool),
+        change: PreferenceChange,
+        want: Speeds,
+    };
+    const cases = [_]Case{
+        // The client chose ultrafast before, and now fast: fast wins, as in the session log.
+        .{ .name = "flagged ultrafast, fast on", .saved = .{ .fast_mode = false, .ultrafast_mode = true }, .live_fast = .{ .value = false, .source = .flag }, .live_ultrafast = .{ .value = true, .source = .flag }, .change = .{ .fast_mode = true }, .want = .{ .fast_mode = true, .ultrafast_mode = false } },
+        .{ .name = "flagged fast, ultrafast on", .saved = .{ .fast_mode = true, .ultrafast_mode = false }, .live_fast = .{ .value = true, .source = .flag }, .live_ultrafast = .{ .value = false, .source = .flag }, .change = .{ .ultrafast_mode = true }, .want = .{ .fast_mode = false, .ultrafast_mode = true } },
+        // A pair saved with both on runs as ultrafast, so turning it off saves both off.
+        .{ .name = "saved both on, ultrafast off", .saved = .{ .fast_mode = true, .ultrafast_mode = true }, .live_fast = .{ .value = false, .source = .session }, .live_ultrafast = .{ .value = true, .source = .session }, .change = .{ .ultrafast_mode = false }, .want = .{ .fast_mode = false, .ultrafast_mode = false } },
+        // FX_ULTRAFAST's effect is never saved: the saved fast stays.
+        .{ .name = "saved fast, FX_ULTRAFAST, ultrafast off", .saved = .{ .fast_mode = true, .ultrafast_mode = false }, .live_fast = .{ .value = false, .source = .session }, .live_ultrafast = .{ .value = true, .source = .env }, .change = .{ .ultrafast_mode = false }, .want = .{ .fast_mode = true, .ultrafast_mode = false } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const state: session_codec.DurableSessionState = .{
+            .id = try alloc.dupe(u8, "snapshot-1"),
+            .origin_workspace_root = try alloc.dupe(u8, "/workspace"),
+            .workspace_root = try alloc.dupe(u8, "/workspace"),
+            .created_at_ms = 1,
+            .updated_at_ms = 2,
+            .conversation_language = types.ConversationLanguage.default(),
+            .preferences = .{ .model = try alloc.dupe(u8, "openai/test"), .effort = .auto, .fast_mode = case.saved.fast_mode, .ultrafast_mode = case.saved.ultrafast_mode },
+            .history = try alloc.alloc(types.HistoryTurn, 0),
+            .total_input_tokens = 0,
+            .total_output_tokens = 0,
+        };
+        var sink = try SessionSink.snapshotForTest(alloc, snapshotDoorForTest(Saves.commit), state);
+        defer sink.close();
+        var runtime = session_runtime.SessionRuntime.init(4);
+        defer runtime.deinit(alloc);
+        const live: LiveSession = .{
+            .provider = .{ .value = .gateway, .source = .session },
+            .model = .{ .value = "openai/test", .source = .session },
+            .effort = .{ .value = .auto, .source = .session },
+            .fast_mode = case.live_fast,
+            .ultrafast_mode = case.live_ultrafast,
+            .now_ms = 3,
+        };
+        try sink.preferenceChosen(alloc, &runtime, live, case.change);
+        const kept = sink.savedSnapshot().?.preferences;
+        try std.testing.expectEqual(case.want, Speeds{ .fast_mode = kept.fast_mode, .ultrafast_mode = kept.ultrafast_mode });
+        try std.testing.expectEqualStrings("openai/test", kept.model);
+    }
+}
+
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {
     const alloc = std.testing.allocator;
     var wire: TestWire = .{};
