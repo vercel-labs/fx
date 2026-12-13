@@ -1488,8 +1488,15 @@ pub fn resolveSlashSubmission(registry: SlashRegistry, text: []const u8, selecte
     const count = slashCompletionCount(registry, text);
     if (count == 0) return text;
     const completion = nthSlashCompletion(registry, text, selected_index % count) orelse return text;
-    if (namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null) return text;
+    if (keepsTypedArguments(registry, text, completion)) return text;
     return completion;
+}
+
+/// Whether `completion`, which names a command alone, would drop the words
+/// typed after the command that `text` names exactly. Enter and Tab keep
+/// them then.
+pub fn keepsTypedArguments(registry: SlashRegistry, text: []const u8, completion: []const u8) bool {
+    return namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null;
 }
 
 fn namesCommandWithArguments(registry: SlashRegistry, text: []const u8) bool {

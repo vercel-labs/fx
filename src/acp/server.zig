@@ -2667,7 +2667,8 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     }
     // A session that keeps a title runs `/rename` as fx's own command
     // (`prompt_handler.promptCommand`), never as text for the model.
-    if (prompt_handler.commandOfText(std.mem.trim(u8, text, " \t\r\n")) == .rename and session.sink.keeps(.title)) {
+    const steered_command = prompt_handler.commandOfText(std.mem.trim(u8, text, " \t\r\n"));
+    if (steered_command != null and steered_command.?.renames() and session.sink.keeps(.title)) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
             .message = "Rename cannot steer a running turn",
@@ -3329,6 +3330,22 @@ fn prepareTurn(state: *ServerState, alloc: Allocator) !void {
     try catalog_update.beforePrompt(state, alloc);
 }
 
+/// What a prompt takes before it starts. A turn and `/compact` take
+/// `prepareTurn`. `/rename <title>` asks no model, so it waits for neither the
+/// launch credential nor the catalog. A bare `/rename` takes only the launch
+/// credential, for its title request; a read that gives no sign-in keeps the
+/// title, and `prompt_handler.titleFromRecentMessages` says why.
+fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler.PromptCommand) !void {
+    switch (command orelse return prepareTurn(state, alloc)) {
+        .compact => return prepareTurn(state, alloc),
+        .rename => {},
+        .rename_from_messages => settleStartupCredential(state) catch |err| switch (err) {
+            error.Cancelled, error.OutOfMemory => return err,
+            else => debug_trace.logf("acp", "event=rename_without_sign_in err={s}", .{@errorName(err)}),
+        },
+    }
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3343,7 +3360,10 @@ fn startPromptWithInputId(
     errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
-    prepareTurn(state, alloc) catch |err| switch (err) {
+    const session = if (state.active_session) |*active| active else unreachable;
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    preparePrompt(state, alloc, command) catch |err| switch (err) {
         // EOF, a `session/cancel` of the session or a `$/cancel_request` of
         // the prompt ended the wait (`input_watch`). The turn never starts,
         // so no model request goes out after the cancel, and EOF finds no
@@ -3360,9 +3380,6 @@ fn startPromptWithInputId(
         },
         else => return err,
     };
-    const session = if (state.active_session) |*active| active else unreachable;
-    // fx's own commands run no turn a steer could join.
-    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
     const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
@@ -7556,6 +7573,60 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
     try std.testing.expectEqual(credentials.Source.fx_login, fixture.state.active_session.?.credential_source.?);
     try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+const rename_prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename Release checklist\"}]";
+const bare_rename_prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename\"}]";
+
+test "ACP /rename with a title answers while the launch Keychain read still runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+
+    // The title needs no model: the prompt neither waits for the read nor
+    // fails on it.
+    try fixture.sessionRequest(3, "session/prompt", saved, rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(startupReadRunning(&fixture.state));
+    const info = (try fixture.state.active_session.?.sink.info(alloc)).?;
+    defer if (info.title) |title| alloc.free(title);
+    try std.testing.expectEqualStrings("Release checklist", info.title.?);
+}
+
+test "a bare ACP /rename keeps the title when the launch Keychain read gives no sign-in" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+
+    // The Keychain holds the login but does not hand it over.
+    fixture.keychain.fail_load = error.KeychainReadFailed;
+    fixture.keychain.release();
+    try fixture.sessionRequest(3, "session/prompt", saved, bare_rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    // Not the sign-in error a turn gets: the title stays, and a note says why.
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "Kept \\\"hold me\\\": the title model needs a sign-in") != null);
+    try fixture.expectNoHeldReadWaitedOut();
 }
 
 test "ACP session/new with a chosen model answers before a slow Keychain read ends" {

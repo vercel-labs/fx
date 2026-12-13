@@ -1983,6 +1983,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.sendText("/rename name");
       await s.waitForText('renamed to "name"', 5_000);
       expect(await s.paneTitle()).toBe("name");
+
+      // Tab keeps the typed title too, as Enter does.
+      await s.sendLiteralText("/rename me");
+      await waitForSettledPane(s, (current) => composerContains(current, "/rename me"));
+      await s.sendKeys("Tab");
+      const tabbed = await waitForSettledPane(s, (current) => composerContains(current, "/rename"));
+      expect(composerContains(tabbed, "/rename me")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "me"', 5_000);
       expect(await s.capturePane()).not.toContain("nothing to name yet");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
