@@ -9,8 +9,8 @@ import { describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
+import { join } from "node:path";
+import { waitForPath } from "../../../e2e/fixtures/shared-helpers";
 import { parseValue } from "../graph.mjs";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
@@ -131,14 +131,6 @@ function createWorkspace() {
 
 function releaseDns(path: string) {
   if (!existsSync(path)) writeFileSync(path, "release\n");
-}
-
-// Polls for the marker rather than watch its folder: Bun can report a file's
-// creation and no event for a write right after it.
-async function waitForFile(path: string, timeoutMs = STEP_TIMEOUT_MS): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
-    throw new Error(`Timed out after ${timeoutMs} ms waiting for marker ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 function makeGatewayEnv(
@@ -313,7 +305,7 @@ describe("WebFetchDns spec-to-code driver", () => {
       const signal = AbortSignal.timeout(CANCEL_BOUND_MS);
       const onAbort = () => proc.kill("SIGKILL");
       try {
-        await waitForFile(ws.ready);
+        await waitForPath(ws.ready, STEP_TIMEOUT_MS);
         mark({ fetchPhase: "running", lookupPhase: "resolving", handoff: "running", cancelFlag: false, deadlineExpired: false, callerMem: "live", jobMem: "live" });
 
         signal.addEventListener("abort", onAbort, { once: true });
@@ -357,7 +349,7 @@ describe("WebFetchDns spec-to-code driver", () => {
       try {
         await acp.init();
         acp.prompt(10, "Prompt 1");
-        await waitForFile(ws.ready);
+        await waitForPath(ws.ready, STEP_TIMEOUT_MS);
         acp.cancel();
         const resp1 = await acp.waitMessage((m) => m.id === 10, CANCEL_BOUND_MS);
         expect(resp1.result.stopReason).toBe("cancelled");
@@ -394,7 +386,7 @@ describe("WebFetchDns spec-to-code driver", () => {
       try {
         await acp.init();
         acp.prompt(10, "Fetch until EOF");
-        await waitForFile(ws.ready);
+        await waitForPath(ws.ready, STEP_TIMEOUT_MS);
         acp.endStdin();
         expect(await acp.waitExit(CANCEL_BOUND_MS)).toBe(0);
         expect(acp.stderr).toBe("");
@@ -421,7 +413,7 @@ describe("WebFetchDns spec-to-code driver", () => {
         stderr: "pipe",
       });
       try {
-        await waitForFile(ws.ready);
+        await waitForPath(ws.ready, STEP_TIMEOUT_MS);
         releaseDns(ws.release);
         mark({ fetchPhase: "running", lookupPhase: "finished", handoff: "handed", cancelFlag: false, deadlineExpired: false, callerMem: "live", jobMem: "live" });
         expect(await proc.exited).toBe(0);
@@ -458,7 +450,7 @@ describe("WebFetchDns spec-to-code driver", () => {
       try {
         await acp.init();
         acp.prompt(10, "Finish DNS then cancel turn");
-        await waitForFile(ws.ready);
+        await waitForPath(ws.ready, STEP_TIMEOUT_MS);
         releaseDns(ws.release);
         const waitAbort = AbortSignal.timeout(STEP_TIMEOUT_MS);
         await new Promise<void>((resolve, reject) => {

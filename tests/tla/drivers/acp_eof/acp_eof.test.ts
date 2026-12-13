@@ -18,8 +18,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
+import { join } from "node:path";
+import { waitForPath } from "../../../e2e/fixtures/shared-helpers";
 import { parseValue } from "../graph.mjs";
 import { artifacts, binary, targetHelpers, testEnvironment } from "../lib/context";
 import { runTlc, TLA_ROOT } from "../lib/tlc";
@@ -130,14 +130,6 @@ function spawnAcp(cwd: string, env: Record<string, string>): AcpProc {
       if (!exitInfo) proc.kill("SIGKILL");
     },
   };
-}
-
-// Polls for the marker rather than watch its folder: Bun can report a file's
-// creation and no event for a write right after it.
-async function waitForFile(path: string, timeoutMs = STEP_TIMEOUT_MS): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
-    throw new Error(`Timed out after ${timeoutMs} ms waiting for marker ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 function makeGatewayEnv(
@@ -347,7 +339,7 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
       }
       case "eof_decide_to_insert": {
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "ASK_FILE" }] } });
-        await waitForFile(permissionReady);
+        await waitForPath(permissionReady, STEP_TIMEOUT_MS);
         // The end of input while the prompt runs closes fx at once: it never
         // reaps the prompt, which holds before it asks.
         acp.endStdin();
@@ -364,7 +356,7 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
         // cancel mark: fx ends at once, the prompt never asks, and no later
         // start continues it (AcpEof.tla CancelledNeverLeftOpen, D108).
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "ASK_FILE" }] } });
-        await waitForFile(permissionReady);
+        await waitForPath(permissionReady, STEP_TIMEOUT_MS);
         acp.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: { sessionId: sid } });
         await acp.waitLine((m) => m.id === 11);
         acp.endStdin();
@@ -427,11 +419,11 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
         const text = scenario === "close_before_ask" ? "HOLD_BEFORE_ASK" : "ASK_FILE";
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text }] } });
         if (scenario === "close_before_ask") await gatewayHit;
-        if (scenario === "close_decide_to_insert") await waitForFile(permissionReady);
+        if (scenario === "close_decide_to_insert") await waitForPath(permissionReady, STEP_TIMEOUT_MS);
         if (scenario === "close_while_waiting") await acp.waitLine((m) => m.method === "session/request_permission");
         acp.send({ jsonrpc: "2.0", id: 11, method: "session/close", params: { sessionId: sid } });
         if (scenario === "close_decide_to_insert") {
-          await waitForFile(reapReady);
+          await waitForPath(reapReady, STEP_TIMEOUT_MS);
           releaseNow();
         }
         const closeResp = await acp.waitLine((m) => m.id === 11, EXIT_DEADLINE_MS);
@@ -465,7 +457,7 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
         const text = scenario === "cancel_before_ask_then_prompt" ? "HOLD_BEFORE_ASK" : "ASK_FILE";
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text }] } });
         if (scenario === "cancel_before_ask_then_prompt") await gatewayHit;
-        if (scenario === "cancel_decide_to_insert_then_prompt") await waitForFile(permissionReady);
+        if (scenario === "cancel_decide_to_insert_then_prompt") await waitForPath(permissionReady, STEP_TIMEOUT_MS);
         if (scenario === "cancel_while_waiting_then_prompt") await acp.waitLine((m) => m.method === "session/request_permission");
         acp.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: { sessionId: sid } });
         await acp.waitLine((m) => m.id === 11);
