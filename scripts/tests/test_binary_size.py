@@ -547,8 +547,8 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         broken = comment_out(self.workflow, SAVE_USES.strip())
         with self.assertRaisesRegex(ValueError, "no step line"):
             keep_before_save(broken)
-        # A deeper copy of the line in the keep step's script, before its
-        # copy, does not end the text there.
+        # A comment line in the keep step's script that names the save, before
+        # its copy, is no save, so it does not end the text there.
         decoy = self.workflow.replace(
             "          set -euo pipefail\n          mkdir -p",
             "          set -euo pipefail\n          # uses: actions/cache/save@v4\n          mkdir -p",
