@@ -514,6 +514,58 @@ test "a typed space away from a completion's separator that cannot allocate leav
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ " ", 0 });
 }
 
+/// Pastes 4096 bytes, more than the draft buffer's first capacity, at the
+/// end of `@AGENTS.md ` with a completion's pending separator and a
+/// remembered column, and checks that a paste that cannot allocate leaves
+/// them as they were.
+fn pasteChangesNothingWhenItCannotAllocate(alloc: Allocator) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    runtime.vertical_navigation.preferred_column = 4;
+    const pasted: [4096]u8 = @splat('x');
+
+    _ = runtime.replacementState(null).replaceSelectionOrInsertPastedSliceBounded(alloc, &pasted, 8192) catch |err| {
+        try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+        try std.testing.expect(runtime.entities.pending_auto_separator != null);
+        try std.testing.expectEqual(@as(?usize, 4), runtime.vertical_navigation.preferredColumn());
+        return err;
+    };
+}
+
+test "a paste that cannot allocate, at any allocation, changes nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pasteChangesNothingWhenItCannotAllocate, .{});
+}
+
+/// Pastes 4096 bytes inside the skill token of `$review rest` and checks
+/// that a paste that cannot allocate leaves the token registered.
+fn pasteInsideSkillTokenKeepsItWhenItCannotAllocate(alloc: Allocator) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "$review rest");
+    {
+        // The token list owns the name and path once the append succeeds.
+        const name = try alloc.dupe(u8, "review");
+        errdefer alloc.free(name);
+        const path = try alloc.dupe(u8, "/skills/review/SKILL.md");
+        errdefer alloc.free(path);
+        try runtime.entities.skill_tokens.append(alloc, .{ .raw_start = 0, .raw_end = "$review".len, .name = name, .path = path });
+    }
+    _ = runtime.edit_state.setCursor("$rev".len);
+    const pasted: [4096]u8 = @splat('x');
+
+    _ = runtime.replacementState(null).replaceSelectionOrInsertPastedSliceBounded(alloc, &pasted, 8192) catch |err| {
+        try std.testing.expectEqualStrings("$review rest", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), runtime.entities.skill_tokens.items.len);
+        return err;
+    };
+}
+
+test "a paste inside a skill token that cannot allocate, at any allocation, keeps the token" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pasteInsideSkillTokenKeepsItWhenItCannotAllocate, .{});
+}
+
 test "an insert that fails to allocate leaves a completion's pending separator in place" {
     var runtime: Runtime = .{};
     defer runtime.deinit(std.testing.allocator);
