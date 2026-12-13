@@ -16,6 +16,8 @@ const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
+const turn_marks = @import("../../session/turn_marks.zig");
+
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 const control_files = @import("../../control_files/control_files.zig");
@@ -110,6 +112,17 @@ pub const LiveToolAuthorityProvider = struct {
         []const u8,
         tool_dispatch.PermissionTargetKind,
     ) anyerror!ResolvedLiveToolAuthority,
+    /// The child's permission mode as its tool calls resolve it now, for what
+    /// its hooks report. Null leaves the host's root mode in its place.
+    permission_mode_fn: ?*const fn (*anyopaque, Allocator) anyerror!PermissionMode = null,
+
+    /// The child's live permission mode, or null when the provider cannot say.
+    /// Only hooks read it, so a lookup that fails reports like a host without
+    /// one instead of failing the turn.
+    pub fn livePermissionMode(self: LiveToolAuthorityProvider, alloc: Allocator) ?PermissionMode {
+        const permission_mode = self.permission_mode_fn orelse return null;
+        return permission_mode(self.context, alloc) catch null;
+    }
 
     pub fn resolve(
         self: LiveToolAuthorityProvider,
@@ -258,6 +271,18 @@ pub const ReappliedSettings = struct {
 };
 
 pub const AgentRuntimeDeps = struct {
+    /// One turn in its host's record of cancels (`turn_cancel`).
+    pub const TurnCancel = struct {
+        marks: *const turn_marks.TurnMarks,
+        turn: u64,
+
+        /// Whether this turn's cancel mark was asked for: the person or a
+        /// parent cancelled this turn, and no other.
+        pub fn kept(self: TurnCancel) bool {
+            return self.marks.requested(self.turn);
+        }
+    };
+
     /// The steps of `start_workspace_capture`.
     pub const WorkspaceCaptureStep = enum { begin, capture, settle };
 
@@ -325,6 +350,19 @@ pub const AgentRuntimeDeps = struct {
         turn_id: u64,
         kind: worker_runtime.SteeringBoundaryKind,
     ) anyerror!worker_runtime.SteeringBoundaryResult = null,
+    /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
+    /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
+    admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Asked each time one of the turn's model requests is about to send its first byte
+    /// (`WorkerRuntime.deliverModelRequest`). False refuses it as `admit_model_request` does; true lets it go,
+    /// from when it may reach the provider.
+    deliver_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Told when the client judges that the latest attempt never reached the provider and sends the request
+    /// again (`WorkerRuntime.withdrawModelRequest`).
+    withdraw_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
+    /// Told when a response byte of one of the turn's model requests comes back
+    /// (`WorkerRuntime.confirmModelRequest`).
+    confirm_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
     /// Set only by a host whose subagents' reports and messages reach this
     /// agent's worker through a hand-off that the worker cannot see, as the
     /// TUI's main loop is. Called as an empty reply's step ends, with no lock
@@ -368,6 +406,10 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// The names of the MCP tool `call` runs, directly or through a toolbox
+    /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
+    /// null for any other call. A host with no MCP leaves it null.
+    mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,
@@ -386,12 +428,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
-    /// The host's flag that says the person cancelled this turn, the one its
-    /// session's cancel mark follows (D108). A close writes no clean record
-    /// for such a turn's request: its mark decides the next launch
+    /// This turn, in the host's record of the turns whose cancel their log
+    /// keeps (D108). A close writes no clean record for the request of a
+    /// turn whose mark was asked for: its mark decides the next launch
     /// (`tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel). Null on
     /// hosts that keep no cancel mark.
-    cancel_intent: ?*const std.atomic.Value(bool) = null,
+    turn_cancel: ?TurnCancel = null,
     /// `append_turn_piece` writes to a session log, which keeps the turn
     /// open until its end is written: a failure that ends the turn with no
     /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`

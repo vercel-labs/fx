@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const control_files = @import("../control_files/control_files.zig");
@@ -95,7 +96,13 @@ pub const State = struct {
     }
 
     fn finish(self: *State, job: *Job) void {
-        if (job.future) |*future| future.await(io_mod.getIo());
+        if (job.future) |*future| {
+            // The tick finishes only a job that set `done` as its last step, so this wait returns at once on the input
+            // loop (`RULES.md` R2.1); the exit's wait on a check that still runs is reported as any other.
+            const finished_wait = input_loop_guard.beginFinishedWait(job.done.load(.acquire));
+            defer finished_wait.end();
+            future.await(io_mod.getIo());
+        }
         self.job = null;
         job.destroy();
     }

@@ -1,7 +1,7 @@
 name: Sign macOS arm64 from run
 
 # Signs and notarizes the macOS arm64 PGSO candidate that an earlier Release
-# run built, when that run's own sign-macos-arm64 job cannot run. It uploads
+# run built, when that run's own sign-macos job cannot run. It uploads
 # fx-macos-aarch64 the same way Release does, for a release published by hand.
 # It never publishes. The job holds the Apple signing secrets, so it accepts
 # only a Release push run on main at the commit the maintainer names, signs

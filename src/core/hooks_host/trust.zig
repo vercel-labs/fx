@@ -507,7 +507,7 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
     if (std.Io.Dir.path.dirname(file_path)) |folder| {
         try std.Io.Dir.cwd().createDirPath(io, folder);
     }
-    const lock_path = try fmt_rt.allocPrint(alloc, "{s}.lock", .{file_path});
+    const lock_path = try lockPath(alloc, file_path);
     defer alloc.free(lock_path);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, wait_ms);
     while (true) {
@@ -522,6 +522,11 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
         // Another process holds this lock, so retry until the deadline.
         io_mod.sleep(lock_retry_ms * std.time.ns_per_ms);
     }
+}
+
+/// The file whose lock `lockWriters` takes for the trust file at `file_path`: `<file_path>.lock`. Owned by `alloc`.
+pub fn lockPath(alloc: std.mem.Allocator, file_path: []const u8) ![]u8 {
+    return fmt_rt.allocPrint(alloc, "{s}.lock", .{file_path});
 }
 
 /// The temp file `save` writes first: a `<file_path>.tmp.<16 hex digits>` with a random name.

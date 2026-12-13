@@ -1339,7 +1339,7 @@ describe("control files: the person's narrowing during a run takes effect at onc
     expect(bodies.some((body) => body.includes("mcp_docs_echo"))).toBe(true);
     // In ask mode no one answers in fx ask, so the outside write is blocked, and the run ends with it.
     expect(result.code, result.stderr).toBe(1);
-    expect(result.stderr).toContain("permission required for tool execution in noninteractive mode");
+    expect(result.stderr).toContain("this action needs your approval, and fx ask can't ask you");
     expect(existsSync(escalated)).toBe(false);
     expect(seen.goneAfterReject).toBe(true);
     expect(seen.secondSearch ?? "").not.toContain("mcp_docs_echo");

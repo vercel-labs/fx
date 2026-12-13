@@ -626,6 +626,10 @@ pub const Runtime = struct {
     paste_events_seen: bool = false,
     /// Origin and target of the open OSC 5522 read, owned with the reader.
     pending_clipboard_read: PendingClipboardRead = .none,
+    /// How many key fields had opened when fx asked for the open read, so
+    /// its reply can learn that one opened since
+    /// (`provider_picker_runtime.Runtime.lateComposerWrite`).
+    pending_clipboard_key_entries: u32 = 0,
     /// Reads a clipboard image from the terminal when fx cannot read the
     /// clipboard itself, such as over SSH.
     terminal_clipboard_reader: clipboard_protocol.Reader = .{},

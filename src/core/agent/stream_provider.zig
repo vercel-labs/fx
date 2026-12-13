@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 /// Transport parser callback shapes. Provider boundaries expose `EventSink`;
 /// concrete reducers may use these adapters internally.
 pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: []const u8) void;
+pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
 /// A streamed tool call's id and its arguments so far, which may stop
 /// anywhere. Both are borrowed for the call only.
 pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
@@ -53,6 +54,9 @@ pub const Event = union(enum) {
     /// reply may still stream text after it. Borrowed only for synchronous
     /// event delivery.
     provider_tool_result: types.ToolCall,
+    /// The provider began a reasoning block. It carries no text, so it also
+    /// comes for reasoning the provider encrypts or redacts.
+    reasoning_started,
 };
 
 pub const EventSink = struct {
@@ -72,6 +76,10 @@ pub const EventSink = struct {
 
     pub fn onReasoningChunk(context: *anyopaque, chunk: []const u8) void {
         fromContext(context).emit(.{ .reasoning_delta = chunk });
+    }
+
+    pub fn onReasoningStart(context: *anyopaque) void {
+        fromContext(context).emit(.reasoning_started);
     }
 
     pub fn onToolInputChunk(context: *anyopaque, chunk: []const u8) void {
@@ -117,6 +125,8 @@ pub const Admission = struct {
 /// Core uses it to distinguish safe retries from potentially billed delivery.
 pub const DeliveryCertainty = struct {
     state: std.atomic.Value(State) = .init(.definitely_unsent),
+    /// Asked by `beginDelivery` each time the request is about to leave; false keeps it from leaving.
+    gate: ?DeliveryGate = null,
 
     pub const State = enum(u8) {
         definitely_unsent,
@@ -131,9 +141,41 @@ pub const DeliveryCertainty = struct {
         self.state.store(.possibly_sent, .seq_cst);
     }
 
+    /// The request is about to leave, right before its first byte: asks the gate, and when it lets the request
+    /// go, marks it as one that may have reached its provider. False when the gate refused; the caller then
+    /// sends nothing and ends the call as cancelled.
+    pub fn beginDelivery(self: *DeliveryCertainty) bool {
+        if (self.gate) |gate| {
+            if (!gate.may_send_fn(gate.context)) return false;
+        }
+        self.markPossiblySent();
+        return true;
+    }
+
+    /// The client judged that the attempt `beginDelivery` let go never reached the provider, and sends the
+    /// request again: tells the gate. The state stays `possibly_sent`, which a resend keeps.
+    pub fn withdrawDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.withdraw_fn) |withdraw| withdraw(gate.context);
+    }
+
+    /// A response byte came back: the provider has the request. Tells the gate.
+    pub fn confirmDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.confirm_fn) |confirm| confirm(gate.context);
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
+};
+
+/// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
+pub const DeliveryGate = struct {
+    context: *anyopaque,
+    may_send_fn: *const fn (context: *anyopaque) bool,
+    withdraw_fn: ?*const fn (context: *anyopaque) void = null,
+    confirm_fn: ?*const fn (context: *anyopaque) void = null,
 };
 
 /// Selects the layer that owns retries for a provider request.
@@ -183,6 +225,11 @@ pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
     expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,
@@ -1156,6 +1203,10 @@ test "event sink callback adapters emit the matching events" {
     const on_reasoning: StreamCallback = EventSink.onReasoningChunk;
     on_reasoning(&sink, "thought");
     try std.testing.expectEqualStrings("thought", capture.last.?.reasoning_delta);
+
+    const on_reasoning_start: ReasoningStartCallback = EventSink.onReasoningStart;
+    on_reasoning_start(&sink);
+    try std.testing.expect(capture.last.? == .reasoning_started);
 
     const on_tool_input: StreamCallback = EventSink.onToolInputChunk;
     on_tool_input(&sink, "{\"a\"");

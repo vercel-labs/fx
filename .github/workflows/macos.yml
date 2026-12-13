@@ -59,29 +59,77 @@ jobs:
             scripts/detect-macos-need.sh "$base" HEAD
           fi
 
+  # fx's own unit tests run in shards, split by test name as Linux splits them
+  # (scripts/unit_test_shards.py), so each shard compiles only its own tests.
+  # The first shard also runs the session manager, fuzz seed, flight recorder
+  # lab, and benchmark tests, and the signing tests.
+  # scripts/tests/test_unit_test_shards.py checks that every test is in
+  # exactly one of these shards.
   unit:
-    name: macOS arm64 unit tests
+    name: macOS arm64 unit tests (shard ${{ matrix.label }})
     needs: detect
     if: needs.detect.outputs.needed == 'true'
     runs-on: macos-15
-    timeout-minutes: 60
+    # The whole suite runs in this one job, and on a busy macOS pool it now
+    # often takes 55 to 60 minutes, so 60 cancelled passing runs.
+    timeout-minutes: 90
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
+      UNIT_SHARD: ${{ matrix.shard }}
+      # The matrix's size, so the count cannot disagree with the shards that run.
+      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 0
+            label: "1/4"
+          - shard: 1
+            label: "2/4"
+          - shard: 2
+            label: "3/4"
+          - shard: 3
+            label: "4/4"
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
 
       - name: Test signing and release routing
+        if: matrix.shard == 0
         run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
 
+      # The test binary prints nothing until it ends, so --test-timeout names a
+      # test that hangs instead of leaving the job silent until its time limit,
+      # and --summary all shows each test binary's compile and run time.
       - name: Run unit tests
-        run: zig build test -Doptimize=ReleaseSafe
+        shell: bash
+        run: |
+          started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          # macOS has bash 3.2, which has no mapfile.
+          filters=()
+          while IFS= read -r filter; do
+            filters+=("$filter")
+          done < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          if [ "$UNIT_SHARD" = 0 ]; then
+            step="test"
+          fi
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
 
   build:
     name: macOS arm64 build
@@ -95,11 +143,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-build-ReleaseSafe-baseline
 
       # The E2E shards run this binary on other runners, so build for the
       # baseline CPU rather than the build runner's.
@@ -272,8 +321,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | shasum -a 256 -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
 

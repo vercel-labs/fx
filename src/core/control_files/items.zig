@@ -69,6 +69,7 @@ pub const guarded_settings_keys = [_][]const u8{
     "additional_directories",
     "skill_symlink_authorities",
     "yolo_acknowledged",
+    "gateway_endpoint",
 };
 
 /// The one key fx reads from `~/.claude/settings.json`.

@@ -30,7 +30,7 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Al
         .body => |body| body,
         .failure => |failure| return .{ .failure = failure },
     };
-    defer alloc.free(body);
+    defer secret.zeroAndFree(alloc, body);
     const catalog = builtin_gateway.parseModelCatalogForView(alloc, body, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = .{ .category = .malformed_response } };
@@ -79,8 +79,29 @@ test "a catalog fetch through the host gives back wiped every block that held it
     try scan.expectWiped();
 }
 
+test "FXC-4107: a host catalog body that quotes a secret goes back wiped, also each block it outgrew" {
+    const credentials = @import("../core/auth/credentials.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const FakeTransport = @import("host_transport_testing.zig").FakeTransport;
+    // The secret is in a field the catalog does not keep, so only the body
+    // holds it, and the body outgrows the 16 KiB read, so it moves as it grows.
+    const padding: [40_000]u8 = @splat('x');
+    const body = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
+    var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = body }} };
+    defer fake.deinit();
+    var transport = fake.transport();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try provider(&transport).fetch(scan.allocator(), .{
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+        .endpoint = builtin_gateway.models_path,
+    });
+    if (result == .catalog) model_catalog.freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+    try scan.expectWiped();
+}
+
 pub const GetResult = union(enum) {
-    /// Owned by the caller.
+    /// Owned by the caller, who frees it with `secret.zeroAndFree`: it can
+    /// quote a credential the request carried.
     body: []u8,
     failure: model_catalog.Failure,
 };
@@ -113,9 +134,12 @@ pub fn get(
     }
     const http_status = host_stream.httpStatus(status) orelse return .{ .failure = .{ .category = .transport } };
     if (http_status != .ok) return .{ .failure = model_catalog.failureForHttpStatus(http_status) };
+    // The body can quote the credential too, so it grows through the same
+    // wiping allocator, and its read buffer is zeroed.
     var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(alloc);
+    defer body.deinit(wiping.allocator());
     var chunk: [16 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
         const count = transport.next_fn(transport.context, handle, &chunk);
@@ -124,9 +148,9 @@ pub fn get(
         if (count == 0) break;
         const size: usize = @intCast(count);
         if (size > chunk.len or size > max_bytes -| body.items.len) return .{ .failure = .{ .category = .resource_exhausted } };
-        try body.appendSlice(alloc, chunk[0..size]);
+        try body.appendSlice(wiping.allocator(), chunk[0..size]);
     }
-    return .{ .body = try body.toOwnedSlice(alloc) };
+    return .{ .body = try body.toOwnedSlice(wiping.allocator()) };
 }
 
 fn cancelled(cancel_flag: ?*std.atomic.Value(bool)) bool {
@@ -247,6 +271,7 @@ test "catalog sends an fx login team as teamId and other teams in the team heade
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.url});
         var recorder: RecordingTransport = .{};
         var transport: host_stream.Transport = .{
             .context = &recorder,

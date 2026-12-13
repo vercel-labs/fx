@@ -178,7 +178,7 @@ const KeyChoice = struct {
 
 /// The keys that say where fx sends prompts. Without them fx sends to its default, the Gateway, which neither side may
 /// have allowed, so a difference in any of them holds every request instead.
-const destination_keys = [_][]const u8{ "provider", "providers", "review_model" };
+const destination_keys = [_][]const u8{ "provider", "providers", "review_model", "gateway_endpoint" };
 
 fn isDestinationKey(key: []const u8) bool {
     for (destination_keys) |name| if (std.mem.eql(u8, key, name)) return true;

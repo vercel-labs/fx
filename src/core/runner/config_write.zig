@@ -9,6 +9,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const local_time = @import("../shared/local_time.zig");
 const remote_slot = @import("remote_slot.zig");
@@ -119,7 +120,7 @@ fn writeUnderLock(
 
     const text = readConfigText(arena, sandbox) catch |err| switch (err) {
         error.OutOfMemory => return failed(.write_failed),
-        else => return invalid(alloc, "{s}: could not be read: {s}", .{ config_path, @errorName(err) }),
+        else => return invalid(alloc, "{s}: could not be read: {f}", .{ config_path, error_words.of(err) }),
     };
 
     var diagnostic: config.Diagnostic = .{};
@@ -484,6 +485,29 @@ test "invalid JSON is refused as invalid, and the file is not overwritten" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     try testing.expectEqualStrings("{not json", try readConfig(arena_state.allocator(), tmp.dir));
+}
+
+test "a config file fx can't read is refused with the reason in words, and the file is not overwritten" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    const large = try alloc.alloc(u8, config.max_bytes + 1);
+    defer alloc.free(large);
+    @memset(large, ' ');
+    try putConfig(tmp.dir, large);
+
+    const result = writeOnce(alloc, fx_home, config.absent_fingerprint, testDestination());
+    try testing.expect(result == .invalid);
+    defer alloc.free(result.invalid);
+    try testing.expect(std.mem.endsWith(u8, result.invalid, "/sandbox/config.json: could not be read: the file is too large"));
+
+    // The file is past the limit `readConfig` reads, so the check reads it with room for one more byte.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const after = try tmp.dir.readFileAlloc(testing.io, "fxhome/sandbox/config.json", arena_state.allocator(), .limited(config.max_bytes + 2));
+    try testing.expectEqualSlices(u8, large, after);
 }
 
 test "a key other than remote that changed after load is E14, and the file is not overwritten" {

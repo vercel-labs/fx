@@ -392,10 +392,10 @@ export function hasEmptyComposer(pane: string): boolean {
 }
 
 const LIVE_TURN_STATUS_ROW =
-  /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+  /^(?:•\s+|\s*)(?:Working|Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
 // The row of a prompt that waits to start, or of a turn that waits for the model list, with its seconds (`Name.words` in src/core/wait/wait.zig).
 const LIVE_WAIT_ROW =
-  /^(?:•\s+|\s*)(?:Starting|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
+  /^(?:•\s+|\s*)(?:Working|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -1081,8 +1081,8 @@ const liveSessions = new Set<TmuxSession>();
 
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
-/// `launchScript` instead of `tmuxCommand`, so large environments (such as a
-/// runner's full `process.env` passed through `fxChildEnv`) never exceed
+/// `launchScript` instead of `tmuxCommand`, so a large environment that a test
+/// gives TmuxSession, such as the many variables of a CI runner, never exceeds
 /// tmux's 16 KiB `MAX_IMSGSIZE` command limit. Credentials stay in
 /// `sessionEnvArgs` (`-e KEY=VALUE`) only and never appear in `launchScript`
 /// or `tmuxCommand`.
@@ -2089,6 +2089,38 @@ export class TmuxSession {
     rmSync(this.launchScriptPath, { force: true });
   }
 
+  /// kill(), at the end of a run. `running` holds the session names each
+  /// server listed, read once per server, so a session that already ended,
+  /// such as one a test quit, costs no tmux call. A server whose list failed
+  /// for another reason than being gone holds null, and each of its sessions
+  /// is closed with kill().
+  async killAtRunEnd(running: Map<string, ReadonlySet<string> | null>): Promise<void> {
+    let names = running.get(this.server);
+    if (names === undefined) {
+      names = this.listedSessionNames();
+      running.set(this.server, names);
+    }
+    if (names === null || names.has(this.name)) return this.kill();
+    liveSessions.delete(this);
+    this.killed = true;
+    rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
+  }
+
+  /// The names of the sessions the server runs: none when the server is
+  /// gone, and null when tmux failed for another reason or listed nothing,
+  /// which say nothing about them: a server that runs no session exits.
+  private listedSessionNames(): ReadonlySet<string> | null {
+    try {
+      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
+      if (listed.trim() === "") return null;
+      return new Set(listed.split("\n").filter((name) => name !== ""));
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+      return tmuxReportsServerGone(stderr) ? new Set() : null;
+    }
+  }
+
   /// Closes the session's pane, as a closed terminal window does: tmux hangs
   /// up the pane's program.
   killPane(): void {
@@ -2120,8 +2152,13 @@ export class TmuxSession {
 
 /// Ends every session that is still running. The test preload calls this once
 /// per run, so a test whose body outlives its timeout cannot leave fx behind.
+/// A session a test quit stays in `liveSessions`, and a file can leave more
+/// than a hundred, so each server is listed once and only the sessions still
+/// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
+/// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
 export async function killLiveTmuxSessions(): Promise<void> {
-  for (const session of [...liveSessions]) await session.kill();
+  const running = new Map<string, ReadonlySet<string> | null>();
+  for (const session of [...liveSessions]) await session.killAtRunEnd(running);
 }
 
 export function shellQuote(value: string): string {

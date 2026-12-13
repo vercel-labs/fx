@@ -26,6 +26,7 @@ Match(o) ==
 StepFor(o) ==
     CASE o.op = "set"    -> DoSet(o.arg)
       [] o.op = "legacy" -> DoLegacy(o.arg)
+      [] o.op \in MidOps -> MidTurn(o.op, o.arg)
       [] o.op = "prompt" -> Prompt
       [] o.op = "resume" -> Resume
       [] o.op = "fresh"  -> Fresh

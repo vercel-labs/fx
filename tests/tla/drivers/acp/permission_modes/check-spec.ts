@@ -124,6 +124,41 @@ const MUTANTS: Mutant[] = [
     expect: "PromptEnforcesMode",
   },
   {
+    id: "mid-turn-captured",
+    note: "a turn's tool steps keep the mode the turn started in (fx before the mid-turn fix)",
+    from: `StepEnforce(Capped(next, ceil'))`,
+    to: `StepEnforce(Capped(cur, ceil'))`,
+    expect: "ToolStepEnforcesMode",
+  },
+  {
+    id: "mid-turn-config-refused",
+    note: "set_config_option refuses a mode change while a turn runs (fx before the mid-turn fix)",
+    from: `LET ok == v \\in Modes\n        next`,
+    to: `LET ok == v \\in Modes /\\ kind # "midset"\n        next`,
+    expect: "UnknownRejected",
+  },
+  {
+    id: "mid-turn-choice-keeps-cap",
+    note: "a choice during a turn leaves the cap an outside narrowing set",
+    from: `ceil' = IF ok /\\ chk.c # "none" THEN Wider(chk.c, v) ELSE chk.c`,
+    to: `ceil' = chk.c`,
+    expect: "ChoiceTakesEffect",
+  },
+  {
+    id: "mid-turn-not-asked",
+    note: "a turn with a change during it skips the question about an outside change",
+    from: `IN IF AskNow THEN Asked(Enforce(mode))`,
+    to: `IN IF FALSE THEN Asked(Enforce(mode))`,
+    expect: "ToolStepEnforcesMode",
+  },
+  {
+    id: "mid-turn-skips-check",
+    note: "a turn with a change during it runs no check, so an outside change is neither put back nor capped",
+    from: `chk == TurnCheck`,
+    to: `chk == [p |-> profile, a |-> acc, c |-> ceil]`,
+    expect: "RejectedChangesNothing",
+  },
+  {
     id: "rejection-changes-mode",
     note: "a rejected change still switches the session",
     from: `ELSE /\\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)\n         /\\ UNCHANGED <<profile, acc, ceil, cur, saved>>`,
@@ -133,8 +168,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "narrowing-not-capped",
     note: "an outside narrowing is accepted but does not cap the open session",
-    from: `/\\ ceil' = Lowered(Eff(profile))`,
-    to: `/\\ ceil' = ceil`,
+    from: `c |-> Lowered(Eff(profile))]`,
+    to: `c |-> ceil]`,
     expect: "NarrowingCapsAtOnce",
   },
   {
@@ -147,15 +182,15 @@ const MUTANTS: Mutant[] = [
   {
     id: "widening-accepted-at-turn",
     note: "the turn's check accepts an outside widening instead of putting it back",
-    from: `[] OTHER -> /\\ profile' = acc\n                  /\\ UNCHANGED <<acc, ceil>>`,
-    to: `[] OTHER -> /\\ acc' = profile\n                  /\\ UNCHANGED <<profile, ceil>>`,
+    from: `[] OTHER -> [p |-> acc, a |-> acc, c |-> ceil]`,
+    to: `[] OTHER -> [p |-> profile, a |-> profile, c |-> ceil]`,
     expect: "AcceptedRisesOnlyByChoice",
   },
   {
     id: "widening-not-put-back",
     note: "the client declines a widening but the file keeps it",
-    from: `[] OTHER -> /\\ profile' = acc\n`,
-    to: `[] OTHER -> /\\ profile' = profile\n`,
+    from: `[] OTHER -> [p |-> acc,`,
+    to: `[] OTHER -> [p |-> profile,`,
     expect: "WideningPutBack",
   },
   {
@@ -168,8 +203,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "not-now-puts-back",
     note: "after an uncertain start a declined widening is put back, as fx did before Not now",
-    from: `[] unsure -> UNCHANGED <<profile, acc, ceil>>`,
-    to: `[] unsure -> /\\ profile' = acc\n                  /\\ UNCHANGED <<acc, ceil>>`,
+    from: `[] unsure -> [p |-> profile,`,
+    to: `[] unsure -> [p |-> acc,`,
     expect: "NotNowWritesNothing",
   },
   {
@@ -199,7 +234,7 @@ const SPEC_FILES = ["AcpPermissionModes.tla", "MCAcpPermissionModes.tla", "MCAcp
 const ACTION_PROPERTIES = new Set([
   "RejectedChangesNothing", "PromptEnforcesMode", "NarrowingCapsAtOnce", "WideningPutBack",
   "OutsideWideningNeverRaises", "FullAccessOnlyByChoice", "NotNowWritesNothing",
-  "AcceptedRisesOnlyByChoice", "UnattributedChangeHeld",
+  "AcceptedRisesOnlyByChoice", "UnattributedChangeHeld", "ToolStepEnforcesMode",
 ]);
 
 /// Checks a mutant against its target property alone, so a kill shows that

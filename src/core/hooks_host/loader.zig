@@ -9,6 +9,7 @@ const control_files = @import("../control_files/control_files.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const max_file_bytes = 1024 * 1024;
@@ -507,7 +508,7 @@ const Builder = struct {
                 return false;
             },
             .failed => |err| {
-                try self.problemFormat(file_path, "", "could not read this file: {s}", .{@errorName(err)});
+                try self.problemFormat(file_path, "", "could not read this file: {f}", .{error_words.of(err)});
                 return false;
             },
         };
@@ -517,7 +518,12 @@ const Builder = struct {
         var kept = false;
         defer if (!kept) parsed.deinit(self.alloc);
         for (parsed.diagnostics) |diagnostic| {
-            try self.problem(file_path, diagnostic.where, diagnostic.message);
+            // The engine keeps the error behind a problem; fx says it in words here.
+            if (diagnostic.cause) |cause| {
+                try self.problemFormat(file_path, diagnostic.where, "{s}: {f}", .{ diagnostic.message, error_words.of(cause) });
+            } else {
+                try self.problem(file_path, diagnostic.where, diagnostic.message);
+            }
         }
         // The problems hold their own copies now; drop the file's.
         for (parsed.diagnostics) |diagnostic| {
@@ -1212,6 +1218,30 @@ test "problems from the hook files pass through" {
     try std.testing.expectEqualStrings("unknown event \"Nope\"", snapshot.problems[0].message);
 }
 
+test "a hook file that loops through links, or is not JSON, is a problem said in words" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        try fixture.tmp.dir.createDirPath(io, "workspace/.fx");
+        try fixture.tmp.dir.symLink(io, "hooks.json", "workspace/.fx/hooks.json", .{});
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
+        try std.testing.expectEqualStrings("could not read this file: the path loops through links", snapshot.problems[0].message);
+    }
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        try writeProject(alloc, &fixture, "{not json");
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
+        try std.testing.expectEqualStrings("not valid JSON: syntax error", snapshot.problems[0].message);
+    }
+}
+
 test "hooks loader reports a problem when a candidate parent or ancestor is a regular file" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -1250,7 +1280,7 @@ test "hooks loader reports a problem when a candidate parent or ancestor is a re
         defer snapshot.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
         try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
-        try std.testing.expectEqualStrings("could not read this file: NotDir", snapshot.problems[0].message);
+        try std.testing.expectEqualStrings("could not read this file: a part of the path is not a folder", snapshot.problems[0].message);
     }
 
     // Regular file in place of higher ancestor (`workspace` itself).
@@ -1268,7 +1298,7 @@ test "hooks loader reports a problem when a candidate parent or ancestor is a re
         defer snapshot.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
         try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
-        try std.testing.expectEqualStrings("could not read this file: NotDir", snapshot.problems[0].message);
+        try std.testing.expectEqualStrings("could not read this file: a part of the path is not a folder", snapshot.problems[0].message);
     }
 }
 

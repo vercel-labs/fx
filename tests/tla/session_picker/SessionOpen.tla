@@ -673,8 +673,8 @@ ThemeChange ==
 
 (* The person shows another instance, and later this one again. Leaving  *)
 (* the screen closes the picker and drops its open first, as two Esc     *)
-(* presses do (`closeComposerMenusOf` in `AgentsRuntime.show`), unless  *)
-(* `keeps` plants the bug.                                                 *)
+(* presses do (`closeFooterMenusForSwitch` in `AgentsRuntime.show`),     *)
+(* unless `keeps` plants the bug.                                        *)
 LeaveScreen(keeps) ==
     /\ hidden' = TRUE
     /\ IF pickerOpen /\ ~keeps

@@ -40,11 +40,18 @@
 (*  - A prompt is enforced by the session's mode, lowered to the cap: ask  *)
 (*    asks the client, auto sends the action to fx's automatic reviewer,   *)
 (*    and full access runs it without asking.                              *)
+(*  - A change while a prompt runs, through either method, applies as one *)
+(*    between prompts does, after the turn's own check, and the turn's     *)
+(*    next tool step is enforced by the new mode, lowered to the cap: each *)
+(*    tool step reads the session's mode as it is then.                    *)
 (*  - Mode option values carry only ACP's fields (value, name,             *)
 (*    description, _meta).                                                 *)
 (*                                                                         *)
 (* `last` is what the client observes for the latest step; `stored` is    *)
 (* the profile's saved mode read back from settings.json after the step.  *)
+(*                                                                         *)
+(* MidTurn is one prompt whose model reply waits while the client sends   *)
+(* the change; the reply's tool call is the turn's next tool step.         *)
 (*                                                                         *)
 (* Assumptions: one fx acp process at a time drives one active session;   *)
 (* other fx processes may save a mode between steps (External); resume    *)
@@ -59,6 +66,7 @@ CONSTANTS Profiles,  \* saved modes a run may start from: Modes \cup {"unset"}
 ModeSeq == <<"auto", "ask", "full-access">>
 Modes == {ModeSeq[k] : k \in 1..Len(ModeSeq)}
 ModesCsv == "auto,ask,full-access"
+MidOps == {"midset", "midlegacy"}
 NamesCsv == "Auto,Ask,Full access"
 DefaultMode == "auto"
 
@@ -176,12 +184,18 @@ AcceptNarrowing ==
 \* The check at the start of a turn. A widening is put to the client, which
 \* declines, so fx puts the file back as accepted. After an uncertain start
 \* nothing is accepted, and a decline is Not now: nothing is written.
+\* What it leaves: the saved mode on disk (p), the accepted mode (a), and
+\* the cap (c).
+TurnCheck ==
+    CASE profile = acc -> [p |-> profile, a |-> acc, c |-> ceil]
+      [] unsure -> [p |-> profile, a |-> acc, c |-> ceil]
+      [] Narrows(acc, profile) -> [p |-> profile, a |-> profile, c |-> Lowered(Eff(profile))]
+      [] OTHER -> [p |-> acc, a |-> acc, c |-> ceil]
+
 CheckAtTurn ==
-    CASE profile = acc -> UNCHANGED <<profile, acc, ceil>>
-      [] unsure -> UNCHANGED <<profile, acc, ceil>>
-      [] Narrows(acc, profile) -> AcceptNarrowing
-      [] OTHER -> /\ profile' = acc
-                  /\ UNCHANGED <<acc, ceil>>
+    /\ profile' = TurnCheck.p
+    /\ acc' = TurnCheck.a
+    /\ ceil' = TurnCheck.c
 
 \* The check at session/new. A widening stays held until the next turn.
 CheckAtSession ==
@@ -215,6 +229,30 @@ TurnMode == IF unsure THEN "ask" ELSE Capped(cur, ceil')
 PromptEnforce ==
     IF AskNow THEN Asked(Enforce(TurnMode))
     ELSE Enforce(TurnMode)
+
+\* How a turn's tool step in mode m is handled, after the turn's question
+\* about a change, if it asked one.
+StepEnforce(m) ==
+    LET mode == IF unsure THEN "ask" ELSE m
+    IN IF AskNow THEN Asked(Enforce(mode)) ELSE Enforce(mode)
+
+\* A prompt whose model reply waits while the client changes the mode with
+\* session/set_config_option (midset) or session/set_mode (midlegacy). The
+\* turn's check runs first, as in Prompt. The change then applies as
+\* SetConfig and SetLegacy apply it, and the reply's tool call is enforced in
+\* the mode the session has at that step.
+MidTurn(kind, v) ==
+    LET ok == v \in Modes
+        next == IF ok THEN v ELSE cur
+        chk == TurnCheck
+    IN /\ cur' = next
+       /\ profile' = IF ok THEN v ELSE chk.p
+       /\ acc' = IF ok /\ ~unsure THEN v ELSE chk.a
+       /\ ceil' = IF ok /\ chk.c # "none" THEN Wider(chk.c, v) ELSE chk.c
+       /\ saved' = TRUE
+       /\ last' = Obs(kind, v, ok, FALSE, NoView, StepEnforce(Capped(next, ceil')), profile')
+       /\ declined' = IF unsure /\ profile # acc THEN profile ELSE declined
+       /\ UNCHANGED unsure
 
 Prompt ==
     /\ CheckAtTurn
@@ -272,6 +310,7 @@ DoStatus == Status /\ UNCHANGED <<unsure, declined>>
 
 Next ==
     \/ \E v \in Values : DoSet(v) \/ DoLegacy(v)
+    \/ \E v \in Values, kind \in MidOps : MidTurn(kind, v)
     \/ \E v \in Modes : DoExternal(v)
     \/ Prompt
     \/ Resume
@@ -296,7 +335,7 @@ AskedTable == [m \in Modes |->
                   ELSE "asked/ran"]
 
 SessionOps == {"new", "resume", "fresh"}
-ChangeOps == {"set", "legacy"}
+ChangeOps == {"set", "legacy"} \cup MidOps
 
 ListsExactlyCliModes ==
     last.hasView =>
@@ -349,13 +388,26 @@ TypeOK ==
     /\ declined \in Modes \cup {"unset", "none"}
 
 \* A rejected change leaves the session, the profile and the guard as they were.
+\* One during a turn leaves only what the turn's own check does.
 RejectedChangesNothing ==
-    [][(last'.op \in ChangeOps /\ ~last'.ok) => UNCHANGED <<profile, acc, ceil, cur>>]_vars
+    [][(last'.op \in ChangeOps /\ ~last'.ok) =>
+           /\ cur' = cur
+           /\ last'.op \in MidOps \/ UNCHANGED <<profile, acc, ceil>>
+           /\ last'.op \in MidOps => /\ profile' = TurnCheck.p
+                                     /\ acc' = TurnCheck.a
+                                     /\ ceil' = TurnCheck.c]_vars
 
 \* A prompt's handling matches the mode its actions use, after one question
 \* about a widening.
 PromptEnforcesMode ==
     [][last'.op = "prompt" =>
+           last'.enforce = IF AskNow THEN AskedTable[Enforced']
+                           ELSE EnforceTable[Enforced']]_vars
+
+\* A change during a turn applies at the turn's next tool step, lowered to
+\* the cap, after the turn's one question about a change.
+ToolStepEnforcesMode ==
+    [][last'.op \in MidOps =>
            last'.enforce = IF AskNow THEN AskedTable[Enforced']
                            ELSE EnforceTable[Enforced']]_vars
 

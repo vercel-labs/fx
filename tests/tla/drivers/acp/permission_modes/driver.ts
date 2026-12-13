@@ -23,7 +23,7 @@ const UNKNOWN = ["code", "yolo"];
 const PROFILES = ["unset", ...MODES];
 
 type PlanOp =
-  | { op: "set" | "legacy" | "other"; value: string }
+  | { op: "set" | "legacy" | "other" | "midset" | "midlegacy"; value: string }
   | { op: "prompt" }
   | { op: "resume" }
   | { op: "fresh" }
@@ -35,6 +35,9 @@ type Plan = { name: string; profile: string; ops: PlanOp[] };
 const set = (value: string): PlanOp => ({ op: "set", value });
 const legacy = (value: string): PlanOp => ({ op: "legacy", value });
 const other = (value: string): PlanOp => ({ op: "other", value });
+// A prompt whose model reply waits while the client changes the mode.
+const midset = (value: string): PlanOp => ({ op: "midset", value });
+const midlegacy = (value: string): PlanOp => ({ op: "midlegacy", value });
 const P: PlanOp = { op: "prompt" };
 const R: PlanOp = { op: "resume" };
 const F: PlanOp = { op: "fresh" };
@@ -73,6 +76,16 @@ const DIRECTED: Plan[] = [
   // choice lifts the cap.
   { name: "d10-choice-lifts-cap", profile: "full-access",
     ops: [P, other("ask"), P, set("full-access"), P, other("auto"), P, legacy("full-access"), P, N, P] },
+  // A change while the model answers applies at the turn's next tool step,
+  // through either method, up and down (the T3 Code report).
+  { name: "d8-mid-turn", profile: "ask",
+    ops: [midlegacy("full-access"), P, midset("ask"), P, midset("auto"), midlegacy("code"), midset("yolo"), R, midlegacy("ask"), P] },
+  // A change during a turn runs after the turn's check: the person's choice
+  // lifts a cap, a widening is asked about and put back before the choice,
+  // and after an uncertain start the choice saves the file but every action
+  // stays held.
+  { name: "d12-mid-turn-guard", profile: "full-access",
+    ops: [P, other("ask"), midset("auto"), other("full-access"), midlegacy("ask"), P, other("full-access"), R, midset("auto"), P] },
 ];
 
 function mulberry32(seed: number) {
@@ -93,6 +106,7 @@ function randomPlans(count: number, steps: number, seed: number): Plan[] {
     () => set(pick(MODES)), () => set(pick(MODES)), () => set(pick(MODES)), () => set(pick(UNKNOWN)),
     () => legacy(pick(MODES)), () => legacy(pick(MODES)), () => legacy(pick(UNKNOWN)),
     () => other(pick(MODES)), () => N, () => S,
+    () => midset(pick(MODES)), () => midlegacy(pick(MODES)), () => midset(pick(UNKNOWN)),
     () => P, () => P, () => P, () => R, () => F,
   ];
   // fx saves a chat at its first turn, so resume only follows a prompt in
@@ -104,7 +118,7 @@ function randomPlans(count: number, steps: number, seed: number): Plan[] {
     const ops = Array.from({ length: steps }, () => {
       const op = pick(weighted)();
       const chosen = op.op === "resume" && !prompted ? P : op;
-      if (chosen.op === "prompt") prompted = true;
+      if (chosen.op === "prompt" || chosen.op === "midset" || chosen.op === "midlegacy") prompted = true;
       if (chosen.op === "fresh" || chosen.op === "new") prompted = false;
       return chosen;
     });
@@ -151,6 +165,19 @@ async function runPlan(plan: Plan, worktree: string, helpers: Awaited<ReturnType
             op: "legacy", arg: step.value, ok: !response.error, hasView: false, view: NO_VIEW,
             enforce: "none", stored: fixture.stored(),
             detail: response.error ? { error: response.error } : { result: response.result ?? null },
+          });
+          break;
+        }
+        case "midset":
+        case "midlegacy": {
+          const value = step.value;
+          const probe = await fixture.probeMidTurn(sessionId, (client) => step.op === "midset"
+            ? client.call("session/set_config_option", { sessionId, configId: "mode", value })
+            : client.call("session/set_mode", { sessionId, modeId: value }));
+          observations.push({
+            op: step.op, arg: value, ok: !probe.change?.error, hasView: false, view: NO_VIEW,
+            enforce: probe.enforce, stored: fixture.stored(),
+            detail: { ...probe.detail, change: probe.change?.error ?? null, prompt_ok: probe.ok },
           });
           break;
         }
