@@ -218,10 +218,14 @@ const RowStarts = struct {
 threadlocal var test_wrap_steps: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
+/// How many digits `footnotePrefix` has read in tests.
+threadlocal var test_footnote_digit_steps: usize = 0;
 
 /// Tests turn this off to wrap a run of tabs past a row's end one tab at a
 /// time, as the wrap and the scan of a line's leading blanks did before they
-/// stepped over the run (FXC-4034, FXC-4178), so a test can compare the two.
+/// stepped over the run (FXC-4034, FXC-4178), and to step over a dropped run
+/// of blanks and a rest of a line's blanks one at a time (FXC-4277), so a
+/// test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
 
 /// With a `row_limit`, the wrap stops once it has started the row after the
@@ -308,7 +312,7 @@ fn wrapAssistantTextWithBaseGutter(
     var at_line_marker = true;
     var rest_scans: RestOfLineScans = .{};
     if (!literal_command) {
-        const line = proseLineStart(text, 0, col, cols, content_cols, too_wide);
+        const line = try proseLineStart(text, 0, col, cols, content_cols, too_wide, checkpoint);
         continuation = line.continuation;
         drop_blank = line.drop;
         marker_text_start = line.text_start;
@@ -398,7 +402,7 @@ fn wrapAssistantTextWithBaseGutter(
             at_line_marker = true;
             zero_width_run_bytes = 0;
             if (!literal_command) {
-                const line = proseLineStart(text, i, col, cols, content_cols, too_wide);
+                const line = try proseLineStart(text, i, col, cols, content_cols, too_wide, checkpoint);
                 continuation = line.continuation;
                 drop_blank = line.drop;
                 marker_text_start = line.text_start;
@@ -408,7 +412,7 @@ fn wrapAssistantTextWithBaseGutter(
         }
         if (ch == '\t') {
             if (drop_blank.holds(i)) {
-                i += 1;
+                i = try droppedBlanksEnd(text, i, drop_blank, source_map == null, rest_scans, checkpoint);
                 continue;
             }
             try startRowText(alloc, &out, base_gutter, sgr, literal, hyperlink, &row_has_content, &link_due);
@@ -446,7 +450,10 @@ fn wrapAssistantTextWithBaseGutter(
 
         const unit = display_width.displayUnitAt(text, i);
         if (drop_blank.holds(i) and (ch == ' ' or unit.cell_width == 0)) {
-            i += @max(unit.byte_len, 1);
+            i = if (ch == ' ')
+                try droppedBlanksEnd(text, i, drop_blank, source_map == null, rest_scans, checkpoint)
+            else
+                i + @max(unit.byte_len, 1);
             continue;
         }
         const w_usize = unit.cell_width;
@@ -1294,7 +1301,8 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
     while (i < text.len and text[i] != '\n' and text[i] != '\r') {
         if (builtin.is_test) test_rest_of_line_steps += 1;
         if (text[i] == ' ' or text[i] == '\t') {
-            i += 1;
+            // A run of blanks goes in one step (FXC-4277).
+            i = if (!builtin.is_test or test_skip_tab_runs) std.mem.findNonePos(u8, text, i, " \t") orelse text.len else i + 1;
             continue;
         }
         const step = noCellStep(text, i) orelse return .{ .end = i, .no_cell = false, .marks = marks };
@@ -1343,6 +1351,25 @@ const BlankDrop = struct {
     }
 };
 
+/// Where the wrap goes on after the dropped space or tab at `start`. A
+/// dropped blank draws nothing, so a wrap with no source map, which would
+/// record each one, steps over the run of spaces and tabs that `drop` holds
+/// at once. The run's bytes still count as work, past the first, which the
+/// loop's tick took (R2.1, FXC-4277).
+fn droppedBlanksEnd(
+    text: []const u8,
+    start: usize,
+    drop: BlankDrop,
+    no_source_map: bool,
+    rest_scans: RestOfLineScans,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !usize {
+    if (!no_source_map or (builtin.is_test and !test_skip_tab_runs)) return start + 1;
+    const end = @max(@min(std.mem.findNonePos(u8, text, start, " \t") orelse text.len, drop.until), start + 1);
+    try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(start + 1, end));
+    return end;
+}
+
 /// How the prose line at `line_start` lays out: the indent of its rows after
 /// the first, and the blanks at its text's start that make no row. A marker
 /// wider than the row wraps, so its text starts at a column that only the
@@ -1354,13 +1381,33 @@ const BlankDrop = struct {
 /// marker's, so no wrap breaks there (FXC-4136).
 const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null, marker_end: usize };
 
-fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, content_cols: u16, too_wide: TooWide) ProseLineStart {
+/// The scans of the line's marker or prose indent, and of the blanks after
+/// it, count as work, each once it ends, so a key pressed while they read a
+/// long marker or run of blanks stops the wrap before the next scan reads it
+/// again (R2.1, FXC-4277).
+fn proseLineStart(
+    text: []const u8,
+    line_start: usize,
+    col: u16,
+    cols: u16,
+    content_cols: u16,
+    too_wide: TooWide,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !ProseLineStart {
     const continuation = assistantContinuation(text, line_start);
     const line_text = lineTextStart(text, line_start, continuation);
-    if (@as(usize, col) + line_text.width > @as(usize, cols) + 1 and leftOutMarker(text, line_start) == null) {
-        return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index, .marker_end = line_text.index };
+    const prefix_len = if (continuation) |prefix| switch (prefix) {
+        .prose_indent => |width| width,
+        else => line_text.index - line_start,
+    } else 0;
+    try build_checkpoint.consume(checkpoint, prefix_len);
+    if (@as(usize, col) + line_text.width > @as(usize, cols) + 1) {
+        const marker = leftOutMarker(text, line_start) orelse
+            return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index, .marker_end = line_text.index };
+        try build_checkpoint.consume(checkpoint, marker.end - line_start);
     }
     const drop = lineStartBlankDrop(text, line_text, col, cols, content_cols, too_wide);
+    try build_checkpoint.consume(checkpoint, drop.until - drop.from);
     // The drop takes the spaces that a prose indent counts, so the line's
     // text starts its first row, and the rows after it take no indent
     // either (FXC-3993). A drop of only the marks before those spaces
@@ -2020,6 +2067,7 @@ fn footnotePrefix(text: []const u8, start: usize) ?MarkerPrefix {
 
     var digits: usize = 0;
     while (i < text.len and text[i] >= '0' and text[i] <= '9') {
+        if (builtin.is_test) test_footnote_digit_steps += 1;
         digits += 1;
         i += 1;
         i = skipPacerDimReassertions(text, i);
@@ -3598,6 +3646,109 @@ test "a prose wrap and a line's leading blanks step over a run of tabs past the 
         errdefer std.debug.print("{t} at {d} columns, tail {f}: {d} steps for 100 tabs, {d} for 100000\n", .{ wrap, cols, std.zig.fmtString(tail), steps[0], steps[1] });
         try std.testing.expectEqual(steps[0], steps[1]);
     };
+}
+
+// From #5938's review (FXC-4277): a prose wrap with no source map stepped one
+// byte at a time over the blanks that a line's start drops, here tabs before
+// a mark, spaces after one, and tabs after a bullet.
+test "a prose wrap steps over a run of blanks that a line's start drops at once" {
+    const alloc = std.testing.allocator;
+    const Wrap = enum { plain, transcript };
+    const Run = struct { lead: []const u8, blank: u8, tail: []const u8 };
+    const runs = [_]Run{
+        .{ .lead = "", .blank = '\t', .tail = "\u{301}xyz" },
+        .{ .lead = "\u{301}", .blank = ' ', .tail = "xyz" },
+        .{ .lead = "\x1b[2m\xe2\x80\xa2 \x1b[22m", .blank = '\t', .tail = "\u{301}x\nabc" },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (std.enums.values(Wrap)) |wrap| for (runs) |run| for ([_]u16{ 10, 20, 80 }) |cols| {
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |blank_count, index| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, run.lead);
+            try text.appendNTimes(alloc, run.blank, blank_count);
+            try text.appendSlice(alloc, run.tail);
+            const before = test_wrap_steps;
+            switch (wrap) {
+                .plain => alloc.free(try wrapAssistantText(alloc, text.items, cols)),
+                .transcript => alloc.free(try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null)),
+            }
+            steps[index] = test_wrap_steps - before;
+        }
+        errdefer std.debug.print("{t} at {d} columns, run {f}: {d} steps for 100 blanks, {d} for 100000\n", .{ wrap, cols, std.zig.fmtString(run.lead), steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+// From #5938's review (FXC-4277): the scan of a line's rest after a space that
+// wraps stepped one byte at a time over the blanks after it.
+test "the scan of a line's rest after a wrapping space steps over a run of blanks at once" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "x", "\u{301}", "\t\u{301}x", "\nabc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (tails) |tail| for ([_]u16{ 10, 20, 80 }) |cols| {
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |blank_count, index| {
+            // The row's text ends at its last column, so the first space wraps.
+            text.clearRetainingCapacity();
+            try text.appendNTimes(alloc, 'a', cols - gutterWidth(cols));
+            try text.appendNTimes(alloc, ' ', blank_count);
+            try text.appendSlice(alloc, tail);
+            const before = test_rest_of_line_steps;
+            alloc.free(try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null));
+            steps[index] = test_rest_of_line_steps - before;
+        }
+        errdefer std.debug.print("at {d} columns, tail {f}: {d} steps for 100 blanks, {d} for 100000\n", .{ cols, std.zig.fmtString(tail), steps[0], steps[1] });
+        try std.testing.expect(steps[0] > 0);
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+// From #5949's review (FXC-4277): the scans of a line's start read a long
+// footnote marker three times, and a long run of blanks twice, before the
+// wrap counted any of it as work, so a key pressed then waited for each
+// scan. Each scan now counts once it ends.
+test "a pending key stops a prose wrap after one scan of a long marker or run of blanks at a line's start" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn pending(context: *anyopaque) bool {
+            _ = context;
+            return true;
+        }
+    };
+    // More than the checkpoint's work between two polls.
+    const run_len = 3 * 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var context: u8 = 0;
+
+    // A footnote marker too wide for the row, which the wrap leaves out.
+    try text.appendSlice(alloc, "\x1b[2m[");
+    try text.appendNTimes(alloc, '1', run_len);
+    try text.appendSlice(alloc, "] \x1b[22mnote");
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const digits_before = test_footnote_digit_steps;
+    try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, 20, &checkpoint));
+    try std.testing.expectEqual(@as(usize, run_len), test_footnote_digit_steps - digits_before);
+
+    // A mark and a run of spaces, the line's prose indent, which the line's
+    // start then drops.
+    text.clearRetainingCapacity();
+    try text.appendSlice(alloc, "\u{301}");
+    try text.appendNTimes(alloc, ' ', run_len);
+    try text.appendSlice(alloc, "word");
+    checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const blanks_before = test_line_start_steps;
+    try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, 20, &checkpoint));
+    try std.testing.expectEqual(@as(usize, 0), test_line_start_steps - blanks_before);
+
+    // The loop's step over a dropped run counts the run's bytes too.
+    text.clearRetainingCapacity();
+    try text.appendNTimes(alloc, '\t', run_len);
+    checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    try std.testing.expectError(error.InputPending, droppedBlanksEnd(text.items, 0, .{ .from = 0, .until = run_len }, true, .{}, &checkpoint));
 }
 
 /// Fails unless each prose wrap of `text` at `cols` columns that has no
