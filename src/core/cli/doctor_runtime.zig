@@ -138,7 +138,8 @@ const CollectOptions = struct {
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
     /// fx's tools, so a rule or a profile that names none of them gets a
-    /// warning; null warns only of a name fx no longer uses.
+    /// warning; null leaves out only the warnings that need that list: a name
+    /// that is none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, for the advice of a rule warning
     /// (`control_names.Known`).
