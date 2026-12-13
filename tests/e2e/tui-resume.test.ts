@@ -52,7 +52,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
-import { tapeBytes } from "./render-lab/joined-stdout";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
 import { writtenBytes, writtenBytesAfterExit } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -227,14 +227,31 @@ function tapesShowed(tapes: readonly string[], texts: readonly string[], framesR
       const screen = grid.join("\n");
       for (const text of texts) if (screen.includes(text)) seen.add(text);
     }
-    for (const frame of readTapeFrames(tape, { ignoreTruncatedTail: true })) {
-      if (frame.kind !== 1) continue;
-      const written = withoutEscapes(frame.payload.toString("utf8"));
-      for (const text of texts) if (written.includes(text)) seen.add(text);
-    }
+    // fx's writes, joined, so a text that two writes split reads whole
+    // (FXC-4165).
+    const joined = joinStdout(readTapeFrames(tape, { ignoreTruncatedTail: true }));
+    const written = withoutEscapes(Buffer.from(joined.text, "binary").toString("utf8"));
+    for (const text of texts) if (written.includes(text)) seen.add(text);
   });
   return texts.filter((text) => seen.has(text));
 }
+
+// FXC-4165: tapesShowed read each write on its own, so a text that two
+// writes split and the second one erased at once showed on no grid and in no
+// write.
+test("tapesShowed finds a text that two writes split and the second one erased", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-tapes-showed-joined-"));
+  try {
+    const text = "Resuming the interrupted request";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: `${text.slice(cut)}\r\x1b[2K` }]));
+      expect({ cut, shown: tapesShowed([tapePath], [text], join(dir, `frames-${cut}`)) }).toEqual({ cut, shown: [text] });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 async function waitForScrollbackOccurrences(
   session: TmuxSession,
