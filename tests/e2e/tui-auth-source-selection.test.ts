@@ -22,6 +22,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readWholeTape } from "./render-lab/tape";
+import { tapeHoldsText } from "./tape-writes";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
@@ -11926,7 +11927,6 @@ tmuxTest(
     expect(existsSync(tracePath)).toBe(true);
     expect(existsSync(tapePath)).toBe(true);
     const trace = readFileSync(tracePath, "utf8");
-    const tape = readFileSync(tapePath);
     for (const secret of [
       LOGIN_TOKEN,
       ENV_TOKEN,
@@ -11936,7 +11936,7 @@ tmuxTest(
       expect(pane).not.toContain(secret);
       expect(readFileSync(stderrPath, "utf8")).not.toContain(secret);
       expect(trace).not.toContain(secret);
-      expect(tape.includes(Buffer.from(secret))).toBe(false);
+      expect(tapeHoldsText(tapePath, secret)).toBe(false);
     }
   },
   60_000,

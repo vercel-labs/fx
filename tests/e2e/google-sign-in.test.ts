@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tapeHoldsText } from "./tape-writes";
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
@@ -1529,10 +1530,9 @@ tmuxTest(
     const pane = await session.capturePane();
     await session.sendText("/quit");
     await session.waitForSessionEnd(TIMEOUT);
-    const tape = readFileSync(tapePath);
     expect(pane).not.toContain(typedKey);
     expect(readFileSync(tracePath, "utf8")).not.toContain(typedKey);
-    expect(tape.includes(Buffer.from(typedKey))).toBe(false);
+    expect(tapeHoldsText(tapePath, typedKey)).toBe(false);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
