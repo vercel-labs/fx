@@ -124,8 +124,11 @@ pub const LateAnswers = struct {
                 continue;
             }
             var delivery: [delivery_bytes]u8 = undefined;
-            const n = std.posix.read(fd, &delivery) catch return .hung_up;
-            if (n == 0) return .hung_up;
+            const n = switch (readDelivery(fd, &delivery)) {
+                .bytes => |count| count,
+                .again => continue,
+                .hung_up => return .hung_up,
+            };
             read_bytes.* += n;
             if (tainted) {
                 // Never its bytes: they may be a secret someone pasted.
@@ -153,6 +156,20 @@ pub const LateAnswers = struct {
         return 0;
     }
 
+    const DeliveryRead = union(enum) { bytes: usize, again, hung_up };
+
+    /// One read(2) of `fd`. A terminal that reads without waiting may have
+    /// nothing although the poll said it had: the loop then waits again, as
+    /// the terminal is still there (vercel-labs/fx#5870 review F3).
+    fn readDelivery(fd: std.posix.fd_t, delivery: []u8) DeliveryRead {
+        const n = std.posix.read(fd, delivery) catch |err| switch (err) {
+            error.WouldBlock => return .again,
+            else => return .hung_up,
+        };
+        if (n == 0) return .hung_up;
+        return .{ .bytes = n };
+    }
+
     /// Nothing more is owed, or fx gives up on it: forgets the answers and
     /// returns the mode to put back. The caller puts it back without
     /// dropping unread input, which holds keys typed after the answers.
@@ -162,6 +179,14 @@ pub const LateAnswers = struct {
         return own;
     }
 };
+
+/// Puts `quiet` on the terminal `fd` at once, without dropping unread input:
+/// an answer that came after the probe's deadline may already wait, and it
+/// is one of the answers now owed, which the read takes (vercel-labs/fx#5870
+/// review B1).
+pub fn holdQuietMode(fd: std.posix.fd_t, quiet: std.posix.termios) !void {
+    try io_mod.tcsetattr(fd, .NOW, quiet);
+}
 
 /// Traces how a read of the owed answers ended, at `at`, and what it dropped.
 pub fn trace(at: []const u8, result: Read) void {
@@ -376,4 +401,49 @@ test "ending forgets the answers and gives back the terminal's own mode once" {
     try testing.expect(back.lflag.ECHO);
     try testing.expect(!answers.owes() and !answers.owed.any());
     try testing.expect(answers.end() == null);
+}
+
+const test_pty = @import("../../core/shared/test_pty.zig");
+
+test "an answer that already waits when the quiet mode starts stays for the late-answer read" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    // The probe's raw mode: the answer waits as bytes, with no line to end.
+    const own = try io_mod.tcgetattr(pty.slave);
+    var raw = own;
+    raw.lflag.ECHO = false;
+    raw.lflag.ICANON = false;
+    raw.cc[@backingInt(std.posix.V.MIN)] = 1;
+    raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+    try io_mod.tcsetattr(pty.slave, .NOW, raw);
+    try writeAll(pty.master, cursor_answer);
+    var fds = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 1000));
+
+    try holdQuietMode(pty.slave, quietMode(own));
+    var answers: LateAnswers = .{};
+    answers.note(own, true);
+    var stop = std.atomic.Value(bool).init(false);
+    const result = answers.read(pty.slave, io_mod.milliTimestamp() + 1000, &stop);
+    try testing.expectEqual(Outcome.taken, result.outcome);
+    try testing.expectEqual(cursor_answer.len, result.answer_bytes);
+    try testing.expectEqual(@as(usize, 0), result.dropped_bytes);
+}
+
+test "a read that finds nothing on a terminal that reads without waiting waits again" {
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(fds[0]);
+    var write_open = true;
+    defer if (write_open) {
+        _ = std.c.close(fds[1]);
+    };
+    var delivery: [delivery_bytes]u8 = undefined;
+    try testing.expectEqual(LateAnswers.DeliveryRead.again, LateAnswers.readDelivery(fds[0], &delivery));
+    try writeAll(fds[1], "k");
+    try testing.expectEqual(LateAnswers.DeliveryRead{ .bytes = 1 }, LateAnswers.readDelivery(fds[0], &delivery));
+    _ = std.c.close(fds[1]);
+    write_open = false;
+    // With no writer left, the read finds the end: the terminal hung up.
+    try testing.expectEqual(LateAnswers.DeliveryRead.hung_up, LateAnswers.readDelivery(fds[0], &delivery));
 }

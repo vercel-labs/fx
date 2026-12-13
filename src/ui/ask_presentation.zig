@@ -1168,8 +1168,7 @@ fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: 
     const quiet = giveback.quiet_mode;
     // Published first, so a resume from here on takes the quiet mode again.
     giveback.quiet_held.store(true, .release);
-    // Leaving raw mode drops unread input, as it does with no answer owed.
-    io_mod.setTerminalMode(terminal.stdin_fd, quiet) catch |err| {
+    late_answers.holdQuietMode(terminal.stdin_fd, quiet) catch |err| {
         giveback.quiet_held.store(false, .release);
         debug_trace.logf("ask", "late probe answers not held err={s}: the terminal's own mode goes back", .{@errorName(err)});
         return false;

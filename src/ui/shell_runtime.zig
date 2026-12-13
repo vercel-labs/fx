@@ -134,6 +134,14 @@ pub const AlternateScreenOwner = enum {
     catalog_menu,
 };
 
+/// The most bytes the cursor probe reads past its deadline, of the bytes
+/// that already wait: a reply that came in time is still read late, and
+/// input that never stops cannot keep the probe going.
+const cursor_probe_late_bytes = 256;
+/// Room for the escape sequence the probe reads now, which may be its answer;
+/// the longest answer, `ESC [65535;65535R`, is 14 bytes.
+const cursor_probe_window_bytes = 32;
+
 pub const TerminalState = struct {
     stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
     original_termios: std.posix.termios = undefined,
@@ -376,15 +384,22 @@ pub const TerminalState = struct {
     }
 
     fn readCursorPositionUntilDeadline(self: *TerminalState, deadline_ms: i64) !CursorPosition {
-        var buf: [64]u8 = undefined;
+        // The answer starts at an escape, so only the bytes from the last
+        // escape on can be part of it. Keys typed before the answer and
+        // replies that came late ahead of it, however many, never cut it
+        // (vercel-labs/fx#5870 review F2). The probe reads one byte at a
+        // time, so the bytes after the answer stay for their reader.
+        var window: [cursor_probe_window_bytes]u8 = undefined;
         var len: usize = 0;
+        var late_bytes: usize = 0;
 
-        while (len < buf.len) {
-            // Past the deadline, bytes that already wait are still read: a
-            // reply that came in time was only read late. The loop ends when
-            // none wait.
+        while (true) {
+            // Past the deadline, bytes that already wait are still read, up
+            // to a bound: a reply that came in time was only read late. The
+            // loop ends when none wait.
             const now_ms = io_mod.milliTimestamp();
             const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
+            if (remaining_ms == 0 and late_bytes == cursor_probe_late_bytes) break;
             const poll = try self.pollInput(remaining_ms);
             if (poll.closed()) break;
             if (!poll.readable) {
@@ -392,13 +407,18 @@ pub const TerminalState = struct {
                 continue;
             }
 
-            const n = try self.read(buf[len .. len + 1]);
+            var byte: [1]u8 = undefined;
+            const n = try self.read(&byte);
             if (n == 0) break;
-            len += n;
-            if (cursor_probe.findPositionResponse(buf[0..len]) != null) break;
+            if (remaining_ms == 0) late_bytes += 1;
+            // A sequence longer than any answer is no answer.
+            if (byte[0] == 0x1b or len == window.len) len = 0;
+            window[len] = byte[0];
+            len += 1;
+            if (cursor_probe.findPositionResponse(window[0..len]) != null) break;
         }
 
-        return cursor_probe.parsePositionResponse(buf[0..len]);
+        return cursor_probe.parsePositionResponse(window[0..len]);
     }
 
     /// Writes `bytes` through the one tty writer, or null when there is none
@@ -1159,11 +1179,48 @@ test "the startup cursor query reads at most its buffer past its deadline" {
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const noise: [100]u8 = @splat('x');
+    const noise: [cursor_probe_late_bytes + 100]u8 = @splat('x');
     try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
 
     if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expectEqual(@as(usize, noise.len - 64), testBytesLeft(stdin_pipe[0]));
+    try std.testing.expectEqual(@as(usize, noise.len - cursor_probe_late_bytes), testBytesLeft(stdin_pipe[0]));
+}
+
+test "the startup cursor query finds its answer behind a late background reply and a long device attributes reply" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    // 25 bytes and 39 bytes: together they filled the probe's old 64-byte
+    // buffer, so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
+    comptime std.debug.assert(background.len + attributes.len == 64);
+    const replies = background ++ attributes ++ "\x1b[12;5R";
+    try std.testing.expectEqual(@as(isize, replies.len), std.c.write(stdin_pipe[1], replies, replies.len));
+
+    const position = try terminal.readCursorPositionUntilDeadline(0);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
+}
+
+test "the startup cursor query finds its answer behind more keys than it reads past its deadline, and leaves the keys after it" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    // Keys typed while the probe waits, more than any fixed buffer held, then
+    // the answer, then keys typed after it.
+    const keys: [4 * cursor_probe_late_bytes]u8 = @splat('x');
+    const input = keys ++ "\x1b[12;5R" ++ "zq";
+    try std.testing.expectEqual(@as(isize, input.len), std.c.write(stdin_pipe[1], input, input.len));
+
+    const position = try terminal.readCursorPositionUntilDeadline(io_mod.milliTimestamp() + 10_000);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
+    var rest: [8]u8 = undefined;
+    const n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("zq", rest[0..@intCast(n)]);
 }
 
 test "the launch cursor wait reads an answer that waited past its deadline, and holds the keys around it in order" {
