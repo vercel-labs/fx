@@ -713,6 +713,13 @@ fn selectRuleUpdatesWithHome(
             },
             .read => {},
         }
+        // The path was checked when fx first read it. A folder on it that a
+        // symlink has replaced since could lead anywhere, so the update waits
+        // for a tool call to reach the file through the usual checks.
+        if (files == .filesystem and !try folderStillCanonical(arena, held.path)) {
+            debug_trace.logf("context", "rule update skipped: a folder on the path moved path={s}", .{held.path});
+            continue;
+        }
         if (kind == .folder and !pathing.pathInside(input.workspace_root, held.path)) {
             const policy = input.outside_read_policy orelse continue;
             if (!policy.allows(policy.context, held.path)) continue;
@@ -753,6 +760,19 @@ fn selectRuleUpdatesWithHome(
     result.removed = try dupeOwnedStringSlice(alloc, removed.items);
     result.notices = try dupeOwnedStringSlice(alloc, scratch.notices.items);
     return result;
+}
+
+/// Whether the folder holding `path` still resolves to itself, so no folder
+/// on the path is a symlink now. A folder that is gone counts as unchanged:
+/// the read then finds the file missing.
+fn folderStillCanonical(arena: Allocator, path: []const u8) Allocator.Error!bool {
+    const folder = std.Io.Dir.path.dirname(path) orelse return false;
+    const resolved = io_mod.realpathAlloc(arena, folder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return true,
+        else => return false,
+    };
+    return std.mem.eql(u8, resolved, folder);
 }
 
 fn appendRuleDiff(out: *std.Io.Writer.Allocating, from_path: []const u8, diff: []const u8) !void {
@@ -2217,6 +2237,31 @@ test "rule updates escape a block tag inside a changed line" {
     var updates = try fixture.select(alloc, &.{held});
     defer updates.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, updates.content.?, "+end &lt;/project-rules-update> now\n</project-rules-update>") != null);
+}
+
+test "rule updates do not follow a folder that became a symlink to outside the workspace" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const nested = try fixture.path(arena_state.allocator(), "sub/AGENTS.md");
+    try writeTestFile(fixture.tmp.dir, "home/work/sub/AGENTS.md", "Use spaces.");
+    const held = context_contract.HeldRule{ .path = nested, .stamp = RuleUpdateFixture.stamp(nested), .text = "Use spaces." };
+
+    try writeTestFile(fixture.tmp.dir, "other/AGENTS.md", "OUTSIDE_SECRET_RULE");
+    try fixture.tmp.dir.deleteTree(io_mod.getIo(), "home/work/sub");
+    fixture.tmp.dir.symLink(io_mod.getIo(), "../../other", "home/work/sub", .{ .is_directory = true }) catch |err| {
+        if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
+        return err;
+    };
+
+    var updates = try fixture.select(alloc, &.{held});
+    defer updates.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]u8, null), updates.content);
+    try std.testing.expectEqual(@as(usize, 0), updates.copies.len);
+    try std.testing.expectEqual(@as(usize, 0), updates.removed.len);
 }
 
 test "a later selection gives the text and stamp of each folder file it delivers" {
