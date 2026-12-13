@@ -123,6 +123,7 @@
 #   stuck-gate           a commit leaves the gate's count as it was          GateNeverStuck
 #   drop-unacknowledged  a finish the loop drops unsaved (a cancel, a            GateNeverStuck
 #                        session switch) leaves the count as it was
+#   compact-first        a compaction is saved before an earlier finish's commit  CommitBeforeCompaction
 #
 # tests/tla/drivers/subagent/main-mail.test.ts checks runs of the built fx
 # against it (MainMailTrace.tla) where turns commit as they finish, as in
@@ -310,6 +311,7 @@ MainMail main-mail-commit -
 MainMail main-mail-mutation-no-gate CommitBeforeNextTurn
 MainMail main-mail-mutation-stuck-gate GateNeverStuck
 MainMail main-mail-mutation-drop-unacknowledged GateNeverStuck
+MainMail main-mail-mutation-compact-first CommitBeforeCompaction
 MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded

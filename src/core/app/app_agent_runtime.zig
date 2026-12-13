@@ -3002,8 +3002,7 @@ test "a merge of approvals makes one copy of the instance's list: a slice and tw
         try std.testing.expectEqual(@as(usize, 1 + 2 * count), counting.alloc_index);
         try std.testing.expectEqual(own.len + count, merged.len);
         for (merged[own.len..]) |grant| {
-            alloc.free(grant.tool_name);
-            alloc.free(grant.target_path);
+            types.freePermissionGrant(alloc, grant);
         }
         alloc.free(merged);
     }

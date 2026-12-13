@@ -52,21 +52,24 @@
 # those drivers load: tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
 # and tests/evals/eval-helpers.ts.
 #
-# subagent: the TLA+ subagent and session-write models and drivers jobs
+# subagent: the TLA+ subagent deep models, subagent, turn cancel, and
+# session models, and subagent and session-write drivers jobs
 # model-check the design configs of tests/tla/subagent/ and
 # tests/tla/turn_cancel/ and the session-write, live sessions, and
 # accepted-input models in tests/tla/session/, and drive a
-# built fx along them, which takes a few minutes. A pull request runs them only
-# when it touches src/core/subagent/, src/core/session/,
+# built fx along them; they run in parallel and take 10 to 14 minutes. A pull
+# request runs them only when it touches src/core/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
 # tests/tla/drivers/session/live.test.ts, and
-# tests/tla/drivers/session/accepted-input.test.ts, the shared code in
+# tests/tla/drivers/session/accepted-input.test.ts, the full-disk cancel
+# driver in tests/tla/drivers/turn_cancel/, the session log's reserve in
+# src/core/session_manager/log.zig and storage.zig, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
-# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts, and
-# tests/evals/eval-helpers.ts.
+# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# tests/evals/eval-helpers.ts, and tests/e2e/fixtures/mcp-modern-http.ts.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
@@ -99,8 +102,9 @@
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
 # All seven run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
-# the base it diffs against. A change to shared code the checks also run, such
+# .github/workflows/ci.yml, this script, scripts/ci-diff-base.sh, which picks
+# the base it diffs against, or scripts/download-tla2tools.sh, which every one
+# of them runs to fetch TLC. A change to shared code the checks also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
@@ -204,6 +208,8 @@ while IFS= read -r -d '' path; do
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;
+    scripts/download-tla2tools.sh)
+      require_all "$path: the model checks' TLC download changed" ;;
     sdk/*)
       require_libfx "$path: libfx SDK changed" ;;
     tests/tla/sdk/* | scripts/sdk-model-check.sh)
@@ -223,8 +229,8 @@ while IFS= read -r -d '' path; do
       require_subagent "$path: shared driver code changed"
       require_managed_execution "$path: shared driver code changed"
       require_acp "$path: shared driver code changed" ;;
-    tests/tla/drivers/subagent/* | tests/tla/drivers/session/write.test.ts | tests/tla/drivers/session/live.test.ts | tests/tla/drivers/session/accepted-input.test.ts)
-      require_subagent "$path: subagent, session-write, live sessions, or accepted-input driver changed" ;;
+    tests/tla/drivers/subagent/* | tests/tla/drivers/session/write.test.ts | tests/tla/drivers/session/live.test.ts | tests/tla/drivers/session/accepted-input.test.ts | tests/tla/drivers/turn_cancel/*)
+      require_subagent "$path: subagent, session-write, live sessions, accepted-input, or full-disk cancel driver changed" ;;
     tests/tla/drivers/managed_execution/*)
       require_managed_execution "$path: shell quiet notice driver changed" ;;
     tests/tla/drivers/transcript_window/*)
@@ -248,6 +254,9 @@ while IFS= read -r -d '' path; do
       require_libfx "$path: code libfx owns changed"
       require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed"
       require_login_per_team "$path: the keyed login Keychain items changed" ;;
+    src/core/session_manager/log.zig | src/core/session_manager/storage.zig)
+      require_libfx "$path: code libfx owns changed"
+      require_subagent "$path: the session log's reserve for the cancel mark changed" ;;
     src/core/hosts/* | src/core/session_manager/*)
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/tool_bridge/* | src/core/shared/net_connect.zig)
@@ -277,7 +286,7 @@ while IFS= read -r -d '' path; do
       require_login_per_team "$path: login per team model changed" ;;
     src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
-    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
+    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;

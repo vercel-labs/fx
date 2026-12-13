@@ -5,6 +5,9 @@ import type { TapeFrame } from "./tape";
 /// (`src/ui/render_engine/terminal_diff.zig`).
 export const FRAME_COMMIT = "\x1b[?2026h\x1b[?25l";
 
+/// The end of the synchronized update, which closes each of fx's frames.
+export const FRAME_END = "\x1b[?2026l";
+
 /// fx's stdout writes on a tape, joined. A write the terminal took only in
 /// part leaves the rest to a later write, so a sequence that two writes split
 /// reads whole here, and each byte still names the write that holds it
@@ -43,7 +46,10 @@ export function frameIndexAt(joined: JoinedStdout, offset: number): number {
 }
 
 /// Where each `sequence` starts in `joined.text`, in order, without overlaps.
+/// An empty sequence starts everywhere and would never end the search, so it
+/// throws.
 export function sequenceOffsets(joined: JoinedStdout, sequence: string): number[] {
+  if (sequence.length === 0) throw new RangeError("sequenceOffsets needs a sequence of at least one byte");
   const offsets: number[] = [];
   for (let at = joined.text.indexOf(sequence); at >= 0; at = joined.text.indexOf(sequence, at + sequence.length)) {
     offsets.push(at);
@@ -51,11 +57,18 @@ export function sequenceOffsets(joined: JoinedStdout, sequence: string): number[
   return offsets;
 }
 
+/// The terminal size a `tapeBytes` tape names.
+export const TAPE_BYTES_COLUMNS = 80;
+export const TAPE_BYTES_ROWS = 24;
+
 /// A tape that holds `frames`, as `readTapeFrames` reads one, for a test that
 /// checks a tape fx did not write. Each payload is one character for each
-/// byte.
+/// byte. Its terminal is 80 columns by 24 rows, since `fx replay` refuses a
+/// tape with no rows or columns (`replayGrid` in `src/core/cli/cli_replay.zig`).
 export function tapeBytes(frames: { kind: number; payload: string }[]): Buffer {
   const header = Buffer.concat([Buffer.from("FXTP\x01", "binary"), Buffer.alloc(2 + 2 + 8), Buffer.from([0])]);
+  header.writeUInt16LE(TAPE_BYTES_COLUMNS, 5);
+  header.writeUInt16LE(TAPE_BYTES_ROWS, 7);
   const records = frames.map(({ kind, payload }) => {
     const bytes = Buffer.from(payload, "binary");
     const head = Buffer.alloc(9);
@@ -73,4 +86,31 @@ export function tapeBytes(frames: { kind: number; payload: string }[]): Buffer {
 export function firstFrameCommitEnd(joined: JoinedStdout): number {
   const at = joined.text.indexOf(FRAME_COMMIT);
   return at < 0 ? Infinity : at + FRAME_COMMIT.length;
+}
+
+/// The first frame fx began after `frames[inputIndex]`, such as the Enter
+/// that submits a prompt.
+export type FirstPaint = {
+  /// The frame's bytes, from its frame commit through its `FRAME_END`.
+  bytes: Buffer;
+  /// The stdout write that holds its `FRAME_END`. The grid that
+  /// `fx replay --frames-dir` saves for this write shows the whole frame.
+  last: TapeFrame;
+};
+
+/// The first frame of `frames` that begins after `frames[inputIndex]`, read
+/// from the joined writes, since the terminal can take one frame in two
+/// writes. The rest of a frame begun before that input does not count. `null`
+/// when no frame begins and ends after it.
+export function firstPaintAfter(frames: TapeFrame[], inputIndex: number): FirstPaint | null {
+  const joined = joinStdout(frames.slice(inputIndex + 1));
+  const start = joined.text.indexOf(FRAME_COMMIT);
+  if (start < 0) return null;
+  const end = joined.text.indexOf(FRAME_END, start + FRAME_COMMIT.length);
+  if (end < 0) return null;
+  const stop = end + FRAME_END.length;
+  return {
+    bytes: Buffer.from(joined.text.slice(start, stop), "binary"),
+    last: joined.frames[frameIndexAt(joined, stop - 1)]!,
+  };
 }

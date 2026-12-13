@@ -872,17 +872,41 @@ fn integer(arena: Allocator, value: usize) Allocator.Error!Effective {
     return .{ .value = .{ .number_string = try arena.print("{d}", .{value}) } };
 }
 
+/// The layers a run took each value from, as the loader merged them
+/// (`config_runtime.LayerUses`): a layer merged whole gives each key it reads,
+/// a refused layer gives only the provider routing the loader salvaged, and a
+/// file fx could not read gives none. Only such a layer can be a value's
+/// origin.
+pub const Applied = struct {
+    layers: config_runtime.LayerUses = .all_merged,
+
+    pub fn of(detailed: *const config_runtime.DetailedSettings) Applied {
+        return .{ .layers = detailed.layer_uses };
+    }
+
+    fn sets(self: Applied, origin: settings_entries.Origin, key: []const u8) bool {
+        return switch (origin) {
+            .global => self.layers.sets(.user_global, key),
+            .workspace => self.layers.sets(.user_workspace, key),
+            .project => self.layers.sets(.project, key),
+            .env, .default => true,
+        };
+    }
+};
+
 /// The entries `fx config get` looks a key up in when no scope is chosen.
 /// `set` holds the values the files and `FX_*` variables set, lowest
-/// precedence first. Every resolved key gets the value a run uses, labeled
-/// with the highest layer that sets that value, or `default` when none does,
-/// as when nothing sets it or fx rejects or ignores what a file says. A key
-/// fx doesn't resolve keeps its last entry in `set`. Everything is in `arena`.
+/// precedence first, and `applied` the layers the run took values from.
+/// Every resolved key gets the value a run uses, labeled with the highest
+/// applied layer that sets that value, or `default` when none does, as when
+/// nothing sets it or fx rejects or ignores what a file says. A key fx
+/// doesn't resolve keeps its last entry in `set`. Everything is in `arena`.
 pub fn effectiveEntries(
     arena: Allocator,
     state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,
     set: []const settings_entries.Entry,
+    applied: Applied,
 ) ![]settings_entries.Entry {
     var out: std.ArrayList(settings_entries.Entry) = .empty;
     var seen: collections.StringArrayMap(void) = .empty;
@@ -892,7 +916,7 @@ pub fn effectiveEntries(
         switch (try effectiveValue(arena, state, provider, entry.key)) {
             .unresolved => try out.append(arena, lastEntry(set, entry.key)),
             .none => {},
-            .value => |value| try out.append(arena, labeled(set, entry.key, value)),
+            .value => |value| try out.append(arena, labeled(set, applied, entry.key, value)),
         }
     }
     for (resolved_keys ++ config_runtime.tool_placement.setting_keys) |key| {
@@ -914,42 +938,26 @@ fn lastEntry(set: []const settings_entries.Entry, key: []const u8) settings_entr
     unreachable;
 }
 
-/// `value` labeled with the highest layer in `set` that sets it.
-fn labeled(set: []const settings_entries.Entry, key: []const u8, value: std.json.Value) settings_entries.Entry {
+/// `value` labeled with the highest layer in `set` that the run applied for
+/// `key` and that sets it.
+fn labeled(set: []const settings_entries.Entry, applied: Applied, key: []const u8, value: std.json.Value) settings_entries.Entry {
     var index = set.len;
     while (index > 0) {
         index -= 1;
         const entry = set[index];
         if (!std.mem.eql(u8, entry.key, key)) continue;
+        if (!applied.sets(entry.origin, key)) continue;
         if (sameValue(key, entry.value, value)) return .{ .key = key, .value = value, .origin = entry.origin, .variable = entry.variable };
     }
     return .{ .key = key, .value = value, .origin = .default };
 }
 
-/// Whether a file's `raw` value is the resolved `value`. Words are compared
-/// after the runtime's own parse, so an older spelling such as `yolo` matches
-/// `full-access`, and `toolbox` matches `on_demand`.
+/// Whether a layer's `raw` value is the resolved `value`, read the way the
+/// settings reader reads it (`config_runtime.valueAsRead`), so an older
+/// spelling such as `yolo` matches `full-access`, and `DEV` matches `dev`.
 fn sameValue(key: []const u8, raw: std.json.Value, value: std.json.Value) bool {
-    switch (raw) {
-        .string => |text| if (value == .string) {
-            const eql = std.mem.eql;
-            if (eql(u8, key, "permission_mode")) {
-                const mode = types.PermissionMode.parse(text) orelse return false;
-                return eql(u8, mode.label(), value.string);
-            }
-            if (eql(u8, key, "effort")) {
-                const effort = types.ReasoningEffort.parse(text) orelse return false;
-                return eql(u8, effort.label(), value.string);
-            }
-            if (config_runtime.tool_placement.toolOfKey(key) != null) {
-                const placement = config_runtime.tool_placement.Placement.parse(text) orelse return false;
-                return eql(u8, @tagName(placement), value.string);
-            }
-            return eql(u8, text, value.string);
-        },
-        else => {},
-    }
-    return jsonEqual(raw, value);
+    const read = config_runtime.valueAsRead(key, raw) orelse return false;
+    return jsonEqual(read, value);
 }
 
 fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
@@ -1565,7 +1573,7 @@ test "effective entries show the value in use and the layer that set it" {
         .{ .key = "tool_placement.web_search", .value = .{ .string = "Toolbox" }, .origin = .global },
     };
     state.tool_placement.set(.web_search, .on_demand);
-    const all = try effectiveEntries(arena, &state, .gateway, &set);
+    const all = try effectiveEntries(arena, &state, .gateway, &set, .{});
     // The keys something sets come first, in order.
     try std.testing.expectEqualStrings("max_agent_steps", all[0].key);
     try std.testing.expectEqual(@as(i64, 25), all[0].value.integer);
@@ -1584,6 +1592,101 @@ test "effective entries show the value in use and the layer that set it" {
     try std.testing.expectEqual(settings_entries.Origin.default, fast_mode.?.origin);
 }
 
+test "a file value the reader reads in another case, with spaces, or as null is the file's, not the default" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var review_model = "openai/gpt-5".*;
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
+    state.first_call_tool_choice = .none;
+    state.update_channel = .dev;
+    state.review_model = &review_model;
+    state.effort = .auto;
+    const set = [_]settings_entries.Entry{
+        .{ .key = "provider", .value = .{ .string = "Codex" }, .origin = .global },
+        .{ .key = "first_call_tool_choice", .value = .{ .string = " None " }, .origin = .global },
+        .{ .key = "update_channel", .value = .{ .string = "DEV" }, .origin = .global },
+        .{ .key = "review_model", .value = .{ .string = " openai/gpt-5 " }, .origin = .global },
+        .{ .key = "effort", .value = .null, .origin = .global },
+    };
+    const all = try effectiveEntries(arena, &state, .codex, &set, .{});
+    for ([_]struct { key: []const u8, shown: []const u8 }{
+        .{ .key = "provider", .shown = "codex" },
+        .{ .key = "first_call_tool_choice", .shown = "none" },
+        .{ .key = "update_channel", .shown = "dev" },
+        .{ .key = "review_model", .shown = "openai/gpt-5" },
+        .{ .key = "effort", .shown = "auto" },
+    }) |case| {
+        const entry = for (all) |entry| {
+            if (std.mem.eql(u8, entry.key, case.key)) break entry;
+        } else return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(case.shown, entry.value.string);
+        try std.testing.expectEqual(settings_entries.Origin.global, entry.origin);
+    }
+}
+
+test "a value from a settings file fx ignored, or a key a workspace entry does not set, is the default's, however it is written" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Every value here is the default, so only the layers decide the origin.
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
+    state.effort = .auto;
+    const Case = struct { set: []const settings_entries.Entry, applied: Applied, key: []const u8, origin: settings_entries.Origin };
+    // A profile fx could not read at all: neither its top level nor its workspace entry was merged.
+    const ignored_profile: Applied = .{ .layers = .{ .user_global = .none, .user_workspace = .none, .project = .merged } };
+    // A refused top level whose provider routing the loader salvaged, beside a merged workspace entry.
+    const salvaged_top: Applied = .{ .layers = .{ .user_global = .routing_only, .user_workspace = .merged, .project = .merged } };
+    // A refused workspace entry, nothing salvaged, beside a merged top level.
+    const refused_entry: Applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .none, .project = .merged } };
+    for ([_]Case{
+        // A file fx ignored whole: loose and exact spellings, top level and workspace entry.
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = ignored_profile, .key = "provider", .origin = .default },
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "gateway" }, .origin = .global }}, .applied = ignored_profile, .key = "provider", .origin = .default },
+        .{ .set = &.{.{ .key = "effort", .value = .null, .origin = .global }}, .applied = ignored_profile, .key = "effort", .origin = .default },
+        .{ .set = &.{.{ .key = "first_call_tool_choice", .value = .{ .string = " Auto " }, .origin = .global }}, .applied = ignored_profile, .key = "first_call_tool_choice", .origin = .default },
+        .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .global }}, .applied = ignored_profile, .key = "update_channel", .origin = .default },
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .workspace }}, .applied = ignored_profile, .key = "provider", .origin = .default },
+        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .merged, .project = .none } }, .key = "max_agent_steps", .origin = .default },
+        // A refused top level gives only its salvaged provider routing, and its merged workspace entry stays applied.
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = salvaged_top, .key = "provider", .origin = .global },
+        .{ .set = &.{.{ .key = "effort", .value = .null, .origin = .global }}, .applied = salvaged_top, .key = "effort", .origin = .default },
+        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace }}, .applied = salvaged_top, .key = "max_agent_steps", .origin = .workspace },
+        // A refused workspace entry gives nothing, and the merged top level stays applied.
+        .{ .set = &.{
+            .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .global },
+            .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace },
+        }, .applied = refused_entry, .key = "max_agent_steps", .origin = .global },
+        // A key a workspace entry does not set, in any spelling.
+        .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .workspace }}, .applied = .{}, .key = "update_channel", .origin = .default },
+        .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "stable" }, .origin = .workspace }}, .applied = .{}, .key = "update_channel", .origin = .default },
+        .{ .set = &.{.{ .key = "status_line.workspace", .value = .{ .bool = true }, .origin = .workspace }}, .applied = .{}, .key = "status_line.workspace", .origin = .default },
+        // The same values from layers the run applied keep their origin.
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = .{}, .key = "provider", .origin = .global },
+        .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .global }}, .applied = .{}, .key = "update_channel", .origin = .global },
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .workspace }}, .applied = .{}, .key = "provider", .origin = .workspace },
+        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{}, .key = "max_agent_steps", .origin = .project },
+        // An FX_* variable applies even when the file is ignored, and a lower
+        // applied layer is found under an ignored workspace key.
+        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "gateway" }, .origin = .env, .variable = "FX_PROVIDER" }}, .applied = ignored_profile, .key = "provider", .origin = .env },
+        .{ .set = &.{
+            .{ .key = "update_channel", .value = .{ .string = "stable" }, .origin = .global },
+            .{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .workspace },
+        }, .applied = .{}, .key = "update_channel", .origin = .global },
+    }) |case| {
+        const all = try effectiveEntries(arena, &state, .gateway, case.set, case.applied);
+        const entry = for (all) |entry| {
+            if (std.mem.eql(u8, entry.key, case.key)) break entry;
+        } else return error.TestExpectedEqual;
+        // The key shows in a failure, so a row that fails names itself.
+        try std.testing.expectEqualStrings(
+            try arena.print("{s}={t}", .{ case.key, case.origin }),
+            try arena.print("{s}={t}", .{ entry.key, entry.origin }),
+        );
+    }
+}
+
 test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox_project values" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1597,7 +1700,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
         .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "bad team" }, .origin = .global },
         .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "bad/proj" }, .origin = .global },
     };
-    const entries = try effectiveEntries(arena, &state, .gateway, &rejected_set);
+    const entries = try effectiveEntries(arena, &state, .gateway, &rejected_set, .{});
     for (entries) |entry| {
         try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_team_key));
         try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_project_key));
@@ -1617,7 +1720,7 @@ test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox
         .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "acme" }, .origin = .global },
         .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "fx-sandbox" }, .origin = .workspace },
     };
-    const valid_entries = try effectiveEntries(arena, &resolved, .gateway, &valid_set);
+    const valid_entries = try effectiveEntries(arena, &resolved, .gateway, &valid_set, .{});
     try std.testing.expectEqualStrings(settings_keys.sandbox_team_key, valid_entries[0].key);
     try std.testing.expectEqualStrings("acme", valid_entries[0].value.string);
     try std.testing.expectEqual(settings_entries.Origin.global, valid_entries[0].origin);

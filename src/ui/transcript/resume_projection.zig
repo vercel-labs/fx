@@ -49,6 +49,10 @@ pub const ResumeProjection = struct {
     ) !ResumeProjection {
         var projection = try init(alloc, source, created_at_ms, next_diff_id);
         projection.runtime.clearTranscript(alloc);
+        // A detached projection is on no terminal, so it owes no rows; its
+        // install sets the fact for the screen it lands on
+        // (`TranscriptRuntime.flow_unwritten`).
+        projection.runtime.flow_unwritten = false;
         projection.runtime.notebook.next_entry_id = 1;
         return projection;
     }

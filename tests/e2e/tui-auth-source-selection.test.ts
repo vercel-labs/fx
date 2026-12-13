@@ -21,7 +21,9 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../e
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
+import { firstPaintAfter } from "./render-lab/joined-stdout";
 import { readWholeTape } from "./render-lab/tape";
+import { tapeHoldsText } from "./tape-writes";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
@@ -43,6 +45,7 @@ import {
 import { spawnFx } from "./fx-spawn";
 import { completion } from "./fixtures/chat-completions";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -737,11 +740,11 @@ function startFakeOAuth(
   };
 }
 
-function chatgptAccessToken(accountId = "acct_e2e"): string {
+function chatgptAccessToken(accountId = "acct_e2e", signature = "signature"): string {
   const payload = Buffer.from(JSON.stringify({
     "https://api.openai.com/auth": { chatgpt_account_id: accountId },
   })).toString("base64url");
-  return `header.${payload}.signature`;
+  return `header.${payload}.${signature}`;
 }
 
 function startFakeChatGptOAuth(
@@ -756,6 +759,10 @@ function startFakeChatGptOAuth(
     revokeDelayMs?: number;
     /** Holds each revocation's answer until the test settles it. */
     revokeHold?: Promise<void>;
+    /** Answers a model request by its body and Authorization header instead of the default reply. */
+    responsesHandler?: (body: string, authorization: string | null) => Promise<Response>;
+    /** The access token a browser sign-in's code grant issues, when it differs from the saved login's. */
+    codeGrantAccessToken?: string;
   } = {},
 ) {
   const accessToken = chatgptAccessToken();
@@ -816,7 +823,7 @@ function startFakeChatGptOAuth(
           return Response.json({ error: { code: "refresh_token_reused" } }, { status: 401 });
         }
         return Response.json({
-          access_token: accessToken,
+          access_token: refresh ? accessToken : options.codeGrantAccessToken ?? accessToken,
           refresh_token: "chatgpt-refresh",
           expires_in: 3600,
         });
@@ -826,6 +833,7 @@ function startFakeChatGptOAuth(
         return overridden ?? Response.json({ models });
       }
       if (url.pathname === "/chatgpt/responses") {
+        if (options.responsesHandler) return options.responsesHandler(body ?? "", request.headers.get("authorization"));
         responseCount += 1;
         if (responseCount <= (options.unauthorizedResponses ?? 0)) {
           return Response.json(
@@ -1871,11 +1879,7 @@ async function waitForCodexRevocations(count: number): Promise<void> {
 
 /** Waits until `path` is gone, as a kept sign-out's record is once revoked. */
 async function waitForRemoval(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (existsSync(path)) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${path} to be removed`);
-    await Bun.sleep(20);
-  }
+  await waitForFileState(path, (state) => state === null, { timeoutMs: TIMEOUT, pollMs: 20, describe: "its removal" });
 }
 
 /** Writes a record of kept sign-outs, as `pending_revocation.zig` keeps it. */
@@ -5616,7 +5620,14 @@ function forkSourceId(pane: string): string {
  */
 async function openForkQuestionOverSignInWait(
   prefix: string,
-  options: { env?: Record<string, string>; permissionMode?: "ask" } = {},
+  options: {
+    env?: Record<string, string>;
+    permissionMode?: "ask";
+    /** The sign-in's device code waits for approval instead of being
+     * approved at once; the helper sets `expire`, which makes the code
+     * expire at its next poll. */
+    heldDeviceCode?: { expire?: () => void };
+  } = {},
 ): Promise<string> {
   home = mkdtempSync(join(tmpdir(), prefix));
   stderrPath = join(home, "stderr.log");
@@ -5691,7 +5702,7 @@ async function openForkQuestionOverSignInWait(
       { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
     ]);
   }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
-  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+  const oauthOptions: NonNullable<Parameters<typeof startFakeOAuth>[4]> = {
     rejectRefreshGrant: true,
     beforeRefreshResponse: async () => {
       refreshArrived();
@@ -5701,7 +5712,14 @@ async function openForkQuestionOverSignInWait(
       { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
       { id: "team_456", slug: "other-team", name: "Other Team" },
     ],
-  });
+  };
+  if (options.heldDeviceCode) {
+    oauthOptions.approveDeviceCode = () => false;
+    options.heldDeviceCode.expire = () => {
+      oauthOptions.expireDeviceCode = true;
+    };
+  }
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, oauthOptions);
   writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
   session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
     AI_GATEWAY_API_KEY: undefined,
@@ -5725,8 +5743,14 @@ async function openForkQuestionOverSignInWait(
   releaseChild();
   await arrived;
   releaseRefresh();
-  const covered = await session.waitForText("Choose a team to finish setup", TIMEOUT);
-  expect(covered).toContain("Bring 1 subagent into the fork?");
+  if (options.heldDeviceCode) {
+    const devicePolls = () => oauth!.requests.filter((request) => request.grantType === "urn:ietf:params:oauth:grant-type:device_code").length;
+    await waitUntil(() => devicePolls() > 0, "the sign-in's first device code poll");
+    expect(await session.capturePane()).toContain("Bring 1 subagent into the fork?");
+  } else {
+    const covered = await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    expect(covered).toContain("Bring 1 subagent into the fork?");
+  }
   await waitForTrace(tracePath, "request waits for sign-in source=fx_login");
   expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
   return tracePath;
@@ -5904,6 +5928,650 @@ tmuxTest(
     expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+/** Opens the agent list, checks that it shows both instances, and closes it. */
+async function expectBothInstancesListed(): Promise<void> {
+  await session!.sendKeys("C-x");
+  const list = await session!.waitForText("enter switch", TIMEOUT);
+  expect(list).toContain("fx 1");
+  expect(list).toContain("fx 2");
+  await session!.sendKeys("Escape");
+  await session!.waitForPane((pane) => !pane.includes("enter switch"), TIMEOUT);
+}
+
+// The sign-in that a turn left waiting under `/fork` expires while the fork
+// is on screen: that turn, hidden in its own session, stops waiting for it
+// and tries its saved login once, as it does on screen, and one notice says
+// how to try again.
+tmuxTest(
+  "a sign-in code that expires after /fork lets the turn that waited for it try its saved login in its own session",
+  async () => {
+    const held: { expire?: () => void } = {};
+    const tracePath = await openForkQuestionOverSignInWait("fx-tui-fork-over-sign-in-expiry-", { heldDeviceCode: held });
+    await session.sendKeys("n");
+    const forked = await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("fx 2/2"), TIMEOUT);
+    const originalId = forkSourceId(forked);
+    await waitForTrace(tracePath, "instance_launched");
+    expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
+
+    held.expire!();
+    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await waitForTrace(tracePath, "sign-in code expired; the waiting request tries its saved login");
+    await waitUntil(() => completionRequestsWith("FORK_SIGN_IN_CHILD_DONE").length >= 2, "the waiting turn's try of its saved login");
+    const sent = completionRequestsWith("FORK_SIGN_IN_CHILD_DONE");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.headers.get("x-session-id")).toBe(originalId);
+    await waitUntil(() => savedText(home!, originalId).includes("FORK_SIGN_IN_RETRIED_DONE"), "the original session's saved reply");
+
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("run /login to try again");
+    expect(scrollback.match(/The Vercel sign-in code expired/g) ?? []).toHaveLength(1);
+    const forkIds = rootSessionIds(home!).filter((id) => id !== originalId);
+    expect(forkIds).toHaveLength(1);
+    expect(gateway!.requests.filter((request) => request.headers.get("x-session-id") === forkIds[0])).toHaveLength(0);
+    await expectBothInstancesListed();
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+/** A Codex reply with `text`. */
+function codexTextReply(text: string): Response {
+  return new Response(
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\n` +
+      'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}\n\n',
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/** A Codex reply that calls tool `name` with `input`. */
+function codexToolCallReply(callId: string, name: string, input: object): Response {
+  return new Response(
+    `data: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", call_id: callId, name } })}\n\n` +
+      `data: ${JSON.stringify({ type: "response.function_call_arguments.done", output_index: 0, arguments: JSON.stringify(input) })}\n\n` +
+      'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n',
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+// A fork on another provider: the first turns ran on Codex, the person
+// switched to AI Gateway, and a turn there waits for its Vercel sign-in under
+// `/fork`. The fork, opened before the Gateway turn, runs on Codex. The
+// completed sign-in switches the fork to AI Gateway in its own session, with a
+// Gateway model, and leaves the first instance's selection alone, and the
+// waiting turn goes on in its own session.
+tmuxTest(
+  "a Vercel sign-in completed after /fork switches a Codex fork in its own session and sends the waiting Gateway turn again",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-fork-cross-provider-sign-in-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => (refreshArrived = resolve));
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => (releaseRefresh = resolve));
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => (releaseChild = resolve));
+    let reportRequests = 0;
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("CROSS_CHILD_DONE")) {
+        reportRequests += 1;
+        if (reportRequests === 1) return Response.json({ error: { message: "token expired" } }, { status: 401 });
+        return fakeGatewaySse([
+          { type: "text-delta", id: "retried", delta: "CROSS_RETRIED_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "second", delta: "CROSS_SECOND_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    chatgptOauth = startFakeChatGptOAuth({
+      responsesHandler: async (body) => {
+        if (!body.includes("CROSS_MAIN_TASK")) {
+          await childReleased;
+          return codexTextReply("CROSS_CHILD_DONE");
+        }
+        if (!body.includes('"main_call_1"')) {
+          return codexToolCallReply("main_call_1", "subagent", { request: { action: "message", agent: "helper", message: "CROSS_CHILD_TASK" } });
+        }
+        return codexTextReply("CROSS_MAIN_DONE");
+      },
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", codex_model: "gpt-5.6-sol" }) + "\n", { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      ...chatgptOauth.env,
+      AI_GATEWAY_API_KEY: undefined,
+      FX_MODEL: undefined,
+      FX_TRACE_SCOPES: "input,auth,host,recovery,provider",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("CROSS_MAIN_TASK");
+    await session.waitForText("CROSS_MAIN_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // The saved login's team list opens; Enter picks its first team.
+    await session.sendText("/provider vercel oauth");
+    await session.waitForText("vercel-labs", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Switched to Vercel AI Gateway", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("CROSS_SECOND");
+    await session.waitForText("CROSS_SECOND_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/fork");
+    await session.waitForText("enter fork", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+    releaseChild();
+    await arrived;
+    releaseRefresh();
+    await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    await waitForTrace(tracePath, "request waits for sign-in source=fx_login");
+    expect(reportRequests).toBe(1);
+
+    await session.sendKeys("n");
+    const forked = await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"), TIMEOUT);
+    const originalId = forkSourceId(forked);
+    await waitForTrace(tracePath, "instance_launched");
+    const forkFooter = () => session!.capturePane().then((pane) => pane.split("\n").find((line) => line.includes("fx 2/2")) ?? "");
+
+    await session.sendKeys("Enter");
+    await session.waitForText("Vercel Labs (vercel-labs)", TIMEOUT);
+    await waitForTrace(tracePath, "signed in; continuing the waiting request");
+    await waitUntil(() => reportRequests >= 2, "the waiting turn's second request");
+    const sent = completionRequestsWith("CROSS_CHILD_DONE");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.headers.get("x-session-id")).toBe(originalId);
+    await waitUntil(() => savedText(home!, originalId).includes("CROSS_RETRIED_DONE"), "the original session's saved reply");
+
+    // The fork runs AI Gateway with a Gateway model, saved with its session.
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("the selection could not be saved");
+    expect(readFileSync(tracePath, "utf8")).not.toContain("runtime switch persistence failed");
+    const savedSettings = JSON.parse(readFileSync(join(home!, ".fx", "settings.json"), "utf8"));
+    expect(savedSettings.provider).toBe("gateway");
+    expect(savedSettings.models.gateway).toBe(FAKE_GATEWAY_MODEL);
+    const footer = await forkFooter();
+    expect(footer).not.toContain("gpt-5.6-sol");
+    expect(footer).toContain("gpt-5");
+    const forkIds = rootSessionIds(home!).filter((id) => id !== originalId);
+    expect(forkIds).toHaveLength(1);
+    expect(savedText(home!, forkIds[0]!)).not.toContain("CROSS_RETRIED_DONE");
+    await expectBothInstancesListed();
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The same rule on Codex: a turn on Codex waits for its Codex sign-in under
+// `/fork`, and the fork, on Codex too, is on screen when the sign-in
+// completes. The sign-in renews the credential that turn sends with and
+// switches nothing, so it needs no model list: the turn goes on in its own
+// session even while the model list does not answer.
+tmuxTest(
+  "a Codex sign-in completed after /fork renews the turn that waited for it while the model list does not answer",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-fork-over-codex-sign-in-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => (refreshArrived = resolve));
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => (releaseRefresh = resolve));
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => (releaseChild = resolve));
+    let catalogDown = false;
+    const reportBodies: string[] = [];
+    gateway = startFakeGateway([]);
+    chatgptOauth = startFakeChatGptOAuth({
+      rejectRefresh: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      modelsResponse: async () => {
+        if (!catalogDown) return;
+        return Response.json({ error: { message: "unavailable" } }, { status: 503 });
+      },
+      responsesHandler: async (body) => {
+        if (body.includes("FORK_CODEX_CHILD_DONE")) {
+          reportBodies.push(body);
+          if (reportBodies.length === 1) return Response.json({ error: { message: "expired ChatGPT token" } }, { status: 401 });
+          return codexTextReply("FORK_CODEX_RETRIED_DONE");
+        }
+        if (!body.includes("FORK_CODEX_MAIN_TASK")) {
+          await childReleased;
+          return codexTextReply("FORK_CODEX_CHILD_DONE");
+        }
+        if (body.includes("FORK_CODEX_SECOND")) return codexTextReply("FORK_CODEX_SECOND_DONE");
+        if (!body.includes('"main_call_1"')) {
+          return codexToolCallReply("main_call_1", "subagent", { request: { action: "message", agent: "helper", message: "FORK_CODEX_CHILD_TASK" } });
+        }
+        return codexTextReply("FORK_CODEX_MAIN_DONE");
+      },
+    });
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", codex_model: "gpt-5.6-sol" }) + "\n", { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      ...chatgptOauth.env,
+      FX_MODEL: undefined,
+      FX_TRACE_SCOPES: "input,auth,host,recovery,provider",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("FORK_CODEX_MAIN_TASK");
+    await session.waitForText("FORK_CODEX_MAIN_DONE", TIMEOUT);
+    await session.sendText("FORK_CODEX_SECOND");
+    await session.waitForText("FORK_CODEX_SECOND_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/fork");
+    await session.waitForText("enter fork", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+    releaseChild();
+    await arrived;
+    releaseRefresh();
+    await waitForTrace(tracePath, "request waits for sign-in source=chatgpt_subscription");
+    expect(reportBodies).toHaveLength(1);
+
+    await session.sendKeys("n");
+    const forked = await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("fx 2/2"), TIMEOUT);
+    const originalId = forkSourceId(forked);
+    await waitForTrace(tracePath, "instance_launched");
+
+    catalogDown = true;
+    await completeDisplayedCodexLogin(session, chatgptOauth);
+    await session.waitForText("Signed in with Codex.", TIMEOUT);
+    await waitForTrace(tracePath, "signed in; continuing the waiting request");
+    await waitUntil(() => reportBodies.length >= 2, "the waiting turn's second request");
+    expect(reportBodies).toHaveLength(2);
+    await waitUntil(() => savedText(home!, originalId).includes("FORK_CODEX_RETRIED_DONE"), "the original session's saved reply");
+    // No provider switch ran, so the model list that did not answer stopped
+    // nothing; the warmup that follows a new credential may still ask for it.
+    expect(readFileSync(tracePath, "utf8")).not.toContain("catalog rejected provider=codex");
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("Subscription sign-in completed");
+    const forkIds = rootSessionIds(home!).filter((id) => id !== originalId);
+    expect(forkIds).toHaveLength(1);
+    expect(savedText(home!, forkIds[0]!)).not.toContain("FORK_CODEX_RETRIED_DONE");
+    const footer = (await session.capturePane()).split("\n").find((line) => line.includes("fx 2/2"));
+    expect(footer).toContain("gpt-5.6-sol");
+    await expectBothInstancesListed();
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// A Codex sign-in that a hidden turn waits for, with the fork on screen on
+// AI Gateway: the sign-in tries to switch the fork to Codex, and that switch
+// fails on a model list that answers 503. The saved login is all the hidden
+// turn waits for, so it still goes on in its own session, and the fork stays
+// on AI Gateway.
+tmuxTest(
+  "a Codex sign-in completed after /fork sends the hidden Codex turn again when the Gateway fork cannot switch",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-fork-gateway-over-codex-sign-in-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => (refreshArrived = resolve));
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => (releaseRefresh = resolve));
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => (releaseChild = resolve));
+    let catalogDown = false;
+    const reportBodies: string[] = [];
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (!body.includes("SWITCH_FAILS_MAIN_TASK")) {
+        await childReleased;
+        return fakeGatewaySse([
+          { type: "text-delta", id: "child_done", delta: "SWITCH_FAILS_CHILD_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "helper", message: "SWITCH_FAILS_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "main_done", delta: "SWITCH_FAILS_MAIN_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    chatgptOauth = startFakeChatGptOAuth({
+      rejectRefresh: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      modelsResponse: async () => {
+        if (!catalogDown) return;
+        return Response.json({ error: { message: "unavailable" } }, { status: 503 });
+      },
+      responsesHandler: async (body) => {
+        if (body.includes("SWITCH_FAILS_CHILD_DONE")) {
+          reportBodies.push(body);
+          if (reportBodies.length === 1) return Response.json({ error: { message: "expired ChatGPT token" } }, { status: 401 });
+          return codexTextReply("SWITCH_FAILS_RETRIED_DONE");
+        }
+        if (body.includes("SWITCH_FAILS_SECOND")) return codexTextReply("SWITCH_FAILS_SECOND_DONE");
+        return codexTextReply("SWITCH_FAILS_OTHER");
+      },
+    });
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({ provider: "gateway", models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }) + "\n",
+      { mode: 0o600 },
+    );
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      ...chatgptOauth.env,
+      FX_MODEL: undefined,
+      FX_TRACE_SCOPES: "input,auth,host,recovery,provider",
+    });
+    await session.waitForComposer(TIMEOUT);
+    // The first turn, on AI Gateway, hands a task to a subagent, which
+    // reports after the person switched to Codex.
+    await session.sendText("SWITCH_FAILS_MAIN_TASK");
+    await session.waitForText("SWITCH_FAILS_MAIN_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/provider codex");
+    await session.waitForText("Switched to Codex", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("SWITCH_FAILS_SECOND");
+    await session.waitForText("SWITCH_FAILS_SECOND_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/fork");
+    await session.waitForText("enter fork", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+    releaseChild();
+    await arrived;
+    releaseRefresh();
+    await waitForTrace(tracePath, "request waits for sign-in source=chatgpt_subscription");
+    expect(reportBodies).toHaveLength(1);
+
+    await session.sendKeys("n");
+    const forked = await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("fx 2/2"), TIMEOUT);
+    const originalId = forkSourceId(forked);
+    await waitForTrace(tracePath, "instance_launched");
+    const forkFooter = () => session!.capturePane().then((pane) => pane.split("\n").find((line) => line.includes("fx 2/2")) ?? "");
+    expect(await forkFooter()).not.toContain("gpt-5.6-sol");
+
+    catalogDown = true;
+    await completeDisplayedCodexLogin(session, chatgptOauth);
+    await session.waitForText("Subscription sign-in completed", TIMEOUT);
+    await waitForTrace(tracePath, "signed in; continuing the waiting request");
+    await waitUntil(() => reportBodies.length >= 2, "the hidden turn's second request");
+    expect(reportBodies).toHaveLength(2);
+    await waitUntil(() => savedText(home!, originalId).includes("SWITCH_FAILS_RETRIED_DONE"), "the original session's saved reply");
+
+    // The fork stays on AI Gateway, and its history holds no reply of the
+    // hidden turn's.
+    expect(await forkFooter()).not.toContain("gpt-5.6-sol");
+    const forkIds = rootSessionIds(home!).filter((id) => id !== originalId);
+    expect(forkIds).toHaveLength(1);
+    expect(savedText(home!, forkIds[0]!)).not.toContain("SWITCH_FAILS_RETRIED_DONE");
+    expect(readFileSync(tracePath, "utf8").match(/signed in; continuing the waiting request/g) ?? []).toHaveLength(1);
+    await expectBothInstancesListed();
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The same wait after the fork on screen sent a Gateway turn, so the app's
+// selected credential is the fork's Gateway key. The Codex sign-in issues a
+// new token and the server refuses the old one. The hidden turn's renewal is
+// its own Codex login, not the fork's, so the turn sends the new token in its
+// own session whether the fork's switch to Codex fails on a model list that
+// answers 503 or applies after a delayed answer, and nothing needs the person
+// again.
+for (const mode of ["503", "200-delayed"] as const) {
+  tmuxTest(
+    `a Codex sign-in after the Gateway fork sent a turn sends the hidden Codex turn again with the new token (models ${mode})`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-fork-gateway-turn-codex-sign-in-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const tracePath = join(home, "trace.log");
+      let refreshArrived!: () => void;
+      const arrived = new Promise<void>((resolve) => (refreshArrived = resolve));
+      let releaseRefresh!: () => void;
+      const released = new Promise<void>((resolve) => (releaseRefresh = resolve));
+      let releaseChild!: () => void;
+      const childReleased = new Promise<void>((resolve) => (releaseChild = resolve));
+      let signedIn = false;
+      const newToken = chatgptAccessToken("acct_e2e", "rotated");
+      const reportAuths: string[] = [];
+      let hiddenRetried!: () => void;
+      const retried = new Promise<void>((resolve) => (hiddenRetried = resolve));
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+        if (body.includes("ROTATED_FORK_TURN")) {
+          return fakeGatewaySse([
+            { type: "text-delta", id: "fork_turn", delta: "ROTATED_FORK_TURN_DONE" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ]);
+        }
+        if (!body.includes("ROTATED_MAIN_TASK")) {
+          await childReleased;
+          return fakeGatewaySse([
+            { type: "text-delta", id: "child_done", delta: "ROTATED_CHILD_DONE" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ]);
+        }
+        if (!body.includes('"main_call_1"')) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "main_call_1",
+              toolName: "subagent",
+              input: { request: { action: "message", agent: "helper", message: "ROTATED_CHILD_TASK" } },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewaySse([
+          { type: "text-delta", id: "main_done", delta: "ROTATED_MAIN_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+      chatgptOauth = startFakeChatGptOAuth({
+        rejectRefresh: true,
+        codeGrantAccessToken: newToken,
+        beforeRefreshResponse: async () => {
+          refreshArrived();
+          await released;
+        },
+        modelsResponse: async () => {
+          if (!signedIn) return;
+          if (mode === "503") return Response.json({ error: { message: "unavailable" } }, { status: 503 });
+          // The model list answers late: after the hidden turn sent again,
+          // so the fork's switch applies only once the sign-in continued it.
+          await retried;
+        },
+        responsesHandler: async (body, authorization) => {
+          const sent = authorization === `Bearer ${newToken}` ? "NEW" : authorization === `Bearer ${chatgptOauth!.accessToken}` ? "OLD" : "OTHER";
+          if (body.includes("ROTATED_CHILD_DONE")) {
+            reportAuths.push(sent);
+            if (reportAuths.length === 2) hiddenRetried();
+            // The first try's token expired; once the sign-in rotated it,
+            // only the new token is taken.
+            if (sent !== "NEW") return Response.json({ error: { message: "expired ChatGPT token" } }, { status: 401 });
+            return codexTextReply("ROTATED_RETRIED_DONE");
+          }
+          if (body.includes("ROTATED_SECOND")) return codexTextReply("ROTATED_SECOND_DONE");
+          return codexTextReply("ROTATED_OTHER");
+        },
+      });
+      writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+      writeFileSync(
+        join(home, ".fx", "settings.json"),
+        JSON.stringify({ provider: "gateway", models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }) + "\n",
+        { mode: 0o600 },
+      );
+      session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+        ...chatgptOauth.env,
+        FX_MODEL: undefined,
+        FX_TRACE_SCOPES: "input,auth,host,recovery,provider,gateway",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("ROTATED_MAIN_TASK");
+      await session.waitForText("ROTATED_MAIN_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/provider codex");
+      await session.waitForText("Switched to Codex", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("ROTATED_SECOND");
+      await session.waitForText("ROTATED_SECOND_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/fork");
+      await session.waitForText("enter fork", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+      releaseChild();
+      await arrived;
+      releaseRefresh();
+      await waitForTrace(tracePath, "request waits for sign-in source=chatgpt_subscription");
+      expect(reportAuths).toEqual(["OLD"]);
+
+      await session.sendKeys("n");
+      const forked = await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("fx 2/2"), TIMEOUT);
+      const originalId = forkSourceId(forked);
+      await waitForTrace(tracePath, "instance_launched");
+      // The fork closes the Codex sign-in and sends a Gateway turn, so the
+      // selected credential is the Gateway key.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Authorize with Codex") && pane.includes("fx 1 needs you · fx 2/2"), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.sendText("ROTATED_FORK_TURN");
+      await session.waitForText("ROTATED_FORK_TURN_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+
+      signedIn = true;
+      await session.sendText("/login");
+      await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await completeDisplayedCodexLogin(session, chatgptOauth);
+      await waitForTrace(tracePath, "signed in; continuing the waiting request");
+      await waitUntil(() => reportAuths.length >= 2, "the hidden turn's second request");
+      await waitUntil(() => savedText(home!, originalId).includes("ROTATED_RETRIED_DONE"), "the original session's saved reply");
+      expect(reportAuths).toEqual(["OLD", "NEW"]);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("err=CredentialAuthorityChanged");
+      expect(trace.match(/signed in; continuing the waiting request/g) ?? []).toHaveLength(1);
+      expect(trace.match(/request waits for sign-in/g) ?? []).toHaveLength(1);
+      const forkIds = rootSessionIds(home!).filter((id) => id !== originalId);
+      expect(forkIds).toHaveLength(1);
+      expect(savedText(home!, forkIds[0]!)).not.toContain("ROTATED_RETRIED_DONE");
+      const footerOf = (text: string) => text.split("\n").find((line) => line.includes("fx 2/2")) ?? "";
+      // The fork stays on AI Gateway when its switch fails, and runs Codex
+      // once the late model list answered.
+      const pane = await session.waitForPane(
+        (text) => footerOf(text) !== "" && !text.includes("needs you") && (mode === "503" || footerOf(text).includes("gpt-5.6-sol")),
+        TIMEOUT,
+      );
+      if (mode === "503") expect(footerOf(pane)).not.toContain("gpt-5.6-sol");
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+}
+
+// A hidden turn's wait for a sign-in lifts no admission of the fork on
+// screen: while the fork's own provider switch prepares, a Vercel sign-in
+// there is refused, as it is with no turn waiting, and opens no second
+// device code.
+tmuxTest(
+  "a Vercel sign-in on the fork waits for the fork's provider preparation while a hidden turn waits for that sign-in",
+  async () => {
+    const traceDir = mkdtempSync(join(tmpdir(), "fx-tui-fork-sign-in-trace-"));
+    try {
+      let modelsArrived!: () => void;
+      const modelsHeld = new Promise<void>((resolve) => (modelsArrived = resolve));
+      let releaseModels!: () => void;
+      const modelsReleased = new Promise<void>((resolve) => (releaseModels = resolve));
+      let holdModels = false;
+      chatgptOauth = startFakeChatGptOAuth({
+        modelsResponse: async () => {
+          if (!holdModels) return;
+          modelsArrived();
+          await modelsReleased;
+        },
+      });
+      // The sign-in's device code is never approved, so the saved fx login
+      // stays unusable and a Vercel sign-in on the fork opens a device code.
+      const tracePath = await openForkQuestionOverSignInWait("fx-tui-fork-sign-in-past-preparation-", {
+        env: { ...chatgptOauth.env, TMPDIR: traceDir },
+        heldDeviceCode: {},
+      });
+      writeSeededChatGptLogin(home!, chatgptOauth.accessToken);
+      await session.sendKeys("n");
+      await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Sign in with Vercel"), TIMEOUT);
+      await waitForTrace(tracePath, "instance_launched");
+      // Esc closes the sign-in on the fork's screen; the first instance's
+      // turn still waits for it.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Sign in with Vercel") && pane.includes("fx 1 needs you · fx 2/2"), TIMEOUT);
+      // The fork's composer holds its restored prompt.
+      await session.sendKeys("C-u");
+      const deviceStarts = () => oauth!.requests.filter((request) => request.path === "/oauth/device").length;
+      expect(deviceStarts()).toBe(1);
+
+      holdModels = true;
+      await session.sendText("/provider codex");
+      await modelsHeld;
+      await session.sendText("/provider vercel oauth");
+      const before = new Set(traceReportNames(traceDir));
+      await session.sendText("/trace");
+      const report = await waitForNewTraceReport(traceDir, before);
+      const refused = report.all("sign_in_event").filter((event) => event.detail === "outcome=refused provider=gateway reason=preparation");
+      expect(refused).toHaveLength(1);
+      expect(deviceStarts()).toBe(1);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("signed in; continuing the waiting request");
+      releaseModels();
+      await session.waitForText("Switched to Codex", TIMEOUT);
+      expect(deviceStarts()).toBe(1);
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      rmSync(traceDir, { recursive: true, force: true });
+    }
   },
   60_000,
 );
@@ -6548,11 +7216,7 @@ tmuxTest(
     await pickModelFromCard(card);
     // Main's working line names the subagents it waits on, so the hook's own
     // file shows that the check runs.
-    const deadline = Date.now() + TIMEOUT;
-    while (!existsSync(join(workspace, "hook-started"))) {
-      if (Date.now() > deadline) throw new Error("the PreModelSwitch hook never started");
-      await Bun.sleep(25);
-    }
+    await waitForPath(join(workspace, "hook-started"), TIMEOUT);
 
     // The held pick stands where alpha's picker stood: beta's card is not lent
     // beside it, the footer names beta, and the keys reach the composer.
@@ -7726,6 +8390,125 @@ tmuxTest(
       expect(fixture.localModels).toEqual(["local-model", "local-model"]);
       expect(gateway!.requests).toHaveLength(0);
       await expectStaleSaveLeftNoTrace(home);
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
+// A sign-out that leaves the credential fx uses as it was is still the
+// person's choice: the save only stores its key (R4.7).
+for (const signedOut of ["on a local provider", "on the gateway's environment key"] as const) {
+  tmuxTest(
+    `an inline key save that lands after /logout ${signedOut} keeps the provider and credential in use`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-logout-kept-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      oauth = startFakeOAuth("unused-token");
+      writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
+      const local = signedOut === "on a local provider";
+      const fixture = await startStaleKeySave(home, local ? "local" : "gateway", {
+        settings: local ? {} : { credential_source: "ai_gateway_api_key" },
+        issuerUrl: oauth.issuerUrl,
+        // A turn first, so the credential in use is chosen before the save.
+        beforeSave: async () => {
+          await session!.sendText("first turn");
+          await session!.waitForReplyAndTurnEnd(local ? "LOCAL_PROVIDER_REPLY" : "GATEWAY_REPLY", TIMEOUT);
+        },
+      });
+      try {
+        const asked = local ? fixture.localModels.length : gateway!.requests.length;
+        await session!.sendText("/logout");
+        await session!.waitForText("Signed out", TIMEOUT);
+
+        fixture.saveCheck.release();
+        await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+        await session!.sendText("which provider answers");
+        if (local) {
+          await session!.waitForPane(() => fixture.localModels.length > asked || gateway!.requests.length > 0, TIMEOUT);
+          expect(fixture.localModels).toEqual(["local-model", "local-model"]);
+          expect(gateway!.requests).toHaveLength(0);
+        } else {
+          await session!.waitForPane(() => gateway!.requests.length > asked, TIMEOUT);
+          expect(gateway!.requests.at(-1)!.headers.get("authorization")).toBe(`Bearer ${ENV_TOKEN}`);
+        }
+        await expectStaleSaveLeftNoTrace(home);
+      } finally {
+        fixture.stop();
+      }
+    },
+    60_000,
+  );
+}
+
+// The resume picker opens a session on its worker and may first ask where
+// to work; the choice counts from the pick, not from when the session opens.
+tmuxTest(
+  "an inline key save that lands while a picked session from another folder waits on the folder question only stores the key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-folder-resume-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const otherFolder = mkdtempSync(join(home, "other-folder-"));
+    const fixture = await startStaleKeySave(home, "local", {
+      beforeStart: async (env) => {
+        const seeded = await runFx(["ask", "--provider", "local", "seed folder session"], { env, cwd: otherFolder, timeoutMs: 20_000 });
+        if (seeded.code !== 0) throw new Error(seeded.stdout + seeded.stderr);
+      },
+      beforeSave: async () => {
+        await session!.sendText("first local turn");
+        await session!.waitForReplyAndTurnEnd("LOCAL_PROVIDER_REPLY", TIMEOUT);
+      },
+    });
+    try {
+      await session!.sendText("/resume");
+      await session!.waitForPane((pane) => pane.includes("enter resume"), TIMEOUT);
+      await session!.sendKeys("Tab");
+      await session!.waitForPane((pane) => pane.includes("seed folder session"), TIMEOUT);
+      await session!.sendKeys("Enter");
+      await session!.waitForPane((pane) => pane.includes("n open here"), TIMEOUT);
+
+      fixture.saveCheck.release();
+      // The resume clears the screen, so read the notice while it shows.
+      const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      expect(saved).toContain(STALE_SAVED_ONLY);
+      await session!.sendLiteralText("n");
+      await session!.waitForPane((pane) => pane.includes("it now works in"), TIMEOUT);
+      await session!.sendText("which provider answers");
+      await session!.waitForPane(() => fixture.localModels.length > 2 || gateway!.requests.length > 0, TIMEOUT);
+      expect(gateway!.requests).toHaveLength(0);
+      expect(savedCredentialSource(home)).not.toBe("stored_key");
+      expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
+// fx picks a local connection's credential at its first turn, and the
+// gateway's at startup on its own; neither is the person's choice, so a key
+// saved meanwhile still becomes the key in use.
+tmuxTest(
+  "an inline key save that lands after the first turn on a local provider still makes the key active",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-fresh-key-first-turn-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fixture = await startStaleKeySave(home, "local");
+    try {
+      await session!.sendText("first local turn");
+      await session!.waitForReplyAndTurnEnd("LOCAL_PROVIDER_REPLY", TIMEOUT);
+
+      fixture.saveCheck.release();
+      await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      const output = await session!.captureFullScrollback();
+      expect(output).toContain("made it active");
+      expect(output).not.toContain(STALE_SAVED_ONLY);
+      expect(savedCredentialSource(home)).toBe("stored_key");
+      expect(readFileSync(stderrPath!, "utf8")).toBe("");
     } finally {
       fixture.stop();
     }
@@ -11921,7 +12704,6 @@ tmuxTest(
     expect(existsSync(tracePath)).toBe(true);
     expect(existsSync(tapePath)).toBe(true);
     const trace = readFileSync(tracePath, "utf8");
-    const tape = readFileSync(tapePath);
     for (const secret of [
       LOGIN_TOKEN,
       ENV_TOKEN,
@@ -11931,7 +12713,7 @@ tmuxTest(
       expect(pane).not.toContain(secret);
       expect(readFileSync(stderrPath, "utf8")).not.toContain(secret);
       expect(trace).not.toContain(secret);
-      expect(tape.includes(Buffer.from(secret))).toBe(false);
+      expect(tapeHoldsText(tapePath, secret)).toBe(false);
     }
   },
   60_000,
@@ -12478,10 +13260,10 @@ tmuxTest(
       index > promptInput && frame.kind === 2 && frame.payload.equals(Buffer.from("\r"))
     );
     expect(enter).toBeGreaterThan(promptInput);
-    const firstOutput = frames.slice(enter + 1).find((frame) => frame.kind === 1);
-    expect(firstOutput).toBeDefined();
-    expect(firstOutput!.payload.includes(prompt)).toBe(true);
-    expect(firstOutput!.payload.includes("Thinking")).toBe(false);
+    const firstPaint = firstPaintAfter(frames, enter);
+    expect(firstPaint).not.toBeNull();
+    expect(firstPaint!.bytes.includes(prompt)).toBe(true);
+    expect(firstPaint!.bytes.includes("Thinking")).toBe(false);
 
     const replay = await runFx(["replay", tapePath, "--frames-dir", replayPath]);
     expect(replay.code).toBe(0);
@@ -14193,6 +14975,53 @@ tmuxTest("a provider switch names a target catalog fx could not connect to", asy
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 
+tmuxTest("a provider switch while the model list loads ends the load without waiting for it", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-provider-switch-held-catalog-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  // AI Gateway's model list answers only once the test releases it, as a
+  // stalled endpoint does.
+  let releaseCatalog!: () => void;
+  const catalogReleased = new Promise<void>((resolve) => (releaseCatalog = resolve));
+  let noteCatalogAsked!: () => void;
+  const catalogAsked = new Promise<void>((resolve) => (noteCatalogAsked = resolve));
+  gateway = startFakeGateway([], {
+    models: () => {
+      noteCatalogAsked();
+      return catalogReleased.then(() => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }]);
+    },
+  });
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  try {
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      ...chatgptOauth.env,
+      FX_MODEL: undefined,
+      FX_SOUND: "0",
+      FX_TRACE_SCOPES: "auth,catalog",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await waitForTrace(tracePath, "model catalog load begin");
+    await catalogAsked;
+
+    // The switch cancels the running load on the input loop
+    // (`resetForProviderChange`); the strict input loop guard ends fx on a
+    // wait there.
+    await openProviderPicker(session);
+    await session.sendLiteral("codex");
+    await session.sendKeys("Enter");
+    await session.waitForText("Switched to Codex subscription", 15_000);
+
+    // The old load ends once its reply comes, and nothing it read lands.
+    releaseCatalog();
+    await waitForTrace(tracePath, "model catalog dropped late fetch");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    releaseCatalog();
+  }
+}, TIMEOUT);
+
 tmuxTest("provider preparation completes existing-key recovery for a held prompt", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-preparation-key-recovery-"));
   stderrPath = join(home, "stderr.log");
@@ -15343,7 +16172,8 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
     await session!.waitForText("TEST-CODE", TIMEOUT);
     const linked = (await session!.capturePaneEscapes()).match(/\x1b\]8;id=fx-vercel-auth;([^\x1b]+)\x1b/);
     expect(new URL(linked![1]!).searchParams.get("team_id")).toBe(PLAYGROUND.id);
-    await session!.waitForPane(() => existsSync(opener.log), TIMEOUT);
+    // The opener creates its log before it writes the URL line in it.
+    await session!.waitForPane(() => existsSync(opener.log) && readFileSync(opener.log, "utf8").includes("\n"), TIMEOUT);
     const opened = new URL(readFileSync(opener.log, "utf8").trim().split("\n")[0]!);
     expect(opened.searchParams.get("team_id")).toBe(PLAYGROUND.id);
     expect(opened.searchParams.get("code")).toBe("TEST-CODE");

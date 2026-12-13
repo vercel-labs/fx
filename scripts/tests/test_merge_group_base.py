@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.tests.workflow_text import step_index
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
@@ -51,7 +53,7 @@ WATCHED = ("src/mcp/engine.zig", "src/tools/shell/shell.zig", "build.zig")
 
 def run_block(workflow: str, name_line: str) -> str:
     """Returns the shell script of the step that starts with `name_line`."""
-    start = workflow.index(name_line) + len(name_line)
+    start = step_index(workflow, name_line) + len(name_line)
     lines = workflow[start:].splitlines()
     for index, line in enumerate(lines):
         if line.startswith("        run: |"):
@@ -81,6 +83,21 @@ def isolated_env(home: pathlib.Path, **extra: str) -> dict[str, str]:
         "GIT_COMMITTER_EMAIL": "test@example.com",
         **extra,
     }
+
+
+class RunBlockTests(unittest.TestCase):
+    STEP = "      - name: Decide\n"
+
+    def test_a_deeper_copy_of_the_step_line_is_not_the_step(self) -> None:
+        # The deep review of #5976: the step was found wherever its name line
+        # was a substring, so a deeper copy in a block scalar came first.
+        workflow = "    steps:\n      - name: Doc\n        run: |\n            - name: Decide\n          echo doc\n      - name: Decide\n        run: echo real\n"
+        self.assertEqual("echo real\n", run_block(workflow, self.STEP))
+
+    def test_only_a_deeper_copy_of_the_step_line_is_no_step(self) -> None:
+        workflow = "    steps:\n      - name: Doc\n        run: |\n            - name: Decide\n"
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            run_block(workflow, self.STEP)
 
 
 class MergeGroupBaseTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 //! Runs the `/credits` lookup off the input loop as a `std.Io` task. One
-//! lookup runs at a time. The event loop takes its result when it finishes,
-//! and shutdown cancels it and awaits its bounded requests.
+//! lookup runs at a time. The event loop takes its result when it finishes.
+//! A cancel on the loop retires the task without a wait, and shutdown
+//! cancels every task and awaits its bounded requests.
 
 const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
@@ -50,6 +51,9 @@ pub const Lookup = struct {
     task: ?*Task = null,
     /// The epoch the caller passed when the running lookup's task started.
     epoch: u32 = 0,
+    /// Lookups `cancel` stopped, which may still run. Each is freed once it
+    /// ended (`reapRetired`), and its result is dropped unread.
+    retired: ?*Task = null,
 
     /// Copies `input` and `renewal`, then fetches in a `std.Io` task. Returns
     /// `.busy` while an earlier lookup runs. The result carries `epoch`, so
@@ -63,6 +67,7 @@ pub const Lookup = struct {
         renewal: ?Renewal,
         epoch: u32,
     ) !Start {
+        self.reapRetired();
         if (self.task != null) return .busy;
         self.task = try Task.start(provider, input, renewal);
         self.epoch = epoch;
@@ -72,6 +77,7 @@ pub const Lookup = struct {
     /// Returns the finished result once, and null while the lookup runs or
     /// when none started. The caller owns the result.
     pub fn take(self: *Lookup) ?Result {
+        self.reapRetired();
         const task = self.task orelse return null;
         if (!task.done.isSet()) return null;
         self.task = null;
@@ -117,25 +123,55 @@ pub const Lookup = struct {
     /// (`oauth_transport.Request` `outlives_cancel`), is cancelled and left to
     /// end with the process. It holds only its own copies and static providers.
     pub fn leaveForExit(self: *Lookup) void {
-        const task = self.task orelse return;
-        if (task.done.isSet()) return self.deinit();
-        self.task = null;
-        task.cancel.store(true, .seq_cst);
+        self.cancel();
+        self.reapRetired();
+        if (self.retired == null) return;
+        // Each one left is cancelled and holds only its own copies.
+        self.retired = null;
         debug_trace.logf("credits", "lookup left running reason=process_exit", .{});
     }
 
-    /// Cancels a running lookup and waits for its bounded requests to stop.
-    pub fn deinit(self: *Lookup) void {
+    /// Asks a running lookup to stop and returns at once, so the input loop
+    /// never waits for it (R2.1). The task goes on `retired` until it ended,
+    /// and nothing reads its result: `take` sees only a newer lookup.
+    pub fn cancel(self: *Lookup) void {
         const task = self.task orelse return;
         self.task = null;
-        if (!task.done.isSet()) {
-            debug_trace.logf("credits", "lookup dropped reason=shutdown", .{});
-        }
         task.cancel.store(true, .seq_cst);
-        const known = input_loop_guard.beginKnownWait(.credits_lookup_cancel, &.{.task_await});
-        var result = task.finish();
-        known.end();
-        result.deinit();
+        // A waiter in `awaitFinish` reads `task`, which is gone, and looks again.
+        task.wakeWaiters();
+        task.next = self.retired;
+        self.retired = task;
+    }
+
+    /// Frees each retired lookup that ended. Its await finds it done.
+    pub fn reapRetired(self: *Lookup) void {
+        var link = &self.retired;
+        while (link.*) |task| {
+            if (!task.done.isSet()) {
+                link = &task.next;
+                continue;
+            }
+            link.* = task.next;
+            const finished_wait = input_loop_guard.beginFinishedWait(true);
+            var result = task.finish();
+            finished_wait.end();
+            result.deinit();
+        }
+    }
+
+    /// Cancels every lookup and waits for its bounded requests to stop. For
+    /// an end off the input loop.
+    pub fn deinit(self: *Lookup) void {
+        if (self.task) |task| if (!task.done.isSet()) {
+            debug_trace.logf("credits", "lookup dropped reason=shutdown", .{});
+        };
+        self.cancel();
+        while (self.retired) |task| {
+            self.retired = task.next;
+            var result = task.finish();
+            result.deinit();
+        }
     }
 };
 
@@ -157,6 +193,8 @@ const Task = struct {
     sleepers: std.atomic.Value(u32) = .init(0),
     result: Result = .{ .snapshot = .{} },
     future: std.Io.Future(void) = undefined,
+    /// The next lookup on `Lookup.retired`.
+    next: ?*Task = null,
 
     fn start(
         provider: gateway_provider.CreditsProvider,

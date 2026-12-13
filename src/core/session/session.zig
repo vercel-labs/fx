@@ -1585,6 +1585,16 @@ pub const SessionRuntime = struct {
         warmer.destroy();
     }
 
+    /// `closeCacheWarmer` for an agent's close on the input loop: warming
+    /// stops at once, and its task is never waited for there
+    /// (`cache_warmer.Warmer.leave`).
+    pub fn leaveCacheWarmer(self: *SessionRuntime) void {
+        if (comptime host_target.is_wasm) return;
+        const warmer = self.cache_warmer orelse return;
+        self.cache_warmer = null;
+        warmer.leave();
+    }
+
     fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
         if (comptime host_target.is_wasm) return;
         if (self.cache_warmer) |warmer| warmer.disarm(why);
@@ -2639,7 +2649,7 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
 /// The tool message a saved result of a step whose calls are `calls` gives
 /// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
 /// only what deciding the user's answer needed.
-pub fn savedResultChatMessage(
+fn savedResultChatMessage(
     scratch: Allocator,
     calls: []const core_types.ToolCall,
     result: core_types.PersistedToolResult,
@@ -2999,6 +3009,7 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .subagent_started = result.subagent_started,
         .opened_record = result.opened_record,
         .display_output = result.display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 
