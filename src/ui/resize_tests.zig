@@ -14747,32 +14747,69 @@ fn expectLiveRowsAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *
     try expectFillScrollbackIsStore(h, screen, &.{});
 }
 
-/// Cuts the band replay of `kind` after every byte count below its length,
-/// each on a fresh terminal, and checks after each that live rows land once
-/// and every row of the store is in scrollback or on screen once.
-fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool) !BandReplaySweep {
+/// The length of the band replay of `kind`, the frame after
+/// `setUpBandReplay`, taken whole on a fresh terminal.
+fn bandReplayFrameLen(kind: BandReplayKind, shifted: bool) !usize {
     const alloc = std.testing.allocator;
-    const frame_len = len: {
-        var h = try Harness.init(alloc, 40, 12, 4);
-        defer h.deinit();
-        var screen = try FillScrollback.init(40, 12);
-        defer screen.deinit();
-        var input = InputRuntime{};
-        defer input.deinit(alloc);
-        var approval = approval_prompt.ApprovalPrompt{};
-        defer approval.deinit(alloc);
-        try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
-        var record = RecordFrameSink{ .file = h.file };
-        defer record.deinit();
-        h.shell.test_frame_sink = record.sink();
-        defer h.shell.test_frame_sink = null;
-        try fillFrame(&h, &screen, &input, &approval);
-        if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
-        break :len record.bytes.items.len;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
+    var record = RecordFrameSink{ .file = h.file };
+    defer record.deinit();
+    h.shell.test_frame_sink = record.sink();
+    defer h.shell.test_frame_sink = null;
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
+    return record.bytes.items.len;
+}
+
+/// Part `index` of `count` of a sweep's cuts: the cuts after the byte
+/// counts from `len * index / count` up to `len * (index + 1) / count`. The
+/// `count` parts cut after every byte count below `len` once, so a sweep too
+/// slow for one test runs as several.
+const CutPart = struct {
+    index: usize = 0,
+    count: usize = 1,
+
+    const whole: CutPart = .{};
+
+    fn start(part: CutPart, len: usize) usize {
+        return len * part.index / part.count;
+    }
+
+    fn end(part: CutPart, len: usize) usize {
+        return len * (part.index + 1) / part.count;
+    }
+};
+
+test "the parts of a sweep cut after every byte count once" {
+    for ([_]usize{ 0, 1, 2, 3, 409, 1680 }) |len| for ([_]usize{ 1, 2, 4 }) |count| {
+        var next: usize = 0;
+        for (0..count) |index| {
+            const part: CutPart = .{ .index = index, .count = count };
+            try std.testing.expectEqual(next, part.start(len));
+            try std.testing.expect(part.start(len) <= part.end(len));
+            next = part.end(len);
+        }
+        try std.testing.expectEqual(len, next);
     };
+}
+
+/// Cuts the band replay of `kind` after every byte count of `part`, each on
+/// a fresh terminal, and checks after each that live rows land once and
+/// every row of the store is in scrollback or on screen once.
+fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool, part: CutPart) !BandReplaySweep {
+    const alloc = std.testing.allocator;
+    const frame_len = try bandReplayFrameLen(kind, shifted);
     var sweep: BandReplaySweep = .{};
-    var accept: usize = 0;
-    while (accept < frame_len) : (accept += 1) {
+    var accept = part.start(frame_len);
+    while (accept < part.end(frame_len)) : (accept += 1) {
         errdefer std.debug.print("{t} shifted={}: band replay cut after {d} of {d} bytes\n", .{ kind, shifted, accept, frame_len });
         var h = try Harness.init(alloc, 40, 12, 4);
         defer h.deinit();
@@ -14808,7 +14845,7 @@ test "a recovery appends under its proven rows whatever a cut band replay left i
     // in both row parities, so they show the rule for each.
     var areas: [std.enums.values(CutArea).len]usize = @splat(0);
     for ([_]BandReplayKind{ .normal_buffer_recovery, .footer_growth_after_takeover }) |kind| for ([_]bool{ false, true }) |shifted| {
-        const sweep = try sweepBandReplayCuts(kind, shifted);
+        const sweep = try sweepBandReplayCuts(kind, shifted, .whole);
         for (&areas, sweep.areas) |*total, count| total.* += count;
     };
     errdefer std.debug.print("cuts by what they left in the area (proven, other rows, blank): {any}\n", .{areas});
@@ -14819,7 +14856,7 @@ test "a recovery appends under its proven rows whatever a cut band replay left i
 /// that the sweep reached the document and the paint.
 fn expectBandReplaySweep(kind: BandReplayKind) !void {
     for ([_]bool{ false, true }) |shifted| {
-        const sweep = try sweepBandReplayCuts(kind, shifted);
+        const sweep = try sweepBandReplayCuts(kind, shifted, .whole);
         errdefer std.debug.print("{t} shifted={}: {d} cuts, by phase {any}\n", .{ kind, shifted, sweep.cuts, sweep.phases });
         try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.paint)] > 0);
         try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.document_append)] > 0);
@@ -14861,8 +14898,31 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
-test "a resumed fill's slice cut after any byte, then live rows, keeps every row once" {
-    try expectBandReplaySweep(.catch_up_behind_view);
+/// Sweeps one half of the cuts of a resumed fill's slice, in one row
+/// parity, and checks that the half reached `phase`. Its frame is the
+/// longest band replay, so its sweep runs as four tests. The first half of
+/// its cuts reaches the document and the second half the paint, so together
+/// they check what `expectBandReplaySweep` checks for each other kind.
+fn expectResumedFillSliceSweep(shifted: bool, half: usize, phase: FrameCutPhase) !void {
+    const sweep = try sweepBandReplayCuts(.catch_up_behind_view, shifted, .{ .index = half, .count = 2 });
+    errdefer std.debug.print("catch_up_behind_view shifted={} half {d}: {d} cuts, by phase {any}\n", .{ shifted, half, sweep.cuts, sweep.phases });
+    try std.testing.expect(sweep.phases[@backingInt(phase)] > 0);
+}
+
+test "a resumed fill's slice cut after any byte of its first half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(false, 0, .document_append);
+}
+
+test "a resumed fill's slice cut after any byte of its second half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(false, 1, .paint);
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its first half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(true, 0, .document_append);
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its second half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(true, 1, .paint);
 }
 
 test "a replay after a takeover cut after any byte, then live rows, keeps every row once" {
@@ -15087,36 +15147,89 @@ fn expectBandReplayThenSecondFrameKeepsRows(kind: BandReplayKind, shifted: bool,
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
-test "a band replay cut after any byte, then a second frame cut, then live rows, keeps every row once" {
-    // FXC-3545: after two cuts the clear before the alignment scroll erased
-    // rows the shadow showed, and the scroll put blank rows in scrollback.
-    const alloc = std.testing.allocator;
-    for (std.enums.values(BandReplayKind)) |kind| for ([_]bool{ false, true }) |shifted| {
-        const frame_len = len: {
-            var h = try Harness.init(alloc, 40, 12, 4);
-            defer h.deinit();
-            var screen = try FillScrollback.init(40, 12);
-            defer screen.deinit();
-            var input = InputRuntime{};
-            defer input.deinit(alloc);
-            var approval = approval_prompt.ApprovalPrompt{};
-            defer approval.deinit(alloc);
-            try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
-            var record = RecordFrameSink{ .file = h.file };
-            defer record.deinit();
-            h.shell.test_frame_sink = record.sink();
-            defer h.shell.test_frame_sink = null;
-            try fillFrame(&h, &screen, &input, &approval);
-            break :len record.bytes.items.len;
-        };
-        var first: usize = 0;
-        while (first < frame_len) : (first += 1) {
-            for (std.enums.values(SecondFrameTake)) |second| {
-                errdefer std.debug.print("band replay {t} shifted {} cut after {d} of {d} bytes, second frame takes {t}\n", .{ kind, shifted, first, frame_len, second });
-                try expectBandReplayThenSecondFrameKeepsRows(kind, shifted, first, second);
-            }
+/// Cuts the band replay of `kind` after every byte count of `part`, then
+/// for each cut lands a live row in a second frame that the terminal takes
+/// none of, and in one that it takes part of
+/// (`expectBandReplayThenSecondFrameKeepsRows`).
+fn expectBandReplayThenSecondFrameSweep(kind: BandReplayKind, shifted: bool, part: CutPart) !void {
+    const frame_len = try bandReplayFrameLen(kind, shifted);
+    var first = part.start(frame_len);
+    while (first < part.end(frame_len)) : (first += 1) {
+        for (std.enums.values(SecondFrameTake)) |second| {
+            errdefer std.debug.print("band replay {t} shifted {} cut after {d} of {d} bytes, second frame takes {t}\n", .{ kind, shifted, first, frame_len, second });
+            try expectBandReplayThenSecondFrameKeepsRows(kind, shifted, first, second);
         }
-    };
+    }
+}
+
+// FXC-3545: after two cuts the clear before the alignment scroll erased rows
+// the shadow showed, and the scroll put blank rows in scrollback. Each kind
+// of band replay, in each row parity, has its own test, and the resumed
+// fill's slice, the longest replay, runs as four, so that no test runs for
+// minutes under ThreadSanitizer.
+
+test "a resumed fill's slice cut after any byte of its first quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 0, .count = 4 });
+}
+
+test "a resumed fill's slice cut after any byte of its second quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 1, .count = 4 });
+}
+
+test "a resumed fill's slice cut after any byte of its third quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 2, .count = 4 });
+}
+
+test "a resumed fill's slice cut after any byte of its last quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 3, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its first quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 0, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its second quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 1, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its third quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 2, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its last quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 3, .count = 4 });
+}
+
+test "a replay after a takeover cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.normal_buffer_recovery, false, .whole);
+}
+
+test "a replay after a takeover one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.normal_buffer_recovery, true, .whole);
+}
+
+test "a replay of rows a taller footer displaced cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth, false, .whole);
+}
+
+test "a replay of rows a taller footer displaced one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth, true, .whole);
+}
+
+test "a replay of rows a taller footer displaced after a takeover cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth_after_takeover, false, .whole);
+}
+
+test "a replay of rows a taller footer displaced after a takeover one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth_after_takeover, true, .whole);
+}
+
+test "a replay of rows owed at the view cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_at_view, false, .whole);
+}
+
+test "a replay of rows owed at the view one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_at_view, true, .whole);
 }
 
 /// Streams rows through fx, cuts a frame, then lands live rows, with the
