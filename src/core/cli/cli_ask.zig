@@ -3192,7 +3192,7 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
 /// output, else the record's own masked output; a record the runtime never
 /// settled shows none. Results left over, for a call with no record, are freed.
 fn attachFinalResultsLocked(ctx: *AskContext) void {
-    var used = std.DynamicBitSetUnmanaged.initEmpty(ctx.alloc, ctx.final_tool_results.items.len) catch {
+    var used = std.bit_set.Dynamic.initEmpty(ctx.alloc, ctx.final_tool_results.items.len) catch {
         // Out of memory: the records go out without `result`, never with the tool's own output.
         clearFinalResultsLocked(ctx);
         return;
