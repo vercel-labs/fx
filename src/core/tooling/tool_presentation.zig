@@ -2304,17 +2304,30 @@ fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) 
     try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
 }
 
+/// The columns of the query that a web search progress line shows.
+pub const web_search_progress_query_width: usize = 120;
+/// The columns of the address that a web fetch progress line shows.
+pub const web_fetch_progress_url_width: usize = 96;
+
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
     var query_buf: [160]u8 = undefined;
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
+    };
+    return formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&query_buf, query, web_search_progress_query_width));
+}
+
+/// The line of `formatWebSearchProgressPlain` with `shown` in place of the
+/// query, for a caller that clips the query itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchProgress, shown: []const u8) ![]u8 {
     return switch (progress) {
-        .query_started => |query| alloc.print(
-            "Searching {s}",
-            .{text_utils.clippedLabel(&query_buf, query, 120)},
-        ),
+        .query_started => alloc.print("Searching {s}", .{shown}),
         .results_received => |entry| alloc.print(
             "Found {d} result{s} for {s}",
-            .{ entry.result_count, if (entry.result_count == 1) "" else "s", text_utils.clippedLabel(&query_buf, entry.query, 120) },
+            .{ entry.result_count, if (entry.result_count == 1) "" else "s", shown },
         ),
     };
 }
@@ -2322,9 +2335,19 @@ pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchP
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
     var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    return formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&url_buf, url, web_fetch_progress_url_width));
+}
+
+/// The line of `formatWebFetchProgressPlain` with `shown` in place of the
+/// address, for a caller that clips the address itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebFetchProgressShown(alloc: Allocator, progress: types.WebFetchProgress, shown: []const u8) ![]u8 {
     return switch (progress) {
-        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
-        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .fetching => alloc.print("Fetching {s}", .{shown}),
+        .converting => alloc.print("Converting {s}", .{shown}),
     };
 }
 
