@@ -5293,6 +5293,40 @@ test "a notice's rows after a link's close take back no underline its text turne
     };
 }
 
+// From #5820's gate (FXC-4098): a styled link writes the underline once for
+// each row it takes, where the row opens it, and after no style of its text.
+test "a notice link turns its underline on only where a row opens it" {
+    const alloc = std.testing.allocator;
+    const a = link_rows.test_link_a;
+    const close = link_rows.link_close;
+    const text = "oo" ++ a ++ "a\x1b[1ma\x1b[22ma\x1b[31maaaa\x1b[39maaaa aaaa\x1b[2maa" ++ close ++ " oo";
+    for (notice_link_test_styles) |styles| for ([_]u16{ 8, 12, 40 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, cols);
+        defer alloc.free(notice);
+        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
+        // Each row that holds the link's text opens the link.
+        const linked_rows = std.mem.count(u8, notice, a);
+        try std.testing.expect(linked_rows > 0);
+        try std.testing.expectEqual(linked_rows, std.mem.count(u8, notice, notice_link_underline));
+    };
+}
+
+test "a notice row of only zero-width characters inside a link opens no link" {
+    // From #5183's deep review (FXC-3607): the row had bytes after the
+    // sequences at its start, so it opened the link again, but it drew
+    // nothing in it, an empty link.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    for ([_][]const u8{
+        link ++ "abc\n\u{200b}\ndef" ++ close,
+        link ++ "abc\n\x1b[1m\u{200b}\u{0301}\ndef" ++ close,
+    }) |body| for (notice_link_test_styles) |styles| {
+        alloc.free(try expectNoticeLinksAtoF(alloc, styles, body));
+    };
+}
+
 // From #5865's deep review (FXC-4190): a link opened after the row's last
 // cell, with only a zero-width character after it, writes no link, and its
 // close at the next row's start still ends the underline the text turned on
@@ -5327,40 +5361,6 @@ test "a notice link opened after a row's last cell links nothing, and its close 
             letters += 1;
         };
         try std.testing.expectEqual(@as(usize, 10), letters);
-    };
-}
-
-// From #5820's gate (FXC-4098): a styled link writes the underline once for
-// each row it takes, where the row opens it, and after no style of its text.
-test "a notice link turns its underline on only where a row opens it" {
-    const alloc = std.testing.allocator;
-    const a = link_rows.test_link_a;
-    const close = link_rows.link_close;
-    const text = "oo" ++ a ++ "a\x1b[1ma\x1b[22ma\x1b[31maaaa\x1b[39maaaa aaaa\x1b[2maa" ++ close ++ " oo";
-    for (notice_link_test_styles) |styles| for ([_]u16{ 8, 12, 40 }) |cols| {
-        errdefer std.debug.print("{d} columns\n", .{cols});
-        const notice = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = text }, styles, cols);
-        defer alloc.free(notice);
-        errdefer std.debug.print("notice rows {f}\n", .{std.zig.fmtString(notice)});
-        // Each row that holds the link's text opens the link.
-        const linked_rows = std.mem.count(u8, notice, a);
-        try std.testing.expect(linked_rows > 0);
-        try std.testing.expectEqual(linked_rows, std.mem.count(u8, notice, notice_link_underline));
-    };
-}
-
-test "a notice row of only zero-width characters inside a link opens no link" {
-    // From #5183's deep review (FXC-3607): the row had bytes after the
-    // sequences at its start, so it opened the link again, but it drew
-    // nothing in it, an empty link.
-    const alloc = std.testing.allocator;
-    const link = "\x1b]8;;https://a.example\x1b\\";
-    const close = "\x1b]8;;\x1b\\";
-    for ([_][]const u8{
-        link ++ "abc\n\u{200b}\ndef" ++ close,
-        link ++ "abc\n\x1b[1m\u{200b}\u{0301}\ndef" ++ close,
-    }) |body| for (notice_link_test_styles) |styles| {
-        alloc.free(try expectNoticeLinksAtoF(alloc, styles, body));
     };
 }
 
