@@ -29,6 +29,7 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -5330,6 +5331,7 @@ fn readAskMcpAnswers(
             // The question ends with no answer, as when input ends: nothing
             // is chosen. Never its bytes: they may be a secret someone pasted.
             debug_trace.logf("cli_ask", "choice line came in a paste: bytes={d} answers nothing", .{line.len});
+            dropRestOfPaste();
             return false;
         }
         answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
@@ -6206,9 +6208,50 @@ fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
         // A paste never approves by itself: the line counts as the default
         // "N". Never its bytes: they may be a secret someone pasted.
         debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
+        dropRestOfPaste();
         return "";
     };
     return line;
+}
+
+/// The longest wait for the rest of a paste after a pasted line.
+const rest_of_paste_limit_ms: i64 = 2000;
+/// How long the input must stay quiet for the rest of a paste to be over.
+const rest_of_paste_quiet_ms: i64 = 150;
+
+/// After a pasted line, drops the rest of that paste, which can hold a bare
+/// "y" line, so it decides no later prompt: what waits now, then what comes
+/// until the input is quiet, for at most `rest_of_paste_limit_ms`. A Ctrl+C
+/// ends the wait. Never its bytes in the trace.
+fn dropRestOfPaste() void {
+    if (comptime host_target.is_wasm) return;
+    const fd = std.posix.STDIN_FILENO;
+    const started = io_mod.milliTimestamp();
+    var quiet_since = started;
+    var drops: usize = 1;
+    io_mod.dropUnreadInput(fd);
+    while (true) {
+        const now = io_mod.milliTimestamp();
+        if (now - quiet_since >= rest_of_paste_quiet_ms or now - started >= rest_of_paste_limit_ms) break;
+        if (ctrlCRequested()) break;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const polled = poll_once.pollOnce(&fds, 25) catch break;
+        if (polled != .ready) continue;
+        // The next read reports a terminal that hung up.
+        if (fds[0].revents & std.posix.POLL.IN == 0) break;
+        io_mod.dropUnreadInput(fd);
+        drops += 1;
+        quiet_since = io_mod.milliTimestamp();
+    }
+    // A line the paste left unfinished never wakes the poll.
+    io_mod.dropUnreadInput(fd);
+    debug_trace.logf("cli_ask", "rest of a paste dropped: drops={d} ms={d}", .{ drops, io_mod.milliTimestamp() - started });
+}
+
+/// Whether fx ask's Ctrl+C came (`headless_interrupt`).
+fn ctrlCRequested() bool {
+    if (comptime !supports_headless_interrupt) return false;
+    return headless_interrupt.cancel_requested.load(.seq_cst);
 }
 
 /// Turns bracketed paste mode on while the approval prompt or an MCP
