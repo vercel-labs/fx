@@ -66,6 +66,7 @@ Every change to fx keeps these rules. They win over `AGENTS.md`. Cite the IDs in
 - **R6.5** When one caller needs different behavior from a shared helper, add a focused helper. Widen the shared helper only when the new behavior is right for every caller, and then delete the old variants.
 - **R6.6** Build and think from first principles.
   Start from the facts of the problem, not from the code that is there today. First say what must be true for the person in every case. Then build the simplest design that makes those facts always true. Use today's code only where it fits that design. Keep no part only because it exists, and add no patch on top of a part that is wrong. A patch like "this line is wrong, so add one more check here" fixes one case and often breaks another.
+- **R6.7** A new feature ships behind an `experimental.*` setting, off by default. Only @fazxes turns it on by default.
 
 ## 7. Tests
 
