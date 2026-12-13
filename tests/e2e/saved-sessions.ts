@@ -456,3 +456,35 @@ const SLOW_CONVERSION_NOTICE = "fx ask: Converting this session from the previou
 export function withoutConversionNotice(stderr: string): string {
   return stderr.startsWith(SLOW_CONVERSION_NOTICE) ? stderr.slice(SLOW_CONVERSION_NOTICE.length) : stderr;
 }
+
+/// The session log's open accepted inputs: each `input_accepted` text with neither an `input_delivered` nor an
+/// `input_withdrawn` line for its id, in log order.
+export function openAcceptedTexts(home: string, id: string): string[] {
+  const lines = parseCompleteJsonlLines<{ kind: string; id?: number; text?: string }>(
+    readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"),
+  );
+  const settled = new Set(lines.filter((line) => line.kind === "input_delivered" || line.kind === "input_withdrawn").map((line) => line.id));
+  return lines.filter((line) => line.kind === "input_accepted" && !settled.has(line.id)).map((line) => line.text ?? "");
+}
+
+/// How many `input_accepted`, `input_delivered`, and `input_withdrawn` lines the session log holds for each accepted text.
+export function acceptedLineCounts(home: string, id: string): Record<string, { accepted: number; delivered: number; withdrawn: number }> {
+  const lines = parseCompleteJsonlLines<{ kind: string; id?: number; text?: string }>(
+    readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"),
+  );
+  const textOf = new Map<number | undefined, string>();
+  const counts: Record<string, { accepted: number; delivered: number; withdrawn: number }> = {};
+  for (const line of lines) {
+    if (line.kind === "input_accepted") {
+      const text = line.text ?? "";
+      textOf.set(line.id, text);
+      counts[text] ??= { accepted: 0, delivered: 0, withdrawn: 0 };
+      counts[text].accepted += 1;
+    } else if (line.kind === "input_delivered" || line.kind === "input_withdrawn") {
+      const text = textOf.get(line.id);
+      if (text === undefined) continue;
+      counts[text]![line.kind === "input_delivered" ? "delivered" : "withdrawn"] += 1;
+    }
+  }
+  return counts;
+}

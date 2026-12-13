@@ -41,6 +41,7 @@ import {
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
 import { completion } from "./fixtures/chat-completions";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -10631,7 +10632,7 @@ test("native final snapshots preserve completed items and reject conflicting kin
         expect(result.output).not.toContain("CONFLICTING_TEXT");
       } else {
         expect(result.output).toBe("Inspecting.\n\nSNAPSHOT_OK");
-        expect(result.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+        expect(withoutCallDetails(result.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
         expect(trace).toContain("after_tool_execution");
       }
       const detail = await runFx(["session", "--json", "--id", result.session_id], { cwd: profile, env });
@@ -10707,7 +10708,7 @@ test("native discarded prose keeps tool continuation and saved resume valid", as
       expect(first.code, provider + "/" + mismatch + "/" + multiple + ": " + first.stdout + first.stderr).toBe(0);
       expect(first.signal).toBeNull();
       const result = JSON.parse(first.stdout);
-      expect(result.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+      expect(withoutCallDetails(result.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
       expect(result.output).toBe(mismatch ? "The notes were checked." : messages.map(() => prose).join("\n\n") + "\n\nThe notes were checked.");
       expect(direct.bodies).toHaveLength(2);
       const trace = readFileSync(tracePath, "utf8");
@@ -11055,7 +11056,7 @@ test("direct providers keep images with their users through tools and resume", a
       expect(first.code, first.stdout + first.stderr).toBe(0);
       expect(first.signal).toBeNull();
       const sessionId = JSON.parse(first.stdout).session_id;
-      expect(JSON.parse(first.stdout).tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+      expect(withoutCallDetails(JSON.parse(first.stdout).tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
       expect(direct.bodies).toHaveLength(2);
       expect(imageOwners(direct.bodies[0])).toEqual([firstOwner]);
       expect(imageOwners(direct.bodies[1])).toEqual([firstOwner]);
@@ -11182,7 +11183,7 @@ test("a direct provider tool id past the session limit runs under an fx id", asy
         if (bytes === 257) expect(direct.bodies[1]).not.toContain(options.toolCallId);
         expect(testGateway.requests).toHaveLength(0);
         const json = JSON.parse(result.stdout);
-        expect(json.tool_calls).toEqual([{ name: "write_file", status: "success" }]);
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "write_file", status: "success" }]);
         const detail = await runFx(["session", "--json", "--id", json.session_id], { cwd: profile, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;
@@ -14499,6 +14500,42 @@ profileStoredKeyTmuxTest(
     const panel = await readStatusPanel(session, TIMEOUT, (text) => panelAuth(text) === "gateway endpoint");
     expect(panelAuth(panel)).toBe("gateway endpoint");
     expect(endpoint.bearers.filter((bearer) => bearer !== `Bearer ${ENDPOINT_KEY}`)).toEqual([]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+profileStoredKeyTmuxTest(
+  "an API key pasted while the gateway endpoint's key file cannot be used is still saved for when the setting is removed",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-key-paste-unusable-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const endpoint = startEndpointGateway();
+    gateway = endpoint.fake;
+    writeEndpointSettings(home, gateway.baseUrl);
+    // Other users can read the key file, so fx refuses it.
+    chmodSync(join(home, ".fx", "endpoint.key"), 0o644);
+
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_DISABLE_KEYCHAIN: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    // With no key to list, the api-key method opens the key field at once.
+    await session.sendText("/provider vercel api-key");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText("vck_pasted_key_for_later");
+    await session.sendKeys("Enter");
+    await session.waitForText("Saved the API key to profile file.", TIMEOUT);
+    await session.waitForText(ENDPOINT_IN_USE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("could not make it active");
+    expect(savedCredentialSource(home)).toBe("stored_key");
+    expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toContain("vck_pasted_key_for_later");
+    // With no usable key, fx may ask for the public model list; no credential goes with it.
+    expect(endpoint.bearers.filter((bearer) => bearer !== "none")).toEqual([]);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,

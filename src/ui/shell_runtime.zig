@@ -1364,30 +1364,31 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
     const pty = try test_pty.TestPty.open();
     defer pty.close();
 
-    const res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(res_pipe[1]);
-    }
-    const done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(done_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
-    }
+    // Each pipe end closes once: a closed end is -1, so the closes at the
+    // end of the test skip the ends that the code closed before.
+    const End = struct {
+        fn close(fd: *std.posix.fd_t) void {
+            if (fd.* < 0) return;
+            _ = std.c.close(fd.*);
+            fd.* = -1;
+        }
+    };
+    var res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&res_pipe) |*fd| End.close(fd);
+    var done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&done_pipe) |*fd| End.close(fd);
     // The grandchild's PID, so that a grandchild that never reports can be
     // stopped.
-    const pid_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(pid_pipe[0]);
-        _ = std.c.close(pid_pipe[1]);
-    }
+    var pid_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&pid_pipe) |*fd| End.close(fd);
 
     const p1 = std.c.fork();
     if (p1 < 0) return error.Unexpected;
     if (p1 == 0) {
         _ = std.c.close(pty.master);
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
+        End.close(&res_pipe[0]);
+        End.close(&done_pipe[1]);
+        End.close(&pid_pipe[0]);
         _ = std.c.setsid();
         _ = std.c.ioctl(pty.slave, ioctl_sctty, @as(c_int, 0));
 
@@ -1401,7 +1402,7 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
                 _ = std.c.close(orphan_pipe[1]);
                 const self_pid = std.c.getpid();
                 _ = std.c.write(pid_pipe[1], std.mem.asBytes(&self_pid), @sizeOf(std.c.pid_t));
-                _ = std.c.close(pid_pipe[1]);
+                End.close(&pid_pipe[1]);
                 _ = std.c.setpgid(0, 0);
                 var wait_byte: [1]u8 = undefined;
                 while (true) {
@@ -1424,10 +1425,10 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
             std.c._exit(0);
         }
         _ = std.c.close(orphan_pipe[0]);
-        _ = std.c.close(res_pipe[1]);
+        End.close(&res_pipe[1]);
         // Only the grandchild writes its PID, so the test's read of it ends
         // even if the grandchild dies first.
-        _ = std.c.close(pid_pipe[1]);
+        End.close(&pid_pipe[1]);
         // The grandchild may read only once its process group is orphaned,
         // when its parent has exited and it has a new parent outside this
         // session: only then does the read fail with EIO. The parent's files
@@ -1444,25 +1445,35 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
             if (r < 0 and std.posix.errno(r) == .INTR) continue;
             break;
         }
-        _ = std.c.close(done_pipe[0]);
+        End.close(&done_pipe[0]);
         std.c._exit(0);
     }
 
-    _ = std.c.close(res_pipe[1]);
-    _ = std.c.close(done_pipe[0]);
-    _ = std.c.close(pid_pipe[1]);
+    End.close(&res_pipe[1]);
+    End.close(&done_pipe[0]);
+    End.close(&pid_pipe[1]);
+    // On every way out of the test, the closed done pipe ends the middle
+    // child's wait, and the test reaps it.
+    defer {
+        End.close(&done_pipe[1]);
+        child_wait.reapBlocking(p1);
+    }
 
     // A grandchild that never reports keeps the pipe open, so the wait ends
-    // at a deadline and fails the test, not at the runner's job limit.
+    // at a deadline and fails the test, not at the runner's job limit. The
+    // deadline is on the awake clock, which a change of the wall clock does
+    // not move.
     const result_wait_ms: i64 = 10_000;
-    const deadline_ms = io_mod.milliTimestamp() + result_wait_ms;
+    const deadline_ms = io_mod.awakeMilliTimestamp() + result_wait_ms;
     var msg_buf: [64]u8 = undefined;
     var msg_len: usize = 0;
     var timed_out = false;
     while (msg_len < msg_buf.len) {
-        const left_ms = deadline_ms - io_mod.milliTimestamp();
+        // At the deadline the poll does not wait, so a result that came in
+        // time still counts.
+        const left_ms = std.math.clamp(deadline_ms - io_mod.awakeMilliTimestamp(), 0, result_wait_ms);
         var fds = [_]std.posix.pollfd{.{ .fd = res_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = if (left_ms > 0) try std.posix.poll(&fds, @intCast(left_ms)) else 0;
+        const ready = try std.posix.poll(&fds, @intCast(left_ms));
         if (ready == 0) {
             timed_out = true;
             break;
@@ -1479,15 +1490,12 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
         // It also holds this test's output pipes, so a runner that reads them
         // to their end would wait for it.
         var grandchild: std.c.pid_t = 0;
-        const pid_bytes = std.c.read(pid_pipe[0], std.mem.asBytes(&grandchild), @sizeOf(std.c.pid_t));
+        const pid_bytes = while (true) {
+            const n = std.c.read(pid_pipe[0], std.mem.asBytes(&grandchild), @sizeOf(std.c.pid_t));
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            break n;
+        };
         if (pid_bytes == @sizeOf(std.c.pid_t) and grandchild > 1) _ = std.c.kill(grandchild, std.posix.SIG.KILL);
-    }
-    _ = std.c.close(pid_pipe[0]);
-    _ = std.c.close(res_pipe[0]);
-    _ = std.c.close(done_pipe[1]);
-    child_wait.reapBlocking(p1);
-
-    if (timed_out) {
         std.debug.print("the grandchild sent no result within {d} ms: its read of the hung-up terminal neither returned nor failed\n", .{result_wait_ms});
         return error.TestUnexpectedResult;
     }
