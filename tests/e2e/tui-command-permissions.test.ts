@@ -1720,7 +1720,7 @@ describe("effect-aware command permissions", () => {
       expect(extractResponses(beforeSlashCommands)).toEqual(responseRows);
 
       await activeSession.sendText("/sound on");
-      await activeSession.waitForText("* sound: on", TIMEOUT);
+      await activeSession.waitForText("sound: on", TIMEOUT);
       await activeSession.sendText("/settings");
       await activeSession.waitForText("←→ change", TIMEOUT);
       await activeSession.sendKeys("Escape");
@@ -1732,9 +1732,8 @@ describe("effect-aware command permissions", () => {
 
       const afterSlashCommands = await activeSession.captureFullScrollback();
       expect(extractResponses(afterSlashCommands)).toEqual(responseRows);
-      expect(afterSlashCommands.indexOf("* sound: on")).toBeGreaterThan(
-        afterSlashCommands.indexOf(responseRows.at(-1)!),
-      );
+      // The new value showed in the status line; the transcript holds no notice of it.
+      expect(afterSlashCommands).not.toContain("* sound: on");
       expect(afterSlashCommands).toContain("Ran printf");
       for (const row of commandRows) {
         expect(afterSlashCommands).not.toContain(`│ ${row}`);
@@ -3471,13 +3470,11 @@ describe("effect-aware command permissions", () => {
       expect(report.one("transcript").emitted).toBe(entries.length);
       expect(entries.some((entry) => entry.kind === "assistant" && String(entry.text).includes("TRACE_RENDER_DONE"))).toBe(true);
       if (process.platform !== "darwin") {
-        // The status line names the file, cut with "…" where the row ends; the transcript never holds the note.
-        const rows = (await activeSession.capturePane()).trimEnd().split("\n");
-        const statusLine = rows.at(-1) ?? "";
-        const shown = statusLine.slice(statusLine.indexOf("Trace saved at")).trimEnd().replace(/…$/, "");
-        expect(shown.length).toBeGreaterThan("Trace saved at /".length);
-        expect(`Trace saved at ${reportPath}. Review and redact it before sharing.`.startsWith(shown)).toBe(true);
-        expect(rows.slice(0, -1).join("\n")).not.toContain("Trace saved at");
+        // The transcript names the file, however the pane wraps it; the status line's short note leaves it out.
+        const screen = (await activeSession.captureFullScrollback()).replace(/\s+/g, "");
+        expect(screen).toContain(`Tracesavedat${reportPath}.`);
+        const statusLine = (await activeSession.capturePane()).trimEnd().split("\n").at(-1) ?? "";
+        expect(statusLine).not.toContain(reportPath);
       }
       expect(existsSync(join(root.home, ".fx", "logs", "trace.log"))).toBe(false);
       expect(statSync(reportPath).mode & 0o077).toBe(0);
@@ -4934,17 +4931,15 @@ describe("effect-aware command permissions", () => {
             line.includes("replay_displaced_footer_history=false") &&
             line.includes("semantic_rows=0 planned_rows=0") &&
             line.includes("geometry_rebase=true")
-          ) && trace.includes("transcript_projection_history_floor");
+          );
         },
         45_000,
       );
 
       const afterScrollback = await waitForExpectedScrollback();
       expect(extractMarkers(afterScrollback)).toEqual(expectedMarkers);
-      expect([...afterScrollback.matchAll(/mode set to ask/g)]).toHaveLength(1);
-      expect(afterScrollback.indexOf("mode set to ask")).toBeGreaterThan(
-        afterScrollback.indexOf(expectedMarkers.at(-1)!),
-      );
+      // The new mode shows in the status line; the transcript holds no notice of it.
+      expect(afterScrollback.trimEnd().split("\n").slice(0, -1).join("\n")).not.toContain("mode set to ask");
       const replayPlan = commandTrace.split(/\r?\n/).find((line) =>
         line.includes("transcript_transition_plan") &&
         line.includes("footer_reservation_changed=true") &&
@@ -4962,7 +4957,6 @@ describe("effect-aware command permissions", () => {
       );
       expect(dismissalPlan).toContain("semantic_rows=0 planned_rows=0");
       expect(dismissalPlan).toContain("geometry_rebase=true");
-      expect(commandTrace).toContain("transcript_projection_history_floor");
       expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")).permission_mode)
         .toBe("ask");
       expect(gateway.requests).toHaveLength(1);

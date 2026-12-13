@@ -1186,7 +1186,7 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("the status line counts the MCP servers fx connects at launch, with no activity row, and goes once they are ready", async () => {
+  test.skipIf(!tmuxAvailable())("the status line says nothing while healthy MCP servers connect at launch, and no activity row says it", async () => {
     // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
     const root = createRoot({
       mcpServers: {
@@ -1204,14 +1204,15 @@ describe("/mcp in the shell", () => {
     });
     try {
       await tui.waitForComposer(15_000);
-      // The status line names the count; no activity row says it.
-      const connecting = await tui.waitForPane((pane) => pane.includes("MCP: connecting 1"), 10_000);
-      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
-      // Once `slow` is ready, nothing is connecting, and the count goes.
-      await tui.waitForPane((pane) => !pane.includes("MCP: connecting"), 15_000);
+      // While `slow` connects, and a while after, no screen says anything about MCP: a server that connects needs
+      // nothing from the person.
+      const until = Date.now() + 5_000;
+      while (Date.now() < until) {
+        expect(await tui.capturePane()).not.toMatch(/MCP|Connecting \d+ MCP server/);
+        await Bun.sleep(100);
+      }
       await tui.sendText("/mcp");
-      const menu = await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
-      expect(menu).not.toContain("MCP: connecting");
+      await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
     } finally {
       await tui?.kill();
       tui = null;
@@ -1239,12 +1240,18 @@ describe("/mcp in the shell", () => {
     return { root, starts };
   }
 
-  test.skipIf(!tmuxAvailable())("a server whose every attempt fails is counted in its first attempt, then the status line says it keeps failing", async () => {
+  test.skipIf(!tmuxAvailable())("a server whose every attempt fails shows nothing in its first attempt, then the status line says it keeps failing", async () => {
     // Each attempt takes 2 s and fails; fx waits 1 s, then 2 s, before the next.
     const { starts } = await startWithFlakyServer('echo start >> "$1"\nsleep 2\nexit 1\n');
     try {
       await tui!.waitForComposer(15_000);
-      await tui!.waitForPane((pane) => pane.includes("MCP: connecting 1"), 10_000);
+      // In its first attempt the server may still connect, so the status line says nothing.
+      let early = "";
+      await tui!.waitForPane((pane) => {
+        if (pane.includes("MCP") && !pane.includes("keeps failing")) early = pane;
+        return pane.includes("flaky keeps failing · /mcp");
+      }, 10_000);
+      expect(early).toBe("");
       // From the first failure on, the note stays through the second attempt and the wait before the third, and
       // no later attempt is counted.
       await tui!.waitForPane((pane) => pane.includes("flaky keeps failing · /mcp"), 10_000);
@@ -1266,7 +1273,7 @@ describe("/mcp in the shell", () => {
     }
   }, 60_000);
 
-  test.skipIf(!tmuxAvailable())("a server that connects on its second try is not counted while it tries again", async () => {
+  test.skipIf(!tmuxAvailable())("a server that connects on its second try is never counted", async () => {
     // The first start fails at once; the second is the fixture, 2 s slow to answer.
     const { root, starts } = await startWithFlakyServer(
       'if [ -s "$1" ]; then echo start >> "$1"; exec "$2" "$3"; fi\necho start >> "$1"\nexit 1\n',
@@ -1279,7 +1286,7 @@ describe("/mcp in the shell", () => {
       let shown = "";
       // From the second start until the server answers and fx asks for its tools.
       await tui!.waitForPane((pane) => {
-        if (starts() >= 2 && pane.includes("MCP: connecting")) shown = pane;
+        if (pane.includes("MCP: connecting")) shown = pane;
         return listed();
       }, 20_000);
       expect(shown).toBe("");

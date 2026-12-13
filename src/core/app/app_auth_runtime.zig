@@ -6163,7 +6163,7 @@ test "compaction credential failure preserves the first ordinary recovery notice
         notice_write_count: usize = 0,
         transcript: std.ArrayList(u8) = .empty,
 
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             try std.testing.expectEqualStrings("auth", notice.topic);
             try self.transcript.appendSlice(self.alloc, notice.body);
             self.notice_write_count += 1;
@@ -6352,7 +6352,7 @@ const StartupCredentialApp = struct {
         return self.notice_buf[0..self.notice_len];
     }
 
-    fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
         self.notices += 1;
         const n = @min(notice.body.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..n], notice.body[0..n]);

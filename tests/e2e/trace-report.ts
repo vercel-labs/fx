@@ -113,10 +113,12 @@ export type TraceSession = {
 
 /**
  * The notes that end a `/trace` job, with the spaces left out, so a note that wraps still counts
- * (`src/core/app/app_commands.zig` collectTraceFacts). "Clipboard copy failed. Trace saved at" holds "Trace saved at".
- * fx shows them in the status line, one at a time, and each goes after a few seconds (`src/core/output/status_note.zig`).
+ * (`src/core/app/app_commands.zig` collectTraceFacts). "Clipboard copy failed. Trace saved. Review" holds "Trace
+ * saved. Review". fx shows them in the status line, one at a time, and each goes after a few seconds
+ * (`src/core/output/status_note.zig`). The transcript line that names a saved trace's path, "Trace saved at <path>.",
+ * stays, and is not one of them.
  */
-const TRACE_END_NOTICES = ["Tracecopiedtoclipboard.", "Tracesavedat", "Couldnotcreatetrace.", "Failedtobuildtrace."];
+const TRACE_END_NOTICES = ["Tracecopiedtoclipboard.", "Tracesaved.Review", "Couldnotcreatetrace.", "Failedtobuildtrace."];
 
 /** How long a note that ends a `/trace` can show, with a margin: a failure shows longest (`status_note.error_show_ms`). */
 const TRACE_END_NOTE_GONE_MS = 12_000;

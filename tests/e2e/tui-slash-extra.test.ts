@@ -314,7 +314,7 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
   );
 
   test(
-    "/trace starts and ends in the status line, and the transcript never holds its result",
+    "/trace starts and ends in the status line, and the transcript keeps only a saved trace's path",
     async () => {
       const home = createIsolatedTestHome();
       const tmpDir = join(home, "tmp");
@@ -322,12 +322,15 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
       try {
         session = await TmuxSession.create({ env: { HOME: home, TMPDIR: tmpDir }, width: 200, height: 24 });
         await session.waitForComposer(10_000);
-        await runTrace(session, tmpDir, 15_000);
+        const report = await runTrace(session, tmpDir, 15_000);
         const pane = await session.capturePane();
         expect(traceEndNoticeCount(statusLine(pane))).toBe(1);
         expect(traceEndNoticeCount(pane.trimEnd().split("\n").slice(0, -1).join("\n"))).toBe(0);
         await session.waitForPane((current) => traceEndNoticeCount(current) === 0, 12_000);
-        expect(traceEndNoticeCount(await session.captureFullScrollback())).toBe(0);
+        const scrollback = await session.captureFullScrollback();
+        expect(traceEndNoticeCount(scrollback)).toBe(0);
+        // Linux copies no trace to the clipboard, so the trace is saved, and the transcript names its whole path.
+        if (process.platform === "linux") expect(scrollback.replace(/\s+/g, "")).toContain(`Tracesavedat${report.path}.`);
         expect(session.isAlive()).toBe(true);
       } finally {
         if (session) {

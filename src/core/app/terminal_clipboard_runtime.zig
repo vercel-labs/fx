@@ -19,6 +19,8 @@ const text_scalar = @import("../input/text_scalar.zig");
 
 const paste_event_denied_notice =
     "The terminal blocked fx from reading the clipboard, so fx turned off paste events. Paste again.";
+const paste_event_denied_disable_failed_notice =
+    "The terminal blocked fx from reading the clipboard, and fx couldn't turn off paste events; restart fx if pastes stop working.";
 
 const inputLimitsForApp = app_input_runtime.inputLimitsForApp;
 
@@ -344,18 +346,12 @@ pub fn Runtime(comptime App: type) type {
                 disable_failed = true;
                 debug_trace.logf("clipboard", "paste_events_disable_failed err={s}", .{@errorName(err)});
             };
+            // One note, since a second would take the first one's place.
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = .@"error",
-                .body = paste_event_denied_notice,
+                .body = if (disable_failed) paste_event_denied_disable_failed_notice else paste_event_denied_notice,
             });
-            if (disable_failed) {
-                try app.writeDomainNotice(.{
-                    .topic = "input",
-                    .tone = .@"error",
-                    .body = "couldn't turn off paste events; restart fx if pastes stop working",
-                }, true);
-            }
         }
     };
 }
@@ -1195,11 +1191,9 @@ test "terminal clipboard disable failure after denial writes warning notice" {
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
 
     try TestStd.testing.expect(!app.terminal_input_runtime.paste_events_enabled);
-    try TestStd.testing.expectEqual(@as(usize, 2), app.notice_count);
-    try TestStd.testing.expectEqualStrings(
-        "couldn't turn off paste events; restart fx if pastes stop working",
-        app.notice_body.items,
-    );
+    // One note says both, since a second would take the first one's place in the status line.
+    try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try TestStd.testing.expectEqualStrings(paste_event_denied_disable_failed_notice, app.notice_body.items);
 }
 
 test "terminal clipboard back-to-back listings start first read and write busy notice for second" {

@@ -93,6 +93,37 @@ pub fn showOn(app: anytype, notice: types.SemanticNotice) !void {
     try app.writeDomainNotice(notice, false);
 }
 
+/// Shows `notice` in `app`'s status line as "topic: body", the way the transcript named it, for a note whose body
+/// alone does not say what it is about, such as a setting's new value ("sound: low").
+pub fn showNamedOn(app: anytype, notice: types.SemanticNotice) !void {
+    const App = @TypeOf(app.*);
+    if (notice.topic.len == 0 or comptime !@hasDecl(App, "showStatusNote")) return showOn(app, notice);
+    var buf: [max_text_bytes]u8 = undefined;
+    var named = notice;
+    named.body = namedText(&buf, notice.topic, notice.body);
+    return showOn(app, named);
+}
+
+/// "topic: body" in `buf`, with the body cut at a whole character when both do not fit.
+fn namedText(buf: *[max_text_bytes]u8, topic: []const u8, body: []const u8) []const u8 {
+    const head = text_utils.utf8PrefixByBytes(topic, max_text_bytes / 2);
+    @memcpy(buf[0..head.len], head);
+    @memcpy(buf[head.len..][0..2], ": ");
+    const kept = text_utils.utf8PrefixByBytes(body, max_text_bytes - head.len - 2);
+    @memcpy(buf[head.len + 2 ..][0..kept.len], kept);
+    return buf[0 .. head.len + 2 + kept.len];
+}
+
+test "a named note says its topic before its body, and keeps a whole last character" {
+    var buf: [max_text_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("sound: low", namedText(&buf, "sound", "low"));
+    const long = text_utils.repeat("é", max_text_bytes);
+    const text = namedText(&buf, "theme", long);
+    try std.testing.expect(std.mem.startsWith(u8, text, "theme: é"));
+    try std.testing.expect(text.len <= max_text_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+}
+
 test "a note shows its body for a few seconds, then goes" {
     var note: Note = .{};
     try std.testing.expectEqualStrings("", note.text(0));

@@ -11,8 +11,10 @@ import { runFailingTrace, runTrace, type TraceSession, traceEndNoticeCount } fro
 // ends. The note goes after a few seconds (`src/core/output/status_note.zig`).
 const REDACT = "Review and redact it before sharing.";
 const COPIED = `Trace copied to clipboard. ${REDACT}`;
-const COPY_FAILED = (path: string) => `Clipboard copy failed. Trace saved at ${path}. ${REDACT}`;
-const SAVED = (path: string) => `Trace saved at ${path}. ${REDACT}`;
+const COPY_FAILED = (_path: string) => `Clipboard copy failed. Trace saved. ${REDACT}`;
+const SAVED = (_path: string) => `Trace saved. ${REDACT}`;
+// The transcript line that names a saved trace's path. It stays, and ends no job.
+const PATH_LINE = (path: string) => `Trace saved at ${path}.`;
 const UNAVAILABLE = "Could not create trace.";
 const BUILD_FAILED = "Failed to build trace.";
 // fx's answer to a `/trace` sent while another runs. It ends no job.
@@ -156,6 +158,11 @@ describe("traceEndNoticeCount", () => {
     expect(traceEndNoticeCount("")).toBe(0);
     expect(traceEndNoticeCount(shapes.map(([, notice]) => notice).join("\n"))).toBe(5);
     expect(traceEndNoticeCount(shapes.map(([, notice]) => wrapped(notice, 8)).join("\n"))).toBe(5);
+  });
+
+  test("does not count the transcript line that names a saved trace's path", () => {
+    expect(traceEndNoticeCount(PATH_LINE("/tmp/fx-trace-a.jsonl"))).toBe(0);
+    expect(traceEndNoticeCount(wrapped(PATH_LINE("/tmp/fx-trace-a.jsonl"), 8))).toBe(0);
   });
 
   test("does not count the notice that a /trace is still running", () => {
