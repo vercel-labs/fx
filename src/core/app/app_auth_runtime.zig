@@ -4439,6 +4439,35 @@ const SignInSwitchApp = struct {
         try Runtime(SignInSwitchApp).collectProviderPreparationFacts(self, agent);
     }
 
+    /// A HOME with a saved Google plan session, as a completed Google
+    /// sign-in leaves.
+    fn saveGoogleLogin(alloc: std.mem.Allocator) !void {
+        const dpop = @import("../auth/dpop.zig");
+        const google_session = @import("../auth/google_session.zig");
+        const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+        const key_pair = try dpop.keyPairFromSeed(seed);
+        const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, key_pair);
+        defer alloc.free(encoded_key);
+        const now_s = @divFloor(io_mod.milliTimestamp(), 1000);
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "sub-plan-1",
+            .email = "u@example.com",
+            .client_id = "cid",
+            .refresh_token = "1//refresh-secret",
+            .refresh_token_expires_at_s = now_s + 86_400,
+            .access_token = "ya29.plan-access",
+            .access_token_expires_at_s = now_s + 3_600,
+            .dpop_private_key = encoded_key,
+            .dpop_nonce = null,
+            .granted_scopes = &.{"openid"},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
     /// A HOME with a saved Codex login, as a completed Codex sign-in leaves.
     fn saveCodexLogin(home: *@import("../auth/stored_login_testing.zig").StoredLoginHome) !void {
         try home.tmp.dir.writeFile(io_mod.getIo(), .{
@@ -4511,6 +4540,71 @@ test "a sign-in that switches the fork on screen continues each waiting request 
     try std.testing.expect(provider_runtime.providerOf(&app, &fork.agent).eql(.codex));
     // The applied switch continues the fork's turn, and not the hidden one
     // a second time.
+    try std.testing.expect(fork.agent.worker.recovery_continue_requested.load(.seq_cst));
+    try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+}
+
+test "a Google sign-in continues a hidden agent's request once even when the switch of the fork on screen fails" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try SignInSwitchApp.saveGoogleLogin(alloc);
+    const Failure = enum { catalog_unavailable, fork_busy };
+    for (std.enums.values(Failure)) |failure| {
+        var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+        defer app.deinit();
+        // `/fork` left the first instance's turn waiting for its Google
+        // sign-in, hidden, and put the fork on screen, on the Gateway.
+        try app.provider_selection.replaceSelection(.google, "gemini-4-hydrogen");
+        var fork_id = "fork".*;
+        var fork: SignInSwitchApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+        try app.showFork(&fork, .gateway);
+        try app.waiting.append(alloc, &app.main_agent);
+        switch (failure) {
+            .catalog_unavailable => app.catalog_unavailable = true,
+            .fork_busy => fork.agent.stream.active = true,
+        }
+
+        try Runtime(SignInSwitchApp).finishGoogleSignIn(&app, &fork.agent, "u@example.com");
+        // The sign-in continues the hidden turn at once, and its worker
+        // takes the answer.
+        try std.testing.expect(app.main_agent.worker.recovery_continue_requested.swap(false, .seq_cst));
+        if (failure == .catalog_unavailable) try app.finishPreparation(&fork.agent);
+
+        // The switch that failed continues nothing more, and the fork stays
+        // on the Gateway.
+        try std.testing.expect(provider_runtime.providerOf(&app, &fork.agent).eql(.gateway));
+        try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+        try std.testing.expect(!fork.agent.worker.recovery_continue_requested.load(.seq_cst));
+    }
+}
+
+test "a Google sign-in that switches the fork on screen continues each waiting request once" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try SignInSwitchApp.saveGoogleLogin(alloc);
+    var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+    defer app.deinit();
+    // The first instance's turn waits for its Google sign-in, hidden. The
+    // fork on screen, on the Gateway, waits for its own sign-in.
+    try app.provider_selection.replaceSelection(.google, "gemini-4-hydrogen");
+    var fork_id = "fork".*;
+    var fork: SignInSwitchApp.ChildAgent = .{ .id = &fork_id, .agent = .{ .role = .instance } };
+    try app.showFork(&fork, .gateway);
+    try app.waiting.appendSlice(alloc, &.{ &app.main_agent, &fork.agent });
+
+    try Runtime(SignInSwitchApp).finishGoogleSignIn(&app, &fork.agent, "u@example.com");
+    try std.testing.expect(app.main_agent.worker.recovery_continue_requested.swap(false, .seq_cst));
+    try std.testing.expect(!fork.agent.worker.recovery_continue_requested.load(.seq_cst));
+
+    try app.finishPreparation(&fork.agent);
+
+    try std.testing.expect(provider_runtime.providerOf(&app, &fork.agent).eql(.google));
     try std.testing.expect(fork.agent.worker.recovery_continue_requested.load(.seq_cst));
     try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
 }
