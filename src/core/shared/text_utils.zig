@@ -5543,8 +5543,10 @@ fn fuzzMaskAfterEscape(_: void, smith: *std.testing.Smith) !void {
     }
     for (0..input.pick(max_planted_escape_run + 1)) |_| try escape.append(arena, @intCast(0x20 + input.pick(0x10)));
     var final: u8 = @intCast(kind.lowest_final + input.pick(0x7f - kind.lowest_final));
-    // `ESC [` starts a control sequence rather than ending one.
-    if (!kind.parameters and final == '[') final = 'B';
+    // `ESC [` starts a control sequence rather than ending one. A `\` right
+    // before the token reads as a text escape of its first byte, as in a
+    // JSON string, so `planted_token_edges` leaves it out too.
+    if ((!kind.parameters and final == '[') or final == '\\') final = 'B';
     try escape.append(arena, final);
 
     const shape = inline_token_shapes[input.pick(inline_token_shapes.len)];
@@ -5601,6 +5603,10 @@ test "maskSecretsCutShort masks a whole or cut token right after a fuzzed termin
             "\x03\x01\x01\x00\x2d\x06\x05" ++ "Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0" ++ "\x00\x01\x30\x08" ++ "{\"e\":\"x\"}",
         }) ++ @import("fuzz_corpus").mask_after_escape.*),
     });
+}
+
+test "every saved input of the mask_after_escape fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mask_after_escape, mask_input_capacity);
 }
 
 test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
