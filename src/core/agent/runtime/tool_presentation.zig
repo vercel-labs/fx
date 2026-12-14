@@ -4909,6 +4909,17 @@ test "failure status detail masks a key the tool output cut short" {
     try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
 }
 
+test "failure status detail masks a key a non-edit tool's output cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const call: ToolCall = .{ .id = "call_fetch_fail", .name = "web_fetch", .arguments_json = "{}" };
+    const result: ToolExecutionResult = .{ .model_output = "", .status = .failure, .status_detail = "preflight failed" };
+    const failure_output = "web_fetch failed: key ghp_SplitSecret123456... was rejected";
+    const detail = (try failureStatusDetail(arena_state.allocator(), call, result, failure_output, &.{})).?;
+    try std.testing.expect(std.mem.find(u8, detail, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
+}
+
 test "failure status detail shows the first line of a multi-line edit failure" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
