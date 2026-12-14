@@ -108,6 +108,13 @@
 # so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
 
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
+
 if [ "$#" -ne 2 ]; then
   printf 'usage: %s <base-revision> <head-revision>\n' "$0" >&2
   exit 2
@@ -169,7 +176,7 @@ require_all() {
 }
 
 for revision in "$base" "$head"; do
-  if ! git rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
+  if ! clean_git . rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
     printf 'error: cannot read revision %s; CI cannot decide which checks to run\n' "$revision" >&2
     exit 1
   fi
@@ -178,7 +185,7 @@ done
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
-if ! git -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
+if ! clean_git . -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
   printf 'error: git diff %s %s failed; CI cannot decide which checks to run\n' "$base" "$head" >&2
   exit 1
 fi

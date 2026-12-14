@@ -438,6 +438,9 @@ const InterruptedTurnEnd = enum { none, cancellation, notice };
 /// (`session.continued_turn_notice`).
 fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call: bool) InterruptedTurnEnd {
     if (entry.yielded) return .none;
+    // fx stopped it, by a close or a quit while its request waited, and the
+    // next launch goes on with it: the person cancelled nothing (D108).
+    if (entry.stopped_by_exit and !wrote_cancelled_call and entry.cancelled_command == null) return .notice;
     return switch (entry.terminal_reason) {
         .cancelled => if (entry.cancelled_command == null and !wrote_cancelled_call and entry.cancellation_origin == .turn) .cancellation else .none,
         .failed => .notice,
@@ -539,12 +542,16 @@ test "a yielded turn's checkpoint holds its prompt and steps and nothing sent" {
     try std.testing.expectEqual(@as(usize, 0), checkpoint.consumed_provider_attempts);
 }
 
-test "a replayed turn that yielded for an upgrade ends with no cancelled line" {
+test "a replayed turn that fx stopped says so, and only a cancelled one says Cancelled" {
     const yielded: types.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .stopped_by_exit = true, .yielded = true };
     try std.testing.expectEqual(InterruptedTurnEnd.none, interruptedTurnEnd(yielded, false));
-    // A closed, crashed, or cancelled turn without the marker keeps its line.
+    // A turn fx closed, as a quit while its request waited closes it, says
+    // fx stopped it, not that the person cancelled it.
     const closed: types.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .stopped_by_exit = true };
-    try std.testing.expectEqual(InterruptedTurnEnd.cancellation, interruptedTurnEnd(closed, false));
+    try std.testing.expectEqual(InterruptedTurnEnd.notice, interruptedTurnEnd(closed, false));
+    try std.testing.expectEqualStrings("fx stopped before this turn finished", session_runtime.interruptedTurnNotice(closed).body);
+    const cancelled: types.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") } };
+    try std.testing.expectEqual(InterruptedTurnEnd.cancellation, interruptedTurnEnd(cancelled, false));
     // The cancelled call's row already says the turn stopped.
     try std.testing.expectEqual(InterruptedTurnEnd.none, interruptedTurnEnd(closed, true));
     const crashed: types.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .failed, .stopped_by_exit = true };
