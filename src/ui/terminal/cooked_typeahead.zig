@@ -100,6 +100,9 @@ pub const Typeahead = struct {
     dropped_sequences: usize = 0,
     /// Whether the count went to the trace (`report`).
     reported: bool = false,
+    /// The paste's end marker was handed on, and no reader took that yet
+    /// (`takeEnd`).
+    ended: bool = false,
 
     /// `queued` is the count of bytes that waited in the tty right after
     /// raw mode turned on.
@@ -151,6 +154,7 @@ pub const Typeahead = struct {
         self.sent += count;
         if (self.sent == run.len) {
             self.sent = 0;
+            if (self.phase == .end_marker) self.ended = true;
             self.phase = switch (self.phase) {
                 .start_marker => .held,
                 .held => if (self.left == 0) .end_marker else .body,
@@ -158,6 +162,14 @@ pub const Typeahead = struct {
             };
         }
         return count;
+    }
+
+    /// Whether the read that just handed bytes on ended the paste, once. The
+    /// type-ahead ends there, so its delivery does too: a byte read after it
+    /// came after raw mode, and is a delivery of its own.
+    pub fn takeEnd(self: *Typeahead) bool {
+        defer self.ended = false;
+        return self.ended;
     }
 
     /// The most bytes the next tty read into the caller's buffer may take,
@@ -359,6 +371,21 @@ fn expectReads(expected: []const u8, queued: []const u8, later: []const u8) !voi
         const got = drain(&typeahead, tty[0 .. queued.len + later.len], read_size, &out);
         try std.testing.expectEqualStrings(expected, got);
     }
+}
+
+test "the read that hands on the paste's end marker says so once" {
+    var typeahead = Typeahead.start(cooked, 3);
+    var tty = "ab\n".*;
+    typeahead.took(blk: {
+        @memcpy(typeahead.holdSpace(), &tty);
+        break :blk tty.len;
+    });
+    var out: [4]u8 = undefined;
+    while (typeahead.waiting()) {
+        _ = typeahead.handOn(&out);
+        try std.testing.expectEqual(!typeahead.waiting(), typeahead.takeEnd());
+    }
+    try std.testing.expect(!typeahead.takeEnd());
 }
 
 test "cooked type-ahead reads as one paste that keeps its inner line breaks, and later bytes as they came" {

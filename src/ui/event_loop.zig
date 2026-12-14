@@ -57,6 +57,19 @@ fn handleCollectedByte(callbacks: EventLoopCallbacks, should_exit: *const bool, 
     if (ended(callbacks.ctx)) try callbacks.settle_delivery_epoch(callbacks.ctx);
 }
 
+/// Settles the delivery a read ended though the terminal still holds
+/// bytes: the read that handed on the type-ahead's paste end marker ends
+/// one, so a key typed after raw mode is a delivery of its own
+/// (`TerminalState.takeTypeaheadEnd`).
+fn settleTypeaheadEnd(terminal: anytype, callbacks: EventLoopCallbacks) !void {
+    const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(terminal),
+    };
+    if (comptime !@hasDecl(Terminal, "takeTypeaheadEnd")) return;
+    if (terminal.takeTypeaheadEnd()) try callbacks.settle_delivery_epoch(callbacks.ctx);
+}
+
 /// Once a byte ends fx, the rest of its read is never handled: traces how
 /// many, never the bytes.
 fn traceReadDropAfterExit(dropped: usize) void {
@@ -100,6 +113,7 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
                 return .requested_exit;
             }
         }
+        try settleTypeaheadEnd(terminal, callbacks);
         poll_result = try terminal.pollInput(0);
     }
 
@@ -154,6 +168,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
                     return .requested_exit;
                 }
             }
+            try settleTypeaheadEnd(terminal, callbacks);
             poll_result = try terminal.pollInput(0);
         }
 
@@ -286,6 +301,48 @@ fn failEventLoopTestCommit(ctx: *anyopaque) !void {
 
 fn useLongerPollTimeout(_: *anyopaque, default_timeout_ms: i32) i32 {
     return default_timeout_ms * 2;
+}
+
+test "the event loop settles a delivery at the type-ahead's paste end, so a key typed after raw mode is a delivery of its own" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    // "ab" waited in the cooked tty when raw mode turned on; "e" came right after.
+    const bytes = "ab\ne";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(pipe[1], bytes, bytes.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = pipe[0] };
+    terminal.typeahead = .start(.{ .canonical = true, .cr_to_nl = true }, 3);
+
+    const Trace = struct {
+        events: [32]u8 = undefined,
+        len: usize = 0,
+
+        fn append(ctx: *anyopaque, byte: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events[self.len] = byte;
+            self.len += 1;
+        }
+        fn handle(ctx: *anyopaque, byte: u8) !void {
+            append(ctx, byte);
+        }
+        fn settle(ctx: *anyopaque) !void {
+            append(ctx, '|');
+        }
+        fn commit(_: *anyopaque) !void {}
+    };
+    var trace: Trace = .{};
+    var should_exit = false;
+    _ = try pump_ready_input(&terminal, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = collectEventLoopTestFacts,
+        .next_collected_byte = noCollectedEventLoopByte,
+        .handle_byte = Trace.handle,
+        .settle_delivery_epoch = Trace.settle,
+        .commit_frame = Trace.commit,
+    });
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~|e|", trace.events[0..trace.len]);
 }
 
 test "event loop commits once after every byte from the current read" {

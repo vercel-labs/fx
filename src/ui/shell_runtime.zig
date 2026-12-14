@@ -384,7 +384,10 @@ pub const TerminalState = struct {
             }
             var byte: [1]u8 = undefined;
             switch (ready_read.afterReady(self.read(&byte))) {
-                .bytes => launch.feed(byte[0]),
+                .bytes => {
+                    launch.feed(byte[0]);
+                    if (self.takeTypeaheadEnd()) launch.endDelivery();
+                },
                 // Past the deadline, nothing waits after all.
                 .again => if (remaining_ms == 0) return launch.giveUp(.no_answer),
                 .ended, .failed => return launch.giveUp(.terminal_closed),
@@ -410,6 +413,7 @@ pub const TerminalState = struct {
             const n = self.read(&byte) catch return;
             if (n == 0) return;
             launch.feed(byte[0]);
+            if (self.takeTypeaheadEnd()) launch.endDelivery();
         }
     }
 
@@ -600,6 +604,14 @@ pub const TerminalState = struct {
             // hands on nothing: its end marker or the next bytes follow.
             if (kept > 0) return kept;
         }
+    }
+
+    /// True once, right after a read handed on the type-ahead's paste end
+    /// marker. That read ends a delivery, whatever the terminal holds now,
+    /// so a key typed after raw mode is never part of the type-ahead's
+    /// paste, which would drop it as the paste's suffix (`RULES.md` R3.8).
+    pub fn takeTypeaheadEnd(self: *TerminalState) bool {
+        return self.typeahead.takeEnd();
     }
 
     /// Says, once the type-ahead was read, how many escape sequences it
@@ -1426,6 +1438,24 @@ test "a launch cursor wait that ends at the answer holds the bytes ready after i
         try std.testing.expectEqualStrings(if (after.len == 0) "~" else "\r", testDeliveryEnds(&launch, &ends));
         try std.testing.expectEqual(@as(usize, 0), testBytesLeft(stdin_pipe[0]));
     }
+}
+
+test "a launch cursor wait ends a delivery at the type-ahead's paste end, so a key typed after raw mode is a delivery of its own" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    // "ab" waited in the cooked tty when raw mode turned on; "e" came right after.
+    const bytes = "ab\ne";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    terminal.typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, 3);
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp() - launch_cursor.cursor_reply_deadline_ms);
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e", launch.heldBytes());
+    var ends: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("~e", testDeliveryEnds(&launch, &ends));
 }
 
 test "a launch cursor wait whose hold fills ends the last delivery only when no byte waits after it" {

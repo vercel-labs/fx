@@ -157,6 +157,7 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
             .ended, .failed => break,
         };
         read.len += n;
+        if (terminal_state.takeTypeaheadEnd()) read.delivery_ends.set(read.len - 1);
         if (fenceStart(read.bytes()) != null) break;
     }
     // The read stopped at the fence or the end of `buf`, which the bytes decided, not the terminal: bytes still
@@ -288,6 +289,33 @@ test "the background probe finds its reply after the launch cursor answer, and h
     try std.testing.expectEqualStrings("kjz", launch.heldBytes());
     var rest: [8]u8 = undefined;
     try std.testing.expect(std.c.read(stdin_pipe[0], &rest, rest.len) <= 0);
+}
+
+test "a background probe ends a delivery at the type-ahead's paste end, so a key typed after raw mode is a delivery of its own" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    // "ab" waited in the cooked tty when raw mode turned on; "e", the reply, and the fence came right after.
+    const bytes = "ab\ne\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    terminal.typeahead = .start(.{ .canonical = true, .cr_to_nl = true }, 3);
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+
+    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e", launch.heldBytes());
+    var ends: [4]u8 = undefined;
+    var ends_len: usize = 0;
+    while (launch.takeHeldByte()) |byte| {
+        if (launch.takeDeliveryEnd()) {
+            ends[ends_len] = byte;
+            ends_len += 1;
+        }
+    }
+    try std.testing.expectEqualStrings("~e", ends[0..ends_len]);
 }
 
 test "a background probe that runs out of time hands on every byte it read that is not its reply" {
