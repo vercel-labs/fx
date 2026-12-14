@@ -2087,6 +2087,8 @@ describe("mods change a running fx", () => {
       expect(starting).toMatch(/Working \(\d+s\)/);
       expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
+      // Every check that needs the locks is done; the held reply keeps the model running for the checks below.
+      held.locks.release();
 
       // Once the request goes out, the model runs, and with no reasoning from it the row still says Working.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
