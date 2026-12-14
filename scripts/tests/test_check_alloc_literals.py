@@ -19,6 +19,9 @@ from scripts import check_alloc_literals as literals
 # with a reason do not count, one marked with no reason does, on line 85, and
 # an allocator bound from a local ArenaAllocator does not count either. A
 # marker inside a string is not a comment, so the literal on line 96 counts.
+# A `[]const u8` beside a scratch arena and a value parsed with one do not
+# make a general allocator an arena, so lines 104 and 112 count, and a local
+# arena still counts after an error-set return type.
 LEAKY = """const std = @import("std");
 
 pub fn copyPair(alloc: std.mem.Allocator, a: []const u8, b: []const u8) !Pair {
@@ -116,6 +119,27 @@ pub fn copyQuoted(alloc: std.mem.Allocator, a: []const u8, b: []const u8) !Pair 
     std.debug.print("// check_alloc_literals: a string is not a comment", .{});
     return .{ .first = try alloc.dupe(u8, a), .second = try alloc.dupe(u8, b) };
 }
+
+pub fn copyBesideScratch(gpa: std.mem.Allocator, a: []const u8, b: []const u8) !Pair {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    warm(@as([]const u8, a), scratch);
+    return .{ .first = try gpa.dupe(u8, a), .second = try gpa.dupe(u8, b) };
+}
+
+pub fn cloneParsed(gpa: std.mem.Allocator, raw: []const u8, b: []const u8) !Pair {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const item = try parseItem(scratch, raw);
+    return .{ .first = try item.clone(gpa), .second = try gpa.dupe(u8, b) };
+}
+
+pub fn buildOwned(state: *State, a: []const u8, b: []const u8) error{OutOfMemory}!Pair {
+    const owned = state.arena.allocator();
+    return .{ .first = try owned.dupe(u8, a), .second = try owned.dupe(u8, b) };
+}
 """
 
 
@@ -138,21 +162,29 @@ class TreeTests(unittest.TestCase):
 
     def test_finds_only_production_literals_that_leak_an_earlier_allocation(self) -> None:
         self.write("src/a.zig", LEAKY)
-        self.assertEqual(literals.leaks(self.root), {"src/a.zig": [4, 12, 21, 85, 96]})
+        self.assertEqual(literals.leaks(self.root), {"src/a.zig": [4, 12, 21, 85, 96, 104, 112]})
+
+    def test_a_file_whose_only_leak_sits_under_a_quoted_marker_counts(self) -> None:
+        self.write(
+            "src/b.zig",
+            'pub fn f(alloc: Allocator) !P {\n    std.debug.print("// check_alloc_literals: quoted", .{});\n'
+            '    return .{ .a = try alloc.dupe(u8, "a"), .b = try alloc.dupe(u8, "b") };\n}\n',
+        )
+        self.assertEqual(literals.leaks(self.root), {"src/b.zig": [3]})
 
     def test_a_pub_helper_is_production_code(self) -> None:
         self.write("src/a.zig", LEAKY.replace("fn makeTestPair", "pub fn makeTestPair"))
-        self.assertEqual(literals.leaks(self.root), {"src/a.zig": [4, 12, 21, 47, 85, 96]})
+        self.assertEqual(literals.leaks(self.root), {"src/a.zig": [4, 12, 21, 47, 85, 96, 104, 112]})
 
     def test_counts_that_match_the_baseline_pass(self) -> None:
         self.write("src/a.zig", LEAKY)
-        self.baseline({"src/a.zig": 5})
+        self.baseline({"src/a.zig": 7})
         self.assertEqual(literals.check(self.root), ([], []))
 
     def test_a_new_leaky_literal_fails_and_names_its_file_and_line(self) -> None:
         self.write("src/a.zig", LEAKY)
         self.write("src/core/c.zig", "pub fn f(alloc: Allocator) !P {\n    return .{ .a = try alloc.dupe(u8, \"a\"), .b = try alloc.alloc(u8, 2) };\n}\n")
-        self.baseline({"src/a.zig": 5})
+        self.baseline({"src/a.zig": 7})
         problems, notes = literals.check(self.root)
         self.assertIn("more struct literals", problems[0])
         self.assertIn("R3.9", problems[0])
@@ -164,35 +196,35 @@ class TreeTests(unittest.TestCase):
         self.write("src/a.zig", LEAKY)
         self.baseline({"src/a.zig": 3, "src/gone.zig": 5})
         problems, _ = literals.check(self.root)
-        self.assertEqual(problems[1:], ["src/a.zig: 5 literals, 3 allowed, on lines 4, 12, 21, 85, 96"])
+        self.assertEqual(problems[1:], ["src/a.zig: 7 literals, 3 allowed, on lines 4, 12, 21, 85, 96, 104, 112"])
 
     def test_a_file_that_drops_passes_with_a_note_until_write_lowers_it(self) -> None:
         self.write("src/a.zig", LEAKY)
-        self.baseline({"src/a.zig": 6, "src/gone.zig": 1})
+        self.baseline({"src/a.zig": 8, "src/gone.zig": 1})
         problems, notes = literals.check(self.root)
         self.assertEqual(problems, [])
         self.assertIn("--write", notes[0])
-        self.assertEqual(notes[1:], ["src/a.zig: 5 literals, 6 in the file", "src/gone.zig: 0 literals, 1 in the file"])
+        self.assertEqual(notes[1:], ["src/a.zig: 7 literals, 8 in the file", "src/gone.zig: 0 literals, 1 in the file"])
         self.assertEqual(literals.check(self.root, write=True), ([], []))
-        self.assertEqual(self.saved(), {"src/a.zig": 5})
+        self.assertEqual(self.saved(), {"src/a.zig": 7})
         self.assertEqual(literals.check(self.root), ([], []))
 
     def test_write_lets_a_literal_move_but_refuses_growth(self) -> None:
         self.write("src/a.zig", LEAKY)
-        self.baseline({"src/old.zig": 5})
+        self.baseline({"src/old.zig": 7})
         self.assertNotEqual(literals.check(self.root)[0], [])
         self.assertEqual(literals.check(self.root, write=True), ([], []))
-        self.assertEqual(self.saved(), {"src/a.zig": 5})
-        self.baseline({"src/a.zig": 4})
+        self.assertEqual(self.saved(), {"src/a.zig": 7})
+        self.baseline({"src/a.zig": 6})
         self.assertNotEqual(literals.check(self.root, write=True)[0], [])
-        self.assertEqual(self.saved(), {"src/a.zig": 4})
+        self.assertEqual(self.saved(), {"src/a.zig": 6})
 
     def test_a_missing_baseline_fails_and_write_makes_it(self) -> None:
         self.write("src/a.zig", LEAKY)
         (self.root / literals.BASELINE).parent.mkdir()
         self.assertIn("is missing", literals.check(self.root)[0][0])
         self.assertEqual(literals.check(self.root, write=True), ([], []))
-        self.assertEqual(self.saved(), {"src/a.zig": 5})
+        self.assertEqual(self.saved(), {"src/a.zig": 7})
 
     def test_a_baseline_that_is_not_counts_is_refused(self) -> None:
         self.write("src/a.zig", LEAKY)
@@ -209,10 +241,10 @@ class TreeTests(unittest.TestCase):
                 return literals.main(argv, self.root), stderr.getvalue()
 
         self.write("src/a.zig", LEAKY)
-        self.baseline({"src/a.zig": 5})
+        self.baseline({"src/a.zig": 7})
         self.assertEqual((0, ""), run(["check_alloc_literals"]))
         self.assertEqual(2, run(["check_alloc_literals", "--bad"])[0])
-        self.baseline({"src/a.zig": 4})
+        self.baseline({"src/a.zig": 6})
         self.assertEqual(1, run(["check_alloc_literals"])[0])
 
 

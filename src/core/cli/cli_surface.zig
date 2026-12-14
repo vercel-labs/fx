@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
+const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const startup_state = @import("../config/startup_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -3131,6 +3132,14 @@ fn runNonInteractiveWithDeps(
             }
         },
         .session => |rest| {
+            // While the experiment is off, `info` is a session id, as `current` is.
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
+                const json = parseSessionInfoArgs(rest[1..]) catch |err| {
+                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                    return usage_failure;
+                };
+                return runSessionInfo(alloc, deps, json);
+            }
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
                 var fork = parseSessionForkArgs(alloc, rest[1..]) catch |err| {
                     try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
@@ -6185,6 +6194,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionMigrationArgs,
         error.InvalidSessionRecoveryArgs,
         error.InvalidSessionForkArgs,
+        error.InvalidSessionInfoArgs,
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
@@ -7734,6 +7744,30 @@ fn parseSessionRecoveryArgs(
     };
 }
 
+/// `fx session info`'s arguments: only `--json`, which it returns.
+fn parseSessionInfoArgs(args: []const [:0]const u8) error{InvalidSessionInfoArgs}!bool {
+    var json = false;
+    for (args) |arg| {
+        if (!std.mem.eql(u8, arg, "--json") or json) return error.InvalidSessionInfoArgs;
+        json = true;
+    }
+    return json;
+}
+
+/// Runs `fx session info` through the client `fx mcp call` uses, and writes
+/// what it printed, with its exit code.
+fn runSessionInfo(alloc: Allocator, deps: RunDeps, json: bool) !RunResult {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try mcp_call_client.runSessionInfo(arena, io_mod.getIo(), &out.writer, &err.writer, json);
+    if (out.written().len > 0) try writeStdout(deps, out.written());
+    if (err.written().len > 0) try writeStderr(deps, err.written());
+    return .{ .handled_exit = code };
+}
+
 fn parseSessionForkArgs(
     alloc: Allocator,
     args: []const [:0]const u8,
@@ -8676,6 +8710,7 @@ test "with experimental.child_cooperation off, current is a session id, and help
     const on_help = try command_specs.renderTopLevelCommandHelp(alloc, builtin_commands.topLevelRegistry(), .session);
     defer alloc.free(on_help);
     try std.testing.expect(std.mem.find(u8, on_help, "FX_SESSION_ID") != null);
+    try std.testing.expect(std.mem.find(u8, on_help, "info [--json]") != null);
 
     experiments.forceForTest(.child_cooperation, false);
     defer experiments.forceForTest(.child_cooperation, true);
@@ -8692,8 +8727,9 @@ test "with experimental.child_cooperation off, current is a session id, and help
     try std.testing.expect(std.mem.find(u8, help, "recover <id>") != null);
     try std.testing.expect(std.mem.find(u8, help, "FX_SESSION_ID") == null);
     try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
+    try std.testing.expect(std.mem.find(u8, help, "info [--json]") == null);
     // Completion reads the same subcommand list (`completion.zig`'s test of
-    // `withoutSessionCurrent`).
+    // `withoutChildCooperation`).
 }
 
 test "session target flags keep the last --id and reject two targets" {
@@ -10029,7 +10065,7 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
 
 test "workflow config does not carry placeholder gateway tools" {
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var chat_url_probe = ChatUrlProbe{};
     var surface_cfg = testConfig();

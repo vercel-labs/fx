@@ -678,7 +678,7 @@ fn preflightPreparedFileMutation(
     // or rule stands in for it (`control_file_targets.zig`). A settings change needs the person only when it changes
     // an authority key, which only the prepared change can tell.
     const control = targets.control_file;
-    const whole_control_file = control == .person_only;
+    const whole_control_file = control == .person_only or control == .agents_unchecked;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -773,7 +773,7 @@ fn preflightPreparedFileMutation(
     };
     const control_file = switch (control) {
         .none => false,
-        .person_only => true,
+        .person_only, .agents_unchecked => true,
         .settings => try control_file_targets.settingsChangeNeedsPerson(
             arena,
             switch (authorization.prepared.?.preimage) {
@@ -8741,6 +8741,44 @@ test "automatic destructive command reaches reviewer without human prompter" {
         permission_auto_classifier.Decision.caution,
         outcome.auto_review_result.?.decision,
     );
+}
+
+test "a safety review in auto mode is not a wait for the person" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    // The reviewer answers while the worker runs the turn, and no person is
+    // asked, so the app's loop must not sleep as it does while a person reads
+    // a prompt (`WorkerRuntime.userWait`).
+    const Watching = struct {
+        fake: FakeAutoClassifier = .{},
+        worker: *WorkerRuntime,
+        seen: ?WorkerRuntime.UserWait = .question,
+
+        fn classify(raw: *anyopaque, alloc: Allocator, request: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen = self.worker.userWait();
+            return FakeAutoClassifier.classify(@ptrCast(&self.fake), alloc, request);
+        }
+    };
+    var watching: Watching = .{ .worker = &worker };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&watching), Watching.classify));
+    input.permission_prompter = recording.prompter();
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "reviewed", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"rm -rf public\"}" },
+        .auto,
+        &.{},
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), watching.fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, null), watching.seen);
 }
 
 test "configured allow remains authoritative for a destructive command" {
