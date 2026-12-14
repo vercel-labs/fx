@@ -10848,6 +10848,54 @@ fn testQueuedEvents(agent: *agents.Agent) usize {
     return agent.worker.worker_events.pending().len;
 }
 
+/// Frees the events a test left in `agent`'s queue, which it pushed with the
+/// C allocator.
+fn freeTestQueuedEvents(agent: *agents.Agent) void {
+    var left = agent.worker.takeEvents();
+    for (left.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    left.deinit(std.heap.c_allocator);
+}
+
+test "the guaranteed hidden drain counts main while a subagent is on screen, and never the agent on screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const shown = try addTestChildAgent(&app, "shown");
+    const hidden = try addTestChildAgent(&app, "hidden");
+    app.agent_on_screen = shown;
+    for ([_]*agents.Agent{ &app.main_agent, &shown.agent, &hidden.agent }) |agent| try queueTestPhaseUpdates(agent, 1);
+    defer for ([_]*agents.Agent{ &app.main_agent, &shown.agent, &hidden.agent }) |agent| freeTestQueuedEvents(agent);
+
+    var keys: [2]?usize = undefined;
+    for (&keys, 0..) |*key, pass| key.* = App.AgentsAppRuntime.guaranteedDrainKey(&app, pass);
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&app.main_agent)), keys[0]);
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&hidden.agent)), keys[1]);
+}
+
+test "the guaranteed hidden drain leaves out a closed first instance" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    // Added after the close, which closes the first instance's own subagents.
+    const helper = try addTestChildAgent(&app, "helper");
+    for ([_]*agents.Agent{ &app.main_agent, &second.agent, &helper.agent }) |agent| try queueTestPhaseUpdates(agent, 1);
+    defer for ([_]*agents.Agent{ &app.main_agent, &second.agent, &helper.agent }) |agent| freeTestQueuedEvents(agent);
+
+    for (0..3) |pass| try std.testing.expectEqual(@as(?usize, @intFromPtr(&helper.agent)), App.AgentsAppRuntime.guaranteedDrainKey(&app, pass));
+}
+
 test "one loop pass shares its drain budget among every agent, and each hidden agent drains in turn" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -10862,6 +10910,10 @@ test "one loop pass shares its drain budget among every agent, and each hidden a
         try queueTestPhaseUpdates(&child.*.agent, 3);
     }
     try queueTestPhaseUpdates(&app.main_agent, 3);
+    defer {
+        freeTestQueuedEvents(&app.main_agent);
+        for (children) |child| freeTestQueuedEvents(&child.agent);
+    }
 
     // A spent budget: the agent on screen and one hidden agent apply one
     // event each, and the other hidden agents keep their queues.

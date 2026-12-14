@@ -1378,7 +1378,11 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (allowance) {
                 .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
-                .none => try tickWithDrain(app, agent, event_handlers, .none),
+                .none => {
+                    // The loop must come back for the events at once.
+                    agent.worker.noteDrainDeferred();
+                    try tickWithDrain(app, agent, event_handlers, .none);
+                },
             }
         }
 
@@ -2563,6 +2567,10 @@ const FakeWorker = struct {
     dropped_finishes: usize = 0,
     committed_finishes: usize = 0,
 
+    pub fn noteDrainDeferred(self: *FakeWorker) void {
+        if (self.events.pending().len > 0) self.drain_continuation_due = true;
+    }
+
     pub fn acknowledgeFinishDropped(self: *FakeWorker, _: []const u8) void {
         self.dropped_finishes += 1;
     }
@@ -3609,6 +3617,22 @@ const PacedTranscriptBridge = struct {
         return .committed;
     }
 };
+
+test "a tick with no drain allowance keeps the events, asks for the next pass at once, and still syncs the agent" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .generating } });
+    app.agent().worker.pending_permission_request = .{ .label = "shell.run git push" };
+    defer app.agent().worker.pending_permission_request = null;
+
+    try Runtime(FakeApp).tickWithinAllowance(&app, app.agent(), NoopBridge.handlers(&app), .none);
+
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expect(app.agent().worker.drain_continuation_due);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try tickNoop(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
+}
 
 fn tickNoop(app: *FakeApp) !void {
     try Runtime(FakeApp).tick(app, app.agent(), NoopBridge.handlers(app));
