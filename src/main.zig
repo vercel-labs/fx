@@ -3620,7 +3620,7 @@ const App = struct {
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         {
-            const hold = holdModelListWait(agent, self.model_cache.fetchPending());
+            const hold = holdModelListWait(agent, self.model_cache.fetchPending(model));
             defer agent.worker.releaseTurnWait(hold);
             _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         }
@@ -3642,9 +3642,9 @@ const App = struct {
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const catalog_read = launchEffortReadsCatalog(self, agent) and catalog: {
-            const hold = holdModelListWait(agent, launchEffortWaitsForCatalog(self, agent));
+            const hold = holdModelListWait(agent, launchEffortWaitsForCatalog(self, agent, model));
             defer agent.worker.releaseTurnWait(hold);
-            break :catalog try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
+            break :catalog try self.model_cache.waitForLaunchEffort(model, &agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         };
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
@@ -3655,11 +3655,11 @@ const App = struct {
         return self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
     }
 
-    /// Whether a turn that checks a launch effort waits for the model list
-    /// now, so it says Loading models: its provider has a catalog, and the
-    /// load is due or running (`waitForLaunchEffort`).
-    fn launchEffortWaitsForCatalog(self: *App, agent: *agents.Agent) bool {
-        return launchEffortReadsCatalog(self, agent) and self.model_cache.launchEffortWaitPending();
+    /// Whether a turn that checks a launch effort on `model` waits for the
+    /// model list now, so it says Loading models: its provider has a
+    /// catalog, and the wait waits for it (`waitForLaunchEffort`).
+    fn launchEffortWaitsForCatalog(self: *App, agent: *agents.Agent, model: []const u8) bool {
+        return launchEffortReadsCatalog(self, agent) and self.model_cache.launchEffortWaitPending(model);
     }
 
     /// Must be called after init() returns so the loader thread captures
@@ -8655,12 +8655,12 @@ test "a turn that checks a launch effort says Loading models while its catalog's
     // No load has started yet: the launch effort's wait waits for it, while
     // a request's read would not.
     app.model_cache.state = .idle;
-    try std.testing.expect(app.launchEffortWaitsForCatalog(agent));
-    try std.testing.expect(!app.model_cache.fetchPending());
+    try std.testing.expect(app.launchEffortWaitsForCatalog(agent, "test/model"));
+    try std.testing.expect(!app.model_cache.fetchPending("test/model"));
     app.model_cache.state = .loading;
-    try std.testing.expect(app.launchEffortWaitsForCatalog(agent));
+    try std.testing.expect(app.launchEffortWaitsForCatalog(agent, "test/model"));
     app.model_cache.state = .ready;
-    try std.testing.expect(!app.launchEffortWaitsForCatalog(agent));
+    try std.testing.expect(!app.launchEffortWaitsForCatalog(agent, "test/model"));
     app.model_cache.state = .idle;
 }
 

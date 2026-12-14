@@ -23,6 +23,9 @@ var answer: ?token_pass.Answer = null;
 var heard_this_run = false;
 /// The models the catalog marks as paid by the team's Token Pass.
 var models: token_pass.TeamModels = .{};
+/// Whether `models` came from a catalog fetched in this run, not from a copy
+/// an earlier run saved.
+var marks_fetched_this_run = false;
 
 /// Takes the team's answer. `heard` is true for one AI Gateway gave in this
 /// run, and false for the answer saved from an earlier run.
@@ -33,9 +36,20 @@ pub fn publishAnswer(new_answer: ?token_pass.Answer, heard: bool) void {
     if (heard) heard_this_run = true;
 }
 
-/// Takes the Token Pass models an AI Gateway catalog marks. It does not set
-/// the answer; see `catalogAnswers`.
+/// Takes the Token Pass models an AI Gateway catalog fetched in this run
+/// marks. It does not set the answer; see `catalogAnswers`.
 pub fn publishCatalog(entries: []const model_catalog.ModelCatalogEntry) void {
+    publishMarks(entries, true);
+}
+
+/// Takes the Token Pass models a catalog copy an earlier run saved marks.
+/// They name the models, but answer for the team only once this run fetches
+/// a catalog, so the answer saved for the team stands until then.
+pub fn publishSavedCatalog(entries: []const model_catalog.ModelCatalogEntry) void {
+    publishMarks(entries, false);
+}
+
+fn publishMarks(entries: []const model_catalog.ModelCatalogEntry, fetched_this_run: bool) void {
     var marked: token_pass.TeamModels = .{};
     for (entries) |entry| {
         if (!entry.token_pass) continue;
@@ -44,13 +58,14 @@ pub fn publishCatalog(entries: []const model_catalog.ModelCatalogEntry) void {
     mutex.lockUncancelable(io_mod.getIo());
     defer mutex.unlock(io_mod.getIo());
     models = marked;
+    marks_fetched_this_run = fetched_this_run;
 }
 
 /// Whether the catalog's marks answer for the team: AI Gateway marks models
 /// only for a team with an active pass, so a catalog with marks says the team
 /// has Token Pass until AI Gateway answers otherwise in this run. An answer
-/// from this run wins when the two disagree, and a catalog without marks says
-/// nothing.
+/// from this run wins when the two disagree, and a catalog without marks, or
+/// a copy an earlier run saved, says nothing.
 pub fn catalogAnswers() bool {
     mutex.lockUncancelable(io_mod.getIo());
     defer mutex.unlock(io_mod.getIo());
@@ -58,7 +73,7 @@ pub fn catalogAnswers() bool {
 }
 
 fn catalogAnswersLocked() bool {
-    return !heard_this_run and models.count > 0;
+    return !heard_this_run and marks_fetched_this_run and models.count > 0;
 }
 
 /// Forgets the team, for a new credential or provider.
@@ -68,6 +83,7 @@ pub fn clear() void {
     answer = null;
     heard_this_run = false;
     models = .{};
+    marks_fetched_this_run = false;
 }
 
 /// A copy of what the process knows of the team.
@@ -135,4 +151,22 @@ test "token pass team: marks answer until AI Gateway does, and an answer from th
     clear();
     try std.testing.expect(!snapshot().has_pass);
     try std.testing.expectEqual(@as(u8, 0), snapshot().models.count);
+}
+
+test "token pass team: a saved catalog copy's marks name the models but never answer over a saved answer" {
+    defer clear();
+    clear();
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    publishAnswer(.no_pass, false);
+    publishSavedCatalog(&entries);
+    try std.testing.expect(!catalogAnswers());
+    try std.testing.expect(!snapshot().has_pass);
+    try std.testing.expectEqual(@as(u8, 1), snapshot().models.count);
+
+    // This run's fetch marks the same models, and then the marks answer.
+    publishCatalog(&entries);
+    try std.testing.expect(catalogAnswers());
+    try std.testing.expect(paysFor("zai/glm-5.3"));
 }

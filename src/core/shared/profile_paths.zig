@@ -243,11 +243,6 @@ pub fn fileIndexDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{file_index_dir_name});
 }
 
-/// Model catalog copies. Follows `FX_HOME` like every fx folder.
-pub fn modelCatalogDir(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
-    return rootPath(alloc, home, &.{model_catalog_dir_name});
-}
-
 pub fn logsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{logs_dir_name});
 }
