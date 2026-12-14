@@ -2363,9 +2363,12 @@ pub fn Runtime(comptime App: type) type {
                     }
                     // Enter on a composer that sends nothing answers a request
                     // that waits for the user, which resends it. Its blanks and
-                    // a stray image leave, as when no request waits.
+                    // a stray image leave, as when no request waits. A wait that
+                    // takes no resend, such as a daily limit, gets no answer:
+                    // the module would drop it, and the answer it waits for
+                    // would hold a provider switch back for the rest of the wait.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        if (recoveryWaitsForUser(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
+                        if (recoveryTakesContinue(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
@@ -4743,6 +4746,11 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        fn recoveryTakesContinue(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().takesContinue();
         }
 
         fn cancelCompactCommandMenu(app: *App) bool {
