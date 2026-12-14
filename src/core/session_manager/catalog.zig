@@ -1376,6 +1376,7 @@ test "the start's -c reads the index's newest entries as resolve does, and write
     try t.session(&out, a, "newer", "/w", 9);
     try t.session(&out, a, "tied", "/w", 9);
     try t.session(&out, a, "elsewhere", "/other", 20);
+    try t.session(&out, a, "quoted", "/wörk \"q\"\\", 3);
     // A newer session only another host worked in.
     var acp = sample("acp", 30);
     acp.opened_ms[@backingInt(schema.Host.acp)] = 30;
@@ -1383,7 +1384,7 @@ test "the start's -c reads the index's newest entries as resolve does, and write
     try t.writeIndex(out.items);
     const cat = t.catalog();
 
-    for ([_]?[]const u8{ "newer", null }, [_][]const u8{ "/w", "/nowhere" }) |expected, workspace| {
+    for ([_]?[]const u8{ "newer", "quoted", null }, [_][]const u8{ "/w", "/wörk \"q\"\\", "/nowhere" }) |expected, workspace| {
         const recent = try cat.resolveRecent(testing.allocator, workspace, .app);
         defer if (recent) |id| testing.allocator.free(id);
         const full = try cat.resolve(testing.allocator, workspace, .{ .last_opened = .app });
