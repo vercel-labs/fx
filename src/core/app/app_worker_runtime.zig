@@ -4923,10 +4923,12 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
         .request_id = approval_id,
         .rows = 24,
         .cols = 80,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
     app.agent().worker.pending_permission_review = &replacement_review;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));

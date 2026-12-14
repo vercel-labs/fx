@@ -9708,10 +9708,12 @@ test "app_input_runtime approval wheel scrolls only a committed overflowing file
         .request_id = 41,
         .rows = 24,
         .cols = 80,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
     app.approval_screen.document_scroll_rows = 3;
     try Runtime(RoutingFakeApp).routeApprovalEscapeAction(
@@ -9728,10 +9730,12 @@ test "app_input_runtime approval wheel scrolls only a committed overflowing file
         .request_id = 41,
         .rows = 24,
         .cols = 80,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
     try Runtime(RoutingFakeApp).routeApprovalEscapeAction(
         &app,
@@ -13501,9 +13505,12 @@ fn activateRoutingDecision(app: *RoutingFakeApp, kind: RoutingDecisionKind) !voi
             };
             try agents.screenAgentOf(app).question_prompt.syncFrom(app.alloc, &entries);
         },
-        .approval => try std.testing.expect(try agents.screenAgentOf(app).approval_prompt.syncRequest(app.alloc, .{
-            .label = "shell.run npm test",
-        })),
+        .approval => {
+            try std.testing.expect(try agents.screenAgentOf(app).approval_prompt.syncRequest(app.alloc, .{
+                .label = "shell.run npm test",
+            }));
+            showRoutingApproval(app);
+        },
     }
 }
 
@@ -19381,6 +19388,7 @@ test "app_input_runtime false paste starts leave decision prompt controls usable
     try Runtime(RoutingFakeApp).handleByte(&app, 'C', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
 
+    showRoutingApproval(&app);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
 }
@@ -20665,10 +20673,12 @@ fn installReadyRoutingFileApproval(app: *RoutingFakeApp) !void {
         .request_id = 41,
         .rows = app.shell.layout.rows,
         .cols = app.shell.layout.cols,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
 }
 
@@ -20716,10 +20726,12 @@ test "app_input_runtime consumes legacy X10 reports during active file approval"
             .request_id = 41,
             .rows = 24,
             .cols = 96,
-            .file_identity_visible = true,
+            .identity_visible = true,
             .all_decision_controls_visible = true,
             .changed_or_notice_visible = true,
             .document_scrollable = true,
+            .choice_index = 0,
+            .choice_labels_whole = @splat(true),
         });
         app.approval_screen.document_scroll_rows = 3;
         app.agent().stream.active = true;
@@ -21142,9 +21154,10 @@ test "a bracketed paste that stalls over an approval ends, says the paste is sti
     try feedRoutingBytes(&app, "\x1b[201~");
     try std.testing.expect(!app.input_runtime.late_paste.active());
 
-    // An arrow moves the choice, and Enter answers the prompt.
+    // An arrow moves the choice, and once a frame shows it, Enter answers the prompt.
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+    showRoutingApproval(&app);
     try feedRoutingBytes(&app, "\r");
     try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
 
@@ -21221,6 +21234,7 @@ test "the late rest of a stalled paste never answers an approval, and keys after
 
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+        showRoutingApproval(&app);
         try feedRoutingBytes(&app, "\r");
         try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
     }
@@ -21566,6 +21580,7 @@ test "approval submission transfers feedback to the worker without a local card"
         try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
 
+    showRoutingApproval(&app);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "summarize the output") == null);
@@ -21620,10 +21635,12 @@ test "byte-identical replacement waits for commit and rejects stale request inpu
         .request_id = 42,
         .rows = app.shell.layout.rows,
         .cols = app.shell.layout.cols,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
 
     try Runtime(RoutingFakeApp).handleByte(
@@ -26967,4 +26984,110 @@ test "a tool filter gives the /mcp menu the window drawn now before the filter a
     try std.testing.expectEqual(@as(usize, 1), app.mcp.call_count);
     try std.testing.expectEqualStrings("filter", app.mcp.calls[0]);
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
+}
+
+fn installRoutingCommandApproval(app: *RoutingFakeApp) !void {
+    try std.testing.expect(try agents.screenAgentOf(app).approval_prompt.syncRequest(app.alloc, .{
+        .id = 43,
+        .label = "shell.run touch unseen-approval-marker",
+        .command = "touch unseen-approval-marker",
+    }));
+    agents.screenAgentOf(app).worker.active_permission_request_id = 43;
+    app.shell.layout.rows = 24;
+    app.shell.layout.cols = 96;
+}
+
+/// Stands for the frame that shows the active approval as it is now: the
+/// frame it asked for has rendered and showed every row of it. A yes needs
+/// one (`approval_readiness.screenCommitSupportsAffirmative`).
+fn showRoutingApproval(app: *RoutingFakeApp) void {
+    const prompt = &agents.screenAgentOf(app).approval_prompt;
+    const request = prompt.request.?;
+    if (app.shell.layout.rows == 0 or app.shell.layout.cols == 0) {
+        app.shell.layout.rows = 24;
+        app.shell.layout.cols = 96;
+    }
+    app.shell.render_requests.clearReason(.modal);
+    app.approval_screen.recordScreenCommit(request.id, .{
+        .request_id = request.id,
+        .rows = app.shell.layout.rows,
+        .cols = app.shell.layout.cols,
+        .identity_visible = true,
+        .all_decision_controls_visible = true,
+        .changed_or_notice_visible = true,
+        .document_scrollable = false,
+        .choice_index = prompt.decision.choice_index,
+        .choice_labels_whole = @splat(true),
+    });
+}
+
+test "a command approval no frame has shown takes no Enter or digit, keeps its choice, and answers once a frame shows it" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try installRoutingCommandApproval(&app);
+
+    for ("\r12") |byte| {
+        try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(app.agent().worker.submitted_permission == null);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+    }
+
+    // No goes in the safe direction without a frame.
+    try Runtime(RoutingFakeApp).handleByte(&app, '3', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, app.agent().worker.submitted_permission.?);
+}
+
+test "a shown command approval answers a digit for another whole choice, and Enter only for the choice it showed" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // An arrow moves the choice before a frame shows the move: Enter waits.
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'B', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+
+    // The frame that shows the move lets Enter answer it.
+    showRoutingApproval(&app);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+}
+
+test "a shown command approval answers a digit shortcut at once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+    try Runtime(RoutingFakeApp).handleByte(&app, '2', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+}
+
+test "a control answer grants a command approval no frame showed, and a file approval waits for its frame" {
+    const alloc = std.testing.allocator;
+    const Approvals = input_approval_runtime.ApprovalRuntime(RoutingFakeApp);
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        // The control channel's signed wait proved what its controller saw.
+        try std.testing.expectEqual(Approvals.ExternalOutcome.applied, try Approvals.submitExternalDecision(&app, app.agent(), .once));
+        try std.testing.expectEqual(ToolPermissionDecision.once, app.agent().worker.submitted_permission.?);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installReadyRoutingFileApproval(&app);
+        app.approval_screen.invalidateScreenCommit();
+        try std.testing.expectEqual(Approvals.ExternalOutcome.not_shown, try Approvals.submitExternalDecision(&app, app.agent(), .once));
+        try std.testing.expect(app.agent().worker.submitted_permission == null);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
 }
