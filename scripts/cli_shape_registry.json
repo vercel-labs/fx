@@ -137,6 +137,10 @@
       "stability": "stable",
       "reader": "src/core/config/config_runtime.zig"
     },
+    "FX_SANDBOX_EXPECTED_DESTINATION": {
+      "job": "integration",
+      "stability": "internal"
+    },
     "FX_SANDBOX_OWNER": {
       "job": "integration",
       "stability": "stable"
