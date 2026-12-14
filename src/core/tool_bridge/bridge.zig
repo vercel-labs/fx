@@ -1754,64 +1754,6 @@ fn waitFor(flag: *const std.atomic.Value(bool)) !void {
     }
 }
 
-/// Waits until `count` reaches `at_least`, or fails after five seconds. A timed
-/// wait on the bridge's condition, not a sleep.
-fn waitForAtLeast(io: std.Io, count: *const std.atomic.Value(u32), at_least: u32) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    while (count.load(.acquire) < at_least) {
-        const remaining = deadline - io_mod.milliTimestamp();
-        if (remaining <= 0) return error.TestTimedOut;
-        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => |e| return e,
-        };
-    }
-}
-
-/// Waits until `in_use` falls to zero, or fails after five seconds. It is guarded
-/// by the bridge mutex, which the bridge signals as its requests end.
-fn waitForNoneInUse(io: std.Io, in_use: *const u32) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    while (in_use.* != 0) {
-        const remaining = deadline - io_mod.milliTimestamp();
-        if (remaining <= 0) return error.TestTimedOut;
-        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => |e| return e,
-        };
-    }
-}
-
-/// Waits until the core has exactly `want` requests that wait for their permission
-/// check, or fails after five seconds. Read under the bridge mutex, as above.
-fn waitForAuthorizing(io: std.Io, want: usize) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    while (authorizingLocked() != want) {
-        const remaining = deadline - io_mod.milliTimestamp();
-        if (remaining <= 0) return error.TestTimedOut;
-        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => |e| return e,
-        };
-    }
-}
-
-fn authorizingLocked() usize {
-    var count: usize = 0;
-    for (bridge_state.slots) |slot| {
-        if (slot) |entry| {
-            if (entry.stage == .authorizing) count += 1;
-        }
-    }
-    return count;
-}
-
 const client = @import("../mcp_host/mcp_call_client.zig");
 
 /// Ends the command and its shell call's following, then settles the bridge.
@@ -2161,13 +2103,21 @@ test "a request that leaves while it waits for the prompt lock opens no prompt" 
     var second_writer = second.writer(io, &second_buffer);
     try wire.writeRequest(&second_writer.interface, token, .{ .call = .{ .tool = "mcp_s_second", .arguments_json = "{}" } });
     try second_writer.interface.flush();
-    try waitForAtLeast(io, &tool.opens, 2);
+    try waitForAtLeast(&tool.opens, 2);
 
     // Client B leaves, so its request is withdrawn before A's check answers.
     second.close(io);
-    try waitForAuthorizing(io, 1);
+    try waitOnBridge(@as(usize, 1), struct {
+        fn done(want: usize) bool {
+            return entriesInLocked(.authorizing) == want;
+        }
+    }.done);
     tool.gate.store(false, .release);
-    try waitForNoneInUse(io, &registration.in_use);
+    try waitOnBridge(&registration.in_use, struct {
+        fn done(in_use: *u32) bool {
+            return in_use.* == 0;
+        }
+    }.done);
     endCommandAndUnfollow(registration);
 
     // Only A's check ran, so no prompt opened for B, and only A's call ran.
