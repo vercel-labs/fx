@@ -2546,7 +2546,7 @@ test(
     const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", undefined, [], () =>
       portal ? Response.json({ status: "ok", portal: "https://login.example" }) : undefined);
     writeFxLogin(home, oauth.issuerUrl);
-    const saved = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+    const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
     const gateway = startFakeGateway([fakeGatewayFinalText("FX_LOGIN_KEPT_ANSWER")]);
     const env = {
       HOME: home,
@@ -2567,7 +2567,13 @@ test(
     expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
     expect(`${first.stdout}${first.stderr}`.toLowerCase(), described).not.toContain("sign in");
     expect(gateway.requests).toHaveLength(0);
-    expect(readFileSync(join(home, ".fx", "auth.json"), "utf8")).toBe(saved);
+    // fx moved the login into the login store, with its tokens as saved.
+    expect(storedKeyedFxLogin(home)).toMatchObject({
+      access_token: saved.access_token,
+      refresh_token: saved.refresh_token,
+      expires_at_ms: saved.expires_at_ms,
+      team_id: saved.team_id,
+    });
 
     const status = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
     expect(status.code, `stdout: ${status.stdout}\nstderr: ${status.stderr}`).toBe(0);

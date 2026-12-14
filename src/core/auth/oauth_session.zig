@@ -232,11 +232,64 @@ fn oldRecordPresence() host_contract.SecretStorePresence {
     return .unavailable;
 }
 
+/// Refuses a sign-in that fx could not save over the current login, whatever
+/// account signs in next: the old record's files, and the login store's
+/// (`requireWritableLoginStore`).
 pub fn requireSignInStorage() error{CredentialStorageUnavailable}!void {
     if (comptime host_target.is_wasm) return;
     if (comptime without_login_store) return error.CredentialStorageUnavailable;
     const file_exists = try session_presence.requireWritableProfileFile(auth_file_name, mutation_lock_file_name);
     try requireSignInDestination(storageBackend(), file_exists, keychainBackend());
+    try requireWritableLoginStore();
+}
+
+/// A sign-in writes the login store's lock and index, and replaces the login
+/// of the last key: its entry, and its credential's lock and file. Refuses
+/// when one of them exists and cannot be written, or its folder cannot be
+/// written. A missing file is fine; so is a store that does not exist yet,
+/// since the profile folder was checked. The Keychain holds the credential
+/// when fx uses it, which `requireSignInDestination` checks.
+fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
+    var store = (LoginStore.open(false) catch |err| {
+        debug_trace.logf("auth", "sign-in refused reason=login_store_open err={t}", .{err});
+        return error.CredentialStorageUnavailable;
+    }) orelse return;
+    defer store.close();
+    try requireWritableInStore(&store.fx_dir, login_index_lock_name);
+    try requireWritableInStore(&store.fx_dir, login_index_file_name);
+    // The index and the entry are bounded, and so is what reading them takes.
+    var index_scratch: [login_store.max_index_read_bytes]u8 = undefined;
+    var index_fixed = std.heap.FixedBufferAllocator.init(&index_scratch);
+    var index = store.readIndex(index_fixed.allocator()) catch |err| {
+        // The sign-in's save reads it again and says what is wrong.
+        debug_trace.logf("auth", "sign-in storage check skipped the last login reason=index err={t}", .{err});
+        return;
+    };
+    defer index.deinit(index_fixed.allocator());
+    const last = index.last orelse return;
+    const entry_name = StoreName.of(last, json_suffix);
+    try requireWritableInStore(&store.logins_dir, entry_name.slice());
+    var entry_scratch: [login_store.max_entry_bytes * 2]u8 = undefined;
+    var entry_fixed = std.heap.FixedBufferAllocator.init(&entry_scratch);
+    var entry = (store.readEntry(entry_fixed.allocator(), last) catch |err| {
+        debug_trace.logf("auth", "sign-in storage check skipped the last login reason=entry err={t}", .{err});
+        return;
+    }) orelse return;
+    defer entry.deinit(entry_fixed.allocator());
+    if (!login_store.validKey(entry.credential)) return;
+    const lock_name = StoreName.of(entry.credential, lock_suffix);
+    try requireWritableInStore(&store.credentials_dir, lock_name.slice());
+    if (store.backend == .profile_file) {
+        const credential_name = StoreName.of(entry.credential, json_suffix);
+        try requireWritableInStore(&store.credentials_dir, credential_name.slice());
+    }
+}
+
+fn requireWritableInStore(dir: *io_mod.VerifiedDir, name: []const u8) error{CredentialStorageUnavailable}!void {
+    _ = session_presence.requireWritableInDir(dir.dir, name) catch |err| {
+        debug_trace.logf("auth", "sign-in refused reason=login_store_file name={s}", .{name});
+        return err;
+    };
 }
 
 fn requireSignInDestination(backend: StorageBackend, file_exists: bool, keychain: KeychainBackend) error{CredentialStorageUnavailable}!void {
@@ -4241,6 +4294,39 @@ test "a chat on an old login with no account takes the one sign-in of its team t
     }
     try signInAsAnotherFx(alloc, with_account);
     try expectLoadedToken(alloc, "token-new");
+}
+
+test "a sign-in is refused while the last login's credential or the login index cannot be written" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var login = try testLogin(alloc, "token-a", "team_a", null, "user_x");
+    defer login.deinit(alloc);
+    try signInAsAnotherFx(alloc, login);
+    try requireSignInStorage();
+
+    var credentials = try home.tmp.dir.openDir(std.testing.io, ".fx/credentials", .{});
+    defer credentials.close(std.testing.io);
+    {
+        var file = try credentials.openFile(std.testing.io, "user_x.json", .{});
+        defer file.close(std.testing.io);
+        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
+    }
+    try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
+
+    // A missing credential is fine while its folder can be written.
+    try credentials.deleteFile(std.testing.io, "user_x.json");
+    try requireSignInStorage();
+
+    // A read-only index refuses too.
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, ".fx", .{});
+    defer fx_dir.close(std.testing.io);
+    var index_file = try fx_dir.openFile(std.testing.io, "logins.json", .{});
+    defer index_file.close(std.testing.io);
+    try index_file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
+    try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
 }
 
 test "an OAuth auth file of exactly max_auth_file_bytes loads, as its presence says" {

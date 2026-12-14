@@ -2884,7 +2884,7 @@ for (const { what, provider, notice } of [
       const firstAgain = await session.captureFullScrollback();
       expect(firstAgain).not.toContain("not changed: you left this chat");
       expect(firstAgain).not.toContain("Provider preparation cancelled");
-      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(storedKeyedFxLogin(home)?.team_id).toBe("team_alpha");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } catch (err) {
       console.error(await session.captureFullScrollback());
