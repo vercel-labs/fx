@@ -14,9 +14,14 @@
 \* in "saving" it is too late: it records nothing, leaves the attempt to
 \* publish what the save did, and returns FALSE. The CLI exits 130 when cancel
 \* returned TRUE, else waits for the save's end (SignInRuntime.awaitSave) and
-\* reports it (google_oauth.endOnInterrupt). A retired attempt never publishes
-\* into the runtime. Another fx takes and frees the lock, and fx can be killed
-\* at any step. The write replaces google-auth.json in one atomic step.
+\* reports it (google_oauth.endOnInterrupt). After the write, the worker
+\* publishes the end under the mutex, then tells deps.finish (tellFinish), and
+\* only then returns (Attempt.done). pollTransition reports the current
+\* attempt's end only once its worker returned, and a retired attempt's at
+\* once; so awaitSave also waits for a current attempt that published its end
+\* before the wait began. A retired attempt never publishes into the runtime.
+\* Another fx takes and frees the lock, and fx can be killed at any step. The
+\* write replaces google-auth.json in one atomic step.
 \*
 \* Rules:
 \*   CancelStaysCancel      a cancel made before the save began to write saves
@@ -44,6 +49,9 @@ CONSTANTS
     SaveFailMapping,     \* when completeToken ends a failed save as a cancel:
                          \* "never", "cancel_error" (only the save's own Cancelled), "after_cancel"
     CliTrustsCancel,     \* the CLI waits for and reports the sign-in's own end when its cancel came too late
+    AwaitSaveCovers,     \* what SignInRuntime.awaitSave waits for: "saving_only" (a
+                         \* current attempt in "saving") or "published_end" (also one
+                         \* that published its end, until its worker returns)
     MutexHeldAcrossWait, \* completeToken holds SignInRuntime.mutex while the save waits
     CancellableLockWait, \* the save's lock wait ends once a cancel is recorded
     MaxOtherHolds        \* how many times another fx takes google-auth.lock
@@ -51,6 +59,7 @@ CONSTANTS
 ASSUME CheckPlace \in {"none", "before_lock", "under_lock"}
 ASSUME SaveFailMapping \in {"never", "cancel_error", "after_cancel"}
 ASSUME CliTrustsCancel \in BOOLEAN
+ASSUME AwaitSaveCovers \in {"saving_only", "published_end"}
 ASSUME MutexHeldAcrossWait \in BOOLEAN
 ASSUME CancellableLockWait \in BOOLEAN
 ASSUME MaxOtherHolds \in Nat
@@ -82,7 +91,7 @@ workerVars == <<worker, granted, kept, saved, state, mutex, lock>>
 personVars == <<person, signalled, told, cancelReturned, recordedEarly>>
 
 TypeOK ==
-    /\ worker \in BeforeWrite \cup {"writing", "done", "dead"}
+    /\ worker \in BeforeWrite \cup {"writing", "finishing", "done", "dead"}
     /\ granted \in BOOLEAN
     /\ kept \in BOOLEAN
     /\ saved \in BOOLEAN
@@ -122,6 +131,22 @@ SaveMayWrite == state = "polling" /\ ~cancelRequested
 
 \* A cancel retired the attempt, so it no longer publishes into the runtime.
 Retired == state = "cancelled"
+
+\* Every cancel but a too-late one records the attempt's cancel and retires the
+\* attempt; a too-late one records nothing and leaves it current.
+AttemptCurrent == ~cancelRequested
+
+\* pollTransition reports an end: the current attempt's once its worker
+\* returned, a retired attempt's at once.
+PollSeesEnd == state \in Ended /\ (worker = "done" \/ ~AttemptCurrent)
+
+\* awaitSave returned: it waits on the current attempt's worker in the states
+\* it covers, and returns at once in the others.
+AwaitSaveEnded ==
+    LET covered == IF AwaitSaveCovers = "published_end"
+                     THEN {"saving", "succeeded", "failed"}
+                     ELSE {"saving"}
+    IN (state \in covered /\ AttemptCurrent) => worker = "done"
 
 \* ---- the sign-in worker ----
 
@@ -210,19 +235,27 @@ Gate ==
     /\ UNCHANGED granted
 
 \* The write lands; completeToken then publishes the login under the mutex,
-\* unless a cancel retired the attempt first.
+\* unless a cancel retired the attempt first. The worker has not returned yet.
 Write ==
     /\ Alive /\ worker = "writing" /\ CanTakeMutex
     /\ saved' = TRUE
     /\ state' = IF Retired THEN state ELSE "succeeded"
-    /\ worker' = "done"
+    /\ worker' = "finishing"
     /\ lock' = None
     /\ mutex' = None
     /\ UNCHANGED <<granted, kept>>
 
+\* The worker tells deps.finish, then returns and sets Attempt.done. (The ends
+\* that write nothing do the same; no too-late cancel precedes them, so the
+\* model sets their worker to "done" at once.)
+Return ==
+    /\ Alive /\ worker = "finishing"
+    /\ worker' = "done"
+    /\ UNCHANGED <<granted, kept, saved, state, mutex, lock>>
+
 WorkerStep ==
     /\ (Exchange \/ ExchangeStopped \/ ExchangeFails \/ BeginSave \/ TakeLock
-        \/ LockWaitStops \/ LockGivesUp \/ Gate \/ Write)
+        \/ LockWaitStops \/ LockGivesUp \/ Gate \/ Write \/ Return)
     /\ UNCHANGED <<cancelRequested, otherHolds, personVars, killed>>
 
 \* ---- the person and the CLI loop ----
@@ -251,7 +284,7 @@ StartRead ==
 
 FinishRead ==
     /\ Alive /\ person = "reading" /\ mutex = None
-    /\ IF state \in Ended /\ worker = "done"
+    /\ IF PollSeesEnd
          THEN /\ told' = Outcome(state)
               /\ person' = "told"
          ELSE /\ person' = "sleeping"
@@ -275,14 +308,15 @@ CancelTakesMutex ==
 
 \* The CLI tells the person how the sign-in ended: a cancel that took the
 \* sign-in at once, or else the end the save publishes (awaitSave, then
-\* pollTransition, which takes the mutex).
+\* pollTransition, which takes the mutex). endOnInterrupt tells a
+\* pollTransition that saw no end as a cancel (exit 130).
 Report ==
     /\ Alive /\ person = "reporting"
     /\ \/ /\ cancelReturned \/ ~CliTrustsCancel
           /\ told' = "cancelled"
        \/ /\ ~cancelReturned /\ CliTrustsCancel
-          /\ state \in Ended /\ worker = "done" /\ mutex = None
-          /\ told' = Outcome(state)
+          /\ AwaitSaveEnded /\ mutex = None
+          /\ told' = IF PollSeesEnd THEN Outcome(state) ELSE "cancelled"
     /\ person' = "told"
     /\ UNCHANGED <<signalled, cancelReturned, recordedEarly, cancelRequested>>
 

@@ -21,6 +21,7 @@ stateDiagram-v2
     Dropped --> Cancelled: fx keeps the tokens to revoke and exits 130
     SignedIn --> ToldSignedIn: fx prints "Google AI Ultra plan connected"
     SignedIn --> Told130WithLogin: fx exits 130 after the save (a CLI that ignores the cancel's answer)
+    SignedIn --> Told130WithLogin: fx exits 130 after the save (a wait that ends before the save's worker returns)
     note right of LoopBlocked: breaks InputNeverWaitsOnStore
     note right of Told130WithLogin: breaks ToldMatchesSaved
     Cancelled --> [*]

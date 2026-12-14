@@ -56,6 +56,7 @@ GoogleSignInCancel sign-in-mutant-check-before-lock RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cancel-error-only RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cancelled-save-fails RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cli-ignores-cancel ToldMatchesSaved
+GoogleSignInCancel sign-in-mutant-await-save-returns-early ToldMatchesSaved
 GoogleAccountRefresh account-design -
 GoogleAccountRefresh account-today NoForeignRedeem
 GoogleAccountRefresh account-mutant-refresh-expected ActiveOnlyBySignIn
