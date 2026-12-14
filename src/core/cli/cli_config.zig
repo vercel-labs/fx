@@ -300,6 +300,7 @@ fn secretChange(options: Options, experiment: experiments.Experiment, problem: *
     switch (experiment) {
         .mods => patch.experimental_mods = enabled,
         .inline_tool_images => patch.experimental_inline_tool_images = enabled,
+        .child_cooperation => patch.experimental_child_cooperation = enabled,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
@@ -1829,11 +1830,16 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images" }) |key| {
+    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation" }) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
-        const switched = if (std.mem.eql(u8, key, "experimental.mods")) set.patch.experimental_mods else set.patch.experimental_inline_tool_images;
+        const switched = if (std.mem.eql(u8, key, "experimental.mods"))
+            set.patch.experimental_mods
+        else if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
+            set.patch.experimental_inline_tool_images
+        else
+            set.patch.experimental_child_cooperation;
         try std.testing.expect(switched.?);
 
         const unset = try change(try parseForTest(&.{ "unset", key }), &problem);

@@ -5159,7 +5159,7 @@ await withHost(grantRuns(new Set(), true), { profiles: { runner: { description: 
           }
           return text("session_env_done", "SESSION_ENV_VERIFIED");
         },
-        { env: { FX_PERMISSION_MODE: "full-access" } },
+        { env: { FX_PERMISSION_MODE: "full-access" }, settings: { experimental: { child_cooperation: true } } },
         async ({ home, session }) => {
           await session.sendText("CHECK_CALLING_SESSION_ENV");
           await session.waitForReplyAndTurnEnd("SESSION_ENV_VERIFIED", 30_000);
@@ -5220,6 +5220,7 @@ await withHost(grantRuns(new Set(), true), { profiles: { runner: { description: 
             FX_AGENT: "outer-agent",
             FX_PARENT_SESSION_ID: "outer-parent",
           },
+          settings: { experimental: { child_cooperation: true } },
         },
         async ({ home, session }) => {
           await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
