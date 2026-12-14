@@ -20,6 +20,7 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import {
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeShellRun,
@@ -80,7 +81,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 45", 5_000);
+      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");

@@ -718,10 +718,9 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
-  test("a rule, a profile, or a hook written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
+  test("a rule or a profile written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
-      experimental: { hooks: true },
       permission: { capability_search: "deny", read_fil: "deny", read_file: "allow", mcp_select_tool: { a: "deny" } },
     }));
     // Two servers whose tools' names can start the same way, so the advice for `a` names `a_b` too.
@@ -729,7 +728,6 @@ describe("fx doctor local checks", () => {
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server, a_b: server } }));
     mkdirSync(join(r.home, ".fx", "agents", "worker"), { recursive: true });
     writeFileSync(join(r.home, ".fx", "agents", "worker", "profile.json"), JSON.stringify({ description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool", "!capability_search", "exa_search"] }));
-    writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
     const { stdout, code } = await doctor(r, env(r), ["config"]);
     expect(code).toBe(0);
     const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
@@ -741,8 +739,23 @@ describe("fx doctor local checks", () => {
       "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.",
       "profiles: Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent. To keep MCP tools out of search, leave their servers out of mcp_servers. To keep the agent from searching and opening skills and tools, write !toolbox: that also keeps the main agent from running tools that way, but a subagent can still run the MCP tools of the servers its profile allows.",
       "profiles: Profile worker lists exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.",
-      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
     ]);
+  });
+
+  describe("[dev-experiment:hooks]", () => {
+    test("a hook written with a name fx no longer uses is a warning with what to write", async () => {
+      const r = makeRoot();
+      writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
+        experimental: { hooks: true },
+      }));
+      writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
+      const { stdout, code } = await doctor(r, env(r), ["config"]);
+      expect(code).toBe(0);
+      const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+      expect(warnings).toEqual([
+        expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
+      ]);
+    });
   });
 
   // A profile reads whole tool names and * on its own, and never decides MCP tools, so it ignores patterns, !*, and

@@ -20,7 +20,8 @@ const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods = if (mods_included) @import("../mods/mods.zig") else struct {};
 const debug_trace = @import("../shared/debug_trace.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
@@ -399,11 +400,11 @@ pub const Notify = struct {
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
-// libfx has no mods. Every `struct {}` is its own type, so the stub is named
+// libfx and stable builds have no mods. Every `struct {}` is its own type, so the stub is named
 // once and every signature that passes a mod pin set or the mods root uses it.
 const LibfxNone = struct {};
-pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
-pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
+pub const ModPinsArg = if (!mods_included) LibfxNone else ?*mods.ModPins;
+pub const ModsRootArg = if (!mods_included) LibfxNone else ?[]const u8;
 
 pub const Options = struct {
     client_version: []const u8,
@@ -430,8 +431,8 @@ pub const Options = struct {
     /// Null runs every server here, as before.
     share: ?Share = null,
     /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
-    mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-    mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+    mod_pins: ModPinsArg = if (!mods_included) .{} else null,
+    mods_root: ModsRootArg = if (!mods_included) .{} else null,
 };
 
 /// Where this session's shared servers come from.
@@ -559,8 +560,8 @@ const Request = struct {
         reload: struct {
             configs: []const mcp_contract.McpServerConfig,
             inherited: *const std.process.Environ.Map,
-            mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-            mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+            mod_pins: ModPinsArg = if (!mods_included) .{} else null,
+            mods_root: ModsRootArg = if (!mods_included) .{} else null,
         },
 
         /// Whether handling it could start a server.
@@ -762,7 +763,7 @@ pub const Runtime = struct {
     /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
     pin_tracker: PinTracker = .{},
 
-    const PinTracker = if (build_options.libfx) struct {
+    const PinTracker = if (!mods_included) struct {
         fn deinit(_: *@This(), _: Allocator) void {}
         fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
         fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
@@ -1378,7 +1379,7 @@ pub const Runtime = struct {
     /// `configs` and `inherited` are read only during the call. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
-        return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+        return r.reloadWithPins(configs, inherited, if (!mods_included) .{} else null, if (!mods_included) .{} else null);
     }
 
     pub fn reloadWithPins(

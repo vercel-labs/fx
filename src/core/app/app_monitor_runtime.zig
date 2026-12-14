@@ -6,6 +6,7 @@
 //! step. A quiet monitor costs a read of one counter, no model call.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const agents = @import("../agents/agents.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -151,13 +152,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn menuActive(app: *App) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
             return app.monitor_menu.active;
         }
 
         /// Opens the inline `/monitor` menu for the currently visible instance.
         pub fn openMenu(app: *App) !void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
             app.monitor_menu.close(app.alloc);
@@ -168,13 +169,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn closeMenu(app: *App) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return;
             app.monitor_menu.close(app.alloc);
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
         }
 
         pub fn refreshMenuIfOpen(app: *App) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return;
             if (!app.monitor_menu.active) return;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
@@ -190,7 +191,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn syncMenuFilter(app: *App) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return;
             if (!app.monitor_menu.active) return;
             if (app.monitor_menu.screen == .list) {
                 var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
@@ -205,7 +206,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn moveMenu(app: *App, delta: i32) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
             if (!app.monitor_menu.active) return false;
             switch (app.monitor_menu.screen) {
                 .list => {
@@ -233,7 +234,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn enterMenuItem(app: *App) !bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .list) return false;
             var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
             const filtered = monitor.menu.filterRows(app.monitor_menu.rows, app.input_runtime.edit_state.input.items, &buf);
@@ -245,7 +246,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn backMenu(app: *App) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .detail) return false;
             app.monitor_menu.closeDetail(app.alloc);
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
@@ -253,7 +254,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn submitMenu(app: *App) !bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
             if (!app.monitor_menu.active) return false;
             switch (app.monitor_menu.screen) {
                 .list => return enterMenuItem(app),

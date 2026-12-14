@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const collections = @import("../shared/collections.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const agents = @import("../agents/agents.zig");
@@ -8133,7 +8134,7 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
         /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
         fn endHookedSession(app: *App, agent: *AppAgent) void {
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;

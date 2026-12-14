@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -8972,7 +8973,7 @@ pub fn processAgentPrompt(
     {
         effective_lifecycle.scope.subagent_id = effective_config.subagent_id;
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (effective_lifecycle.user_hooks) |hooks_runtime| hooks_runtime.refresh();
     }
     agent.startTurn();
@@ -9001,7 +9002,7 @@ pub fn processAgentPrompt(
         const outcome = observedTurnOutcome(observed_error, finalization.outcome);
         // The user's Interrupt hooks run once, after the turn has ended, for a cancel the user
         // made. The cancel flag is no longer read here, so the hooks get no cancel of their own.
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
@@ -9741,7 +9742,7 @@ fn processQueuedPromptInner(
     var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
             job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {

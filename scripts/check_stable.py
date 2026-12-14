@@ -1,0 +1,87 @@
+"""Reject experimental code and settings in a stable fx executable."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+# Check the executable itself, including cross-built and stripped artifacts.
+# Use feature-specific text, not shared names like 'hooks' or saved record types.
+MARKERS = (
+    b"experimental.",
+    b"Install and manage fx mods",
+    b"inline_tool_images",
+    b"child_cooperation",
+    b"Run the matching hooks for an event",
+    b"Watch CI, PRs, logs, or deploys",
+    b"__fx_runner__",
+    b"Record the repository's state at each turn's start",
+)
+
+
+def check_commands(binary: Path, home: Path) -> None:
+    profile = home / ".fx"
+    profile.mkdir(mode=0o700)
+    settings = profile / "settings.json"
+    saved = {"experimental": {"mods": True, "monitor": True, "hooks": True}, "update_channel": "dev"}
+    settings.write_text(json.dumps(saved))
+    env = dict(
+        HOME=str(home), FX_HOME=str(profile), FX_AUTO_UPGRADE="0", FX_SOUND="0",
+        FX_DISABLE_KEYCHAIN="1", FX_GATEWAY_BASE_URL="http://127.0.0.1:1", PATH=os.defpath,
+    )
+
+    def run(*args: str, status: int = 0) -> str:
+        result = subprocess.run([binary, *args], cwd=home, env=env, capture_output=True, text=True, timeout=15)
+        if result.returncode != status or (status == 0 and result.stderr):
+            raise SystemExit(f"fx {' '.join(args)}: exit {result.returncode}, expected {status}: {result.stderr}")
+        return result.stdout
+
+    if json.loads(run("status", "--json"))["build_channel"] != "stable":
+        raise SystemExit("expected a stable binary")
+    properties = json.loads(run("config", "schema"))["properties"]
+    if properties.keys() & {"experimental", "env_allow", "sandbox_project", "sandbox_team"}:
+        raise SystemExit("stable exposes experimental settings")
+    if "monitor" in properties["tool_placement"]["description"]:
+        raise SystemExit("stable advertises the monitor tool")
+    for args in [("help",), ("completion", "bash"), ("config", "list")]:
+        text = run(*args)
+        if any(word in text for word in ("experimental.", "Install and manage fx mods", "hook <command>")):
+            raise SystemExit(f"fx {' '.join(args)} exposes experiments")
+    for name in ("hooks", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
+                 "child_cooperation", "remove_env_secrets"):
+        run("config", "set", f"experimental.{name}", "true", status=2)
+    run("config", "set", "fast_mode", "true")
+    if json.loads(settings.read_text()).get("experimental") != saved["experimental"]:
+        raise SystemExit("stable changed the dev profile's experimental settings")
+
+    # A profile that relies on isolation must not silently start a local agent.
+    for name in ("sandbox_execution", "remove_env_secrets"):
+        settings.write_text(json.dumps({"experimental": {name: True}}))
+        result = json.loads(run("ask", "--json", "test", status=1))
+        if result["error"] != "UnsupportedIsolationSetting" or result["steps"] != 0:
+            raise SystemExit(f"stable did not stop before starting a turn with {name}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--run", action="store_true", help="also test commands on the target platform")
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    data = binary.read_bytes()
+    if not data:
+        raise SystemExit("empty executable")
+    found = [marker.decode() for marker in MARKERS if marker in data]
+    if found:
+        raise SystemExit(f"experimental markers in {binary}: {', '.join(found)}")
+    if args.run:
+        with tempfile.TemporaryDirectory() as home:
+            check_commands(binary, Path(home))
+    print("stable experiment check passed")
+
+
+if __name__ == "__main__":
+    main()

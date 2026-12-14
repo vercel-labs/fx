@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -3190,7 +3191,7 @@ pub const StatusSnapshot = struct {
             .permission_mode = permissions.permissionModeDisplayLabel(self.permission_mode),
             .workspace = safeStr(self.workspace_root),
         });
-        try writeHooksText(w, self.hooks);
+        if (comptime experiment_build.included) try writeHooksText(w, self.hooks);
         try writeKv(w, alloc, "[status] ", "=", .{
             .fx_home = omitSafeStr(self.fx_home),
             .history_turns = self.history_turns,
@@ -3299,25 +3300,27 @@ pub const StatusSnapshot = struct {
             try j.key("mcp");
             try mcp.writeJson(j.w);
         }
-        switch (self.hooks) {
-            .not_checked => {},
-            .unavailable => {
-                try j.key("hooks");
-                try j.w.writeAll("null");
-            },
-            .summary => |summary| {
-                try j.key("hooks");
-                try j.obj(.{
-                    .enabled = summary.enabled,
-                    .count = summary.count,
-                    .trusted = summary.trusted,
-                    .waiting = summary.waiting,
-                    .changed = summary.changed,
-                    .disabled = summary.disabled,
-                    .problems = summary.problems.len,
-                    .trust_refused = summary.trust_refused,
-                });
-            },
+        if (comptime experiment_build.included) {
+            switch (self.hooks) {
+                .not_checked => {},
+                .unavailable => {
+                    try j.key("hooks");
+                    try j.w.writeAll("null");
+                },
+                .summary => |summary| {
+                    try j.key("hooks");
+                    try j.obj(.{
+                        .enabled = summary.enabled,
+                        .count = summary.count,
+                        .trusted = summary.trusted,
+                        .waiting = summary.waiting,
+                        .changed = summary.changed,
+                        .disabled = summary.disabled,
+                        .problems = summary.problems.len,
+                        .trust_refused = summary.trust_refused,
+                    });
+                },
+            }
         }
         try j.endObj();
     }

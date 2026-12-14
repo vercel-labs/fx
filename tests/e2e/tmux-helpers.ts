@@ -32,6 +32,8 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 
 let sessionCounter = 0;
 
+export const HELP_COMMAND_COUNT = process.env.FX_E2E_BUILD_CHANNEL === "dev" ? 44 : 42;
+
 export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;

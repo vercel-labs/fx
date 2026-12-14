@@ -1,3 +1,4 @@
+const experiment_build = @import("core/config/experiment_build.zig");
 const std = @import("std");
 const agents = @import("core/agents/agents.zig");
 const wait = @import("core/wait/wait.zig");
@@ -708,7 +709,7 @@ const App = struct {
     /// Flushes pending monitor record changes while the session still holds its
     /// writer lock, keeping the record and logs when monitors were active.
     pub fn flushMonitorRecordForSession(self: *Self, agent: *agents.Agent, session_id: []const u8) void {
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.runsMonitors(agent)) {
                 MonitorAppRuntime.flushForClose(self, agent, session_id);
             }
@@ -1009,14 +1010,16 @@ const App = struct {
         );
         app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
-        if (experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
+        if (experiment_build.included and experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
             // Turns on other threads write through it. It writes nothing
             // until the terminal answers the image query that bootstrap
             // sends, and from then on every close removes its folder.
             app.tool_image_display = try .init(std.heap.c_allocator);
             closer.setRemoveFiles(tool_image_display.removeFolderForClose);
         }
-        errdefer if (app.tool_image_display) |*display| display.deinit();
+        errdefer if (comptime experiment_build.included) {
+            if (app.tool_image_display) |*display| display.deinit();
+        };
         try BootstrapAppRuntime.bootstrap(
             &app,
             &app.main_agent,
@@ -1407,7 +1410,7 @@ const App = struct {
     }
 
     pub fn monitorsRunning(self: *App) bool {
-        return MonitorAppRuntime.anyRunning(self);
+        return experiment_build.included and MonitorAppRuntime.anyRunning(self);
     }
 
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
@@ -1538,7 +1541,7 @@ const App = struct {
             .resume_line = self.exitResumeLine(&resume_line_buffer),
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
         }
         // Hand the terminal back first; nothing below renders. Keep close
@@ -1630,7 +1633,7 @@ const App = struct {
         self.auth.waitForExit(self.alloc, handover_ms);
         shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
             // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
             // running, such as a SessionEnd hook from /new (R3.9).
@@ -1728,11 +1731,11 @@ const App = struct {
         shutdown_trace.begin("background_runtimes_end");
         self.terminal_client.deinit();
         main_agent.managed_executions.deinit();
-        main_agent.monitors.deinit();
+        if (comptime experiment_build.included) main_agent.monitors.deinit();
         self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
         self.model_cache.deinit();
-        self.monitor_menu.deinit(self.alloc);
+        if (comptime experiment_build.included) self.monitor_menu.deinit(self.alloc);
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
@@ -1768,12 +1771,13 @@ const App = struct {
         session_persistence.awaitHandedOffTasks(null);
         self.shell.deinit(self.alloc);
         AgentsAppRuntime.deinitChildren(self);
-        // After main's worker and the children, the turns that write to it.
-        if (self.tool_image_display) |*display| display.deinit();
-        self.tool_image_display = null;
-        // Every agent and worker that could place a command has ended, so the policy can go.
-        if (self.sandbox_policy) |loaded| loaded.destroy();
-        self.sandbox_policy = null;
+        // Every worker that could write images or place a command has ended.
+        if (comptime experiment_build.included) {
+            if (self.tool_image_display) |*display| display.deinit();
+            self.tool_image_display = null;
+            if (self.sandbox_policy) |loaded| loaded.destroy();
+            self.sandbox_policy = null;
+        }
         self.instances.deinit(self.alloc);
         self.pacer.deinit(self.alloc);
         main_agent.session_title.deinit(self.alloc);
@@ -1807,16 +1811,16 @@ const App = struct {
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
         shutdown_trace.begin("folder_trust_stop");
-        self.folder_trust.deinit();
+        if (comptime experiment_build.included) self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
-        if (comptime !build_options.libfx) {
+        if (comptime host_profile.mods and !build_options.libfx) {
             // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
             // stop. Mod MCP servers stop in the MCP step above.
             shutdown_trace.begin("mods_stop");
             self.mods.deinit();
-            self.theme_source.deinit(self.alloc);
         }
+        if (comptime !build_options.libfx) self.theme_source.deinit(self.alloc);
         RenderAppRuntime.releaseAppliedThemes(self);
         self.launch_completion.deinit();
         self.theme_catalog.deinit(self.alloc);
@@ -1828,7 +1832,7 @@ const App = struct {
         self.file_index.deinit(std.heap.c_allocator);
         shutdown_trace.begin("hook_runtimes_stop");
         self.lifecycle_runtime.deinit();
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             // The check holds the hook runtime, so it ends first (cancel, then join).
             self.hook_gate.deinit();
             if (self.user_hooks) |*rt| rt.deinit();
@@ -3111,7 +3115,7 @@ const App = struct {
     /// Whether `agent` runs monitors: every open top-level TUI instance does,
     /// while subagents and a closed first instance never get the tool.
     pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
-        return !host_target.is_wasm and app_monitor_runtime.agentRunsMonitors(
+        return experiment_build.included and !host_target.is_wasm and app_monitor_runtime.agentRunsMonitors(
             self.monitor_enabled,
             agent.role,
             agent == &self.main_agent,
@@ -4757,7 +4761,7 @@ const App = struct {
         // handled first.
         AgentsAppRuntime.takePosts(self);
         if (comptime !host_target.is_wasm) {
-            if (self.monitor_enabled) MonitorAppRuntime.tick(self);
+            if (experiment_build.included and self.monitor_enabled) MonitorAppRuntime.tick(self);
         }
         try self.tickAgentsInOnePass(app_worker_runtime.interactive_drain_budget_ns);
         AgentsAppRuntime.noteFinishedTurns(self);
@@ -5268,7 +5272,7 @@ const App = struct {
             .clipboard_mode => |support| if (comptime !host_target.is_wasm) {
                 self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
             },
-            .image_support => |draws| {
+            .image_support => |draws| if (comptime experiment_build.included) {
                 debug_trace.logf("terminal", "image query answered draws={}", .{draws});
                 if (self.tool_image_display) |*display| display.noteTerminalDraws(draws);
             },
@@ -5423,7 +5427,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     const raw_args = rawArgs(c_argc, c_argv);
     const raw_env: RawEnviron = @ptrCast(c_envp);
     // The built-in remote runner comes first (spec L4): no settings, update check, sessions, MCP or terminal setup.
-    if (isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
+    if (experiment_build.included and isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
     // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
 
@@ -5835,9 +5839,13 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
             std.mem.eql(u8, effective_args[1], "approve") or
             std.mem.eql(u8, effective_args[1], "reject");
     }
-    if (std.mem.eql(u8, command, "hook") or std.mem.eql(u8, command, "hooks")) {
-        // `fx hook test` starts the hook commands as child processes.
-        return effective_args.len >= 2 and std.mem.eql(u8, effective_args[1], "test");
+    if (comptime experiment_build.included) {
+        if (std.mem.eql(u8, command, "hook") or std.mem.eql(u8, command, "hooks")) {
+            // `fx hook test` starts the hook commands as child processes.
+            return effective_args.len >= 2 and std.mem.eql(u8, effective_args[1], "test");
+        }
+        // `add` and `update` run git, and starting a program allocates.
+        if (std.mem.eql(u8, command, "mod") or std.mem.eql(u8, command, "mods")) return true;
     }
     return std.mem.eql(u8, command, "slack") or
         std.mem.eql(u8, command, "login") or
@@ -5853,10 +5861,7 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "credits") or
         std.mem.eql(u8, command, "balance") or
         // Reads AI Gateway usage reports over HTTP with a deadline.
-        std.mem.eql(u8, command, "usage") or
-        // `add` and `update` run git, and starting a program allocates.
-        std.mem.eql(u8, command, "mod") or
-        std.mem.eql(u8, command, "mods");
+        std.mem.eql(u8, command, "usage");
 }
 
 test "auth and upgrade commands use early threaded io without full entry config" {

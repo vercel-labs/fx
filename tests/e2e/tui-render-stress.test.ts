@@ -11,6 +11,7 @@ import {
   visibleText,
 } from "./tui-render-assertions";
 import {
+  HELP_COMMAND_COUNT,
   composerContains,
   hasEmptyComposer,
   TmuxSession,
@@ -115,7 +116,7 @@ describe.skipIf(SKIP)("tui: render stress", () => {
 
         await session.sendKeys("C-u");
         await session.sendText("/help");
-        await session.waitForText("Commands 44", 5_000);
+        await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes("enter open"), 5_000);
         await session.sendText("/allowlist");

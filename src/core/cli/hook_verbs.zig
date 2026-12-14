@@ -3,6 +3,7 @@
 //! thing. Output goes to the writers the caller passes in; nothing here reads a terminal.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -344,6 +345,17 @@ pub fn loadSummary(
     home: []const u8,
     workspace_root: []const u8,
 ) !output_contracts.HooksSummary {
+    if (comptime !experiment_build.included) {
+        return .{
+            .enabled = false,
+            .count = 0,
+            .trusted = 0,
+            .waiting = 0,
+            .disabled = 0,
+            .trust_refused = false,
+            .problems = &.{},
+        };
+    }
     var loaded = try hooks_host.loader.load(arena, .{ .home = home, .workspace_root = workspace_root });
     defer loaded.deinit(arena);
     var summary: output_contracts.HooksSummary = .{
@@ -377,6 +389,7 @@ pub fn loadSummary(
 /// The hooks line of `fx status`. A read failure is traced and shown as unavailable: status never
 /// fails because of a hook file.
 pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace_root: []const u8) output_contracts.HooksStatus {
+    if (comptime !experiment_build.included) return .not_checked;
     const home_path = home orelse {
         debug_trace.logf("hooks", "status did not read the hooks: no home folder", .{});
         return .unavailable;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -1098,8 +1099,10 @@ const AskContext = struct {
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
-        if (self.sandbox_policy) |loaded| loaded.destroy();
-        self.sandbox_policy = null;
+        if (comptime experiment_build.included) {
+            if (self.sandbox_policy) |loaded| loaded.destroy();
+            self.sandbox_policy = null;
+        }
         self.turn_capture.deinit();
         // `fx ask` is the whole process: retention's maintenance ends here.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1108,7 +1111,9 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
-        if (self.user_hooks) |*rt| rt.deinit();
+        if (comptime experiment_build.included) {
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -2473,17 +2478,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
-    ctx.workspace_capture = startup.workspace_capture;
-    ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-        .enabled = startup.experimental_hooks,
-        .home = io_mod.homeDir(),
-        .workspace_root = ctx.workspace_root,
-    }) catch |err| blk: {
-        debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-        break :blk null;
-    };
-    if (comptime !host_target.is_wasm) {
-        if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+    if (comptime experiment_build.included) {
+        ctx.workspace_capture = startup.workspace_capture;
+        ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+            .enabled = startup.experimental_hooks,
+            .home = io_mod.homeDir(),
+            .workspace_root = ctx.workspace_root,
+        }) catch |err| blk: {
+            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (comptime !host_target.is_wasm) {
+            if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+        }
     }
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     if (options.save_session) {

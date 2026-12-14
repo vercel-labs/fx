@@ -5,6 +5,7 @@
 //! paints.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
@@ -5347,7 +5348,7 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
-            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
+            if (comptime experiment_build.included and agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             // Its waiting prompt and the ones held behind it never reached its worker. Their image snapshot
             // files go with them, unless Up history names them (R3.9).
             _ = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");

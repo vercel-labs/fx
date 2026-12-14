@@ -1549,7 +1549,7 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
   expect(records.every((record) => record.lifecycle === "lost")).toBe(true);
 }, 150_000);
 
-test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
+test("[dev-experiment:child_cooperation] FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");
   enableChildCooperation(fixture.home);
   const ttyGateway = startFakeGateway([

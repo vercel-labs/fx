@@ -2024,7 +2024,7 @@ describe("modern MCP stdio compatibility", () => {
   ];
   for (const imageCase of inlineImageCases) {
     test.skipIf(process.platform === "win32")(
-      `a terminal ${imageCase.name}`,
+      `${imageCase.experiment ? "[dev-experiment:inline_tool_images] " : ""}a terminal ${imageCase.name}`,
       async () => {
         const png = solidPng(300, 200);
         const { root, pty, tempDir, imageFolders } = await runImageTurn({ label: "inline-image", experiment: imageCase.experiment, terminal: imageCase.terminal, png });
@@ -2099,7 +2099,7 @@ describe("modern MCP stdio compatibility", () => {
   ];
   for (const closeCase of imageCloseCases) {
     test.skipIf(process.platform === "win32")(
-      `tool images leave no file behind when ${closeCase.name}`,
+      `[dev-experiment:inline_tool_images] tool images leave no file behind when ${closeCase.name}`,
       async () => {
         const { pty, imageFolders } = await runImageTurn({ label: "inline-image-close", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200) });
         try {
@@ -2116,7 +2116,7 @@ describe("modern MCP stdio compatibility", () => {
   }
 
   test.skipIf(process.platform === "win32")(
-    "tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
+    "[dev-experiment:inline_tool_images] tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
     async () => {
       const shared = realpathSync(mkdtempSync(join("/tmp", "fx-images-shared-")));
       cleanupRoots.push(shared);
@@ -6685,7 +6685,7 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
-  test("with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
     const root = bridgeRoot("bridge-session-info", { experimental: { child_cooperation: true } });
     const seen = await runBridgeCommand(root, `"${FX_BIN}" session info --json > info.json; echo "info=$?"; ${callTo("out.txt")}`);
     expect(seen).toContain("info=0");

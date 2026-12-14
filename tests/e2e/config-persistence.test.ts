@@ -1732,7 +1732,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
+    "[dev-experiment:sandbox_execution] fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-sandbox-config-")));
       try {

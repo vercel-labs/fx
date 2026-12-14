@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const transcript_window_shell = @import("transcript_window_shell.zig");
@@ -6576,7 +6577,7 @@ pub const TranscriptRuntime = struct {
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
         self.terminal_owed.deinit();
-        self.inline_images.deinit(alloc);
+        if (comptime experiment_build.included) self.inline_images.deinit(alloc);
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -7857,7 +7858,7 @@ pub const TranscriptRuntime = struct {
             if (keeps_cancelled_row) null else check_found_command_ended,
             &owned_resolved_path,
         );
-        self.showToolImages(alloc, record.entry_id, kept_memory);
+        if (comptime experiment_build.included) self.showToolImages(alloc, record.entry_id, kept_memory);
         return null;
     }
 
@@ -7921,7 +7922,7 @@ pub const TranscriptRuntime = struct {
     /// images apart, so it is owed them again.
     pub fn screenChanged(self: *TranscriptRuntime) void {
         self.forgetScreenPaintCut(.alternate_screen_owner_change);
-        self.inline_images.screenChanged();
+        if (comptime experiment_build.included) self.inline_images.screenChanged();
     }
 
     /// Gives the terminal the images it is owed, before the frame whose
@@ -7935,6 +7936,7 @@ pub const TranscriptRuntime = struct {
     /// shows no image's cells (`terminal_diff` cutCleanup); the images wait
     /// for the frame the cut is retried with.
     fn writeOwedImages(self: *TranscriptRuntime, metrics: *Metrics) bool {
+        if (comptime !experiment_build.included) return true;
         if (!self.inline_images.hasOwed()) return true;
         if (self.terminal_owed.frame_cut_open) return true;
         var buf: [inline_images.max_transmit_bytes]u8 = undefined;

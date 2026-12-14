@@ -2623,7 +2623,7 @@ test("ACP reply chunks keep only the text of a link whose address could hide par
   }
 }, 45000);
 
-test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
+test("[dev-experiment:child_cooperation] an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
     : configuredToolCompletion(body.model, "shell", { request: {
@@ -7458,7 +7458,7 @@ describe("acp: model-independent", () => {
   }
 
   test(
-    "ACP /compact that a PreCompact hook blocks sends the hook notice, answers -32600, and leaves history untouched",
+    "[dev-experiment:hooks] ACP /compact that a PreCompact hook blocks sends the hook notice, answers -32600, and leaves history untouched",
     async () => {
       const root = createIsolatedRoot("fx-acp-compact-hook-block-");
       writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_HOOK_BLOCK_LINE\n".repeat(4_000));
@@ -7515,7 +7515,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP SessionEnd after session/set_mode reports the mode the session ends in",
+    "[dev-experiment:hooks] ACP SessionEnd after session/set_mode reports the mode the session ends in",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-end-mode-");
       const endPayload = join(root.root, "session-end.json");
@@ -7546,7 +7546,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP /compact runs PostCompact with the manual trigger after the compaction commits",
+    "[dev-experiment:hooks] ACP /compact runs PostCompact with the manual trigger after the compaction commits",
     async () => {
       const root = createIsolatedRoot("fx-acp-compact-post-hook-");
       writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_POST_HOOK_LINE\n".repeat(4_000));
@@ -10376,7 +10376,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a failing hook reaches an editor that shows notices as an ACP v1 warning notice naming the hook",
+    "[dev-experiment:hooks] a failing hook reaches an editor that shows notices as an ACP v1 warning notice naming the hook",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-notices-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -10433,7 +10433,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an ACP session tells the client once that the folder's hooks wait for its trust, as a notice",
+    "[dev-experiment:hooks] an ACP session tells the client once that the folder's hooks wait for its trust, as a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-waiting-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -10480,7 +10480,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a PreToolUse hook denies a shell call in an ACP session",
+    "[dev-experiment:hooks] a PreToolUse hook denies a shell call in an ACP session",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-deny-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -10538,7 +10538,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an untrusted project PreToolUse hook does not run in an ACP session",
+    "[dev-experiment:hooks] an untrusted project PreToolUse hook does not run in an ACP session",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-untrusted-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -10595,7 +10595,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a UserPromptSubmit hook can block a prompt in an ACP session",
+    "[dev-experiment:hooks] a UserPromptSubmit hook can block a prompt in an ACP session",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-block-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -10638,7 +10638,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a SessionStart hook adds context once in an ACP session",
+    "[dev-experiment:hooks] a SessionStart hook adds context once in an ACP session",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-start-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -10684,7 +10684,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a ConfigChange hook refuses a mode change over ACP",
+    "[dev-experiment:hooks] a ConfigChange hook refuses a mode change over ACP",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-config-");
       const settingsPath = join(root.home, ".fx", "settings.json");
@@ -10766,7 +10766,7 @@ describe("acp: model-independent", () => {
   }
 
   test(
-    "a ConfigChange hook refuses fast mode over ACP, and the session keeps it off",
+    "[dev-experiment:hooks] a ConfigChange hook refuses fast mode over ACP, and the session keeps it off",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-fast-");
       const hookInput = join(root.workspace, "fast-config-change.json");
@@ -10807,7 +10807,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an allowing ConfigChange hook lets ACP turn fast mode on, with the TUI's fields",
+    "[dev-experiment:hooks] an allowing ConfigChange hook lets ACP turn fast mode on, with the TUI's fields",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-fast-allow-");
       const hookInput = join(root.workspace, "fast-config-change.json");
@@ -10842,7 +10842,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a ConfigChange hook refuses ultrafast mode over ACP, and the session keeps it off",
+    "[dev-experiment:hooks] a ConfigChange hook refuses ultrafast mode over ACP, and the session keeps it off",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-ultrafast-");
       const hookInput = join(root.workspace, "ultrafast-config-change.json");
@@ -10883,7 +10883,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a ConfigChange hook refuses an effort change over ACP, and the session keeps its effort",
+    "[dev-experiment:hooks] a ConfigChange hook refuses an effort change over ACP, and the session keeps its effort",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-effort-");
       const hookInput = join(root.workspace, "effort-config-change.json");
@@ -10929,7 +10929,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an allowing ConfigChange hook lets ACP change the effort, with the TUI's fields",
+    "[dev-experiment:hooks] an allowing ConfigChange hook lets ACP change the effort, with the TUI's fields",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-effort-allow-");
       const hookInput = join(root.workspace, "effort-config-change.json");
@@ -10968,7 +10968,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a cancel stops a running PreToolUse hook over ACP",
+    "[dev-experiment:hooks] a cancel stops a running PreToolUse hook over ACP",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-cancel-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -11046,7 +11046,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a cancel stops a block-on-failure PreToolUse hook over ACP: no block notice, and the call does not run",
+    "[dev-experiment:hooks] a cancel stops a block-on-failure PreToolUse hook over ACP: no block notice, and the call does not run",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-cancel-block-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -11132,7 +11132,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a SIGTERM to fx acp ends a running PreToolUse hook and its process group",
+    "[dev-experiment:hooks] a SIGTERM to fx acp ends a running PreToolUse hook and its process group",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-signal-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -11190,7 +11190,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a hook with unreadable output fails open over ACP",
+    "[dev-experiment:hooks] a hook with unreadable output fails open over ACP",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-open-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -13366,7 +13366,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an exact PermissionRequest allow for mcp_files_read_page answers for read_page, whose alias it is, and the person is asked about read.page, whose permission name it is (#40)",
+    "[dev-experiment:hooks] an exact PermissionRequest allow for mcp_files_read_page answers for read_page, whose alias it is, and the person is asked about read.page, whose permission name it is (#40)",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-shared-");
       const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
@@ -26695,7 +26695,7 @@ describe("acp: model-independent", () => {
     { saved: "yolo", method: "session/set_config_option", to: "ask", reported: "ask", asked: true, ran: false },
   ] as const) {
     test(
-      `a ${row.method} change to ${row.to} during a turn applies at its next tool step`,
+      `[dev-experiment:hooks] a ${row.method} change to ${row.to} during a turn applies at its next tool step`,
       async () => {
         const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
         const marker = join(root.workspace, "mid-turn-ran.txt");

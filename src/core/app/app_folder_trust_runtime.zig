@@ -8,6 +8,7 @@
 //! shows what it found. The App owns the state: the pending list and the one job, which `deinit` awaits on exit (R3.9).
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -101,6 +102,7 @@ pub const State = struct {
 
     /// The footer's working line while a step runs, or "".
     pub fn statusText(self: *const State) []const u8 {
+        if (comptime !experiment_build.included) return "";
         const job = self.job orelse return "";
         return switch (job.step) {
             .review => "Reading this folder's hooks for /trust…",
@@ -165,6 +167,10 @@ pub fn run(app: anytype, state: *State, rest: []const u8, hooks_enabled: bool) !
     // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
     // with hooks on or off. This is the one check on this path, and it comes before any file is read.
     if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
+    if (comptime !experiment_build.included) {
+        if (words.len != 0) return notice(app, .warning, "/trust takes no arguments.");
+        return app_mcp_runtime.trustFolder(app);
+    }
     if (state.running()) return notice(app, .warning, busy_line);
     if (words.len == 0) return list(app, state, hooks_enabled);
     return confirm(app, state);
@@ -195,6 +201,7 @@ fn confirm(app: anytype, state: *State) !void {
 /// The tick: shows what a finished step found, and frees the step. Returns whether a step finished, so the caller
 /// draws the footer again.
 pub fn collect(app: anytype, state: *State) !bool {
+    if (comptime !experiment_build.included) return false;
     const job = state.finished() orelse return false;
     defer {
         const finished_wait = input_loop_guard.beginFinishedWait(state.finished() != null);

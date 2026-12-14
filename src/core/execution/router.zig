@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -115,7 +116,7 @@ fn placedRoute(
     grant_epoch: ?u64,
 ) !PreparedCommandRoute {
     // WASM hosts never place a command (A4), so no launch exists there.
-    if (comptime host_target.is_wasm) return error.SandboxUnavailable;
+    if (comptime !experiment_build.included or host_target.is_wasm) return error.SandboxUnavailable;
     const sandbox = command_ctx.sandbox orelse return error.SandboxUnavailable;
     const run_command = try launch.invocation(
         alloc,

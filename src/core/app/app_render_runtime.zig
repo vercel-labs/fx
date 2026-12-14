@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -1209,7 +1210,7 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
-                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                .monitor_menu = if (comptime experiment_build.included and @hasField(App, "monitor_menu")) .{
                     .state = app.monitor_menu,
                     .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
@@ -1350,7 +1351,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The running monitors of the agent on screen.
         fn monitorCount(app: *App, agent: *AppAgent) usize {
-            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
+            if (comptime !experiment_build.included or !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
             return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 

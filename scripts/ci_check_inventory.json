@@ -1098,7 +1098,7 @@
         "Build & Test",
         "E2E (deterministic)"
       ],
-      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline"
+      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev"
     },
     {
       "job": "build",
@@ -1114,6 +1114,21 @@
         "E2E (deterministic)"
       ],
       "run": "scripts/smoke-binary.sh zig-out/bin/fx"
+    },
+    {
+      "job": "build",
+      "step": "Check stable feature set",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test",
+        "E2E (deterministic)"
+      ],
+      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable\npython3 scripts/check_stable.py --run zig-out/stable/bin/fx"
     },
     {
       "job": "ci-need",
@@ -2229,7 +2244,7 @@
       "working_directory": "",
       "shell": "",
       "required_by": [],
-      "run": "zig build -Doptimize=ReleaseSafe"
+      "run": "zig build -Doptimize=ReleaseSafe -Dupdate-channel=dev"
     },
     {
       "job": "e2e_acp_live",

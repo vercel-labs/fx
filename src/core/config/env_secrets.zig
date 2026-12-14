@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const child_env = @import("../child_env/child_env.zig");
+const experiment_build = @import("experiment_build.zig");
 const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -21,6 +22,7 @@ var allowed: [][]u8 = &.{};
 
 /// Replaces the allowed names with copies of `names`.
 pub fn setAllowed(names: []const []const u8) error{OutOfMemory}!void {
+    if (comptime !experiment_build.included) return;
     const alloc = std.heap.c_allocator;
     const owned: [][]u8 = if (names.len == 0) &.{} else try alloc.alloc([]u8, names.len);
     var filled: usize = 0;
@@ -46,6 +48,7 @@ pub fn setAllowed(names: []const []const u8) error{OutOfMemory}!void {
 /// Removes from a command's `environment` what the rule removes. With the
 /// experiment off it touches nothing.
 pub fn removeFrom(environment: *std.process.Environ.Map) child_env.Removed {
+    if (comptime !experiment_build.included) return .{};
     if (!experiments.on(.remove_env_secrets)) return .{};
     const zio = io_mod.getIo();
     allowed_mutex.lockUncancelable(zio);

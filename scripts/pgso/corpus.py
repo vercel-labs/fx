@@ -55,6 +55,10 @@ REQUIRED_EXCLUSIONS = (
     "tui-command-permissions.test.ts",
 )
 
+# Filters out `[dev-experiment:<name>]` tests when running E2E files against
+# stable builds, where experimental features are compiled out.
+DEV_EXPERIMENT_TEST_FILTER = r"^(?!.*\[dev-experiment:[^\]]+\])"
+
 ISOLATED_ENVIRONMENT_KEYS = (
     "AI_GATEWAY_API_KEY",
     "VERCEL_OIDC_TOKEN",
@@ -836,6 +840,13 @@ def _scenario_argv(
             resolved.append(str(bun))
         else:
             resolved.append(argument)
+    if scenario.test_file is not None:
+        return (
+            *resolved[:-1],
+            "-t",
+            DEV_EXPERIMENT_TEST_FILTER,
+            resolved[-1],
+        )
     return tuple(resolved)
 
 

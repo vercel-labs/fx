@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -1241,7 +1242,9 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
     // A host whose terminal draws images shows them whether or not the
     // session saves them.
-    if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
+    if (comptime experiment_build.included) {
+        if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
+    }
     const capability = config.session_child_capability orelse return;
     const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;

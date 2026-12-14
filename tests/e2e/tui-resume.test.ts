@@ -19513,7 +19513,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a clean exit after a refused Gemini key with workspace capture leaves no interrupted turn, and fx -c sends nothing again",
+  "[dev-experiment:workspace_capture] a clean exit after a refused Gemini key with workspace capture leaves no interrupted turn, and fx -c sends nothing again",
   async () => {
     const fixture = resumeFixture("fx-gemini-refused-");
     const copy = resumeFixture("fx-gemini-refused-copy-");
