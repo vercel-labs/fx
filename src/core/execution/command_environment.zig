@@ -44,6 +44,14 @@ const tty_permission_identity_prefix = "@fx-shell-mode:tty:";
 const placement_permission_identity_prefix = "@fx-placement:";
 const remote_placement_tag = "remote:";
 
+/// Whether a captured command runs once, as a background streaming monitor, or
+/// on a recurring monitor schedule (`vercel-labs/fx/92`).
+pub const MonitorKind = enum {
+    none,
+    stream,
+    scheduled,
+};
+
 pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
     return std.mem.startsWith(u8, value, permission_identity_prefix) or
         std.mem.startsWith(u8, value, tty_permission_identity_prefix) or
@@ -172,33 +180,48 @@ pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
     return rest[shell_len + 2 ..];
 }
 
+/// The environment lines `formatApprovalCommand` writes. Their bytes are the
+/// approval's identity: the control hash, a subagent approval's
+/// fingerprint, and a child's grant read them, so they never change. A
+/// person reads them through `writeApprovalDisplay`.
+const approval_legacy_line = "# shell.run profile=omitted (legacy)";
+const approval_workspace_clean_line = "# shell.run profile=clean workspace=root-fixed";
+const approval_clean_prefix = "# shell.run profile=clean shell=";
+const approval_user_prefix = "# shell.run profile=user shell=";
+
+/// The command an approval names, after a line that binds its environment.
+/// The caller owns the result.
 pub fn formatApprovalCommand(
     alloc: std.mem.Allocator,
     environment: Environment,
     command: []const u8,
 ) ![]u8 {
     return switch (environment) {
-        .legacy => fmt_rt.allocPrint(
-            alloc,
-            "# shell.run profile=omitted (legacy)\n{s}",
-            .{command},
-        ),
-        .workspace_clean => fmt_rt.allocPrint(
-            alloc,
-            "# shell.run profile=clean workspace=root-fixed\n{s}",
-            .{command},
-        ),
-        .clean => |path| fmt_rt.allocPrint(
-            alloc,
-            "# shell.run profile=clean shell={s}\n{s}",
-            .{ path, command },
-        ),
-        .user => |path| fmt_rt.allocPrint(
-            alloc,
-            "# shell.run profile=user shell={s}\n{s}",
-            .{ path, command },
-        ),
+        .legacy => fmt_rt.allocPrint(alloc, approval_legacy_line ++ "\n{s}", .{command}),
+        .workspace_clean => fmt_rt.allocPrint(alloc, approval_workspace_clean_line ++ "\n{s}", .{command}),
+        .clean => |path| fmt_rt.allocPrint(alloc, approval_clean_prefix ++ "{s}\n{s}", .{ path, command }),
+        .user => |path| fmt_rt.allocPrint(alloc, approval_user_prefix ++ "{s}\n{s}", .{ path, command }),
     };
+}
+
+/// Writes `approval_command` as a person reads it: its environment line in
+/// words, such as "# runs in your shell (/bin/bash)", then the command. Text
+/// without such a line is written as it is.
+pub fn writeApprovalDisplay(writer: *std.Io.Writer, approval_command: []const u8) std.Io.Writer.Error!void {
+    const line_end = std.mem.findScalar(u8, approval_command, '\n') orelse return writer.writeAll(approval_command);
+    const line = approval_command[0..line_end];
+    if (std.mem.eql(u8, line, approval_legacy_line)) {
+        try writer.writeAll("# runs in the default shell");
+    } else if (std.mem.eql(u8, line, approval_workspace_clean_line)) {
+        try writer.writeAll("# runs in a clean shell at the workspace root");
+    } else if (std.mem.cutPrefix(u8, line, approval_clean_prefix)) |shell| {
+        try writer.print("# runs in a clean shell ({s})", .{shell});
+    } else if (std.mem.cutPrefix(u8, line, approval_user_prefix)) |shell| {
+        try writer.print("# runs in your shell ({s})", .{shell});
+    } else {
+        return writer.writeAll(approval_command);
+    }
+    try writer.writeAll(approval_command[line_end..]);
 }
 
 pub const Host = enum {
@@ -219,4 +242,93 @@ test "explicit profiles require their selected shell route" {
     try std.testing.expect((Environment{ .clean = "/bin/zsh" }).requiresShellRoute());
     try std.testing.expect((Environment{ .user = "/bin/zsh" }).requiresShellRoute());
     try std.testing.expect(!(Environment{ .workspace_clean = {} }).requiresShellRoute());
+}
+
+test "explicit permission identities bind profile and exact shell" {
+    const alloc = std.testing.allocator;
+    const command = "printf 'a::b'";
+    const clean = try permissionCommandIdentity(alloc, .{ .clean = "/bin/zsh" }, command);
+    defer alloc.free(clean);
+    const user = try permissionCommandIdentity(alloc, .{ .user = "/bin/zsh" }, command);
+    defer alloc.free(user);
+    const other_shell = try permissionCommandIdentity(alloc, .{ .clean = "/opt/bin::zsh" }, command);
+    defer alloc.free(other_shell);
+
+    try std.testing.expect(!std.mem.eql(u8, clean, user));
+    try std.testing.expect(!std.mem.eql(u8, clean, other_shell));
+    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(clean));
+    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(other_shell));
+
+    const tty = try ttyPermissionCommandIdentity(
+        alloc,
+        .{ .clean = "/bin/zsh" },
+        command,
+    );
+    defer alloc.free(tty);
+    try std.testing.expect(isExplicitPermissionCommandIdentity(tty));
+    try std.testing.expect(!std.mem.eql(u8, clean, tty));
+    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(tty));
+
+    const legacy = try permissionCommandIdentity(alloc, .legacy, command);
+    defer alloc.free(legacy);
+    try std.testing.expectEqualStrings(command, legacy);
+    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(legacy));
+}
+
+test "placement identities keep local grants and separate sandbox grants" {
+    const alloc = std.testing.allocator;
+    const base = try permissionCommandIdentity(alloc, .legacy, "zig build test");
+    defer alloc.free(base);
+    const project: Destination = .{ .project = "prj_1" };
+    const local = try placementPermissionCommandIdentity(alloc, .local, project, base);
+    defer alloc.free(local);
+    const remote = try placementPermissionCommandIdentity(alloc, .remote, project, base);
+    defer alloc.free(remote);
+
+    try std.testing.expectEqualStrings(base, local);
+    try std.testing.expect(!std.mem.eql(u8, local, remote));
+    try std.testing.expect(isExplicitPermissionCommandIdentity(remote));
+    try std.testing.expectEqualStrings("@fx-placement:remote:prj_1:zig build test", remote);
+    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(remote));
+
+    // A grant for one project never covers another project.
+    const other_project = try placementPermissionCommandIdentity(alloc, .remote, .{ .project = "prj_2" }, base);
+    defer alloc.free(other_project);
+    try std.testing.expect(!std.mem.eql(u8, remote, other_project));
+
+    // A project id with a colon or a space cannot end the destination early.
+    const odd = try placementPermissionCommandIdentity(alloc, .remote, .{ .project = "a:b c" }, base);
+    defer alloc.free(odd);
+    try std.testing.expectEqualStrings("@fx-placement:remote:a%3ab%20c:zig build test", odd);
+    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(odd));
+
+    try std.testing.expectEqualStrings(
+        "@fx-placement:elsewhere:ls",
+        commandFromPermissionIdentity("@fx-placement:elsewhere:ls"),
+    );
+}
+
+test "an approval's command text keeps its bytes, which grants and hashes read, and its display reads in words" {
+    const alloc = std.testing.allocator;
+    const Case = struct { environment: Environment, canonical: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .environment = .{ .user = "/bin/bash" }, .canonical = "# shell.run profile=user shell=/bin/bash\ntouch x", .shown = "# runs in your shell (/bin/bash)\ntouch x" },
+        .{ .environment = .{ .clean = "/bin/sh" }, .canonical = "# shell.run profile=clean shell=/bin/sh\ntouch x", .shown = "# runs in a clean shell (/bin/sh)\ntouch x" },
+        .{ .environment = .workspace_clean, .canonical = "# shell.run profile=clean workspace=root-fixed\ntouch x", .shown = "# runs in a clean shell at the workspace root\ntouch x" },
+        .{ .environment = .legacy, .canonical = "# shell.run profile=omitted (legacy)\ntouch x", .shown = "# runs in the default shell\ntouch x" },
+    }) |case| {
+        const canonical = try formatApprovalCommand(alloc, case.environment, "touch x");
+        defer alloc.free(canonical);
+        try std.testing.expectEqualStrings(case.canonical, canonical);
+
+        var shown: std.Io.Writer.Allocating = .init(alloc);
+        defer shown.deinit();
+        try writeApprovalDisplay(&shown.writer, canonical);
+        try std.testing.expectEqualStrings(case.shown, shown.written());
+    }
+    // A command with no environment line shows as it is.
+    var plain: std.Io.Writer.Allocating = .init(alloc);
+    defer plain.deinit();
+    try writeApprovalDisplay(&plain.writer, "# shell.run is a comment\ntouch x");
+    try std.testing.expectEqualStrings("# shell.run is a comment\ntouch x", plain.written());
 }

@@ -5,10 +5,13 @@ reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
 variables, std.mem.eql calls, the calls that start a process, top-level
 declarations and the references to their names, each @field call and the
-name it reads, each switch and the name its operand ends in, and, when asked, every
-call, the file with its comments and strings blanked, and the file with all
-but its strings blanked (see that file for the exact facts). The first use builds the tool
-once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
+name it reads, and each switch and the name its operand ends in. When asked,
+it also reports every call, the file with its comments and strings blanked,
+the file with all but its strings blanked, and, with --names, every name as
+Zig reads it with the names of what it is a field of (`names`), each
+function's bytes and name (`fn_spans`), and each binding's value and kind
+(`bindings`). See that file for the exact facts. The first use builds the
+tool once, in ReleaseSafe for the baseline CPU, into fx-zig-facts/ in Zig's
 global cache, keyed by its source, the Zig version and its build options, so
 every checkout shares the build; later uses run that binary.
 
@@ -28,6 +31,7 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from scripts import child_process, zig_text
 from scripts.zig_imports import string_value
@@ -54,13 +58,15 @@ class EqlCall:
 @dataclass(frozen=True)
 class Call:
     """One call: the line of its first token, the innermost function it is
-    in ("" outside one), and its callee and each argument as their tokens
-    joined, without spaces or comments, each cut to its first 256 bytes."""
+    in ("" outside one), its callee and each argument as their tokens
+    joined, without spaces or comments, each cut to its first 256 bytes,
+    and the byte its first token starts at."""
 
     line: int
     function: str
     callee: str
     args: tuple[str, ...]
+    start: int
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,43 @@ class StartCall:
     function: str | None
     testing: bool
     path: tuple[str, ...]
+
+
+class NameAt(NamedTuple):
+    """One name as Zig reads it: the byte it starts at, the name, a quoted
+    one or an @field call's decoded, and each name of what it is a field of
+    (see zig_facts.zig's `names`). A file holds thousands, so it is a tuple,
+    which builds faster than a dataclass."""
+
+    start: int
+    name: str
+    objects: tuple[str, ...]
+
+
+class FnSpan(NamedTuple):
+    """One function: its bytes, from `start` to `end`, the byte after its
+    last token, the line and name of its name, and whether a test holds it."""
+
+    start: int
+    end: int
+    line: int
+    name: str
+    in_test: bool
+
+
+class Binding(NamedTuple):
+    """One `const` or `var` with a value: its name, its value's bytes and
+    kind, read through parentheses, `comptime`, and `@as`, the kind being its
+    node's tag or a builtin's name such as `@field`, whether parentheses or
+    `comptime` wrap the value anywhere on the way to it, also inside `@as`,
+    and whether a test holds it (see zig_facts.zig's `bindings`)."""
+
+    name: str
+    start: int
+    end: int
+    kind: str
+    wrapped: bool
+    in_test: bool
 
 
 @dataclass(frozen=True)
@@ -101,6 +144,10 @@ class Facts:
     # test, whether code outside the file can reach it (`pub` or `export`),
     # and its name, or None.
     decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
+    # Each top-level `const` whose value Zig reads as a string: the line it
+    # starts on, whether it is `pub`, its name, and its text, decoded (see
+    # zig_facts.zig's `const_strings`).
+    const_strings: tuple[tuple[int, bool, str, str], ...] = ()
     # Each reference to a name that a top-level declaration declares, as its
     # line and the name; a field's name or a name after a dot is not one.
     uses: tuple[tuple[int, str], ...] = ()
@@ -117,6 +164,11 @@ class Facts:
     # Each named function: its first and last lines and its name. Read with
     # the calls.
     functions: tuple[tuple[int, int, str], ...] | None = None
+    # Each name, function, and binding, read with --names (see
+    # zig_facts.zig's `names`, `fn_spans`, and `bindings`).
+    names: tuple[NameAt, ...] | None = None
+    fn_spans: tuple[FnSpan, ...] | None = None
+    bindings: tuple[Binding, ...] | None = None
     code: str | None = None
     strings: str | None = None
 
@@ -224,23 +276,25 @@ def tool() -> Path:
     return binary
 
 
-def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = False, strings: bool = False) -> dict[str, Facts]:
+def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = False, strings: bool = False, names: bool = False) -> dict[str, Facts]:
     """The facts of each file of `paths`, relative to `root` or absolute,
     read in one run of the tool; with `code`, each file's code view too, with
-    `calls`, its calls, and with `strings`, its strings view."""
-    names = list(dict.fromkeys(paths))
-    if not names:
+    `calls`, its calls, with `strings`, its strings view, and with `names`,
+    its names, functions, and bindings."""
+    wanted = list(dict.fromkeys(paths))
+    if not wanted:
         return {}
     program = tool()
     with tempfile.TemporaryDirectory() as scratch:
         listing = Path(scratch) / "paths"
         output = Path(scratch) / "facts"
-        listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in names))
+        listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in wanted))
         command = (
             [str(program), str(root), str(listing), str(output)]
             + (["--code"] if code else [])
             + (["--calls"] if calls else [])
             + (["--strings"] if strings else [])
+            + (["--names"] if names else [])
         )
         try:
             result = child_process.run(command, timeout_s=READ_SECONDS)
@@ -255,6 +309,15 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             raise FactsError(failed(SOURCE.name, result.returncode, result.stderr))
         lines = output.read_bytes().splitlines()
     found = {}
+    # A file's names repeat, so each is decoded once.
+    seen: dict[str, str] = {}
+
+    def decoded(hex_bytes: str) -> str:
+        name = seen.get(hex_bytes)
+        if name is None:
+            name = seen[hex_bytes] = text(hex_bytes)
+        return name
+
     for line in lines:
         entry = json.loads(line)
         path = text(entry["path"])
@@ -274,31 +337,35 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
                 for number, in_test, values in entry["eql"]
             ),
             decls=tuple((first, last, bool(is_test), bool(public), None if name is None else text(name)) for first, last, is_test, public, name in entry["decls"]),
+            const_strings=tuple((number, bool(public), text(name), text(value)) for number, public, name, value in entry["const_strings"]),
             uses=tuple((number, text(name)) for number, name in entry["uses"]),
             starts=tuple(
                 StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
                 for number, in_test, function, testing, parts in entry["starts"]
             ),
-            fields=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["fields"]),
-            switches=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["switches"]),
+            fields=tuple((number, bool(in_test), tuple(text(name) for name in given)) for number, in_test, given in entry["fields"]),
+            switches=tuple((number, bool(in_test), tuple(text(name) for name in given)) for number, in_test, given in entry["switches"]),
             calls=tuple(
-                Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
-                for number, function, callee, args in entry["calls"]
+                Call(number, text(function), text(callee), tuple(text(arg) for arg in args), start)
+                for number, function, callee, args, start in entry["calls"]
             )
             if "calls" in entry
             else None,
             functions=tuple((first, last, text(name)) for first, last, name in entry["functions"]) if "functions" in entry else None,
+            names=tuple(NameAt(start, decoded(name), tuple(map(decoded, objects)) if objects else ()) for start, name, objects in entry["names"]) if "names" in entry else None,
+            fn_spans=tuple(FnSpan(start, end, line, text(name), bool(in_test)) for start, end, line, name, in_test in entry["fn_spans"]) if "fn_spans" in entry else None,
+            bindings=tuple(Binding(text(name), start, end, text(kind), bool(wrapped), bool(in_test)) for name, start, end, kind, wrapped, in_test in entry["bindings"]) if "bindings" in entry else None,
             code=text(entry["code"]) if "code" in entry else None,
             strings=text(entry["strings"]) if "strings" in entry else None,
         )
-    if set(found) != set(names):
-        raise FactsError(f"{SOURCE.name} reported {len(found)} of {len(names)} files")
+    if set(found) != set(wanted):
+        raise FactsError(f"{SOURCE.name} reported {len(found)} of {len(wanted)} files")
     return found
 
 
-def read_text(source: str | bytes, code: bool = False, calls: bool = False, strings: bool = False) -> Facts:
+def read_text(source: str | bytes, code: bool = False, calls: bool = False, strings: bool = False, names: bool = False) -> Facts:
     """The facts of Zig source given as text or bytes, as one file."""
     data = source if isinstance(source, bytes) else source.encode("utf-8", "surrogateescape")
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / "source.zig").write_bytes(data)
-        return read(Path(scratch), ["source.zig"], code, calls, strings)["source.zig"]
+        return read(Path(scratch), ["source.zig"], code, calls, strings, names)["source.zig"]

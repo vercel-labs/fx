@@ -6,7 +6,12 @@
 //
 // One child process runs the native core, starts a prompt whose model
 // request the host never answers, and cancels it with `session/cancel`. The
-// parent kills that child with SIGKILL once the mark is in the log. A second
+// core ends that request itself once it takes the cancel, so the turn's end,
+// `turn_interrupted{reason: cancel}`, can reach the log before the cancel
+// marker, which writes the mark off the reader's thread; either one keeps
+// the cancel, and the marker writes no mark into a turn that already ended
+// (`tests/tla/turn_cancel/TurnCancel.tla` ShownCancelKept). The parent kills
+// that child with SIGKILL once the mark or that end is in the log. A second
 // child is the next start: it loads the session and asks it to continue.
 //
 // The core's "cancelled" answer to the prompt comes only once the turn's own
@@ -18,6 +23,15 @@
 // in the same step that first sees the answer, and the parent kills it right
 // after; the log must hold the turn's end, and the next start must again send
 // nothing (D108).
+//
+// The cancel marker is the process's, shared by every engine in it. Two
+// more cancelling children first create a second engine in the same
+// process, one with a session of its own and one without, and destroy it
+// after the cancelling engine opened its session: the destroyed engine's end
+// must leave the session's cancel kept before the kill. That the marker
+// itself keeps running is `cancel_marker.zig`'s test "a host's end while
+// another host's session watches a cancel keeps the marker running and
+// marking".
 //
 // On Linux a third child creates an engine with a session, which starts the
 // cancel marker, then closes and destroys it: the host's process keeps no
@@ -99,10 +113,19 @@ function logPathOf(home, sessionId) {
   return join(home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
 }
 
-async function cancelChild(addonPath, home, workspace) {
+// `other` is "none", or the second engine to destroy first: "idle" opens no
+// session, "session" opens one.
+async function cancelChild(addonPath, home, workspace, other = "none") {
+  const second = other === "none" ? null : openCore(addonPath, home, workspace);
   const fx = openCore(addonPath, home, workspace);
   assert.ok((await fx.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).result);
   const sessionId = (await fx.request("session/new", { cwd: workspace, mcpServers: [] })).result.sessionId;
+  if (second) {
+    assert.ok((await second.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).result);
+    if (other === "session") assert.ok((await second.request("session/new", { cwd: workspace, mcpServers: [] })).result.sessionId);
+    second.addon.closeCore(second.core);
+    second.addon.destroyCore(second.core);
+  }
   console.log(JSON.stringify({ sessionId }));
   fx.send({ id: fx.nextId(), method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "a task the host cancels" }] } });
   await fx.waitFor(() => fx.fetches.length > 0, "the prompt's model request");
@@ -263,6 +286,31 @@ async function nextStartSendsNothing(addonPath, home, workspace, sessionId) {
   assert.deepEqual(answer, { error: "No interrupted turn to resume", requests: 0 });
 }
 
+// The log keeps the turn's cancel: its mark, or its end as cancelled,
+// whichever the core synced first.
+function cancelKept(log) {
+  return kinds(log).includes("turn_cancelling") || lastTurn(log).end === "cancel";
+}
+
+// A cancelling child, killed as soon as the log keeps the cancel; the next
+// start ends the turn as cancelled and sends nothing.
+async function killedCancelEndsCancelled(addonPath, home, workspace, other) {
+  const label = other === "none" ? "" : ` after a second engine (${other}) was destroyed`;
+  const first = child(["--cancel", addonPath, home, workspace, other], `the cancelling core${label}`);
+  const { sessionId } = await first.line((message) => message.sessionId);
+  await first.line((message) => message.cancelled);
+  const logPath = logPathOf(home, sessionId);
+  const read = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
+  const deadline = Date.now() + STEP_MS;
+  while (!cancelKept(read()) && Date.now() < deadline) await new Promise((resolveWait) => setTimeout(resolveWait, 1));
+  first.proc.kill("SIGKILL");
+  assert.equal((await first.exited).signal, "SIGKILL");
+  assert.ok(cancelKept(read()), `the core kept no cancel, neither its mark nor the turn's cancelled end${label}; log: ${kinds(read()).join(",")}`);
+  await nextStartSendsNothing(addonPath, home, workspace, sessionId);
+  const ends = read().split("\n").filter((line) => line.includes('"kind":"turn_interrupted"')).map((line) => JSON.parse(line).reason);
+  assert.equal(ends.at(-1), "cancel");
+}
+
 async function parent(addonPath) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "libfx-cancel-mark-")));
   const home = join(root, "home");
@@ -270,22 +318,14 @@ async function parent(addonPath) {
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   try {
-    const first = child(["--cancel", addonPath, home, workspace], "the cancelling core");
-    const { sessionId } = await first.line((message) => message.sessionId);
-    await first.line((message) => message.cancelled);
-    const logPath = logPathOf(home, sessionId);
-    const read = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
-    // Killed as soon as the mark is in the log.
-    const deadline = Date.now() + STEP_MS;
-    while (!kinds(read()).includes("turn_cancelling") && Date.now() < deadline) await new Promise((resolveWait) => setTimeout(resolveWait, 1));
-    first.proc.kill("SIGKILL");
-    assert.equal((await first.exited).signal, "SIGKILL");
-    assert.ok(kinds(read()).includes("turn_cancelling"), "the core wrote no cancel mark");
-
-    await nextStartSendsNothing(addonPath, home, workspace, sessionId);
-    const ends = read().split("\n").filter((line) => line.includes('"kind":"turn_interrupted"')).map((line) => JSON.parse(line).reason);
-    assert.equal(ends.at(-1), "cancel");
+    await killedCancelEndsCancelled(addonPath, home, workspace, "none");
     console.log("native core cancel mark passed: a killed host's cancelled turn ends cancelled and the next start sends nothing");
+    for (const other of ["idle", "session"]) {
+      const otherHome = join(root, `${other}-engine-home`);
+      mkdirSync(join(otherHome, ".fx"), { recursive: true });
+      await killedCancelEndsCancelled(addonPath, otherHome, workspace, other);
+    }
+    console.log("native core shared marker passed: a destroyed second engine, with or without a session, leaves the open session's cancel kept");
 
     const answeredHome = join(root, "answered-home");
     mkdirSync(join(answeredHome, ".fx"), { recursive: true });

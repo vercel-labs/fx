@@ -109,6 +109,23 @@ await assert.rejects(
     !String(error.cause).includes("old addon must not receive google"),
 );
 
+await assert.rejects(
+  createFxEngine({
+    backend: "native",
+    nativeAddon: {
+      libfxApiVersion: 4,
+      supportsGoogle: true,
+      createCore() { throw new Error("old addon must not receive googlePlan"); },
+    },
+    provider: "google",
+    googlePlan: true,
+    model: "gemini-4-hydrogen",
+    credentials: () => ({ accessToken: "ya29.plan" }),
+  }),
+  (error) => error?.code === "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE" &&
+    !String(error.cause).includes("old addon must not receive googlePlan"),
+);
+
 for (const gatewayChatUrl of [
   "http://attacker.example/chat",
   "https://[redacted]@example.com/chat",

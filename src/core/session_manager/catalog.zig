@@ -5,7 +5,7 @@
 //! `del` (a tombstone), appended under `index.lock` and never fsynced.
 //! Folding it keeps the newest record per id; a tombstone is final, so a
 //! deleted id never comes back (`tests/tla/session_manager/Catalog.tla` `NoResurrection`).
-//! `list` reads only the index and self-heals entries whose folder is gone;
+//! `list` and `resolve` reconcile the index with the published folders;
 //! `rebuild` re-derives it from the folders and sweeps `.tmp` and `.trash`.
 //!
 //! Pure core: `encodeRecord`, `decodeRecord` and `Index.fold`.
@@ -302,6 +302,18 @@ const Index = struct {
         }
     }
 
+    fn recoveredSummary(index: *const Index, arena: std.mem.Allocator, id: []const u8, log: *const session_mod.Summary) error{OutOfMemory}!?Summary {
+        if (!std.mem.eql(u8, id, log.identity.id)) return null;
+        var recovered = try summaryFrom(arena, log);
+        if (index.entries.getPtr(id)) |known| {
+            recovered.opened_ms = known.summary.opened_ms;
+        } else if (recovered.role == .root and (log.state.v1_source == null or log.identity.forked_from != null)) {
+            // A fork is host work even when it copies the source's conversion marker (D104).
+            recovered.opened_ms[@backingInt(recovered.host)] = recovered.created_ms;
+        }
+        return recovered;
+    }
+
     fn isDeleted(index: *const Index, id: []const u8) bool {
         const entry = index.entries.get(id) orelse return false;
         return entry.deleted;
@@ -515,6 +527,7 @@ pub const Catalog = struct {
         var listing = s.list(env.root);
         while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
             if (entry.kind != .directory or !schema.validId(entry.name)) continue;
+            if (old.isDeleted(entry.name)) continue;
             const id = try arena.dupe(u8, entry.name);
             var summary = session_mod.readSummary(env, id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -526,9 +539,7 @@ pub const Catalog = struct {
                 },
             };
             defer summary.deinit(gpa);
-            var derived = try summaryFrom(arena, &summary);
-            if (old.entries.get(id)) |known| derived.opened_ms = known.summary.opened_ms;
-            if (old.isDeleted(id)) continue;
+            const derived = try old.recoveredSummary(arena, id, &summary) orelse continue;
             try fresh.apply(.{ .put = derived });
             sessions += 1;
         }
@@ -680,19 +691,24 @@ pub const Catalog = struct {
         cat.lock.mutex.unlock(cat.env.s.io);
     }
 
-    /// Whether the session's folder still exists; if not, it is tombstoned
-    /// (`tests/tla/session_manager/Catalog.tla` `Heal`) and reported once.
-    /// One `stat` of the folder, no open: a published folder always holds
-    /// its synced log (publish renames it in whole, delete renames it away),
-    /// so the folder alone decides. `rebuild` checks the logs themselves.
-    /// Reads the log behind every live root entry whose stamp no longer
-    /// matches it, and writes the entry again from that log. One stat per
-    /// entry, and the log is read only when it changed, so a listing stays
-    /// cheap while no entry can keep a time or a turn count the log dropped
-    /// (D107). An entry an older fx wrote carries no stamp, so it is re-read
-    /// once and then matches.
-    fn refreshStale(cat: Catalog, arena: std.mem.Allocator, index: *Index, write_allowed: *bool) error{OutOfMemory}!void {
+    /// Publication precedes the first index write. A crash between them
+    /// leaves no row to check (`tests/tla/session_manager/Catalog.tla` AllLiveListed).
+    fn collectMissing(cat: Catalog, arena: std.mem.Allocator, index: *const Index, stale: *std.ArrayList([]const u8)) Error!void {
+        const s = cat.env.s;
+        const root = s.reopenDir(cat.env.root) catch |err| return storage.ioFault(err);
+        defer s.closeDir(root);
+        var listing = s.list(root);
+        while (listing.next() catch |err| return storage.ioFault(err)) |entry| {
+            if (entry.kind != .directory or !schema.validId(entry.name)) continue;
+            if (index.entries.contains(entry.name)) continue;
+            try stale.append(arena, try arena.dupe(u8, entry.name));
+        }
+    }
+
+    /// Read only logs with a missing or stale entry (D107).
+    fn refreshStale(cat: Catalog, arena: std.mem.Allocator, index: *Index, write_allowed: *bool) Error!void {
         var stale: std.ArrayList([]const u8) = .empty;
+        try cat.collectMissing(arena, index, &stale);
         var it = index.entries.iterator();
         while (it.next()) |kv| {
             const entry = kv.value_ptr;
@@ -702,7 +718,6 @@ pub const Catalog = struct {
             try stale.append(arena, kv.key_ptr.*);
         }
         for (stale.items) |id| {
-            const before = index.entries.getPtr(id) orelse continue;
             var summary = session_mod.readSummary(cat.env, id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // Unreadable or damaged: the entry stands, and the doctor's
@@ -710,12 +725,7 @@ pub const Catalog = struct {
                 else => continue,
             };
             defer summary.deinit(cat.env.gpa);
-            var fixed = summaryFrom(arena, &summary) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            // The host times a resume or a turn credited are in the index
-            // only, so they carry over (D104).
-            fixed.opened_ms = before.summary.opened_ms;
+            const fixed = try index.recoveredSummary(arena, id, &summary) orelse continue;
             try index.apply(.{ .put = fixed });
             // The listing already holds the repaired entry, so a store that
             // will not take the write, such as one whose index lock another
@@ -1462,7 +1472,8 @@ const catalog_model_tests = struct {
 
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        try testing.expectEqual(@as(usize, 0), page.items.len);
+        try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
     }
 
     test "a rebuild's sweep takes a .tmp entry's far time without overflow: one far past is old, one far future is young" {
@@ -1812,17 +1823,18 @@ const catalog_model_tests = struct {
             s.release();
             tracer.crash();
         }
-        try testing.expectEqual(@as(usize, 2), try listCount(m));
+        try testing.expectEqual(@as(usize, 3), try listCount(m));
+        tracer.emit("Refresh", "s3");
 
         // A clean delete, then one that dies between trash and tombstone.
         try m.delete(s1);
         tracer.kill_after = .{ .what = .trashed, .id = s2 };
         try testing.expectError(error.Io, m.delete(s2));
         tracer.crash();
-        // list heals the stale entry, then rebuild purges .trash and finds s3.
+        // The list drops s2 but keeps s3. Rebuild purges .trash.
         // The planted run rebuilds straight away: a tombstone from the heal
         // would otherwise stop the planted bug (tombstones survive rebuild).
-        if (planted == .none) try testing.expectEqual(@as(usize, 0), try listCount(m));
+        if (planted == .none) try testing.expectEqual(@as(usize, 1), try listCount(m));
         _ = try m.rebuild();
         if (planted == .none) {
             try testing.expectEqual(@as(usize, 1), try listCount(m));
