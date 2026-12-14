@@ -1086,22 +1086,28 @@ fn runSingleExec(
     switch (stream_res) {
         .exited => {
             if (!stop_requested and sctx.filter.saw_start and !sctx.filter.saw_exit) {
-                _ = session.sendLegacyHelperKill(arena, params.box_name, params.helper_path, params.nonce, grace_ms);
+                const kill_timeout_ms = @max(@as(i64, 1500), grace_ms - 1000);
+                _ = try session.execCaptured(
+                    arena,
+                    params.box_name,
+                    &.{ "sh", params.helper_path, "kill", params.nonce },
+                    kill_timeout_ms,
+                    4096,
+                    4096,
+                );
             }
         },
         .stopped => |st| {
             stop_requested = true;
-            if (session.isExternalProtocol()) {
-                kill_succeeded = st.kill_confirmed;
-            } else {
-                kill_succeeded = session.sendLegacyHelperKill(arena, params.box_name, params.helper_path, params.nonce, grace_ms);
-            }
+            kill_succeeded = st.kill_confirmed;
         },
         .err => |ce| {
             if (ce.isProtocolOrCrash()) {
                 return .{ .protocol_error = try ce.formatForUser(arena, session.name()) };
             }
-            if (ce == .rpc and std.mem.eql(u8, ce.rpc.message, "cli_missing")) {
+            if (ce == .rpc and (std.mem.eql(u8, ce.rpc.message, "cli_missing") or
+                std.mem.find(u8, ce.rpc.message, "Vercel CLI (vercel) is not on PATH") != null))
+            {
                 return .{ .not_run = .{
                     .reason = .cli_failed,
                     .cli_kind = .other,

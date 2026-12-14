@@ -2996,4 +2996,33 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("fx-170-ok");
   }, TIMEOUT);
+
+  test("PR8: fx sandbox provider test vercel passes full conformance suite through fx sandbox provider serve vercel", () => {
+    const env = createSandboxEnv();
+    const res = spawnFxSync(["sandbox", "provider", "test", "vercel", "--json"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(res.status).toBe(0);
+    const report = JSON.parse(res.stdout) as {
+      provider: string;
+      passed: boolean;
+      required_passed: number;
+      required_total: number;
+      checks: Array<{ name: string; status: string }>;
+    };
+    expect(report.provider).toBe("vercel");
+    expect(report.passed).toBe(true);
+    expect(report.required_passed).toBe(report.required_total);
+    expect(report.checks.find((c) => c.name === "snapshot")?.status).toBe("ok");
+    expect(report.checks.find((c) => c.name === "shell")?.status).toBe("ok");
+    expect(report.checks.find((c) => c.name === "extend")?.status).toBe("ok");
+    expect(report.checks.find((c) => c.name === "setup")?.status).toBe("ok");
+    // Guaranteed cleanup: zero test boxes or snapshots left behind.
+    expect(readdirSync(join(env.fakeState, "boxes")).length).toBe(0);
+    const snapsDir = join(env.fakeState, "snapshots");
+    expect(existsSync(snapsDir) ? readdirSync(snapsDir).length : 0).toBe(0);
+  }, TIMEOUT);
 });

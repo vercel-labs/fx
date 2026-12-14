@@ -55,4 +55,5 @@ SandboxProtocol sandbox-protocol-mutant-kill-leaves-running NoOrphanOnExit143
 SandboxProtocol sandbox-protocol-mutant-crash-reports-zero CrashOrBadFrameExits255
 SandboxProtocol sandbox-protocol-mutant-leaks-model-key NoModelKeyInProviderEnv
 SandboxProtocol sandbox-protocol-mutant-sweep-foreign SweepOnlyOwnPrefix
+SandboxProtocol sandbox-protocol-mutant-builtin-fallback NoSilentFallback
 VERDICTS

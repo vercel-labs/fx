@@ -152,6 +152,8 @@ pub const AuthStatusResult = struct {
     destination: ?[]const u8 = null,
     team: ?[]const u8 = null,
     project: ?[]const u8 = null,
+    org_id: ?[]const u8 = null,
+    project_id: ?[]const u8 = null,
     version: ?[]const u8 = null,
     login_hint: ?[]const u8 = null,
     setup_hint: ?[]const u8 = null,
@@ -215,7 +217,7 @@ pub const SetupOptionsResult = struct {
 
 /// Parses one newline-stripped JSON-RPC 2.0 frame received from a provider.
 /// All returned slices and JSON values live in `arena`.
-pub fn parseProviderFrame(arena: Allocator, raw_line: []const u8) ParseError!IncomingFrame {
+pub noinline fn parseProviderFrame(arena: Allocator, raw_line: []const u8) ParseError!IncomingFrame {
     const line = std.mem.trimEnd(u8, raw_line, "\r");
     if (line.len == 0) return error.InvalidProtocol;
     if (line.len > max_frame_bytes) return error.FrameTooLarge;
@@ -277,7 +279,7 @@ pub fn parseProviderFrame(arena: Allocator, raw_line: []const u8) ParseError!Inc
 }
 
 /// Parses one JSON-RPC 2.0 request sent to a server (`fx sandbox provider serve`).
-pub fn parseRequestFrame(arena: Allocator, raw_line: []const u8) ParseError!IncomingRequest {
+pub noinline fn parseRequestFrame(arena: Allocator, raw_line: []const u8) ParseError!IncomingRequest {
     const line = std.mem.trimEnd(u8, raw_line, "\r");
     if (line.len == 0) return error.InvalidProtocol;
     if (line.len > max_frame_bytes) return error.FrameTooLarge;
@@ -351,7 +353,7 @@ fn decodeExecOutput(arena: Allocator, val: std.json.Value) ParseError!ExecOutput
     return error.InvalidProtocol;
 }
 
-pub fn decodeInitializeResult(val: std.json.Value) ParseError!InitializeResult {
+pub noinline fn decodeInitializeResult(val: std.json.Value) ParseError!InitializeResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
@@ -392,7 +394,7 @@ pub fn decodeInitializeResult(val: std.json.Value) ParseError!InitializeResult {
     };
 }
 
-pub fn decodeAuthStatusResult(arena: Allocator, val: std.json.Value) ParseError!AuthStatusResult {
+pub noinline fn decodeAuthStatusResult(arena: Allocator, val: std.json.Value) ParseError!AuthStatusResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
@@ -431,6 +433,8 @@ pub fn decodeAuthStatusResult(arena: Allocator, val: std.json.Value) ParseError!
         .destination = try optStringField(obj, "destination"),
         .team = try optStringField(obj, "team"),
         .project = try optStringField(obj, "project"),
+        .org_id = try optStringField(obj, "orgId"),
+        .project_id = try optStringField(obj, "projectId"),
         .version = try optStringField(obj, "version"),
         .login_hint = try optStringField(obj, "loginHint"),
         .setup_hint = try optStringField(obj, "setupHint"),
@@ -490,7 +494,7 @@ pub fn decodeTransferBytes(val: std.json.Value) ParseError!u64 {
     return @intCast(bytes);
 }
 
-pub fn decodeListResult(arena: Allocator, val: std.json.Value) ParseError!ListResult {
+pub noinline fn decodeListResult(arena: Allocator, val: std.json.Value) ParseError!ListResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
@@ -527,7 +531,7 @@ pub fn decodeListResult(arena: Allocator, val: std.json.Value) ParseError!ListRe
     };
 }
 
-pub fn decodeRemoveResult(arena: Allocator, val: std.json.Value) ParseError!RemoveResult {
+pub noinline fn decodeRemoveResult(arena: Allocator, val: std.json.Value) ParseError!RemoveResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
@@ -603,7 +607,7 @@ pub fn decodeSnapshotRemoveResult(val: std.json.Value) ParseError!bool {
     };
 }
 
-pub fn decodeConnectResult(arena: Allocator, val: std.json.Value) ParseError!ConnectResult {
+pub noinline fn decodeConnectResult(arena: Allocator, val: std.json.Value) ParseError!ConnectResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
@@ -647,7 +651,7 @@ pub fn decodeConnectResult(arena: Allocator, val: std.json.Value) ParseError!Con
     };
 }
 
-pub fn decodeSetupOptionsResult(arena: Allocator, val: std.json.Value) ParseError!SetupOptionsResult {
+pub noinline fn decodeSetupOptionsResult(arena: Allocator, val: std.json.Value) ParseError!SetupOptionsResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
@@ -703,22 +707,86 @@ fn optStringField(obj: std.json.ObjectMap, key: []const u8) ParseError!?[]const 
     };
 }
 
-/// Writes a JSON-RPC 2.0 request header `{"jsonrpc":"2.0","id":<id>,"method":<m>,"params":`.
-pub fn writeRequestPrefix(w: *std.Io.Writer, id: i64, method: []const u8) !void {
-    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":", .{id});
+/// Extracts a Vercel snapshot ID (`snap_<alnum>`) from CLI stdout/stderr.
+/// Pure bounded scanner safe on arbitrary bytes (`R1.5`, `R3.2`).
+pub fn parseSnapshotId(stdout: []const u8, stderr: []const u8) ?[]const u8 {
+    return findSnapToken(stderr) orelse findSnapToken(stdout);
+}
+
+fn findSnapToken(text: []const u8) ?[]const u8 {
+    const prefix = "snap_";
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const idx = std.mem.find(u8, text[pos..], prefix) orelse return null;
+        const start = pos + idx;
+        var end = start + prefix.len;
+        while (end < text.len and (end - start) < 128) : (end += 1) {
+            const c = text[end];
+            if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) break;
+        }
+        if (end > start + prefix.len) return text[start..end];
+        pos = start + prefix.len;
+    }
+    return null;
+}
+
+/// Writes a signed integer in base 10 without comptime format-string monomorphization.
+pub noinline fn writeI64(w: *std.Io.Writer, n: i64) !void {
+    try w.printInt(n, 10, .lower, .{});
+}
+
+/// Writes an unsigned integer in base 10 without comptime format-string monomorphization.
+pub noinline fn writeU64(w: *std.Io.Writer, n: u64) !void {
+    try w.printInt(n, 10, .lower, .{});
+}
+
+/// Writes `{"<key>":<json_str>` without inlining JSON escaping into every caller.
+pub noinline fn writeFirstJsonStr(w: *std.Io.Writer, key: []const u8, val: []const u8) !void {
+    try w.writeAll("{\"");
+    try w.writeAll(key);
+    try w.writeAll("\":");
+    try text_utils.writeJsonCompact(val, w);
+}
+
+/// Writes `,"<key>":<json_str>` without inlining JSON escaping into every caller.
+pub noinline fn writeJsonStr(w: *std.Io.Writer, key: []const u8, val: []const u8) !void {
+    try w.writeAll(",\"");
+    try w.writeAll(key);
+    try w.writeAll("\":");
+    try text_utils.writeJsonCompact(val, w);
+}
+
+/// Writes `{"jsonrpc":"2.0","id":<id>,"method":<m>,"params":`.
+pub noinline fn writeRequestPrefix(w: *std.Io.Writer, id: i64, method: []const u8) !void {
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try writeI64(w, id);
+    try w.writeAll(",\"method\":");
     try text_utils.writeJsonCompact(method, w);
     try w.writeAll(",\"params\":");
 }
 
-/// Writes a JSON-RPC 2.0 error response frame terminated by `\n`.
-pub fn writeErrorFrame(w: *std.Io.Writer, id: ?i64, code: i64, message: []const u8) !void {
+/// Writes `{"jsonrpc":"2.0","id":<id>,"result":`.
+pub noinline fn writeResultPrefix(w: *std.Io.Writer, id: ?i64) !void {
     try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
     if (id) |n| {
-        try w.print("{d}", .{n});
+        try writeI64(w, n);
     } else {
         try w.writeAll("null");
     }
-    try w.print(",\"error\":{{\"code\":{d},\"message\":", .{code});
+    try w.writeAll(",\"result\":");
+}
+
+/// Writes a JSON-RPC 2.0 error response frame terminated by `\n`.
+pub noinline fn writeErrorFrame(w: *std.Io.Writer, id: ?i64, code: i64, message: []const u8) !void {
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    if (id) |n| {
+        try writeI64(w, n);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"error\":{\"code\":");
+    try writeI64(w, code);
+    try w.writeAll(",\"message\":");
     try text_utils.writeJsonCompact(message, w);
     try w.writeAll("}}\n");
 }
@@ -795,6 +863,7 @@ fn fuzzSandboxProtocolWire(_: void, smith: *std.testing.Smith) !void {
     } else |e| if (e == error.OutOfMemory) return e;
 
     _ = parseRequestFrame(arena, buf[0..len]) catch |e| if (e == error.OutOfMemory) return e;
+    _ = parseSnapshotId(buf[0..len], buf[0..len]);
 }
 
 test "sandbox_protocol_wire decodes or rejects JSON-RPC frames safely on fuzzed bytes" {

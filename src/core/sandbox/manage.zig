@@ -487,20 +487,18 @@ pub fn executeStatus(
             provider_name = try arena.dupe(u8, session.name());
             switch (try session.authStatus(arena, true)) {
                 .ok => |auth| {
-                    cli_installed = auth.version != null or session.isExternalProtocol();
+                    const missing_cli = if (auth.login_hint) |h|
+                        std.mem.find(u8, h, "not on PATH") != null
+                    else
+                        false;
+                    cli_installed = auth.version != null or !missing_cli;
                     cli_version = auth.version;
                     signed_in = auth.signed_in;
                     user = auth.account;
-                    linked = auth.ready;
-                    org_id = auth.team;
+                    linked = (auth.org_id != null) or auth.ready;
+                    org_id = auth.org_id orelse auth.team;
+                    project_id = auth.project_id orelse auth.destination;
                     project_name = auth.project;
-                    if (try session.readLegacyLinkInfo(arena)) |l| {
-                        org_id = l.org_id;
-                        project_id = l.project_id;
-                        project_name = if (l.project_name.len > 0) l.project_name else null;
-                    } else if (auth.destination) |d| {
-                        project_id = d;
-                    }
                     for (auth.notes) |n| {
                         if (env_local_deleted and std.mem.find(u8, n, ".env.local") != null) continue;
                         try notes.append(arena, n);

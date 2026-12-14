@@ -27,7 +27,8 @@ ASSUME Bug \in {
     "kill_leaves_running",
     "crash_reports_zero",
     "leaks_model_key",
-    "sweep_foreign_prefix"
+    "sweep_foreign_prefix",
+    "builtin_fallback_when_missing"
 }
 
 VARIABLES
@@ -41,11 +42,12 @@ VARIABLES
     fxOutcome,              \* "pending" | "exited_ok" | "exited_cmd" | "exit_125" | "exit_143" | "exit_255"
     ownBoxStatus,           \* "running" | "stopped" | "removed"
     otherBoxStatus,         \* "running" | "removed" (foreign prefix box returned by adversarial list)
-    sweepDone               \* BOOLEAN
+    sweepDone,              \* BOOLEAN
+    silentFallback          \* BOOLEAN: built-in serve fell back silently when fx exe was missing
 
 vars == <<providerState, providerEnvHasModelKey, execState, remoteAlive,
           stopRequested, killSent, killConfirmed, fxOutcome,
-          ownBoxStatus, otherBoxStatus, sweepDone>>
+          ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 Init ==
     /\ providerState = "stopped"
@@ -59,6 +61,7 @@ Init ==
     /\ ownBoxStatus = "running"
     /\ otherBoxStatus = "running"
     /\ sweepDone = FALSE
+    /\ silentFallback = FALSE
 
 SpawnProvider ==
     /\ providerState = "stopped"
@@ -66,14 +69,28 @@ SpawnProvider ==
     /\ providerState' = "spawning"
     /\ providerEnvHasModelKey' = (Bug = "leaks_model_key")
     /\ UNCHANGED <<execState, remoteAlive, stopRequested, killSent, killConfirmed,
-                   fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
+
+\* Option A built-in `fx sandbox provider serve vercel` when `fx` exe cannot be located (e.g. libfx Node).
+BuiltInExeMissing ==
+    /\ providerState = "stopped"
+    /\ fxOutcome = "pending"
+    /\ IF Bug = "builtin_fallback_when_missing"
+         THEN /\ providerState' = "ready"
+              /\ silentFallback' = TRUE
+              /\ UNCHANGED <<providerEnvHasModelKey, execState, remoteAlive, stopRequested,
+                             killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone>>
+         ELSE /\ fxOutcome' = "exit_125"
+              /\ UNCHANGED <<providerState, providerEnvHasModelKey, execState, remoteAlive,
+                             stopRequested, killSent, killConfirmed, ownBoxStatus, otherBoxStatus,
+                             sweepDone, silentFallback>>
 
 InitializeOk ==
     /\ providerState = "spawning"
     /\ fxOutcome = "pending"
     /\ providerState' = "ready"
     /\ UNCHANGED <<providerEnvHasModelKey, execState, remoteAlive, stopRequested,
-                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 InitializeBadFrame ==
     /\ providerState = "spawning"
@@ -81,7 +98,7 @@ InitializeBadFrame ==
     /\ providerState' = "bad_frame"
     /\ fxOutcome' = "exit_255"
     /\ UNCHANGED <<providerEnvHasModelKey, execState, remoteAlive, stopRequested,
-                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 StartExec ==
     /\ providerState = "ready"
@@ -89,7 +106,7 @@ StartExec ==
     /\ fxOutcome = "pending"
     /\ execState' = "starting"
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, remoteAlive, stopRequested,
-                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 RemoteStarts ==
     /\ providerState = "ready"
@@ -99,7 +116,7 @@ RemoteStarts ==
     /\ execState' = "running"
     /\ remoteAlive' = TRUE
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, stopRequested,
-                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 RemoteExits(code) ==
     /\ providerState = "ready"
@@ -110,7 +127,7 @@ RemoteExits(code) ==
     /\ remoteAlive' = FALSE
     /\ fxOutcome' = IF code = 0 THEN "exited_ok" ELSE "exited_cmd"
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, stopRequested,
-                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 PreStartRefusal ==
     /\ providerState = "ready"
@@ -119,7 +136,7 @@ PreStartRefusal ==
     /\ ~remoteAlive
     /\ fxOutcome' = "exit_125"
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, execState, remoteAlive,
-                   stopRequested, killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   stopRequested, killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 RequestStop ==
     /\ providerState = "ready"
@@ -128,7 +145,7 @@ RequestStop ==
     /\ ~stopRequested
     /\ stopRequested' = TRUE
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, execState, remoteAlive,
-                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, fxOutcome, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 SendKillConfirmed ==
     /\ providerState = "ready"
@@ -141,7 +158,7 @@ SendKillConfirmed ==
     /\ remoteAlive' = IF Bug = "kill_leaves_running" THEN remoteAlive ELSE FALSE
     /\ fxOutcome' = "exit_143"
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, stopRequested,
-                   ownBoxStatus, otherBoxStatus, sweepDone>>
+                   ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 SendKillFailed ==
     /\ providerState = "ready"
@@ -152,7 +169,7 @@ SendKillFailed ==
     /\ killConfirmed' = FALSE
     /\ fxOutcome' = "exit_255"
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, execState, remoteAlive,
-                   stopRequested, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   stopRequested, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 ProviderCrash ==
     /\ providerState \in {"spawning", "ready"}
@@ -160,7 +177,7 @@ ProviderCrash ==
     /\ providerState' = "crashed"
     /\ fxOutcome' = IF Bug = "crash_reports_zero" THEN "exited_ok" ELSE "exit_255"
     /\ UNCHANGED <<providerEnvHasModelKey, execState, remoteAlive, stopRequested,
-                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 ProviderBadFrame ==
     /\ providerState = "ready"
@@ -169,14 +186,14 @@ ProviderBadFrame ==
     /\ providerState' = "bad_frame"
     /\ fxOutcome' = "exit_255"
     /\ UNCHANGED <<providerEnvHasModelKey, execState, remoteAlive, stopRequested,
-                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone>>
+                   killSent, killConfirmed, ownBoxStatus, otherBoxStatus, sweepDone, silentFallback>>
 
 OwnBoxStops ==
     /\ ownBoxStatus = "running"
     /\ ownBoxStatus' = "stopped"
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, execState, remoteAlive,
                    stopRequested, killSent, killConfirmed, fxOutcome,
-                   otherBoxStatus, sweepDone>>
+                   otherBoxStatus, sweepDone, silentFallback>>
 
 \* Sweep through protocol `sandbox/list` + `sandbox/remove`, assuming an
 \* adversarial provider returns both our stopped box and a foreign-prefix box.
@@ -188,7 +205,7 @@ ProtocolSweep ==
     /\ otherBoxStatus' = IF Bug = "sweep_foreign_prefix" THEN "removed" ELSE otherBoxStatus
     /\ sweepDone' = TRUE
     /\ UNCHANGED <<providerState, providerEnvHasModelKey, execState, remoteAlive,
-                   stopRequested, killSent, killConfirmed, fxOutcome>>
+                   stopRequested, killSent, killConfirmed, fxOutcome, silentFallback>>
 
 Done ==
     /\ fxOutcome # "pending"
@@ -196,6 +213,7 @@ Done ==
 
 Next ==
     \/ SpawnProvider
+    \/ BuiltInExeMissing
     \/ InitializeOk
     \/ InitializeBadFrame
     \/ StartExec
@@ -229,6 +247,7 @@ TypeOK ==
     /\ ownBoxStatus \in {"running", "stopped", "removed"}
     /\ otherBoxStatus \in {"running", "removed"}
     /\ sweepDone \in BOOLEAN
+    /\ silentFallback \in BOOLEAN
 
 NoModelKeyInProviderEnv == ~providerEnvHasModelKey
 
@@ -245,5 +264,7 @@ SweepOnlyOwnPrefix ==
 NoSuccessWithoutRemoteExit ==
     fxOutcome \in {"exited_ok", "exited_cmd"} =>
         (execState = "exited" /\ ~remoteAlive /\ providerState = "ready")
+
+NoSilentFallback == ~silentFallback
 
 =============================================================================

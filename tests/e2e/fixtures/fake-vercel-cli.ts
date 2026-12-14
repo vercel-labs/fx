@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import {
   appendFileSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -240,6 +241,7 @@ if (sub === "create") {
   let nonPersistent = false;
   let timeout = "";
   let vcpus = "";
+  let snapshot = "";
   for (let i = 0; i < subArgs.length; i++) {
     const a = subArgs[i]!;
     if (a === "--name") name = subArgs[++i] ?? "";
@@ -247,13 +249,24 @@ if (sub === "create") {
     else if (a === "--non-persistent") nonPersistent = true;
     else if (a === "--timeout") timeout = subArgs[++i] ?? "";
     else if (a === "--vcpus") vcpus = subArgs[++i] ?? "";
+    else if (a === "--snapshot" || a === "-s") snapshot = subArgs[++i] ?? "";
+    else if (a.startsWith("--snapshot=")) snapshot = a.slice("--snapshot=".length);
   }
   if (!name) fail("Error: --name is required");
+  if (snapshot) {
+    const snapFs = join(stateRoot!, "snapshots", snapshot, "fs");
+    if (!existsSync(snapFs)) {
+      fail("Error: Snapshot not found.\nstatus code: 404 Not Found");
+    }
+  }
   const dir = boxDir(name);
   if (existsSync(dir)) {
     fail(`Error: Sandbox '${name}' already exists`);
   }
   mkdirSync(join(dir, "fs", "tmp", "fx-sandbox"), { recursive: true });
+  if (snapshot) {
+    cpSync(join(stateRoot!, "snapshots", snapshot, "fs"), join(dir, "fs"), { recursive: true });
+  }
   mkdirSync(join(dir, "runs"), { recursive: true });
   mkdirSync(join(dir, "home"), { recursive: true });
   writeFileSync(
@@ -626,6 +639,50 @@ if (sub === "exec") {
     });
   });
   process.exit(exitCode);
+}
+
+if (sub === "snapshot") {
+  let boxName = "";
+  let stopBox = false;
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i]!;
+    if (a === "--stop") stopBox = true;
+    else if (a === "--expiration") i += 1;
+    else if (a.startsWith("--expiration=")) continue;
+    else if (a === "--silent") continue;
+    else if (!a.startsWith("-") && !boxName) boxName = a;
+  }
+  if (!boxName || !existsSync(boxDir(boxName))) {
+    fail(`Error: Named sandbox '${boxName}' not found for this project.\nstatus code: 404 Not Found`);
+  }
+  const snapId = `snap_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const snapFs = join(stateRoot!, "snapshots", snapId, "fs");
+  mkdirSync(snapFs, { recursive: true });
+  cpSync(join(boxDir(boxName), "fs"), snapFs, { recursive: true });
+  if (stopBox) {
+    const metaPath = join(boxDir(boxName), "meta.json");
+    if (existsSync(metaPath)) {
+      const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+      meta.status = "stopped";
+      writeFileSync(metaPath, JSON.stringify(meta));
+    }
+  }
+  process.stderr.write(`- Creating snapshot...\n✔ Snapshot ${snapId} created.\n`);
+  process.exit(0);
+}
+
+if (sub === "snapshots") {
+  const snapSub = subArgs[0] ?? "";
+  if (snapSub === "delete" || snapSub === "rm" || snapSub === "remove") {
+    for (const id of subArgs.slice(1)) {
+      if (id.startsWith("-")) continue;
+      const d = join(stateRoot!, "snapshots", id);
+      if (existsSync(d)) rmSync(d, { recursive: true, force: true });
+      process.stderr.write(`✔ Deleting snapshot ${id}\n`);
+    }
+    process.exit(0);
+  }
+  fail(`Error: unsupported snapshots subcommand ${snapSub}`);
 }
 
 fail(`Error: unsupported sandbox subcommand ${sub}`);

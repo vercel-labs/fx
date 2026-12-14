@@ -172,9 +172,8 @@ fn dispatchProvider(
             ) catch {};
             return 125;
         }
-        return provider_serve_mod.executeServe(alloc, rest[1], .{
+        return provider_serve_mod.executeServe(alloc, rest[1], fx_home, .{
             .ctx = cb.ctx,
-            .write_stdout = cb.write_stdout,
             .write_stderr = cb.write_stderr,
         });
     }
