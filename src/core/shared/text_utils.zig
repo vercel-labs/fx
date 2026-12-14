@@ -6437,6 +6437,14 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
         "curl -H Bearer OPENAI_API_KEY=opaque/secret+value",
         "\x1b[1mAIza" ++ repeat("X", 12) ++ "_API_KEY=opaque/secret+value",
         "sk-proj-abcdefghijklmnopOPENAI_API_KEY=opaque/secret+value",
+        "\x1b[1mBearer OPENAI_API_KEY=\"opaque secret+value\"\x1b[0m",
+        "\x1b[1mBearer OPENAI_API_KEY='opaque secret+value'",
+        "\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value...",
+        "\x1b[1mBearer MY_TOKEN_X=opaque/secret+value",
+        "\x1b[1mghp_" ++ repeat("A", 36) ++ "_API_KEY=opaque/secret+value",
+        "\x1b[31m\x1b[1mBearer x.OPENAI_API_KEY=opaque/secret+value",
+        "{\"q\":\"\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\"}",
+        "{\"q\":\"\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m and more\"}",
     }) |text| {
         for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
             try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
