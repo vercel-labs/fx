@@ -892,6 +892,7 @@ fn stressCall(subagent_id: u64, step_id: u64) NetworkCall {
     for (text_fields) |field| {
         if (field.set != &NetworkCall.setError) field.set(&call, &text);
     }
+    call.setGatewayErrorMessage(&text);
     return call;
 }
 
@@ -914,9 +915,11 @@ fn stressText(subagent_id: u64, step_id: u64, text: []u8) bool {
 }
 
 /// Whether every field of `call` belongs to the many-threads test's call that
-/// its `subagent_id` and `step_id` name: its status, no error name, and each
-/// text field whole. So no slot mixes two calls, also two calls of one
-/// thread, and none keeps a call's ids without its text.
+/// its `subagent_id` and `step_id` name: its status, no error name, each text
+/// field whole, and the gateway error message a part of the call's own words
+/// from their start (its setter cuts them at its own limit). So no slot
+/// mixes two calls, also two calls of one thread, and none keeps a call's ids
+/// without its text.
 fn isWholeStressCall(call: *const NetworkCall) bool {
     var text: [stress_text_len]u8 = undefined;
     if (!stressText(call.subagent_id, call.step_id, &text)) return false;
@@ -926,7 +929,8 @@ fn isWholeStressCall(call: *const NetworkCall) bool {
         if (field.set == &NetworkCall.setError) continue;
         if (!std.mem.eql(u8, field.get(call), text[0..@min(text.len, field.limit)])) return false;
     }
-    return true;
+    const message = call.gatewayErrorMessage();
+    return message.len > 0 and std.mem.startsWith(u8, &text, message);
 }
 
 test "a many-threads slot must hold its own call's text, not another call's of the same thread" {
@@ -949,6 +953,13 @@ test "a many-threads slot must hold its own call's text, not another call's of t
     var mixed = call;
     mixed.setProvider(stressCall(3, 18).providerName());
     try std.testing.expect(!isWholeStressCall(&mixed));
+    // The gateway error message of another call, or none.
+    var other_message = call;
+    other_message.setGatewayErrorMessage(stressCall(3, 18).gatewayErrorMessage());
+    try std.testing.expect(!isWholeStressCall(&other_message));
+    var no_message = call;
+    no_message.setGatewayErrorMessage("");
+    try std.testing.expect(!isWholeStressCall(&no_message));
 }
 
 test "a gateway error message keeps its words on one line and cuts at a character" {
