@@ -1271,22 +1271,6 @@ fn noCellStep(text: []const u8, start: usize) ?NoCellStep {
     return if (end > start) .{ .start = start, .end = end, .marks = true } else null;
 }
 
-/// The end of the spaces, tabs, escapes, and zero-width characters that
-/// start a line at `start`, which the scans of its marker and its prose
-/// indent read first (`proseLineStart`, FXC-4350).
-fn leadingBlanksEnd(text: []const u8, start: usize) usize {
-    var i = start;
-    while (i < text.len) {
-        if (text[i] == ' ' or text[i] == '\t') {
-            i = std.mem.findNonePos(u8, text, i, " \t") orelse text.len;
-            continue;
-        }
-        const step = noCellStep(text, i) orelse break;
-        i = step.end;
-    }
-    return i;
-}
-
 /// How many steps `tabAndMarkRunEnd`'s loop has taken in tests.
 threadlocal var test_tab_mark_run_steps: usize = 0;
 
@@ -1414,8 +1398,9 @@ const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: Blan
 /// The scans of the line's marker or prose indent, and of the blanks after
 /// it, count as work, each once it ends, so a key pressed while they read a
 /// long marker or run of blanks stops the wrap before the next scan reads it
-/// again (R2.1, FXC-4277). The blanks, escapes, and marks that start the
-/// line count first, as every one of those scans reads them (FXC-4350).
+/// again (R2.1, FXC-4277). The spaces, escapes, and marks that start a line
+/// with no marker count once the scan for its prose indent reads them,
+/// before the scans of the line's text read them again (FXC-4350).
 fn proseLineStart(
     text: []const u8,
     line_start: usize,
@@ -1425,18 +1410,16 @@ fn proseLineStart(
     too_wide: TooWide,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !ProseLineStart {
-    // The blanks, escapes, and marks that start the line are what each scan
-    // of a marker or a prose indent reads first, also one that finds
-    // neither, so they count before those scans (FXC-4350).
-    try build_checkpoint.consume(checkpoint, leadingBlanksEnd(text, line_start) - line_start);
-    const continuation = assistantContinuation(text, line_start);
+    const found = assistantContinuation(text, line_start);
+    const continuation = found.continuation;
     // A marker takes at least a byte for each of its columns, which count
-    // before `lineTextStart` reads the marker again, and the rest after.
+    // before `lineTextStart` reads the marker again, and the rest after. A
+    // line with no marker counts what the scan for its prose indent read.
     const marker_cols = if (continuation) |prefix| switch (prefix) {
         .prose_indent => 0,
         else => continuationWidth(prefix),
     } else 0;
-    try build_checkpoint.consume(checkpoint, marker_cols);
+    try build_checkpoint.consume(checkpoint, marker_cols + (found.indent_scan_end - line_start));
     const line_text = lineTextStart(text, line_start, continuation);
     if (marker_cols > 0) try build_checkpoint.consume(checkpoint, (line_text.index - line_start) -| marker_cols);
     if (@as(usize, col) + line_text.width > @as(usize, cols) + 1) {
@@ -1984,9 +1967,23 @@ fn continuationWidth(continuation: AssistantContinuation) usize {
     };
 }
 
+/// A line's marker or prose indent (`continuation`), and where the scan for
+/// a prose indent stopped: after the spaces, escapes, and marks that start a
+/// line with no marker, which no marker's columns count. It is the line's
+/// start when the line has a marker.
+const LineContinuation = struct { continuation: ?AssistantContinuation, indent_scan_end: usize };
+
+/// The line's marker (`markerContinuation`), or its prose indent when it has
+/// none.
+fn assistantContinuation(text: []const u8, line_start: usize) LineContinuation {
+    if (markerContinuation(text, line_start)) |marker| return .{ .continuation = marker, .indent_scan_end = line_start };
+    const indent = proseIndent(text, line_start);
+    return .{ .continuation = if (indent.width) |width| .{ .prose_indent = width } else null, .indent_scan_end = indent.end };
+}
+
 /// Recognizes MarkdownProcessor's list, definition, and blockquote prefixes, including
 /// pacer-inserted dim reassertions between visible marker characters.
-fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinuation {
+fn markerContinuation(text: []const u8, line_start: usize) ?AssistantContinuation {
     var list_restores: MarkerRestores = .init(text, line_start);
     if (listContinuationIndentWidth(&list_restores, line_start)) |indent| {
         return .{ .list_indent = indent };
@@ -2013,7 +2010,7 @@ fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinua
     // A list item in a quote has its marker after the rails, and the marker
     // is part of the line's prefix, as it is outside a quote (FXC-4136).
     if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth, .list = listContinuationIndentWidth(&restores, i) orelse 0 } };
-    return if (proseIndent(text, line_start)) |width| .{ .prose_indent = width } else null;
+    return null;
 }
 
 /// Where a line's text starts after the marker that MarkdownProcessor writes
@@ -2051,7 +2048,12 @@ fn lineTextStart(text: []const u8, line_start: usize, continuation: ?AssistantCo
     return .{ .index = i, .width = width };
 }
 
-fn proseIndent(text: []const u8, line_start: usize) ?usize {
+/// The prose indent at a line's start: the columns of its spaces, null when
+/// the line has none, and where the scan stopped, after the spaces, escapes,
+/// and zero-width marks it read.
+const ProseIndent = struct { width: ?usize, end: usize };
+
+fn proseIndent(text: []const u8, line_start: usize) ProseIndent {
     var i = line_start;
     var width: usize = 0;
     var line_end: ?usize = null;
@@ -2070,12 +2072,12 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                 }
                 const sequence_end = display_width.ansiSequenceEnd(text[0..line_end.?], i);
                 const seq = text[i..sequence_end];
-                if (seq.len < 3) return null;
+                if (seq.len < 3) return .{ .width = null, .end = i };
                 const sgr = std.mem.startsWith(u8, seq, "\x1b[") and seq[seq.len - 1] == 'm';
-                if (!sgr and link_rows.linkSequence(seq) == null) return null;
+                if (!sgr and link_rows.linkSequence(seq) == null) return .{ .width = null, .end = i };
                 i = sequence_end;
             },
-            0...8, 9...13, 14...26, 28...31, 127 => return null,
+            0...8, 9...13, 14...26, 28...31, 127 => return .{ .width = null, .end = i },
             else => {
                 // A zero-width mark draws no cell, so it ends no indent: the
                 // byte after it decides, as it does without the mark
@@ -2085,11 +2087,11 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                     i = marks_end;
                     continue;
                 }
-                return if (width > 0) width else null;
+                return .{ .width = if (width > 0) width else null, .end = i };
             },
         }
     }
-    return null;
+    return .{ .width = null, .end = i };
 }
 
 fn definitionPrefixEnd(text: []const u8, start: usize) ?usize {
@@ -2487,10 +2489,10 @@ test "wrapAssistantText preserves paced paragraph indentation and links" {
 
 test "paragraph indentation ignores blank incomplete and non-prose prefixes" {
     for ([_][]const u8{ "   ", "   \nnext", "   \rnext", "  \ttext", "  \x1b[", "  \x1b[\ntext", "  \x1b]8;;unfinished", "  \x1b[Atext" }) |text| {
-        try std.testing.expectEqual(@as(?usize, null), proseIndent(text, 0));
+        try std.testing.expectEqual(@as(?usize, null), proseIndent(text, 0).width);
     }
-    try std.testing.expectEqual(@as(?usize, 3), proseIndent("\x1b[2m \x1b[0m  text", 0));
-    try std.testing.expectEqual(@as(?usize, 2), proseIndent(" \x1b]8;;https://example.com\x07 text", 0));
+    try std.testing.expectEqual(@as(?usize, 3), proseIndent("\x1b[2m \x1b[0m  text", 0).width);
+    try std.testing.expectEqual(@as(?usize, 2), proseIndent(" \x1b]8;;https://example.com\x07 text", 0).width);
 }
 
 // FXC-4129: the prose indent read a zero-width mark as the line's first cell,
@@ -2510,7 +2512,7 @@ test "a mark among a line's leading blanks does not change its prose indent" {
         .{ .text = "\u{301}\u{302} ab cd ef gh", .cols = 7, .indent = 1 },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
-        try std.testing.expectEqual(case.indent, proseIndent(case.text, 0));
+        try std.testing.expectEqual(case.indent, proseIndent(case.text, 0).width);
         const markless = try std.mem.replaceOwned(u8, alloc, case.text, "\u{301}", "");
         defer alloc.free(markless);
         const plain = try std.mem.replaceOwned(u8, alloc, markless, "\u{302}", "");
@@ -3166,7 +3168,7 @@ test "wrapTranscriptAssistantText retains footnote indentation through character
         "\x1b[2m[\x1b[0m\x1b[2m1\x1b[0m\x1b[2m]\x1b[0m\x1b[2m \x1b[0m\x1b[2m\x1b[22m" ++
         "The deferred body wraps through a narrow terminal.";
     try std.testing.expect(footnotePrefix(input, "Forward reference\n\n".len) != null);
-    try std.testing.expect(assistantContinuation(input, "Forward reference\n\n".len) != null);
+    try std.testing.expect(assistantContinuation(input, "Forward reference\n\n".len).continuation != null);
     const out = try wrapTranscriptAssistantTextInterruptible(
         alloc,
         input,
@@ -4110,7 +4112,7 @@ test "a prose wrap gives the same rows with the tab-run skip as one tab at a tim
         try text.appendSlice(alloc, marker);
         try text.append(alloc, 'a');
         errdefer std.debug.print("not a line marker: {f}\n", .{std.zig.fmtString(marker)});
-        try std.testing.expect(assistantContinuation(text.items, 0) != null);
+        try std.testing.expect(assistantContinuation(text.items, 0).continuation != null);
     }
     var widths: [16]u16 = undefined;
     for (widths[0..12], 1..) |*width, value| width.* = @intCast(value);
