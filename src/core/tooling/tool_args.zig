@@ -104,6 +104,59 @@ pub fn nullablePlaceholderStringArg(args: std.json.ObjectMap, key: []const u8) ?
     return text;
 }
 
+/// The shell command a monitor start runs, or null when it starts a reminder:
+/// no command, a null placeholder such as "null" or " NULL ", or only spaces.
+/// The monitor tool runs by this reading, and admission, presentation, and
+/// preparation read a start the same way, so none of them can take a reminder
+/// for a command (`vercel-labs/fx/116`). Borrows from `args`.
+pub fn monitorStartCommand(args: std.json.ObjectMap) ?[]const u8 {
+    return monitorStartCommandText(optionalStringArg(args, "command") orelse return null);
+}
+
+/// The same reading of a start's command text, for a caller that holds the
+/// text, such as the transcript, which reads arguments without parsing them.
+pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
+    if (isNullPlaceholderText(command)) return null;
+    if (std.mem.trim(u8, command, " \t\r\n").len == 0) return null;
+    return command;
+}
+
+/// Whether a shell call runs a command, as the shell reads it. An action that
+/// is not the string "run", such as JSON null or a number, is refused before
+/// anything runs. A call with no action is a run only when it names a command
+/// and its `session_id`, `chars`, and `force` ask for nothing: the shell
+/// places such a call by its fields (src/tools/shell/shell.zig inferAction),
+/// and refuses a command beside a session field, which could start a run or
+/// act on the session. Unlike inferAction, this rule does not refuse a field
+/// that no action takes. Borrows from `args`.
+pub fn shellActionIsRun(args: std.json.ObjectMap) bool {
+    if (args.get("action")) |action| return action == .string and std.mem.eql(u8, action.string, "run");
+    if (nullablePlaceholderStringArg(args, "command") == null) return false;
+    for ([_][]const u8{ "session_id", "chars", "force" }) |key| {
+        if (shellFieldAsks(args, key)) return false;
+    }
+    return true;
+}
+
+/// Whether a shell field asks for something, as inferAction reads it: a
+/// field of any type does, unless it is absent, JSON null, a null placeholder
+/// such as "null", or empty (`isEmptyArgumentValue`).
+fn shellFieldAsks(args: std.json.ObjectMap, key: []const u8) bool {
+    const value = args.get(key) orelse return false;
+    if (value == .null) return false;
+    if (value == .string and isNullPlaceholderText(value.string)) return false;
+    return !isEmptyArgumentValue(value);
+}
+
+/// The input a shell `interact` call sends, as the shell reads it: none for
+/// no `chars`, an empty one, or a null placeholder, which the shell drops
+/// before it runs (src/tools/shell/shell.zig elideKnownNullFields). Borrows
+/// from `args`.
+pub fn shellInteractChars(args: std.json.ObjectMap) ?[]const u8 {
+    const chars = nullablePlaceholderStringArg(args, "chars") orelse return null;
+    return if (chars.len == 0) null else chars;
+}
+
 pub fn optionalBoolArg(args: std.json.ObjectMap, key: []const u8) ?bool {
     const value = args.get(key) orelse return null;
     if (value != .bool) return null;
@@ -121,17 +174,26 @@ pub fn optionalIntArg(args: std.json.ObjectMap, key: []const u8) ?i64 {
 /// "path"`, and the read returns error.InvalidArguments; `takeFailure` hands
 /// that text, allocated in `alloc`, to the tool's decode result.
 pub const ArgsDecoder = struct {
+    /// Owns the failure text, which the decode result keeps. A decode copies
+    /// every string it keeps from the parse into this allocator.
     alloc: std.mem.Allocator,
+    /// Owns the parse tree, which the caller frees with the Parsed that parse
+    /// returns. A decode passes its call's scratch allocator here, so a large
+    /// argument does not stay in the turn.
+    scratch: std.mem.Allocator,
     tool: []const u8,
     failure: ?[]u8 = null,
 
     const Error = std.mem.Allocator.Error || error{InvalidArguments};
 
     /// The parsed arguments, which must be an object; the caller deinits them.
-    /// Any parse error, out of memory included, reads as invalid JSON.
+    /// The tree is allocated in `scratch`. A parse error reads as invalid JSON;
+    /// running out of memory is error.OutOfMemory.
     pub fn parse(self: *ArgsDecoder, args_json: []const u8) Error!std.json.Parsed(std.json.Value) {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, args_json, .{}) catch
-            return self.fail("{s} arguments must be valid JSON", .{self.tool});
+        var parsed = std.json.parseFromSlice(std.json.Value, self.scratch, args_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("{s} arguments must be valid JSON", .{self.tool}),
+        };
         errdefer parsed.deinit();
         if (parsed.value != .object) return self.fail("{s} arguments must be an object", .{self.tool});
         return parsed;
@@ -151,6 +213,14 @@ pub const ArgsDecoder = struct {
             .string => |text| text,
             else => self.stringFailure(key),
         };
+    }
+
+    /// Refuses a field outside `fields`, the names the tool's schema
+    /// advertises, so a misspelled or unknown field never runs as if the
+    /// call had left it out. A null asks for nothing and passes.
+    pub fn onlyFields(self: *ArgsDecoder, args: std.json.ObjectMap, comptime fields: []const []const u8) Error!void {
+        const name = firstUnknownField(args, fields) orelse return;
+        return self.fail("{s} has no field {f}; its fields are {s}", .{ self.tool, std.json.fmt(name, .{}), comptime fieldList(fields) });
     }
 
     fn stringFailure(self: *ArgsDecoder, key: []const u8) Error {
@@ -176,6 +246,50 @@ pub const ArgsDecoder = struct {
         };
     }
 };
+
+pub fn isOneOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// The first field of `args` outside `fields` that asks for something, or
+/// null when there is none. A null asks for nothing, so it never counts.
+pub fn firstUnknownField(args: std.json.ObjectMap, fields: []const []const u8) ?[]const u8 {
+    var entries = args.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+        if (isOneOf(entry.key_ptr.*, fields)) continue;
+        return entry.key_ptr.*;
+    }
+    return null;
+}
+
+/// `fields` as the text a refusal lists them in, such as "path, count".
+pub fn fieldList(comptime names: []const []const u8) []const u8 {
+    var list: []const u8 = "";
+    for (names, 0..) |name, index| list = list ++ (if (index == 0) "" else ", ") ++ name;
+    return list;
+}
+
+test "onlyFields names the first field a tool does not take, written as JSON text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var args: ArgsDecoder = .{ .alloc = arena, .scratch = arena, .tool = "probe" };
+    const fields = [_][]const u8{ "path", "count" };
+
+    var parsed = try args.parse("{\"path\":\"a\",\"count\":1,\"skip\":null}");
+    try args.onlyFields(parsed.value.object, &fields);
+
+    parsed = try args.parse("{\"path\":\"a\",\"c\\u001bunt\":1,\"other\":2}");
+    try std.testing.expectError(error.InvalidArguments, args.onlyFields(parsed.value.object, &fields));
+    try std.testing.expectEqualStrings(
+        "probe has no field \"c\\u001bunt\"; its fields are path, count",
+        try args.takeFailure(error.InvalidArguments),
+    );
+}
 
 test "parseToolArgsObject parses object roots" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -244,6 +358,63 @@ test "null placeholder reads treat textual nulls as absent" {
     try std.testing.expectEqualStrings("echo null", nullablePlaceholderStringArg(args, "command").?);
     try std.testing.expectEqualStrings("nullify", nullablePlaceholderStringArg(args, "dir").?);
     try std.testing.expectEqualStrings("null", optionalStringArg(args, "cwd").?);
+}
+
+test "a monitor start's command and a shell interact's chars read as their tools read them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "null", " NULL ", "\tnull\n", "", "  ", "\r\n" }) |text| {
+        try std.testing.expectEqual(@as(?[]const u8, null), monitorStartCommandText(text));
+    }
+    // A vertical tab is no space the monitor tool trims, so it is a command.
+    try std.testing.expectEqualStrings("\x0b", monitorStartCommandText("\x0b").?);
+    try std.testing.expectEqualStrings("echo null", monitorStartCommandText("echo null").?);
+
+    const check = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\" null \"}");
+    try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(check));
+    const empty = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"\"}");
+    try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(empty));
+    // The shell trims a placeholder before it compares, so "null\n" sends nothing too.
+    const trimmed = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"null\\n\"}");
+    try std.testing.expectEqual(@as(?[]const u8, null), shellInteractChars(trimmed));
+    const send = try parseToolArgsObject(arena, "{\"action\":\"interact\",\"chars\":\"y\\n\"}");
+    try std.testing.expectEqualStrings("y\n", shellInteractChars(send).?);
+}
+
+test "a shell call runs a command only with no action or the action run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { json: []const u8, runs: bool };
+    for ([_]Case{
+        .{ .json = "{\"command\":\"ls\"}", .runs = true },
+        .{ .json = "{\"action\":\"run\",\"command\":\"ls\"}", .runs = true },
+        .{ .json = "{\"action\":\"stop\",\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":null,\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":7,\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":\"null\",\"command\":\"ls\"}", .runs = false },
+        // With no action, the shell places a call by its fields (inferAction):
+        // a command beside a session field could start a run or act on the
+        // session, so the shell refuses it, and nothing names no action.
+        .{ .json = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":true}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":\"y\"}", .runs = false },
+        // A session field of the wrong type still asks for something, so the shell refuses the call.
+        .{ .json = "{\"command\":\"ls\",\"session_id\":7}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":\"true\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":5}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"session_id\":\"\",\"chars\":\"\",\"force\":false}", .runs = true },
+        .{ .json = "{\"session_id\":\"shell-1\",\"chars\":\"y\\n\"}", .runs = false },
+        .{ .json = "{}", .runs = false },
+        .{ .json = "{\"command\":null}", .runs = false },
+        // Empty or null placeholder session fields ask for nothing.
+        .{ .json = "{\"command\":\"python3\",\"session_id\":null,\"chars\":\"null\",\"force\":false}", .runs = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.json});
+        try std.testing.expectEqual(case.runs, shellActionIsRun(try parseToolArgsObject(arena, case.json)));
+    }
 }
 
 test "only an empty string or false counts as an empty argument value" {
@@ -374,7 +545,7 @@ test "composite normalization refuses text nested deeper than tool input may be"
 
 fn expectDecoderFailure(expected: []const u8, comptime read: fn (*ArgsDecoder, std.json.ObjectMap) ArgsDecoder.Error!void, args_json: []const u8) !void {
     const alloc = std.testing.allocator;
-    var decoder: ArgsDecoder = .{ .alloc = alloc, .tool = "demo_tool" };
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
     var parsed = decoder.parse(args_json) catch |err| {
         const failure = try decoder.takeFailure(err);
         defer alloc.free(failure);
@@ -413,7 +584,7 @@ test "ArgsDecoder reports each argument problem as the tool's failure text" {
 
 test "ArgsDecoder reads present strings and treats missing or null optional strings as absent" {
     const alloc = std.testing.allocator;
-    var decoder: ArgsDecoder = .{ .alloc = alloc, .tool = "demo_tool" };
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
     var parsed = try decoder.parse("{\"path\":\"a.txt\",\"mode\":null}");
     defer parsed.deinit();
     const args = parsed.value.object;
@@ -425,7 +596,7 @@ test "ArgsDecoder reads present strings and treats missing or null optional stri
 }
 
 fn decodeRequiredPathAllocation(alloc: std.mem.Allocator) !void {
-    var decoder: ArgsDecoder = .{ .alloc = alloc, .tool = "demo_tool" };
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
     var parsed = decoder.parse("{\"path\":3}") catch |err| {
         alloc.free(try decoder.takeFailure(err));
         return;
@@ -440,4 +611,18 @@ fn decodeRequiredPathAllocation(alloc: std.mem.Allocator) !void {
 
 test "ArgsDecoder keeps allocation failures as errors and leaks nothing" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeRequiredPathAllocation, .{});
+}
+
+test "FXC-2206: ArgsDecoder.parse returns OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    var decoder: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = once.allocator(), .tool = "demo_tool" };
+    try std.testing.expectError(error.OutOfMemory, decoder.parse("{\"path\":\"a.txt\"}"));
+    try std.testing.expect(once.induced);
+    try std.testing.expectEqual(null, decoder.failure);
+
+    var bad: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = std.testing.allocator, .tool = "demo_tool" };
+    try std.testing.expectError(error.InvalidArguments, bad.parse("{"));
+    const failure = try bad.takeFailure(error.InvalidArguments);
+    defer std.testing.allocator.free(failure);
+    try std.testing.expectEqualStrings("demo_tool arguments must be valid JSON", failure);
 }

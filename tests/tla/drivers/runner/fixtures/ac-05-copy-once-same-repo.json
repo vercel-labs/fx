@@ -1,0 +1,58 @@
+{
+  "covers": [
+    "AC-5"
+  ],
+  "title": "No destination yet: one copy question for the repository, then both remote calls run, and the second call asks nothing.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "remote",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      },
+      "c2": {
+        "req": "remote",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": false,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "none"
+    },
+    "answers": [
+      "accept"
+    ],
+    "cancels": {},
+    "retries": {},
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "remote"
+      ],
+      "c2": [
+        "remote"
+      ]
+    },
+    "prompts": 1,
+    "writes": 1,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "dest"
+    }
+  },
+  "tamper": {
+    "setup": "extra-prompt"
+  },
+  "drive": {}
+}

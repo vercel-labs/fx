@@ -1,8 +1,11 @@
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const json_depth = @import("../../shared/json_depth.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const json_number = @import("../json_number.zig");
+const tool_repair = @import("../../tool_repair/tool_repair.zig");
 const mcp_contract = @import("../mcp_contract.zig");
-const mrtr = @import("../mrtr.zig");
 const server_json_depth = @import("../server_json_depth.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
 
@@ -26,8 +29,6 @@ pub const Limits = struct {
     /// result: fx stores or cuts a big result itself.
     max_content_text_bytes: usize = @import("../../images/image_data.zig").max_result_frame_bytes,
     max_image_bytes: usize = @import("../../images/image_data.zig").max_encoded_image_bytes,
-    max_input_requests: usize = 32,
-    max_request_state_bytes: usize = 64 * 1024,
     max_schema_bytes: usize = 256 * 1024,
     max_argument_bytes: usize = 1024 * 1024,
 };
@@ -53,7 +54,7 @@ pub const Error = error{
     InvalidInputRequired,
     MetadataLimitExceeded,
     NestingTooDeep,
-} || mrtr.Error || Allocator.Error || std.Io.Writer.Error;
+} || Allocator.Error || std.Io.Writer.Error;
 
 pub const Tool = struct {
     name: []u8,
@@ -90,9 +91,6 @@ pub const ProtocolError = struct {
     }
 };
 
-pub const InputRequest = mrtr.InputRequest;
-pub const InputRequired = mrtr.InputRequired;
-
 pub const CompleteResult = struct {
     result_json: []u8,
     is_error: bool,
@@ -105,18 +103,21 @@ pub const CompleteResult = struct {
 
 pub const CallOutcome = union(enum) {
     complete: CompleteResult,
-    input_required: InputRequired,
     protocol_failure: ProtocolError,
 
     pub fn deinit(self: *CallOutcome, alloc: Allocator) void {
         switch (self.*) {
             .complete => |*value| value.deinit(alloc),
-            .input_required => |*value| value.deinit(alloc),
             .protocol_failure => |*value| value.deinit(alloc),
         }
         self.* = undefined;
     }
 };
+
+/// The deepest response `parseCallOutcome` parses. An error's `data` deeper than the server limit is still
+/// dropped, as the tests pin, so this is not that limit: it only stops a response nested past any real
+/// server's depth before the parse costs its memory.
+const max_call_outcome_parse_depth: usize = 4096;
 
 pub fn parseCallOutcome(
     alloc: Allocator,
@@ -126,6 +127,9 @@ pub fn parseCallOutcome(
     max_result_bytes: usize,
     limits: Limits,
 ) Error!CallOutcome {
+    // The protocol once decided whether an input_required result was read; the engine reads every round now.
+    _ = protocol;
+    if (json_depth.exceedsDepth(response, max_call_outcome_parse_depth)) return error.InvalidEnvelope;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -139,32 +143,7 @@ pub fn parseCallOutcome(
         return .{ .protocol_failure = try parseProtocolError(alloc, protocol_error, limits) };
     }
     const result = parsed.value.object.get("result") orelse return error.InvalidCallResult;
-    if (result != .object) return error.InvalidCallResult;
-    try server_json_depth.require(result, .result);
-    const result_type = result.object.get("resultType");
-    if (result_type) |value| {
-        if (value != .string) return error.InvalidCallResult;
-        if (std.mem.eql(u8, value.string, "input_required")) {
-            if (protocol != .modern) return error.UnsupportedResultType;
-            return .{ .input_required = try mrtr.parseInputRequired(
-                alloc,
-                result,
-                mrtrLimits(limits),
-            ) };
-        }
-        if (!std.mem.eql(u8, value.string, "complete")) return error.UnsupportedResultType;
-    }
-
-    const content = result.object.get("content") orelse return error.InvalidCallResult;
-    if (content != .array or content.array.items.len > limits.max_content_items) {
-        return error.InvalidContent;
-    }
-    for (content.array.items) |item| try validateContentItem(alloc, item, limits);
-
-    const is_error = if (result.object.get("isError")) |value| blk: {
-        if (value != .bool) return error.InvalidCallResult;
-        break :blk value.bool;
-    } else false;
+    const is_error = try checkCallResult(alloc, result, limits);
     _ = output_schema_json; // Tool semantics, including output assertions, belong to the server.
     const serialization_limit = std.math.add(usize, max_result_bytes, 16 * 1024) catch
         return error.MetadataLimitExceeded;
@@ -175,9 +154,35 @@ pub fn parseCallOutcome(
     } };
 }
 
+/// Checks a call's `result` object at the wire boundary: its depth, its
+/// type, its content items, and its `isError` flag, which it returns.
+pub fn checkCallResult(alloc: Allocator, result: std.json.Value, limits: Limits) Error!bool {
+    if (result != .object) return error.InvalidCallResult;
+    try server_json_depth.require(result, .result);
+    const result_type = result.object.get("resultType");
+    if (result_type) |value| {
+        if (value != .string) return error.InvalidCallResult;
+        if (!std.mem.eql(u8, value.string, "complete")) return error.UnsupportedResultType;
+    }
+
+    const content = result.object.get("content") orelse return error.InvalidCallResult;
+    if (content != .array or content.array.items.len > limits.max_content_items) {
+        return error.InvalidContent;
+    }
+    for (content.array.items) |item| try validateContentItem(alloc, item, limits);
+
+    if (result.object.get("isError")) |value| {
+        if (value != .bool) return error.InvalidCallResult;
+        return value.bool;
+    }
+    return false;
+}
+
 /// Check the wire boundary only. The server owns its tool's semantic assertions.
 pub fn validateArguments(alloc: Allocator, arguments_json: []const u8, limits: Limits) Error!void {
     if (arguments_json.len > limits.max_argument_bytes) return error.InstanceLimitExceeded;
+    // A deep parse costs many times its bytes, and `checkValueBounds` refuses past 64 levels anyway.
+    if (json_depth.exceedsDepth(arguments_json, server_json_depth.max_server_json_depth)) return error.InstanceLimitExceeded;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{ .parse_numbers = false }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.InvalidJson;
@@ -241,7 +246,7 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
     const properties = schema.object.get("properties") orelse return null;
     if (properties != .object) return null;
 
-    var fields: std.ArrayList(RepairedField) = .empty;
+    var fields: collections.List(RepairedField) = .empty;
     var entries = arguments.object.iterator();
     while (entries.next()) |entry| {
         if (entry.value_ptr.* != .string) continue;
@@ -255,14 +260,16 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
     var remaining: usize = 4096;
     checkValueBounds(arguments, 0, &remaining) catch return null;
     var out: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(arguments, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(arguments, &out.writer) catch return error.OutOfMemory;
     if (out.written().len > limits.max_argument_bytes) return null;
     return .{ .arguments_json = out.written(), .fields = fields.items };
 }
 
 /// Parses JSON with every number kept as its text. Null for text that isn't
-/// JSON.
+/// JSON, and for text nested deeper than a server's JSON may be, whose parse
+/// would cost many times its bytes. No arguments that deep pass `checkValueBounds`.
 fn parseRepairInput(arena: Allocator, text: []const u8) Allocator.Error!?std.json.Value {
+    if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return null;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
         .parse_numbers = false,
         .allocate = .alloc_always,
@@ -282,28 +289,16 @@ fn singleRepairType(property: std.json.Value) ?RepairType {
 }
 
 /// `text` as a value of `json_type`, or null when it is not exactly one.
+/// The rule is the tool input repair's, shared with built-in tools.
 fn decodeAs(arena: Allocator, text: []const u8, json_type: RepairType) Allocator.Error!?std.json.Value {
-    switch (json_type) {
-        .number, .integer => {
-            const number = json_number.Number.parse(arena, text, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
-            if (json_type == .integer and !number.isInteger()) return null;
-            return .{ .number_string = text };
-        },
-        .boolean => {
-            if (std.mem.eql(u8, text, "true")) return .{ .bool = true };
-            if (std.mem.eql(u8, text, "false")) return .{ .bool = false };
-            return null;
-        },
-        .array, .object => {
-            const decoded = try parseRepairInput(arena, text) orelse return null;
-            const wanted: std.meta.Tag(std.json.Value) = if (json_type == .array) .array else .object;
-            if (std.meta.activeTag(decoded) != wanted) return null;
-            return decoded;
-        },
-    }
+    const expected: tool_repair.Expected = switch (json_type) {
+        .number => .number,
+        .integer => .integer,
+        .boolean => .boolean,
+        .array => .array,
+        .object => .object,
+    };
+    return tool_repair.textAsType(arena, text, expected);
 }
 
 fn prepareSchema(schema: std.json.Value, object_root: bool) Error!void {
@@ -325,6 +320,10 @@ fn prepareSchema(schema: std.json.Value, object_root: bool) Error!void {
 /// Parses one tool object from a `tools/list` result, with the same checks a
 /// listed page applies. The caller owns the tool.
 pub fn parseToolJson(alloc: Allocator, json: []const u8, limits: Limits) Error!Tool {
+    if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth)) {
+        server_json_depth.traceRefused(.tool);
+        return error.NestingTooDeep;
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTool,
@@ -352,7 +351,6 @@ fn parseTool(alloc: Allocator, value: std.json.Value, limits: Limits) Error!Tool
     if (value.object.get("outputSchema")) |output_schema| {
         try prepareSchema(output_schema, false);
     }
-    try server_json_depth.require(value, .tool);
     if (value.object.get("icons")) |icons| try validateIcons(icons, limits);
     if (value.object.get("annotations")) |annotations| try validateToolAnnotations(annotations, limits);
     if (value.object.get("_meta")) |metadata| if (metadata != .object) return error.InvalidTool;
@@ -449,16 +447,6 @@ fn validateContentItem(alloc: Allocator, value: std.json.Value, limits: Limits) 
         return;
     }
     return error.InvalidContent;
-}
-
-fn mrtrLimits(limits: Limits) mrtr.Limits {
-    return .{
-        .max_requests = limits.max_input_requests,
-        .max_name_bytes = limits.max_name_bytes,
-        .max_json_bytes = limits.max_metadata_bytes,
-        .max_string_bytes = limits.max_request_state_bytes,
-        .max_collection_items = limits.max_content_items,
-    };
 }
 
 fn validateResourceLink(alloc: Allocator, object: std.json.ObjectMap, limits: Limits) Error!void {
@@ -560,7 +548,7 @@ fn optionalBoundedString(object: std.json.ObjectMap, name: []const u8, max_bytes
 
 fn boundedJsonLength(value: std.json.Value, max_bytes: usize) Error!usize {
     var counter: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counter.writer) catch return error.MetadataLimitExceeded;
+    text_utils.writeJsonCompact(value, &counter.writer) catch return error.MetadataLimitExceeded;
     if (counter.fullCount() > max_bytes) return error.MetadataLimitExceeded;
     return @intCast(counter.fullCount());
 }
@@ -568,7 +556,7 @@ fn boundedJsonLength(value: std.json.Value, max_bytes: usize) Error!usize {
 fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value, max_bytes: usize) Error![]u8 {
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
-    std.json.Stringify.value(value, .{}, &output.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &output.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     if (output.writer.buffered().len > max_bytes) return error.MetadataLimitExceeded;
@@ -576,10 +564,11 @@ fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value, max_bytes: usize
 }
 
 fn validBase64(alloc: Allocator, value: []const u8) Error!bool {
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(value) catch return false;
+    const decoder = @import("../../shared/base64_decode.zig").standard;
+    const decoded_len = decoder.calcSizeForSlice(value) catch return false;
     const decoded = try alloc.alloc(u8, decoded_len);
     defer alloc.free(decoded);
-    std.base64.standard.Decoder.decode(decoded, value) catch return false;
+    decoder.decode(decoded, value) catch return false;
     return true;
 }
 
@@ -677,6 +666,53 @@ test "tool argument boundary leaves semantic validation to the server" {
     try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(std.testing.allocator, "{}", .{ .max_argument_bytes = 1 }));
 }
 
+/// `{"a":` and `levels` nested arrays, closed when `closed`: arguments `levels + 1` deep.
+fn nestedArguments(alloc: Allocator, levels: usize, closed: bool) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    try text.appendSlice(alloc, "{\"a\":");
+    try text.appendNTimes(alloc, '[', levels);
+    if (closed) {
+        try text.appendNTimes(alloc, ']', levels);
+        try text.append(alloc, '}');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+test "tool arguments validate as before up to a server's depth limit, and past it are too deep whether or not they parse" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { usize, bool, ?Error }{
+        // The object is one level and `checkValueBounds` takes 64 more.
+        .{ 64, true, null },
+        .{ 65, true, error.InstanceLimitExceeded },
+        .{ server_json_depth.max_server_json_depth - 1, true, error.InstanceLimitExceeded },
+        .{ server_json_depth.max_server_json_depth, true, error.InstanceLimitExceeded },
+        .{ 10, false, error.InvalidJson },
+        .{ server_json_depth.max_server_json_depth - 1, false, error.InvalidJson },
+        .{ server_json_depth.max_server_json_depth, false, error.InstanceLimitExceeded },
+    }) |case| {
+        const levels, const closed, const expected = case;
+        const arguments = try nestedArguments(alloc, levels, closed);
+        defer alloc.free(arguments);
+        if (expected) |err| {
+            try std.testing.expectError(err, validateArguments(alloc, arguments, .{}));
+        } else try validateArguments(alloc, arguments, .{});
+    }
+}
+
+test "tool arguments nested past a server's depth limit cost their check less memory than their own bytes" {
+    const alloc = std.testing.allocator;
+    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
+    const arguments = try nestedArguments(alloc, 500_000, true);
+    defer alloc.free(arguments);
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    try std.testing.expectError(error.InstanceLimitExceeded, validateArguments(live.allocator(), arguments, .{}));
+    if (live.peak > arguments.len) {
+        std.debug.print("the check held {d} bytes at most, over the arguments' {d}\n", .{ live.peak, arguments.len });
+        return error.TestPeakOverLimit;
+    }
+}
+
 test "tool call content rejects malformed payloads and enforces item limits" {
     const alloc = std.testing.allocator;
     const malformed = [_][]const u8{
@@ -711,7 +747,7 @@ test "tool call content rejects malformed payloads and enforces item limits" {
     );
 }
 
-test "tool call outcomes distinguish protocol tool and MRTR results" {
+test "tool call outcomes distinguish protocol and tool results, and refuse an input_required one" {
     const alloc = std.testing.allocator;
     var protocol_failure = try parseCallOutcome(
         alloc,
@@ -737,7 +773,8 @@ test "tool call outcomes distinguish protocol tool and MRTR results" {
     defer tool_failure.deinit(alloc);
     try std.testing.expect(tool_failure.complete.is_error);
 
-    var input_required = try parseCallOutcome(
+    // A round is read once, by the engine (`src/mcp/protocol/mrtr.zig`); this reader never takes one.
+    try std.testing.expectError(error.UnsupportedResultType, parseCallOutcome(
         alloc,
         \\{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"confirm":{"method":"elicitation/create","params":{"message":"Continue?","requestedSchema":{"type":"object","properties":{"confirmed":{"type":"boolean"}}}}}},"requestState":"opaque"}}
     ,
@@ -745,17 +782,7 @@ test "tool call outcomes distinguish protocol tool and MRTR results" {
         null,
         4096,
         .{},
-    );
-    defer input_required.deinit(alloc);
-    try std.testing.expectEqualStrings(
-        "\"opaque\"",
-        input_required.input_required.request_state_json.?,
-    );
-    try std.testing.expectEqualStrings("confirm", input_required.input_required.requests[0].key);
-    try std.testing.expectEqualStrings(
-        "elicitation/create",
-        input_required.input_required.requests[0].payload.method(),
-    );
+    ));
 }
 
 test "a text item may be as large as the whole result, and other fields keep their limit" {
@@ -916,6 +943,51 @@ test "MCP argument repair keeps a decoded value past the argument bounds" {
     }
 }
 
+test "MCP argument repair reads text as deep as a server may send, and no deeper" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { usize, bool }{
+        .{ server_json_depth.max_server_json_depth, true },
+        .{ server_json_depth.max_server_json_depth + 1, false },
+    }) |case| {
+        const depth, const read = case;
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendNTimes(arena, '[', depth);
+        try text.appendNTimes(arena, ']', depth);
+        try std.testing.expectEqual(read, (try parseRepairInput(arena, text.items)) != null);
+    }
+}
+
+/// The most bytes `repairArgumentTypes` holds at once for `arguments`, which it must send as the model wrote them.
+fn unrepairedPeakBytes(arguments: []const u8) !usize {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
+    defer arena_state.deinit();
+    try std.testing.expect((try repairArgumentTypes(arena_state.allocator(), repair_test_schema, arguments)) == null);
+    return live.peak;
+}
+
+test "MCP argument repair holds no more memory for text nested past a server's depth limit than for text that is not JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Within the 1 MiB the arguments may take; parsed, each level takes many times its two bytes.
+    const levels = 250_000;
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendNTimes(arena, '[', levels);
+    try deep.appendNTimes(arena, ']', levels);
+    const not_json = try arena.dupe(u8, deep.items);
+    @memset(not_json, 'x');
+
+    const deep_peak = try unrepairedPeakBytes(try oneStringArgument(arena, "queries", deep.items));
+    const not_json_peak = try unrepairedPeakBytes(try oneStringArgument(arena, "queries", not_json));
+    if (deep_peak > not_json_peak) {
+        std.debug.print("a deep text held {d} bytes at most, over the {d} of a text that is not JSON\n", .{ deep_peak, not_json_peak });
+        return error.TestPeakOverLimit;
+    }
+}
+
 fn repairArgumentTypesAllocationFailures(alloc: Allocator) !void {
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
@@ -938,11 +1010,15 @@ const fuzz_repair_pieces = [_][]const u8{
     "[]", "[1,\"a\"]", "{}",  "{\"a\":1}", "[",   "{",    "null", "\"x\"", "NaN",  "123456789012345678901234567890", "[[[[1]]]]", "",
 };
 
+/// The most bytes of an input that `fuzzArgumentRepair` reads. A saved input past it
+/// reads as empty.
+const mcp_argument_repair_buffer_bytes = 512;
+
 fn fuzzArgumentRepair(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var raw: [512]u8 = undefined;
+    var raw: [mcp_argument_repair_buffer_bytes]u8 = undefined;
     const text = raw[0..smith.slice(&raw)];
     // The bytes as the arguments, and as a schema.
     try expectRepairLaws(arena, fuzz_repair_schema, text);
@@ -1005,8 +1081,8 @@ fn expectRepairLaws(arena: Allocator, schema_json: []const u8, arguments_json: [
         } else {
             var old_text: std.Io.Writer.Allocating = .init(arena);
             var new_text: std.Io.Writer.Allocating = .init(arena);
-            try std.json.Stringify.value(old, .{}, &old_text.writer);
-            try std.json.Stringify.value(new, .{}, &new_text.writer);
+            try text_utils.writeJsonCompact(old, &old_text.writer);
+            try text_utils.writeJsonCompact(new, &new_text.writer);
             try std.testing.expectEqualStrings(old_text.written(), new_text.written());
         }
     }
@@ -1015,15 +1091,28 @@ fn expectRepairLaws(arena: Allocator, schema_json: []const u8, arguments_json: [
 }
 
 test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
-    try std.testing.fuzz({}, fuzzArgumentRepair, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "40",
-            "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
-            "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
-            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
-        }) ++ @import("fuzz_corpus").mcp_argument_repair.*),
-    });
+    // Each field's choice (0 none, 1 the bytes, 2 a piece as a string, 3 a piece as JSON) and piece, in the
+    // order of `fuzz_repair_fields`: s n i b a o l u x. First values of the wrong type for every field
+    // ("40" as JSON for s, "4.5", "4.0", "true", "[1,\"a\"]" and "{}" as strings, "40" and null as JSON,
+    // the bytes), then strings that are not quite numbers, booleans or arrays ("0x10", "01", "True", "[").
+    const tails: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{ .{ .int = 3 }, .{ .int = 0 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 9 }, .{ .int = 2 }, .{ .int = 13 }, .{ .int = 2 }, .{ .int = 14 }, .{ .int = 3 }, .{ .int = 0 }, .{ .int = 3 }, .{ .int = 18 }, .{ .int = 1 }, .{ .int = 0 } },
+        &.{ .{ .int = 0 }, .{ .int = 2 }, .{ .int = 8 }, .{ .int = 2 }, .{ .int = 6 }, .{ .int = 2 }, .{ .int = 11 }, .{ .int = 2 }, .{ .int = 16 } },
+    };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "40",
+        "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
+        "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzArgumentRepair, &seeds);
+    try std.testing.fuzz({}, fuzzArgumentRepair, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_argument_repair.*) });
+}
+
+test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_argument_repair, mcp_argument_repair_buffer_bytes);
 }
 
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
@@ -1121,14 +1210,21 @@ test "a listed tool nested 127 and 128 levels deep is kept whatever its site and
     };
 }
 
-test "an input schema nested past 64 levels is still refused as a schema, ahead of the depth limit" {
+test "an input schema nested past 64 levels is refused as a schema while the tool fits the server limit, and as too deep past it" {
     const alloc = std.testing.allocator;
-    for ([_]usize{ 65, 129, 300 }) |depth| {
-        const schema = try depth_testing.text(alloc, depth, .objects, true);
+    {
+        const schema = try depth_testing.text(alloc, 65, .objects, true);
         defer alloc.free(schema);
         const json = try alloc.print("{{\"name\":\"deep\",\"inputSchema\":{{\"type\":\"object\",\"x\":{s}}}}}", .{schema});
         defer alloc.free(json);
         try std.testing.expectError(error.SchemaLimitExceeded, parseToolJson(alloc, json, .{}));
+    }
+    for ([_]usize{ 129, 300 }) |depth| {
+        const schema = try depth_testing.text(alloc, depth, .objects, true);
+        defer alloc.free(schema);
+        const json = try alloc.print("{{\"name\":\"deep\",\"inputSchema\":{{\"type\":\"object\",\"x\":{s}}}}}", .{schema});
+        defer alloc.free(json);
+        try std.testing.expectError(error.NestingTooDeep, parseToolJson(alloc, json, .{}));
     }
 }
 
@@ -1209,10 +1305,14 @@ const DepthScript = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzJsonDepth` reads. A saved input past it
+/// reads as empty.
+const mcp_json_depth_buffer_bytes = 8;
+
 /// A fuzzed server JSON of a chosen site, shape and depth reaches its entry point. Whatever depth it has, the
 /// entry returns, never aborts, refuses it past 128 levels as nested too deep, and keeps it up to 128.
 fn fuzzJsonDepth(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [8]u8 = undefined;
+    var buffer: [mcp_json_depth_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: DepthScript = .{ .bytes = buffer[0..len] };
     const alloc = std.testing.allocator;
@@ -1256,6 +1356,10 @@ test "a server's JSON is refused past 128 levels and kept up to it, whatever its
     try std.testing.fuzz({}, fuzzJsonDepth, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_json_depth.*),
     });
+}
+
+test "every saved input of the mcp_json_depth fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_json_depth, mcp_json_depth_buffer_bytes);
 }
 
 test "an error's data nested past the limit is left out and the error is kept, whatever its shape" {
@@ -1337,4 +1441,55 @@ test "a refused result, tool and error data each leave one trace line with the c
     const trace = try capture.read();
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, marker) == null);
+}
+
+test "a listed tool past the server depth limit is refused before it parses, and one at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.NestingTooDeep, parseToolJson(failing.allocator(), past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseToolJson(reached.allocator(), at, .{}));
+}
+
+test "a response at the call parse cap is parsed with its deep data dropped, and one level past it is refused" {
+    const alloc = std.testing.allocator;
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":";
+    const tail = "}}";
+    // The response object and its error object add two levels to the data's own depth.
+    for ([_]struct { data_levels: usize, refused: bool }{
+        .{ .data_levels = max_call_outcome_parse_depth - 2, .refused = false },
+        .{ .data_levels = max_call_outcome_parse_depth - 1, .refused = true },
+    }) |case| {
+        const text = try alloc.alloc(u8, head.len + 2 * case.data_levels + tail.len);
+        defer alloc.free(text);
+        @memcpy(text[0..head.len], head);
+        @memset(text[head.len..][0..case.data_levels], '[');
+        @memset(text[head.len + case.data_levels ..][0..case.data_levels], ']');
+        @memcpy(text[head.len + 2 * case.data_levels ..], tail);
+        if (case.refused) {
+            try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(alloc, text, .legacy, null, 4 * 1024 * 1024, .{}));
+        } else {
+            var outcome = try parseCallOutcome(alloc, text, .legacy, null, 4 * 1024 * 1024, .{});
+            defer outcome.deinit(alloc);
+            try std.testing.expectEqual(@as(i64, -32602), outcome.protocol_failure.code);
+            try std.testing.expect(outcome.protocol_failure.data_json == null);
+        }
+    }
+}
+
+test "a response nested 100,000 levels is refused before the parse allocates" {
+    const alloc = std.testing.allocator;
+    const levels: usize = 100_000;
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":";
+    const tail = "}}";
+    const text = try alloc.alloc(u8, head.len + 2 * levels + tail.len);
+    defer alloc.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len..][0..levels], '[');
+    @memset(text[head.len + levels ..][0..levels], ']');
+    @memcpy(text[head.len + 2 * levels ..], tail);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(failing.allocator(), text, .legacy, null, 4 * 1024 * 1024, .{}));
 }

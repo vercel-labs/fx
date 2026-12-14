@@ -1,7 +1,10 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,13 +29,22 @@ fn fetch(
     alloc: Allocator,
     input: model_catalog.FetchInput,
 ) Allocator.Error!model_catalog.ProviderResult {
+    return fetchWith(fx_http_request, alloc, input);
+}
+
+/// `request` has the signature of `fx_http_request`, which tests replace.
+fn fetchWith(
+    request: anytype,
+    alloc: Allocator,
+    input: model_catalog.FetchInput,
+) Allocator.Error!model_catalog.ProviderResult {
     if (input.cancel_flag) |flag| {
         if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
     }
 
     const team_path = try builtin_gateway.modelCatalogTeamPath(alloc, input.endpoint, input.access);
     defer if (team_path) |owned| alloc.free(owned);
-    const url = try alloc.print("{s}{s}", .{
+    const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{
         builtin_gateway.default_model_catalog_base_url,
         team_path orelse input.endpoint,
     });
@@ -42,10 +54,10 @@ fn fetch(
     var headers: std.ArrayList(Header) = .empty;
     defer headers.deinit(alloc);
     const authorization = if (input.access.authorizationCredential()) |credential|
-        try alloc.print("Bearer {s}", .{credential})
+        try secret.allocPrint(alloc, "Bearer {s}", .{credential})
     else
         null;
-    defer if (authorization) |value| alloc.free(value);
+    defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     if (authorization) |value| {
         try headers.append(alloc, .{ .name = "authorization", .value = value });
     }
@@ -53,16 +65,19 @@ fn fetch(
         try headers.append(alloc, .{ .name = "x-vercel-ai-gateway-team", .value = team });
     }
 
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    // The headers hold the Bearer header, so every block the writer gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
-    std.json.Stringify.value(headers.items, .{}, &headers_json.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(headers.items, &headers_json.writer) catch return error.OutOfMemory;
 
     const response_cap = 4 * 1024 * 1024;
     const response = try alloc.alloc(u8, response_cap);
-    defer alloc.free(response);
+    // The answer, a refusal too, can quote the Bearer header the request sent.
+    defer secret.zeroAndFree(alloc, response);
     var status: u16 = 0;
     const method = "GET";
-    const response_len = fx_http_request(
+    const response_len = request(
         method.ptr,
         method.len,
         url.ptr,
@@ -91,4 +106,37 @@ fn fetch(
         .http_status = .ok,
     } };
     return .{ .catalog = catalog };
+}
+
+test "FXC-4107: a browser catalog answer that quotes a secret goes back wiped, a refusal too" {
+    const credentials = @import("../core/auth/credentials.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const QuotingHost = struct {
+        var status: u16 = 0;
+        const catalog_body = "{\"note\":\"refused SECRET_MARK\",\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
+        const refusal_body = "{\"error\":{\"message\":\"key SECRET_MARK was refused\"}}";
+
+        fn call(_: [*]const u8, _: usize, _: [*]const u8, _: usize, _: [*]const u8, _: usize, _: [*]const u8, _: usize, status_out: *u16, response_ptr: [*]u8, response_cap: usize) i32 {
+            const body: []const u8 = if (status == 200) catalog_body else refusal_body;
+            if (body.len > response_cap) return -1;
+            @memcpy(response_ptr[0..body.len], body);
+            status_out.* = status;
+            return @intCast(body.len);
+        }
+    };
+    for ([_]u16{ 200, 401 }) |status| {
+        errdefer std.debug.print("failed case: HTTP {d}\n", .{status});
+        QuotingHost.status = status;
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var result = try fetchWith(QuotingHost.call, scan.allocator(), .{
+            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+            .endpoint = builtin_gateway.models_path,
+        });
+        switch (result) {
+            .catalog => |*catalog| model_catalog.freeModelCatalog(scan.allocator(), catalog),
+            .failure => try std.testing.expectEqual(@as(?std.http.Status, .unauthorized), result.failure.http_status),
+        }
+        try std.testing.expectEqual(status == 200, result == .catalog);
+        try scan.expectWiped();
+    }
 }

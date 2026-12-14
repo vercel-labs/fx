@@ -27,8 +27,10 @@
 //!   create it.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const session_event = @import("session_event.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -176,7 +178,9 @@ fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T
 /// nothing; each must be optional. Reading released caches depends on this
 /// list staying exact.
 fn absentFromCaches(comptime T: type, comptime field_name: []const u8) bool {
-    return T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines");
+    return (T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines")) or
+        (T == session_event.ConversationUser and std.mem.eql(u8, field_name, "input_id")) or
+        (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id"));
 }
 
 /// Frees a decoded value tree. Only needed when decoding without an arena.
@@ -273,7 +277,7 @@ pub fn openAndVerify(
     var keep_file = false;
     defer if (!keep_file) file.close(io_mod.getIo());
 
-    var frames: std.ArrayList(FrameMeta) = .empty;
+    var frames: collections.List(FrameMeta) = .empty;
     defer frames.deinit(alloc); // no-op after a successful toOwnedSlice
 
     var header: [header_len_min]u8 = undefined;
@@ -403,15 +407,16 @@ pub const Cursor = struct {
 };
 
 fn openCacheFile(dir: *io_mod.VerifiedDir, mode: std.Io.Dir.OpenFileOptions.Mode) !std.Io.File {
-    var file = try dir.dir.openFile(io_mod.getIo(), file_name, .{
-        .mode = mode,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    });
+    var file = switch (mode) {
+        .read_only => io_mod.openExistingReadOnlyRegularFile(dir.dir, file_name, .no_follow),
+        .read_write, .write_only => io_mod.openExistingRegularFile(dir.dir, file_name, mode),
+    } catch |err| switch (err) {
+        error.DurablePathUnsafe => return error.HistoryCacheUnsafe,
+        else => return err,
+    };
     errdefer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    if (stat.kind != .file or stat.nlink != 1) return error.HistoryCacheUnsafe;
+    if (stat.nlink != 1) return error.HistoryCacheUnsafe;
     if (mode == .read_write and stat.permissions.toMode() & 0o777 != 0o600)
         return error.HistoryCachePermissionsUnsupported;
     return file;
@@ -440,6 +445,38 @@ fn copyFixtureSession(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     errdefer alloc.free(log);
     try dir.writeFile(io, .{ .sub_path = "events.jsonl", .data = log });
     return log;
+}
+
+test "FXC-2762: a FIFO history cache is refused at once, and its open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fifo = try arena.dupeSentinel(u8, try std.Io.Dir.path.join(arena, &.{ root, file_name }), 0);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    var dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    const opened = openCacheFile(&dir, .read_only);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.HistoryCacheUnsafe, opened);
+}
+
+test "FXC-2762: a regular history cache opens read-only through the regular-file helper" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = "cache" });
+    var dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    var file = try openCacheFile(&dir, .read_only);
+    defer file.close(std.testing.io);
+    var buffer: [8]u8 = undefined;
+    const len = try file.readPositionalAll(std.testing.io, &buffer, 0);
+    try std.testing.expectEqualStrings("cache", buffer[0..len]);
 }
 
 test "history snapshot codec rejects a truncated payload" {
@@ -567,4 +604,96 @@ test "history snapshot verification tolerates a torn tail as a shorter prefix" {
     defer verified.deinit(alloc);
     try std.testing.expectEqual(frames, verified.frames.len);
     try std.testing.expectEqual(@as(u64, frames), verified.last_seq);
+}
+
+fn appendCacheInt(out: *std.ArrayList(u8), alloc: Allocator, value: u64) !void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, value, .little);
+    try out.appendSlice(alloc, &buf);
+}
+
+fn appendCacheBytes(out: *std.ArrayList(u8), alloc: Allocator, bytes: []const u8) !void {
+    try appendCacheInt(out, alloc, bytes.len);
+    try out.appendSlice(alloc, bytes);
+}
+
+fn appendCacheFrame(
+    out: *std.ArrayList(u8),
+    alloc: Allocator,
+    log_offset: u64,
+    line_bytes: []const u8,
+    seq: u64,
+    ts_ms: i64,
+    event_tag: std.meta.Tag(session_event.ConversationEvent),
+    text: []const u8,
+) !void {
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(alloc);
+    try appendCacheInt(&payload, alloc, log_offset);
+    try appendCacheInt(&payload, alloc, line_bytes.len);
+    try appendCacheInt(&payload, alloc, std.hash.Crc32.hash(line_bytes));
+    try appendCacheInt(&payload, alloc, 3); // schema_version
+    try appendCacheInt(&payload, alloc, seq);
+    try appendCacheInt(&payload, alloc, @bitCast(ts_ms));
+    try payload.append(alloc, @backingInt(event_tag));
+    switch (event_tag) {
+        .user => {
+            try appendCacheBytes(&payload, alloc, text);
+            try appendCacheInt(&payload, alloc, 0); // images.len
+            try payload.append(alloc, 0); // work_id == null; released v3 caches omit input_id
+        },
+        .steering => {
+            try appendCacheBytes(&payload, alloc, text); // released v3 caches omit input_id
+        },
+        else => unreachable,
+    }
+    var head: [8]u8 = undefined;
+    std.mem.writeInt(u32, head[0..4], @intCast(payload.items.len + 4), .little);
+    std.mem.writeInt(u32, head[4..8], std.hash.Crc32.hash(payload.items), .little);
+    try out.appendSlice(alloc, &head);
+    try out.appendSlice(alloc, payload.items);
+}
+
+test "history snapshot decodes released cache user and steering frames with null input_id" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const line1 = "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1792257548000,\"event\":{\"user\":{\"text\":\"released prompt\",\"images\":[],\"work_id\":null}}}\n";
+    const line2 = "{\"schema_version\":3,\"seq\":2,\"timestamp_ms\":1792257548010,\"event\":{\"steering\":{\"text\":\"released steer\"}}}\n";
+    const log = line1 ++ line2;
+    try tmp.dir.writeFile(io, .{ .sub_path = "events.jsonl", .data = log });
+
+    var cache: std.ArrayList(u8) = .empty;
+    defer cache.deinit(alloc);
+    try cache.appendSlice(alloc, magic);
+    try appendCacheInt(&cache, alloc, format_version);
+    try appendCacheInt(&cache, alloc, session_event.conversation_schema_version);
+    try appendCacheBytes(&cache, alloc, fixture_session_id);
+    try appendCacheFrame(&cache, alloc, 0, line1, 1, 1792257548000, .user, "released prompt");
+    try appendCacheFrame(&cache, alloc, line1.len, line2, 2, 1792257548010, .steering, "released steer");
+    try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = cache.items });
+
+    var dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    var log_file = try tmp.dir.openFile(io, "events.jsonl", .{});
+    defer log_file.close(io);
+
+    var verified = (try openAndVerify(alloc, &dir, fixture_session_id, log_file, log.len)).?;
+    defer verified.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), verified.frames.len);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var cursor = Cursor{ .file = verified.file, .frames = verified.frames };
+
+    const first = (try cursor.next(arena.allocator())).?;
+    try std.testing.expectEqualStrings("released prompt", first.event.user.text);
+    try std.testing.expectEqual(@as(?u64, null), first.event.user.input_id);
+
+    const second = (try cursor.next(arena.allocator())).?;
+    try std.testing.expectEqualStrings("released steer", second.event.steering.text);
+    try std.testing.expectEqual(@as(?u64, null), second.event.steering.input_id);
+
+    try std.testing.expect((try cursor.next(arena.allocator())) == null);
 }

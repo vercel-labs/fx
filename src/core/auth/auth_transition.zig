@@ -45,16 +45,26 @@ pub fn decideLogoutProvider(facts: LogoutFacts) model_provider.ProviderId {
     if (facts.requested) |provider| return provider;
     if (facts.selected == .grok or facts.active_source == .grok_subscription) return .grok;
     if (facts.selected == .codex or facts.active_source == .chatgpt_subscription) return .codex;
+    if (facts.selected == .google or facts.active_source == .gemini_api_key or facts.active_source == .google_subscription) return .google;
     if (facts.active_source == .fx_login) return .gateway;
 
+    const has_google = facts.available_sources.contains(.google_subscription) or
+        facts.available_sources.contains(.gemini_api_key);
     const only_grok_login = facts.available_sources.contains(.grok_subscription) and
         !facts.available_sources.contains(.fx_login) and
-        !facts.available_sources.contains(.chatgpt_subscription);
+        !facts.available_sources.contains(.chatgpt_subscription) and
+        !has_google;
     if (only_grok_login) return .grok;
     const only_codex_login = facts.available_sources.contains(.chatgpt_subscription) and
         !facts.available_sources.contains(.fx_login) and
-        !facts.available_sources.contains(.grok_subscription);
+        !facts.available_sources.contains(.grok_subscription) and
+        !has_google;
     if (only_codex_login) return .codex;
+    const only_google_login = has_google and
+        !facts.available_sources.contains(.fx_login) and
+        !facts.available_sources.contains(.chatgpt_subscription) and
+        !facts.available_sources.contains(.grok_subscription);
+    if (only_google_login) return .google;
     return .gateway;
 }
 
@@ -64,7 +74,8 @@ pub fn logoutFallbackProviders(facts: LogoutFacts) [2]?model_provider.ProviderId
     if (!removed.eql(facts.selected) or removed == .gateway) return candidates;
 
     var count: usize = 0;
-    for ([_]model_provider.ProviderId{ .gateway, .codex, .grok }) |provider| {
+    for ([_]model_provider.ProviderId{ .gateway, .codex, .grok, .google }) |provider| {
+        if (count >= candidates.len) break;
         if (provider.eql(removed)) continue;
         const available = switch (provider) {
             .gateway => facts.available_sources.contains(.vercel_oidc_token) or
@@ -73,6 +84,8 @@ pub fn logoutFallbackProviders(facts: LogoutFacts) [2]?model_provider.ProviderId
                 facts.available_sources.contains(.stored_key),
             .codex => facts.available_sources.contains(.chatgpt_subscription),
             .grok => facts.available_sources.contains(.grok_subscription),
+            .google => facts.available_sources.contains(.gemini_api_key) or
+                facts.available_sources.contains(.google_subscription),
             .configured => false,
         };
         if (!available) continue;
@@ -99,6 +112,24 @@ test "logout fallback prefers Gateway then the remaining subscription" {
             candidates[1].?,
         );
     }
+}
+
+test "google logout targets google and falls back to gateway when available" {
+    const candidates = logoutFallbackProviders(.{
+        .requested = .google,
+        .selected = .google,
+        .active_source = .gemini_api_key,
+        .available_sources = .initOne(.ai_gateway_api_key),
+    });
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, candidates[0].?);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, null), candidates[1]);
+
+    try std.testing.expectEqual(model_provider.ProviderId.google, decideLogoutProvider(.{
+        .requested = null,
+        .selected = .google,
+        .active_source = .gemini_api_key,
+        .available_sources = .initOne(.gemini_api_key),
+    }));
 }
 
 test "default logout honors an active fx login before other subscriptions" {
@@ -157,6 +188,10 @@ pub fn signInCompletion(
             .{ .switch_provider = .grok }
         else
             .{ .activate_source = .grok_subscription },
+        .google => if (provider_routing_supported)
+            .{ .switch_provider = .google }
+        else
+            .{ .activate_source = .google_subscription },
     };
 }
 
@@ -209,6 +244,157 @@ pub fn decideAuthReplay(facts: AuthReplayFacts) AuthReplayDecision {
         return .fail;
     }
     return .refresh_and_replay;
+}
+
+/// What a worker may do with a credential it refreshed for its own request.
+pub const WorkerRefresh = enum {
+    /// Neither the worker nor the app takes it.
+    refuse,
+    /// The worker sends it, and the app's selection stays as it is: the
+    /// selection belongs to another provider, such as the fork on screen's,
+    /// or there is none, such as after a sign-out there. Only a credential
+    /// with the request's own account and no team: the request keeps its
+    /// own team, which such a credential cannot change.
+    worker_only,
+    /// The worker sends it, and the app's selection, on the same provider,
+    /// takes it too.
+    share,
+};
+
+/// The sign-in a worker's request sent: its source, and its account when it
+/// has one.
+pub const WorkerSignIn = struct {
+    source: credentials.Source,
+    account_id: ?[]const u8,
+};
+
+/// Decides a credential a worker refreshed for its own request. It must be
+/// the request's own source, which names its provider, and its own account
+/// when the request named one, so no worker sends another provider's or
+/// account's credential (R4.8).
+///
+/// When the app's selection is on the same provider, the credential must
+/// keep that selection's whole authority (source, account, and team), so a
+/// team or account the person chose since then holds, and the request then
+/// sends the credential with that team. An fx login must name its team
+/// there: one with no team, such as another Vercel account's before its team
+/// is chosen, would go out with the request's old team.
+///
+/// When the selection is on another provider, or there is none, such as
+/// after a sign-out on the fork on screen, the worker alone takes it, and
+/// only when the request named an account, the credential has that exact
+/// account, and it names no team: the request's own provider, source, and
+/// account, and its own team, which the credential leaves as it was. A
+/// request that named no account, such as an fx login's, which names a team
+/// instead, has nothing that ties a credential to it there, so it is
+/// refused. A worker never writes the selection.
+pub fn decideWorkerRefresh(
+    job: WorkerSignIn,
+    selected: ?CredentialAuthorityFacts,
+    refreshed: CredentialAuthorityFacts,
+) WorkerRefresh {
+    if (refreshed.source != job.source) return .refuse;
+    if (job.account_id) |account| if (!optionalBytesEqual(account, refreshed.account_id)) return .refuse;
+    if (selected) |current| if (current.provider.same_authority(refreshed.provider)) {
+        if (refreshed.source == .fx_login and refreshed.team == null) return .refuse;
+        return if (decideCredentialChange(current, refreshed, false) == .authority) .refuse else .share;
+    };
+    if (job.account_id == null) return .refuse;
+    if (refreshed.team != null) return .refuse;
+    return .worker_only;
+}
+
+test "a worker takes a refresh of its own sign-in, and the app's selection only on the same provider" {
+    const gateway_key: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .ai_gateway_api_key, .account_id = null, .team = null };
+    const codex: CredentialAuthorityFacts = .{ .provider = .codex, .source = .chatgpt_subscription, .account_id = "acct_1", .team = null };
+    const codex_job: WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    const google: CredentialAuthorityFacts = .{ .provider = .google, .source = .google_subscription, .account_id = "sub-1", .team = null };
+    const google_job: WorkerSignIn = .{ .source = .google_subscription, .account_id = "sub-1" };
+
+    // The selection is the Gateway fork's: a hidden Codex or Google worker
+    // sends its own refreshed sign-in, and the selection stays.
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, gateway_key, codex));
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(google_job, gateway_key, google));
+    // On the same provider, the selection takes it too.
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(codex_job, codex, codex));
+
+    // Another provider's credential, another source, or another account is
+    // never taken.
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, gateway_key, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .gemini_api_key, .account_id = null }, gateway_key, google));
+    const other_account: CredentialAuthorityFacts = .{ .provider = .codex, .source = .chatgpt_subscription, .account_id = "acct_2", .team = null };
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, gateway_key, other_account));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, codex, other_account));
+    // A request that named no account takes no account's sign-in past
+    // another provider's selection.
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .chatgpt_subscription, .account_id = null }, gateway_key, codex));
+
+    // A team is the app's choice: past another provider's selection, a
+    // sign-in that names a team is refused; on the same provider, a team other
+    // than the selection's is refused.
+    const fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = "team_1" };
+    const fx_job: WorkerSignIn = .{ .source = .fx_login, .account_id = null };
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, codex, fx_login));
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(fx_job, fx_login, fx_login));
+    const other_team: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = "team_2" };
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, fx_login, other_team));
+    // On the same provider, another source is refused, as before.
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, gateway_key, fx_login));
+
+    // With no selection, such as after a sign-out on the fork on screen, the
+    // worker alone takes its own sign-in, by the same rule as past another
+    // provider's selection.
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(google_job, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .gemini_api_key, .account_id = null }, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, other_account));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .chatgpt_subscription, .account_id = null }, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, null, fx_login));
+}
+
+test "a worker refuses a refresh that nothing ties to its request: an fx login with no team, or a request with no account" {
+    // The deep review of #6142: another Vercel account's fx login, or one
+    // saved before its team is chosen, names no team and no account. Taken
+    // with no selection or past another provider's, it went out with the
+    // request's old team.
+    const teamless_fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = null };
+    const fx_job: WorkerSignIn = .{ .source = .fx_login, .account_id = null };
+    const gateway_key: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .ai_gateway_api_key, .account_id = null, .team = null };
+    const codex: CredentialAuthorityFacts = .{ .provider = .codex, .source = .chatgpt_subscription, .account_id = "acct_1", .team = null };
+    const google: CredentialAuthorityFacts = .{ .provider = .google, .source = .google_subscription, .account_id = "sub-1", .team = null };
+    for ([_]?CredentialAuthorityFacts{ null, codex, google }) |selected| {
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, selected, teamless_fx_login));
+    }
+
+    // A request that named no account: with no selection or past another
+    // provider's, no credential is its own, also one with no account.
+    const codex_without_account: CredentialAuthorityFacts = .{ .provider = .codex, .source = .chatgpt_subscription, .account_id = null, .team = null };
+    const codex_job_without_account: WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = null };
+    const endpoint_key_job: WorkerSignIn = .{ .source = .ai_gateway_api_key, .account_id = null };
+    for ([_]?CredentialAuthorityFacts{ null, gateway_key, google }) |selected| {
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job_without_account, selected, codex_without_account));
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job_without_account, selected, codex));
+    }
+    for ([_]?CredentialAuthorityFacts{ null, codex }) |selected| {
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(endpoint_key_job, selected, gateway_key));
+    }
+
+    // On the same provider, an fx login with no team is refused even when
+    // the selection names no team either: the request would keep its old
+    // team with that login's token.
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, teamless_fx_login, teamless_fx_login));
+
+    // Every case that is the request's own stays: its own account past
+    // another provider's selection or with none, and on the same provider
+    // the selection's exact authority, team included.
+    const codex_job: WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, gateway_key, codex));
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(codex_job, codex, codex));
+    const fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = "team_1" };
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(fx_job, fx_login, fx_login));
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(endpoint_key_job, gateway_key, gateway_key));
 }
 
 fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {

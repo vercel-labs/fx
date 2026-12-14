@@ -12,12 +12,37 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const managed_delivery = @import("../../core/tooling/managed_delivery.zig");
-const tool_bridge = @import("../../core/tool_bridge/tool_bridge.zig");
+const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const terminal_contracts = @import("../../core/terminal/contracts.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
+
+const fx_version = @import("../../version.zig").version;
+
+/// Registers this program with the bridge when the agent can use `fx mcp call`.
+/// A refused registration leaves the program to run without the bridge. The
+/// caller must `unfollow` the registration when it returns.
+fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
+    if (comptime !mcp_call_bridge.supported) return null;
+    const agent = ctx.mcp_call_agent orelse return null;
+    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
+        .chat = ctx.program_identity.session_id,
+        .agent = ctx.program_identity.agent,
+        .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
+        .fx_version = fx_version,
+        .mcp_tools = ctx.mcp_call_capability != null,
+    }) catch |err| {
+        traceError("bash call not registered with the bridge", err);
+        return null;
+    };
+}
+
+/// Tells the bridge when this program ends, so its token ends with it.
+fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
+    return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
+}
 
 /// The output is kept whole only while it plus this many bytes fits in
 /// `max_bytes`. The reserve holds the status line, the flags, and their line ends.
@@ -68,7 +93,7 @@ const send_without_action_text = "send " ++ bash_session.wait_word ++ " without 
 
 /// The variables fx adds to every bash program. The saved state never holds
 /// them, so the session skips them by these names.
-const fx_variables = [_][]const u8{managed_execution.agent_variable} ++ tool_bridge.variable_names;
+const fx_variables = [_][]const u8{managed_execution.agent_variable} ++ mcp_call_bridge.variable_names;
 
 /// How long a call waits before it reports that the program is still running.
 pub const program_yield_ms: u32 = managed_contract.default_yield_time_ms;
@@ -263,16 +288,13 @@ fn callRun(
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err| return runtimeFailure(ctx, err);
     // Set before the start, so a failed start never leaves an untracked program.
     session.setProgram(execution_id) catch |err| return runtimeFailure(ctx, err);
-    // While this call runs, its program can reach this agent's MCP tools with
-    // `fx mcp call` (`tool_bridge.zig`).
-    const bridge_registration: ?*tool_bridge.Registration = if (comptime tool_bridge.supported) registration: {
-        const capability = ctx.mcp_call_capability orelse break :registration null;
-        break :registration tool_bridge.register(capability) catch |err| {
-            traceError("bash call not registered with the bridge", err);
-            break :registration null;
-        };
-    } else null;
-    defer if (comptime tool_bridge.supported) if (bridge_registration) |registration| tool_bridge.unregister(registration);
+    // While this program runs, it can reach this agent's MCP tools with
+    // `fx mcp call` (`src/core/tool_bridge/bridge.zig`). Its end tells the
+    // bridge, so the registration lasts as long as the program.
+    const bridge_registration = registerWithBridge(ctx);
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
+    var end_notice_attached = false;
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
     const extra_environment: []const managed_execution.EnvironmentVariable = if (bridge_registration) |registration| registration.environment() else &.{};
     // A save record that a program left after it ended, with its end never
     // delivered, is this program's to report. It is taken here, just before this
@@ -286,7 +308,7 @@ fn callRun(
         .authority = authority,
         .extra_environment = extra_environment,
         .after_startup = after_startup,
-        .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
+        .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .timeout_ms = ctx.command_timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
@@ -309,6 +331,7 @@ fn callRun(
         return startFailure(ctx, err, leftover, notes);
     };
     defer prepared.deinit(ctx.allocator);
+    end_notice_attached = true;
     const outcome = finish(ctx, runtime, &prepared, leftover, notes);
     // The program started and its result, with the state-lost notice, was delivered, so the loss has been reported.
     if (outcome) |_| {

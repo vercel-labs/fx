@@ -10,6 +10,7 @@
 //! Pure: encoding and decoding work on bytes, with no I/O. The socket shells
 //! (`owner.zig`, `owner_client.zig`) read and write the frames.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const share_key = @import("share_key.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -81,7 +82,13 @@ pub const ClientMessage = union(enum) {
     answer: struct { key: share_key.Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 },
     /// The session is leaving; the owner cancels its calls.
     bye,
+    /// What the owner runs for these keys, asked by `fx mcp list`: the owner
+    /// answers each with `peeked` and registers, starts, and changes nothing.
+    peek: struct { id: u32, keys: []const share_key.Key },
 };
+
+/// The most keys one `peek` asks about: as many as one client may register.
+pub const max_peek_keys = 32;
 
 /// Why the owner refused one request, so the session falls back for that one
 /// server or call instead of losing the connection.
@@ -93,7 +100,7 @@ pub const OwnerMessage = union(enum) {
     phase: struct { key: share_key.Key, phase: mcp.engine.Phase },
     /// The key's tool list as the engine holds it: a JSON array of raw tool
     /// objects, carried as text.
-    tools: struct { key: share_key.Key, ok: bool, fresh: bool, needs_auth: bool, tools: []const u8 = "[]", list_refusal: ?[]const u8 = null },
+    tools: struct { key: share_key.Key, ok: bool, fresh: bool, needs_auth: bool, tools: []const u8 = "[]", list_refusal: ?[]const u8 = null, dropped: mcp.tools.Dropped = .{} },
     /// How one of this client's calls ended; `answer` is the `tools.Call`
     /// JSON text, or null when the call ended without one. `lost_why` says
     /// why a lost call was lost, so the session logs the reason it would log
@@ -114,7 +121,10 @@ pub const OwnerMessage = union(enum) {
     /// falls back for that server, or ends that call as one that never went
     /// out, and every other key on the connection keeps working.
     refused: struct { reason: Refused, key: ?share_key.Key = null, call: ?u32 = null },
-    status: struct { key: share_key.Key, phase: mcp.engine.Phase, version: ?[]const u8 = null, last_error: ?[]const u8 = null, stderr_tail: ?[]const u8 = null, instructions: ?[]const u8 = null, exit_code: ?u8 = null, exit_signal: ?u8 = null, stray_line: ?[]const u8 = null, list_refusal: ?[]const u8 = null },
+    /// The answer to one key of a `peek`. `held`: the owner has a slot for the
+    /// key; without one the other fields say nothing.
+    peeked: struct { id: u32, key: share_key.Key, held: bool, phase: mcp.engine.Phase = .idle, tools: u32 = 0, tools_known: bool = false },
+    status: struct { key: share_key.Key, phase: mcp.engine.Phase, version: ?[]const u8 = null, last_error: ?[]const u8 = null, stderr_tail: ?[]const u8 = null, instructions: ?[]const u8 = null, exit_code: ?u8 = null, exit_signal: ?u8 = null, stray_line: ?[]const u8 = null, list_refusal: ?[]const u8 = null, tools_pending: bool = false },
 };
 
 pub const Message = union(enum) {
@@ -181,7 +191,7 @@ pub fn decode(arena: Allocator, json: []const u8) DecodeError!Message {
 
 fn writeObject(writer: *std.Io.Writer, message: anytype) std.Io.Writer.Error!void {
     try writer.writeAll("{\"v\":");
-    try std.json.Stringify.value(version, .{}, writer);
+    try text_utils.writeJsonCompact(version, writer);
     switch (message) {
         inline else => |m, tag| {
             try writer.writeAll(",\"t\":\"" ++ @tagName(tag) ++ "\"");
@@ -226,6 +236,17 @@ fn writeClientFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(ClientMe
             if (m.content) |content| try raw(writer, "content", content);
         },
         .bye => {},
+        .peek => {
+            try uint(writer, "id", m.id);
+            try writer.writeAll(",\"keys\":[");
+            for (m.keys, 0..) |key, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeByte('"');
+                try writer.writeAll(&key);
+                try writer.writeByte('"');
+            }
+            try writer.writeByte(']');
+        },
     }
 }
 
@@ -244,6 +265,12 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             // Why fx refused the list, when it did: the words the owner's
             // status has, for a session that only reads its own slot.
             if (m.list_refusal) |words| try textField(writer, "list_refusal", words);
+            // How many tools of the list the owner's engine left out, which it dropped before this frame: one field
+            // for each reason that left any, so a reader that doesn't know a reason skips it.
+            inline for (std.enums.values(mcp.tools.Drop)) |why| {
+                const n = m.dropped.counts[@backingInt(why)];
+                if (n > 0) try uint(writer, "dropped_" ++ @tagName(why), n);
+            }
             try raw(writer, "tools", m.tools);
         },
         .called => {
@@ -260,10 +287,10 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
         .progress => {
             try uint(writer, "id", m.id);
             try writer.writeAll(",\"progress\":");
-            try std.json.Stringify.value(m.progress, .{}, writer);
+            try text_utils.writeJsonCompact(m.progress, writer);
             if (m.total) |total| {
                 try writer.writeAll(",\"total\":");
-                try std.json.Stringify.value(total, .{}, writer);
+                try text_utils.writeJsonCompact(total, writer);
             }
             if (m.message) |message| try textField(writer, "message", message);
         },
@@ -288,6 +315,14 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             try uint(writer, "slot", m.slot);
         },
         .stopped_idle => try bytes(writer, "key", &m.key),
+        .peeked => {
+            try uint(writer, "id", m.id);
+            try bytes(writer, "key", &m.key);
+            try boolean(writer, "held", m.held);
+            try textField(writer, "phase", @tagName(m.phase));
+            try uint(writer, "tools", m.tools);
+            try boolean(writer, "tools_known", m.tools_known);
+        },
         .refused => {
             try textField(writer, "reason", @tagName(m.reason));
             if (m.key) |key| try bytes(writer, "key", &key);
@@ -304,6 +339,8 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             if (m.exit_signal) |value| try uint(writer, "exit_signal", value);
             if (m.stray_line) |value| try textField(writer, "stray_line", value);
             if (m.list_refusal) |value| try textField(writer, "list_refusal", value);
+            // Only when it waits, so a status reads the same to an owner or a session built before the field.
+            if (m.tools_pending) try boolean(writer, "tools_pending", true);
         },
     }
 }
@@ -311,21 +348,21 @@ fn writeServerConfig(writer: *std.Io.Writer, config: ServerConfig) std.Io.Writer
     try writer.writeAll("{\"argv\":[");
     for (config.argv, 0..) |arg, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(arg, .{}, writer);
+        try text_utils.writeJsonCompact(arg, writer);
     }
     try writer.writeAll("],\"env\":[");
     for (config.env, 0..) |entry, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(entry.name, .{}, writer);
+        try text_utils.writeJsonCompact(entry.name, writer);
         try writer.writeAll(",\"value\":");
-        try std.json.Stringify.value(entry.value, .{}, writer);
+        try text_utils.writeJsonCompact(entry.value, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
     if (config.cwd) |cwd| try textField(writer, "cwd", cwd);
     if (config.timeouts) |t| {
-        try writer.print(",\"timeouts\":{{\"start_ms\":{d},\"idle_ms\":{d},\"hard_ms\":{d},\"reset_idle_on_progress\":{s},\"refresh_ms\":{d},\"refused_ms\":{d}}}", .{ t.start_ms, t.idle_ms, t.hard_ms, if (t.reset_idle_on_progress) "true" else "false", t.refresh_ms, t.refused_ms });
+        try fmt_rt.print(writer, ",\"timeouts\":{{\"start_ms\":{d},\"idle_ms\":{d},\"hard_ms\":{d},\"reset_idle_on_progress\":{s},\"refresh_ms\":{d},\"refused_ms\":{d}}}", .{ t.start_ms, t.idle_ms, t.hard_ms, if (t.reset_idle_on_progress) "true" else "false", t.refresh_ms, t.refused_ms });
     }
     const auth = config.auth;
     inline for (.{ "client_id", "client_secret", "client_metadata_url", "resource", "scopes" }) |field| {
@@ -362,6 +399,7 @@ fn clientMessage(arena: Allocator, object: std.json.ObjectMap, tag: std.meta.Tag
             .content = try optionalRaw(object, "content"),
         } },
         .bye => .bye,
+        .peek => .{ .peek = .{ .id = try u32Field(object, "id"), .keys = try keysField(arena, object, "keys") } },
     };
 }
 
@@ -378,6 +416,7 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
                 .tools = try rawField(object, "tools"),
                 // Absent from an owner that ran before fx reported a refusal.
                 .list_refusal = try optionalText(object, "list_refusal"),
+                .dropped = droppedFields(object),
             },
         },
         .called => .{
@@ -423,6 +462,14 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .slot = try u8Field(object, "slot"),
         } },
         .stopped_idle => .{ .stopped_idle = .{ .key = try keyField(object, "key") } },
+        .peeked => .{ .peeked = .{
+            .id = try u32Field(object, "id"),
+            .key = try keyField(object, "key"),
+            .held = try boolField(object, "held"),
+            .phase = try enumField(mcp.engine.Phase, object, "phase"),
+            .tools = try u32Field(object, "tools"),
+            .tools_known = try boolField(object, "tools_known"),
+        } },
         .status => .{ .status = .{
             .key = try keyField(object, "key"),
             .phase = try enumField(mcp.engine.Phase, object, "phase"),
@@ -434,6 +481,7 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .exit_signal = try optionalU8(object, "exit_signal"),
             .stray_line = try optionalText(object, "stray_line"),
             .list_refusal = try optionalText(object, "list_refusal"),
+            .tools_pending = try boolFieldDefault(object, "tools_pending", false),
         } },
     };
 }
@@ -492,6 +540,19 @@ fn text(object: std.json.ObjectMap, key: []const u8) DecodeError![]const u8 {
     const value = object.get(key) orelse return error.Malformed;
     if (value != .string) return error.Malformed;
     return value.string;
+}
+
+/// The counts of left-out tools by reason; each is absent from an owner that ran before fx reported them, or that left
+/// none out. The counts only say what `fx mcp show` and the `/mcp` screen print, so one that is not a count (negative,
+/// not a number, past 32 bits) is read as none, and a `dropped_` field of a reason this fx does not know is not read:
+/// neither makes the frame, and the list in it, unreadable.
+fn droppedFields(object: std.json.ObjectMap) mcp.tools.Dropped {
+    var out: mcp.tools.Dropped = .{};
+    inline for (std.enums.values(mcp.tools.Drop)) |why| {
+        const value = object.get("dropped_" ++ @tagName(why)) orelse .null;
+        if (value == .integer and value.integer >= 0 and value.integer <= std.math.maxInt(u32)) out.add(why, @intCast(value.integer));
+    }
+    return out;
 }
 
 fn optionalText(object: std.json.ObjectMap, key: []const u8) DecodeError!?[]const u8 {
@@ -573,8 +634,23 @@ fn optionalKey(object: std.json.ObjectMap, key: []const u8) DecodeError!?share_k
     return try keyField(object, key);
 }
 
+/// A list of at most `max_peek_keys` share keys, owned by `arena`.
+fn keysField(arena: Allocator, object: std.json.ObjectMap, key: []const u8) DecodeError![]const share_key.Key {
+    const value = object.get(key) orelse return error.Malformed;
+    if (value != .array or value.array.items.len > max_peek_keys) return error.Malformed;
+    const keys = try arena.alloc(share_key.Key, value.array.items.len);
+    for (value.array.items, keys) |item, *out| {
+        if (item != .string) return error.Malformed;
+        out.* = try keyText(item.string);
+    }
+    return keys;
+}
+
 fn keyField(object: std.json.ObjectMap, key: []const u8) DecodeError!share_key.Key {
-    const value = try text(object, key);
+    return keyText(try text(object, key));
+}
+
+fn keyText(value: []const u8) DecodeError!share_key.Key {
     if (value.len != @sizeOf(share_key.Key)) return error.Malformed;
     for (value) |byte| if (!std.ascii.isHex(byte)) return error.Malformed;
     var out: share_key.Key = undefined;
@@ -593,7 +669,7 @@ fn optionalRaw(object: std.json.ObjectMap, key: []const u8) DecodeError!?[]const
 
 fn textField(writer: *std.Io.Writer, comptime key: []const u8, value: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 /// Server-provided JSON travels as a JSON string, never as a value, so a
@@ -610,11 +686,11 @@ fn bytes(writer: *std.Io.Writer, comptime key: []const u8, value: *const share_k
 }
 
 fn uint(writer: *std.Io.Writer, comptime key: []const u8, value: u32) std.Io.Writer.Error!void {
-    try writer.print(",\"" ++ key ++ "\":{d}", .{value});
+    try fmt_rt.print(writer, ",\"" ++ key ++ "\":{d}", .{value});
 }
 
 fn boolean(writer: *std.Io.Writer, comptime key: []const u8, value: bool) std.Io.Writer.Error!void {
-    try writer.print(",\"" ++ key ++ "\":{s}", .{if (value) "true" else "false"});
+    try fmt_rt.print(writer, ",\"" ++ key ++ "\":{s}", .{if (value) "true" else "false"});
 }
 
 const testing = std.testing;
@@ -645,6 +721,29 @@ test "a refused request round-trips with its key and its call" {
 fn expectOwner(arena: Allocator, message: OwnerMessage) !OwnerMessage {
     const frame = try encode(arena, message);
     return (try decode(arena, frame[header_bytes..])).owner;
+}
+
+test "a peek and its answers round-trip, and a peek of more keys than a client may hold is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: share_key.Key = "00112233445566778899aabbccddeeff".*;
+    const second: share_key.Key = "ffeeddccbbaa99887766554433221100".*;
+    const peek = try expectClient(a, .{ .peek = .{ .id = 4, .keys = &.{ first, second } } });
+    try testing.expectEqual(@as(u32, 4), peek.peek.id);
+    try testing.expectEqualSlices(share_key.Key, &.{ first, second }, peek.peek.keys);
+
+    const frame = try encode(a, @as(OwnerMessage, .{ .peeked = .{ .id = 4, .key = second, .held = true, .phase = .ready, .tools = 3, .tools_known = true } }));
+    const peeked = (try decode(a, frame[header_bytes..])).owner.peeked;
+    try testing.expectEqual(@as(u32, 4), peeked.id);
+    try testing.expectEqual(second, peeked.key);
+    try testing.expect(peeked.held and peeked.tools_known);
+    try testing.expectEqual(mcp.engine.Phase.ready, peeked.phase);
+    try testing.expectEqual(@as(u32, 3), peeked.tools);
+
+    const too_many: [max_peek_keys + 1]share_key.Key = @splat(first);
+    const long_frame = try encode(a, @as(ClientMessage, .{ .peek = .{ .id = 5, .keys = &too_many } }));
+    try testing.expectError(error.Malformed, decode(a, long_frame[header_bytes..]));
 }
 
 test "every client message round-trips" {
@@ -746,12 +845,79 @@ test "every owner message round-trips" {
     const refusing = try expectOwner(a, .{ .status = .{ .key = key, .phase = .ready, .list_refusal = "a field is written twice" } });
     try testing.expectEqualStrings("a field is written twice", refusing.status.list_refusal.?);
 
+    // A server that waits for its first tool list says so in its status, so a
+    // session shows it as loading. A status without the field, as an older
+    // owner sends, means it waits for none.
+    const pending = try expectOwner(a, .{ .status = .{ .key = key, .phase = .ready, .tools_pending = true } });
+    try testing.expect(pending.status.tools_pending);
+    try testing.expect(!refusing.status.tools_pending);
+    const older = try decode(a, "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\"}");
+    try testing.expect(!older.owner.status.tools_pending);
+    try testing.expectError(error.Malformed, decode(a, "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\",\"tools_pending\":1}"));
+
     // Why a call was lost crosses with its end, so a shared call logs as
     // detailed a reason as one this session ran itself.
     const lost_call = try expectOwner(a, .{ .called = .{ .id = 5, .outcome = .lost, .maybe_ran = true, .timed_out = false, .lost_why = .link_down } });
     try testing.expectEqual(mcp.server.LostWhy.link_down, lost_call.called.lost_why.?);
     const answered = try expectOwner(a, .{ .called = .{ .id = 6, .outcome = .result, .maybe_ran = false, .timed_out = false } });
     try testing.expectEqual(@as(?mcp.server.LostWhy, null), answered.called.lost_why);
+}
+
+test "what the owner's engine left out of a list crosses with it, by reason, and a list that left none out sends none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key: share_key.Key = "ffeeddccbbaa99887766554433221100".*;
+    var dropped: mcp.tools.Dropped = .{};
+    dropped.add(.repeated_field, 2);
+    dropped.add(.over_limit, 1);
+    dropped.add(.escaped_name, 4);
+    const sent = try expectOwner(a, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } });
+    try testing.expectEqual(dropped, sent.tools.dropped);
+    // Each reason is its own field, so a session that has no field for a reason skips it: no wire code knows `escaped_name`.
+    const frame_with_escaped = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } }));
+    try testing.expect(std.mem.find(u8, frame_with_escaped, "\"dropped_escaped_name\":4") != null);
+    // Only the reasons that left tools out are written, so a frame that left none out is the frame an older owner sends.
+    const frame = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false } }));
+    try testing.expect(std.mem.find(u8, frame, "dropped_") == null);
+    const none = try expectOwner(a, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false } });
+    try testing.expectEqual(@as(u32, 0), none.tools.dropped.total());
+}
+
+test "a count of left-out tools that is not a count, and a reason this fx does not know, are ignored and the frame still reads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key: share_key.Key = "ffeeddccbbaa99887766554433221100".*;
+    var kept: mcp.tools.Dropped = .{};
+    kept.add(.repeated_field, 2);
+    const frame = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .tools = "[{\"name\":\"x\"}]", .dropped = kept } }));
+    const json = frame[header_bytes..];
+    // The frame is one JSON object: the extra fields go before its closing byte.
+    const closing = json[json.len - 1 ..];
+    const opening = json[0 .. json.len - 1];
+    const cases = [_]struct { name: []const u8, extra: []const u8 }{
+        .{ .name = "a reason from a newer owner", .extra = ",\"dropped_from_a_newer_owner\":5" },
+        .{ .name = "negative", .extra = ",\"dropped_over_limit\":-1" },
+        .{ .name = "not a number", .extra = ",\"dropped_over_limit\":\"many\"" },
+        .{ .name = "a fraction", .extra = ",\"dropped_over_limit\":1.5" },
+        .{ .name = "past 32 bits", .extra = ",\"dropped_over_limit\":4294967296" },
+        .{ .name = "null", .extra = ",\"dropped_over_limit\":null" },
+        .{ .name = "every one at once", .extra = ",\"dropped_from_a_newer_owner\":5,\"dropped_unusable\":-7,\"dropped_over_limit\":[1],\"dropped_bad_header\":true,\"dropped_unnamed\":99999999999" },
+    };
+    for (cases) |case| {
+        const spliced = try std.mem.concat(a, u8, &.{ opening, case.extra, closing });
+        const read = (try decode(a, spliced)).owner.tools;
+        // The frame reads whole: the list and the count that is a count are as sent, and the bad one counts as none.
+        const whole = std.mem.eql(u8, read.tools, "[{\"name\":\"x\"}]") and std.meta.eql(read.dropped, kept);
+        try testing.expectEqualStrings(case.name, if (whole) case.name else "the frame read differently");
+    }
+    // A good count beside an ignored one is still read.
+    const mixed = try std.mem.concat(a, u8, &.{ opening, ",\"dropped_over_limit\":3,\"dropped_unusable\":-1", closing });
+    const got = (try decode(a, mixed)).owner.tools.dropped;
+    try testing.expectEqual(@as(u32, 3), got.counts[@backingInt(mcp.tools.Drop.over_limit)]);
+    try testing.expectEqual(@as(u32, 0), got.counts[@backingInt(mcp.tools.Drop.unusable)]);
+    try testing.expectEqual(@as(u32, 2), got.counts[@backingInt(mcp.tools.Drop.repeated_field)]);
 }
 
 test "server JSON nested 3000 levels deep crosses the wire as text" {
@@ -871,16 +1037,26 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
             "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\",\"exit_code\":256}",
             "{\"v\":2,\"t\":\"refused\",\"reason\":\"too_many_keys\",\"key\":\"00112233445566778899aabbccddeeff\"}",
             "{\"v\":2,\"t\":\"refused\",\"reason\":\"too_many_calls\",\"key\":\"00112233445566778899aabbccddeeff\",\"call\":9}",
+            "{\"v\":2,\"t\":\"peek\",\"id\":3,\"keys\":[\"00112233445566778899aabbccddeeff\",\"ffeeddccbbaa99887766554433221100\"]}",
+            "{\"v\":2,\"t\":\"peeked\",\"id\":3,\"key\":\"00112233445566778899aabbccddeeff\",\"held\":true,\"phase\":\"ready\",\"tools\":3,\"tools_known\":true}",
             "[]",
         }) ++ @import("fuzz_corpus").mcp_owner_wire.*),
     });
 }
 
+test "every saved input of the mcp_owner_wire fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_owner_wire, mcp_owner_wire_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const mcp_owner_wire_buffer_bytes = 64 * 1024;
+
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [64 * 1024]u8 = undefined;
+    var buffer: [mcp_owner_wire_buffer_bytes]u8 = undefined;
     const frame_bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const message = decode(arena, frame_bytes) catch return;
     // A frame that decodes is one this build writes: it encodes again and

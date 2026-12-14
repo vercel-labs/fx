@@ -16,7 +16,7 @@ stateDiagram-v2
     ST --> WR : the start fails, and calls waiting for it fail
     ST --> GU : the start fails, with no tries left
     WR --> NS : the backoff ends
-    GU --> NS : you sign in again, or the host reconnects it
+    GU --> NS : a new call or tool list need, with one try left; you sign in again, or the host reconnects it
     RD --> R1 : a call's stream breaks
     R1 --> RD : a call is answered, which clears the count
     R1 --> R2W : a call's stream breaks, and another call is still running
@@ -45,7 +45,7 @@ stateDiagram-v2
 %% Left out of this chart, on purpose:
 %% a permission refusal: the call ends at once, and no server state changes
 %% cancelling a call that waits
-%% a call to a server that gave up: it fails at once
+%% a call to a server that gave up: it waits for the one try it starts, as in Not started
 %% a call that goes out to a ready server: Ready covers it
 %% another call's stream breaks while one still runs: the chart stays in Ready, 2 calls lost, a call still running
 %% the stable timer, which clears the tries in a row

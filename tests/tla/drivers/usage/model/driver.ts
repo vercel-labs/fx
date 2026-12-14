@@ -34,6 +34,8 @@ const KEYS: Record<string, string> = { a: "drive-key-a", b: "drive-key-b" };
 const BASE: Record<string, number> = { a: 10, b: 20 };
 /** The finished days' 7d spend the driver answers. */
 const FIN_7D = 1000;
+/** UsageModel's DAY: wall ticks per UTC day (midnight falls on tick 4). */
+const DAY_TICKS = 4;
 const SETTLE_MS = 300;
 const TIMEOUT_MS = 8_000;
 
@@ -336,7 +338,7 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
       return;
     case "Open": {
       await session.sendText("/usage");
-      const shown = await until(async () => (await session.capturePane()).includes("usage: API key"));
+      const shown = await until(async () => (await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!shown) throw new Divergence(`${action.p}: /usage did not open`);
       const f = fetchOf(s, action.p) === null ? fetchOf(t, action.p) : null;
       if (f) await proc.claimStart(f);
@@ -344,12 +346,12 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
     }
     case "Close": {
       await session.sendKeys("Escape");
-      const closed = await until(async () => !(await session.capturePane()).includes("usage: API key"));
+      const closed = await until(async () => !(await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!closed) throw new Divergence(`${action.p}: /usage did not close`);
       return;
     }
     case "Manual":
-      await session.sendKeys("r");
+      await session.sendKeys("C-r");
       await proc.claimStart(fetchOf(t, action.p)!);
       return;
     case "Timer":
@@ -399,7 +401,9 @@ async function settleAndCheck(t: State, procs: Record<Proc, Process>, home: stri
     if (rec(t.open)[p] !== true) continue;
     const shown = rec(rec(t.shown)[p]);
     const today = shown.today === null ? null : { ident: shown.ident as string, today: shown.today as number };
-    const days7 = (shown.fin === null ? 0 : FIN_7D) + (today === null ? 0 : BASE[today.ident] + today.today);
+    // view.buildParts adds today to the 7d row only when the finished day is today.
+    const finishedToday = shown.fin !== null && shown.fin === Math.floor(wall(t) / DAY_TICKS);
+    const days7 = (shown.fin === null ? 0 : FIN_7D) + (finishedToday && today !== null ? BASE[today.ident] + today.today : 0);
     let last: ReturnType<typeof shownRows> | null = null;
     const ok = await until(async () => {
       last = shownRows(await procs[p].session.capturePane());

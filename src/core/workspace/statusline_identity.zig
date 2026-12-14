@@ -1,5 +1,7 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const repo_root = @import("repo_root.zig");
 
@@ -137,7 +139,7 @@ pub const Runtime = struct {
             var detached_buf: [32]u8 = undefined;
             const raw = switch (value) {
                 .branch => |branch| branch,
-                .detached => |sha| std.mem.print(
+                .detached => |sha| fmt_rt.bufPrint(
                     &detached_buf,
                     "detached:{s}",
                     .{sha},
@@ -200,7 +202,7 @@ fn readSmallFile(
     path: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    var file = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow);
     defer file.close(io_mod.getIo());
     return io_mod.readFileToEnd(alloc, &file, max_bytes);
 }
@@ -346,6 +348,26 @@ test "workspace statusline identity rejects malformed detached HEAD" {
 
     const snapshot = try runtime.refresh(alloc, root);
     try std.testing.expect(snapshot.git_branch == null);
+}
+
+test "FXC-2533: reading a FIFO as HEAD refuses at once instead of waiting for a writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "HEAD" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const result = readSmallFile(alloc, fifo, max_git_metadata_bytes);
+    if (result) |bytes| alloc.free(bytes) else |_| {}
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, result);
 }
 
 test "workspace statusline identity represents the filesystem root" {

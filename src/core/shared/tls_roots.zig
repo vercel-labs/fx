@@ -1,0 +1,543 @@
+//! Trusted roots for fx's TLS connections. The system store loads first.
+//! SSL_CERT_FILE adds its certificates to it, or stands in for it when the
+//! system store cannot load, such as a sandbox that blocks the macOS keychain.
+//! Every client that verifies a server takes its roots from here, so model
+//! requests, MCP, web_fetch, sign-in, and upgrades follow one rule.
+const std = @import("std");
+const builtin = @import("builtin");
+const io_mod = @import("io.zig");
+
+const Bundle = std.crypto.Certificate.Bundle;
+const base64_decode = @import("base64_decode.zig");
+const cert_der_check = @import("cert_der_check.zig");
+
+/// Names a PEM file of extra trusted certificates.
+pub const cert_file_env = "SSL_CERT_FILE";
+
+/// What `load` returns: a system-store error, or the file error.
+pub const LoadError = Bundle.RescanError || error{SslCertFileUnusable};
+
+/// What `prepareClient` returns, matching std's own TLS preamble errors.
+pub const PrepareError = error{ Canceled, CertificateBundleLoadFailure, SslCertFileUnusable };
+
+/// The words every surface shows for `error.SslCertFileUnusable`.
+pub const unusable_file_text = "SSL_CERT_FILE is set but could not be read or has no certificate";
+
+/// The words every surface shows for `error.CertificateBundleLoadFailure`.
+pub const load_failed_text = "couldn't load trusted certificates";
+
+/// The system-store scan that `load` runs. `Bundle.rescan` in production.
+pub const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
+
+/// Fills `bundle`, which the caller owns and frees, with the roots for one
+/// connection.
+pub fn load(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle) LoadError!void {
+    return loadFrom(gpa, io, now, bundle, io_mod.getenv(cert_file_env), Bundle.rescan);
+}
+
+/// `load` with its environment value and system scan passed in, so tests can
+/// pick each case.
+pub fn loadFrom(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    now: std.Io.Timestamp,
+    bundle: *Bundle,
+    cert_file: ?[]const u8,
+    scan: Scan,
+) LoadError!void {
+    const path = nonEmpty(cert_file) orelse return scan(bundle, gpa, io, now);
+    // Read the file once, before the system store, so an unusable file fails
+    // closed even when the system store loads.
+    var file_roots: Bundle = .empty;
+    defer file_roots.deinit(gpa);
+    try addFile(gpa, io, now, &file_roots, path);
+    if (file_roots.bytes.items.len == 0) return error.SslCertFileUnusable;
+    scan(bundle, gpa, io, now) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => {
+            // The system store did not load, so the file's roots stand alone.
+            bundle.deinit(gpa);
+            bundle.* = .empty;
+            std.mem.swap(Bundle, bundle, &file_roots);
+            return;
+        },
+    };
+    try addRoots(gpa, bundle, &file_roots, now.toSeconds());
+}
+
+/// Adds the certificates `from` holds to `into` without reading their file
+/// again. As in `Bundle.addCertsFromFile`, one whose subject `into` already
+/// has, or that has expired, is left out.
+fn addRoots(gpa: std.mem.Allocator, into: *Bundle, from: *const Bundle, now_sec: i64) LoadError!void {
+    var starts = from.map.valueIterator();
+    while (starts.next()) |start| {
+        const cert = std.crypto.Certificate.der.Element.parse(from.bytes.items, start.*) catch
+            return error.SslCertFileUnusable;
+        if (cert.slice.end > from.bytes.items.len) return error.SslCertFileUnusable;
+        const decoded_start = std.math.cast(u32, into.bytes.items.len) orelse return error.SslCertFileUnusable;
+        try into.bytes.appendSlice(gpa, from.bytes.items[start.*..cert.slice.end]);
+        // Defense in depth: addPemCertificates checks each certificate first, and
+        // std's parser panics on a short copy, so this copy is checked too.
+        if (!cert_der_check.certificateFits(into.bytes.items[decoded_start..])) {
+            into.bytes.items.len = decoded_start;
+            return error.SslCertFileUnusable;
+        }
+        into.parseCert(gpa, decoded_start, now_sec) catch |err| return fileError(err);
+    }
+}
+
+/// Gives `client` its roots before a request to `uri`. std loads the system
+/// store by itself on a TLS request when none is loaded, so every client that
+/// may reach a TLS server calls this first. A plain-HTTP URI needs no roots.
+pub fn prepareClient(client: *std.http.Client, uri: std.Uri) PrepareError!void {
+    if (std.http.Client.Protocol.fromUri(uri) != .tls) return;
+    const io = client.io;
+    {
+        try client.ca_bundle_lock.lockShared(io);
+        defer client.ca_bundle_lock.unlockShared(io);
+        if (client.now != null) return;
+    }
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = std.Io.Clock.real.now(io);
+    load(client.allocator, io, now, &bundle) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.SslCertFileUnusable => error.SslCertFileUnusable,
+        else => error.CertificateBundleLoadFailure,
+    };
+    try client.ca_bundle_lock.lock(io);
+    defer client.ca_bundle_lock.unlock(io);
+    if (client.now != null) return; // a concurrent request loaded it first
+    client.now = now;
+    std.mem.swap(Bundle, &client.ca_bundle, &bundle);
+}
+
+/// `prepareClient` as a function pointer, for a host that gives the MCP
+/// engine its hook without importing core.
+pub fn prepareAnyClient(client: *std.http.Client, uri: std.Uri) anyerror!void {
+    return prepareClient(client, uri);
+}
+
+fn addFile(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle, path: []const u8) LoadError!void {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return fileError(err);
+    defer file.close(io);
+    var file_reader = file.reader(io, &.{});
+    addPemCertificates(gpa, bundle, &file_reader, now.toSeconds()) catch |err| return fileError(err);
+}
+
+/// std's `Bundle.addCertsFromFile`, read once the same way. Std's parser can
+/// panic on a short certificate, so each certificate is checked first, and
+/// one that does not fit refuses the whole file.
+fn addPemCertificates(gpa: std.mem.Allocator, bundle: *Bundle, file_reader: *std.Io.File.Reader, now_sec: i64) !void {
+    const size = try file_reader.getSize();
+
+    // The base64 text is read into the spare capacity, after room for the
+    // decoded bytes, as std does. The read stops at `size`: the capacity can be
+    // larger, and a file that grew after `getSize` would otherwise give more
+    // text than the room reserved for its decoded bytes.
+    const size_u32 = std.math.cast(u32, size) orelse
+        return error.CertificateAuthorityBundleTooBig;
+    const decoded_size_upper_bound: u64 = base64_decode.calcSizeUpperBoundIgnoringWs(size_u32);
+    const needed_capacity = std.math.cast(u32, decoded_size_upper_bound + size) orelse
+        return error.CertificateAuthorityBundleTooBig;
+    try bundle.bytes.ensureUnusedCapacity(gpa, needed_capacity);
+    const end_reserved: u32 = @intCast(bundle.bytes.items.len + decoded_size_upper_bound);
+    const buffer = bundle.bytes.allocatedSlice()[end_reserved..][0..@intCast(size)];
+    const end_index = file_reader.interface.readSliceShort(buffer) catch |err| switch (err) {
+        error.ReadFailed => return file_reader.err.?,
+    };
+    const encoded_bytes = buffer[0..end_index];
+
+    const begin_marker = "-----BEGIN CERTIFICATE-----";
+    const end_marker = "-----END CERTIFICATE-----";
+
+    var start_index: usize = 0;
+    while (std.mem.findPos(u8, encoded_bytes, start_index, begin_marker)) |begin_marker_start| {
+        const cert_start = begin_marker_start + begin_marker.len;
+        const cert_end = std.mem.findPos(u8, encoded_bytes, cert_start, end_marker) orelse
+            return error.MissingEndCertificateMarker;
+        start_index = cert_end + end_marker.len;
+        const encoded_cert = std.mem.trim(u8, encoded_bytes[cert_start..cert_end], " \t\r\n");
+        const decoded_start: u32 = @intCast(bundle.bytes.items.len);
+        const dest_buf = bundle.bytes.allocatedSlice()[decoded_start..];
+        bundle.bytes.items.len += try base64_decode.decodeIgnoringWs(dest_buf, encoded_cert);
+        if (!cert_der_check.certificateFits(bundle.bytes.items[decoded_start..])) return error.SslCertFileUnusable;
+        try bundle.parseCert(gpa, decoded_start, now_sec);
+    }
+}
+
+/// A cancel and a lack of memory stay what they are, so a cancelled request
+/// is not taken for a bad file. Any other failure means SSL_CERT_FILE cannot
+/// give fx its roots.
+fn fileError(err: anyerror) LoadError {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.SslCertFileUnusable,
+    };
+}
+
+fn nonEmpty(value: ?[]const u8) ?[]const u8 {
+    const text = value orelse return null;
+    return if (text.len == 0) null else text;
+}
+
+const test_ca_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmjCCAUGgAwIBAgIUKkG0GxvngvVvda2TSJMJ6MYpsvswCgYIKoZIzj0EAwIw
+    \\GjEYMBYGA1UEAwwPZnggdW5pdCB0ZXN0IENBMCAXDTI2MTEyODIzMjExM1oYDzIx
+    \\MjYxMTA0MjMyMTEzWjAaMRgwFgYDVQQDDA9meCB1bml0IHRlc3QgQ0EwWTATBgcq
+    \\hkjOPQIBBggqhkjOPQMBBwNCAARZZx/cXDSxUILs/br6W1Wvrx3IbCtNb8qy3eIC
+    \\Hv7L2Jgav2dX+C6Vt70L9KWFLvFeJN1UezUExktV6OFb7cruo2MwYTAdBgNVHQ4E
+    \\FgQUrGm2MnbtPqb1Jys6bhAKWW0j8t4wHwYDVR0jBBgwFoAUrGm2MnbtPqb1Jys6
+    \\bhAKWW0j8t4wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+    \\zj0EAwIDRwAwRAIgaK9x8JN+LF+/b1zV30Xn5mS7wjd639ezPWhUETbtfp4CIANt
+    \\Mb0GhjYJ6qWS5jSZaIUmEkcM2w3ktNZiv6IReQa0
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+fn emptyScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {}
+
+/// A blocked keychain or unreadable store: the system store cannot load.
+fn failingScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
+    return error.AccessDenied;
+}
+
+fn outOfMemoryScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
+    return error.OutOfMemory;
+}
+
+fn writeTestFile(tmp: *std.testing.TmpDir, name: []const u8, data: []const u8) ![]u8 {
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
+    return io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, name);
+}
+
+const test_ca2_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBfjCCASSgAwIBAgIUBiPOImzUziFKw3ill+78I6nSlvswCgYIKoZIzj0EAwIw
+    \\HDEaMBgGA1UEAwwRZnggdW5pdCB0ZXN0IENBIDIwIBcNMjYxMTMwMDUzMDI1WhgP
+    \\MjEyNjExMDYwNTMwMjVaMBwxGjAYBgNVBAMMEWZ4IHVuaXQgdGVzdCBDQSAyMFkw
+    \\EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE/WxydEpgPazjPpzdyTJMQpMnKovrXsns
+    \\8fQ7GZZ8eiQ9LMZKIyA2v9bmRd3/xfCfTE3J8x4wFxRQuZKibMLlVKNCMEAwHQYD
+    \\VR0OBBYEFOnta5X7cWXkGHYmfQjX9va9XyhTMA8GA1UdEwEB/wQFMAMBAf8wDgYD
+    \\VR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIAFICFn1dpGN9jqzJq8jzOLM
+    \\9n3SRCd7oSEvb4/KFO3MAiEA5y9a3B8/Blgx0NNyPAJN/Mze7clc08rEVfPm6BMU
+    \\SeM=
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+/// A system store that loads and holds the certificate in the file at `path`.
+const OneRootScan = struct {
+    var path: []const u8 = "";
+
+    fn scan(bundle: *Bundle, gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp) Bundle.RescanError!void {
+        bundle.bytes.clearRetainingCapacity();
+        bundle.map.clearRetainingCapacity();
+        try bundle.addCertsFromFilePathAbsolute(gpa, io, now, path);
+    }
+};
+
+/// A system scan that replaces `ca.pem` in `dir` with text that holds no
+/// certificate, so a second read of SSL_CERT_FILE would find none. With
+/// `fails` set, the system store cannot load.
+const RewritingScan = struct {
+    var dir: std.Io.Dir = undefined;
+    var fails = false;
+    var rewrote = false;
+
+    fn scan(_: *Bundle, _: std.mem.Allocator, io: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
+        // A failed write leaves `rewrote` unset, which the test checks.
+        dir.writeFile(io, .{ .sub_path = "ca.pem", .data = "not a certificate\n" }) catch return;
+        rewrote = true;
+        if (fails) return error.AccessDenied;
+    }
+};
+
+const fifo_c = struct {
+    extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+};
+
+/// A FIFO named `name` in `tmp`, which no one writes to: opening it to read
+/// waits until the open is cancelled. The caller frees the path.
+fn makeFifo(tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
+    const gpa = std.testing.allocator;
+    const dir = try io_mod.dirRealpathAlloc(gpa, tmp.dir, ".");
+    defer gpa.free(dir);
+    const path = try std.Io.Dir.path.joinZ(gpa, &.{ dir, name });
+    errdefer gpa.free(path);
+    if (fifo_c.mkfifo(path.ptr, 0o600) != 0) return error.TestFifoNotMade;
+    return path;
+}
+
+test "SSL_CERT_FILE adds its certificate to the system roots" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan);
+    try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
+}
+
+test "a failed system scan with a good SSL_CERT_FILE uses the file alone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, failingScan);
+    try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
+}
+
+test "a missing SSL_CERT_FILE is a named error, even when the system scan fails" {
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.SslCertFileUnusable,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "/nonexistent/fx-ca.pem", failingScan),
+    );
+}
+
+test "an SSL_CERT_FILE with no certificate is a named error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty_path = try writeTestFile(&tmp, "empty.pem", "");
+    defer std.testing.allocator.free(empty_path);
+    const text_path = try writeTestFile(&tmp, "text.pem", "not a certificate\n");
+    defer std.testing.allocator.free(text_path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.SslCertFileUnusable,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, empty_path, emptyScan),
+    );
+    try std.testing.expectError(
+        error.SslCertFileUnusable,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, text_path, failingScan),
+    );
+}
+
+const empty_block_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+const one_byte_block_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MA==
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+/// A SEQUENCE that holds a SEQUENCE that holds one short INTEGER. Its outer
+/// length is right, but the version field reads past its end.
+const short_der_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MAUwAwIBAQ==
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+/// Loads `pem` as SSL_CERT_FILE and expects a refused file that adds nothing.
+fn expectUnusableFile(pem: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", pem);
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.SslCertFileUnusable,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan),
+    );
+    try std.testing.expectEqual(@as(usize, 0), bundle.map.count());
+}
+
+test "an SSL_CERT_FILE with an empty certificate block is a named error" {
+    try expectUnusableFile(empty_block_pem);
+}
+
+test "an SSL_CERT_FILE whose certificate decodes to one byte is a named error" {
+    try expectUnusableFile(one_byte_block_pem);
+}
+
+test "an SSL_CERT_FILE with a good certificate and a one-byte block is a named error" {
+    try expectUnusableFile(test_ca_pem ++ one_byte_block_pem);
+}
+
+test "an SSL_CERT_FILE with a well-formed but short DER certificate is a named error" {
+    try expectUnusableFile(short_der_pem);
+}
+
+/// The test CA with the high byte of its outer SEQUENCE length set to zero,
+/// so the length is 154 and the certificate is 414 bytes. Every inner element
+/// still fits the whole block.
+const short_outer_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIAmjCCAUGgAwIBAgIUKkG0GxvngvVvda2TSJMJ6MYpsvswCgYIKoZIzj0EAwIw
+    \\GjEYMBYGA1UEAwwPZnggdW5pdCB0ZXN0IENBMCAXDTI2MTEyODIzMjExM1oYDzIx
+    \\MjYxMTA0MjMyMTEzWjAaMRgwFgYDVQQDDA9meCB1bml0IHRlc3QgQ0EwWTATBgcq
+    \\hkjOPQIBBggqhkjOPQMBBwNCAARZZx/cXDSxUILs/br6W1Wvrx3IbCtNb8qy3eIC
+    \\Hv7L2Jgav2dX+C6Vt70L9KWFLvFeJN1UezUExktV6OFb7cruo2MwYTAdBgNVHQ4E
+    \\FgQUrGm2MnbtPqb1Jys6bhAKWW0j8t4wHwYDVR0jBBgwFoAUrGm2MnbtPqb1Jys6
+    \\bhAKWW0j8t4wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+    \\zj0EAwIDRwAwRAIgaK9x8JN+LF+/b1zV30Xn5mS7wjd639ezPWhUETbtfp4CIANt
+    \\Mb0GhjYJ6qWS5jSZaIUmEkcM2w3ktNZiv6IReQa0
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+test "an SSL_CERT_FILE whose certificate has a short outer length is a named error" {
+    try expectUnusableFile(short_outer_pem);
+}
+
+test "addRoots refuses a root whose outer length is short, even after the file check" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer gpa.free(path);
+
+    var from: Bundle = .empty;
+    defer from.deinit(gpa);
+    try from.addCertsFromFilePathAbsolute(gpa, std.testing.io, std.Io.Timestamp.zero, path);
+    from.bytes.items[2] = 0x00;
+
+    var into: Bundle = .empty;
+    defer into.deinit(gpa);
+    try std.testing.expectError(error.SslCertFileUnusable, addRoots(gpa, &into, &from, 0));
+    try std.testing.expectEqual(@as(usize, 0), into.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), into.map.count());
+}
+
+test "a system scan that runs out of memory fails the load even with a good SSL_CERT_FILE" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, outOfMemoryScan),
+    );
+}
+
+test "no SSL_CERT_FILE, or an empty one, keeps the system store's result" {
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, outOfMemoryScan),
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "", outOfMemoryScan),
+    );
+    try std.testing.expectError(
+        error.AccessDenied,
+        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, failingScan),
+    );
+    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, emptyScan);
+    try std.testing.expectEqual(@as(usize, 0), bundle.map.count());
+}
+
+test "SSL_CERT_FILE's certificates join the roots of a system store that loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer std.testing.allocator.free(path);
+    const system_path = try writeTestFile(&tmp, "system.pem", test_ca2_pem);
+    defer std.testing.allocator.free(system_path);
+    OneRootScan.path = system_path;
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, OneRootScan.scan);
+    try std.testing.expectEqual(@as(usize, 2), bundle.map.count());
+}
+
+test "SSL_CERT_FILE is read once, so a change during the system scan changes no root" {
+    for ([_]bool{ false, true }) |fails| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+        defer std.testing.allocator.free(path);
+        RewritingScan.dir = tmp.dir;
+        RewritingScan.fails = fails;
+        RewritingScan.rewrote = false;
+
+        var bundle: Bundle = .empty;
+        defer bundle.deinit(std.testing.allocator);
+        try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, RewritingScan.scan);
+        try std.testing.expect(RewritingScan.rewrote);
+        try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
+    }
+}
+
+test "an SSL_CERT_FILE that grows after fx reads its size is read only up to that size" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = test_ca_pem });
+    var file = try tmp.dir.openFile(io, "ca.pem", .{});
+    defer file.close(io);
+    var file_reader = file.reader(io, &.{});
+    // The reader keeps the size it read first, so the file grows between the size and the read.
+    try std.testing.expectEqual(@as(u64, test_ca_pem.len), try file_reader.getSize());
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = test_ca_pem ++ test_ca2_pem });
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(gpa);
+    try addPemCertificates(gpa, &bundle, &file_reader, 0);
+    try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
+}
+
+test "a cancelled read of SSL_CERT_FILE ends as a cancel, not as an unusable file" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try makeFifo(&tmp, "ca.pem");
+    defer std.testing.allocator.free(path);
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(std.testing.allocator);
+    const io = std.testing.io;
+    var loading = try io.concurrent(loadFrom, .{ std.testing.allocator, io, std.Io.Timestamp.zero, &bundle, path, emptyScan });
+    try std.testing.expectError(error.Canceled, loading.cancel(io));
+}
+
+test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots error" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const mcp_http = @import("../../mcp/io/http.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try makeFifo(&tmp, "ca.pem");
+    defer std.testing.allocator.free(path);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put(cert_file_env, path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var c: mcp_http.Client = undefined;
+    try c.init(std.testing.io, std.testing.allocator, .{ .url = "https://127.0.0.1:1/mcp", .prepare_tls = &prepareAnyClient });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    // The request waits in its roots load on the FIFO until this cancel ends it.
+    c.cancel(1);
+    try std.testing.expectEqual(@as(?anyerror, null), c.rootsError());
+}

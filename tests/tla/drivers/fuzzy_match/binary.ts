@@ -11,9 +11,9 @@ import { judgeListings, type Observation } from "./tlc-cases.ts";
 
 export const MODEL_IDS = [
   "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5",
-  "openai/gpt-5.4", "openai/gpt-5.4-mini", "openai/gpt-4o", "google/gemini-3-pro",
-  "google/gemini-2.5-flash", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1",
-  "mistral/codestral-2", "acme/gpt5-lite", "meta/llama-4-scout",
+  "openai/gpt-5.4", "openai/gpt-5.4-mini", "openai/gpt-4o", "google/gemini-3.1-pro-preview",
+  "google/gemini-2.5-flash", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1-flash",
+  "mistral/codestral", "acme/gpt5-lite", "meta/llama-4-scout",
 ];
 export const MODEL_QUERIES = [
   "claude", "anthropic opus", "sonnet45", "cs45", "gpt5", "gpt-5.4", "openai/gpt-5.4", "GEMINI",
@@ -27,12 +27,12 @@ export const SKILLS = [
   { root: ".fx", label: "global .fx", dir: "fx-commit", name: "fx-commit", description: "Land work with a signed commit" },
   { root: ".fx", label: "global .fx", dir: "zig-best-practices", name: "zig-best-practices", description: "Write robust Zig code" },
   { root: ".fx", label: "global .fx", dir: "zqdir", name: "deploy-check", description: "Check a deploy before release" },
-  { root: ".codex", label: "global .codex", dir: "workflow-helper", name: "workflow-helper", description: "Simplify workflows" },
-  { root: ".codex", label: "global .codex", dir: "create-issue", name: "create-issue", description: "Open a ticket in the tracker" },
+  { root: ".agents", label: "global .agents", dir: "workflow-helper", name: "workflow-helper", description: "Simplify workflows" },
+  { root: ".agents", label: "global .agents", dir: "create-issue", name: "create-issue", description: "Open a ticket in the tracker" },
   { root: ".agents", label: "global .agents", dir: "release-notes", name: "release-notes", description: "Draft the changelog" },
 ];
 export const SKILL_QUERIES = [
-  "fx", "fx commit", "fxcommit", "commit", "zbp", "workflow", "ticket", "codex", "zqdir", "rn",
+  "fx", "fx commit", "fxcommit", "commit", "zbp", "workflow", "ticket", "agents", "zqdir", "rn",
   "release notes", "-", "z", "nosuch",
 ];
 
