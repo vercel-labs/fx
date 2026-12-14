@@ -194,6 +194,35 @@ pub fn executeSave(
         return 125;
     };
 
+    // 0. If `pending_remove` is already at cap, try to drain it before creating a new
+    //    snapshot; if it stays full, refuse so no old snapshot ID is ever dropped (R3.8).
+    if (policy.snapshot()) |existing_snap| {
+        if (existing_snap.belongsTo(&host_id, provider_spec, auth.destination, auth.org_id, auth.project_id) and
+            existing_snap.pending_remove.len >= runner_config.max_pending_remove)
+        {
+            var remaining: std.ArrayList([]const u8) = .empty;
+            for (existing_snap.pending_remove) |pid| {
+                switch (try session.snapshotRemove(arena, pid)) {
+                    .ok => {},
+                    .err => try remaining.append(arena, pid),
+                }
+            }
+            if (remaining.items.len < existing_snap.pending_remove.len) {
+                var drained = existing_snap;
+                drained.pending_remove = remaining.items;
+                var drain_cancel = std.atomic.Value(bool).init(false);
+                _ = copy_writer.setSnapshot(arena, .{ .fx_home = fx_home, .home = home }, drained, &drain_cancel);
+            }
+            if (remaining.items.len >= runner_config.max_pending_remove) {
+                sync.writeErr(
+                    cb,
+                    "fx: too many old base snapshots are still waiting to be removed; resolve the removal error or run fx sandbox snapshot remove first.\n",
+                );
+                return 125;
+            }
+        }
+    }
+
     // 1. Create the base snapshot with stop=true and expiration="0" (forever).
     //    On failure, config.json and the old base remain untouched (`SandboxBase.tla` FailedSetupKeepsOldBase).
     const created = switch (try session.snapshotCreate(arena, box_rec.name, true, "0")) {

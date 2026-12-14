@@ -3701,5 +3701,59 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(badIdRm.status).toBe(125);
     expect(badIdRm.stderr).toContain("invalid sandbox config");
     expect(existsSync(victimFile)).toBe(true);
+
+    // X4 (test-review-2): when pending_remove reaches cap (8) under persistent remove failures,
+    // snapshot save refuses BEFORE creating a new snapshot so no pending ID is ever dropped.
+    writeFileSync(cfgPath, JSON.stringify({ provider: "demo", copy: "all" }));
+    writeFileSync(env.providerFaults, JSON.stringify({ snapshot_remove_fail: true }));
+    for (let i = 0; i < 9; i++) {
+      expect(
+        spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", `echo x${i} > /tmp/x`], {
+          cwd: env.workspace,
+          env: env.buildProviderEnv(),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).status,
+      ).toBe(0);
+      expect(
+        spawnFxSync(["sandbox", "snapshot", "save"], {
+          cwd: env.workspace,
+          env: env.buildProviderEnv(),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).status,
+      ).toBe(0);
+    }
+    const snapsAtCap = readdirSync(snapsDir).length;
+    expect(snapsAtCap).toBe(9); // 1 active + 8 pending_remove
+    // 10th replace MUST refuse before creating a 10th snapshot!
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo x9 > /tmp/x"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    const overflowSave = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(overflowSave.status).toBe(125);
+    expect(overflowSave.stderr).toContain("too many old base snapshots");
+    expect(readdirSync(snapsDir).length).toBe(9);
+    // Clearing fault and running snapshot remove cleans all 9 snapshots (0 left)!
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+    expect(
+      spawnFxSync(["sandbox", "snapshot", "remove"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    expect(readdirSync(snapsDir).length).toBe(0);
   }, TIMEOUT);
 });
