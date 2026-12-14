@@ -111,7 +111,7 @@ test {
 const ModelPickerStage = picker_state.ModelPickerStage;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 
-pub const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
+const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
 const ctrl_g_upgrade_byte: u8 = 7;
 
 const classifyResumeFailure = session_catalog.classifyResumeFailure;
@@ -335,12 +335,11 @@ pub fn Runtime(comptime App: type) type {
         const routeApprovalEscapeAction = approval_rt.routeApprovalEscapeAction;
         const routeQuestionEscapeAction = question_rt.routeQuestionEscapeAction;
         const submitQuestionBatch = question_rt.submitQuestionBatch;
-        pub const rerenderQuestionBlock = question_rt.rerenderQuestionBlock;
         const finishPaste = paste_rt.finishPaste;
         const finalizePastedBlock = paste_rt.finalizePastedBlock;
         const handlePastedBytes = paste_rt.handlePastedBytes;
         const submit = submit_rt.submit;
-        pub const installPromptHistory = history_rt.installPromptHistory;
+        const installPromptHistory = history_rt.installPromptHistory;
         pub const loadAndInstallPromptHistory = history_rt.loadAndInstallPromptHistory;
 
         fn readClipboardText(app: *App) !?[]u8 {
