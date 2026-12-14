@@ -386,12 +386,12 @@ pub fn execute(
 
     if (g_stop_requested.load(.acquire)) return 143;
 
-    const include_specs = if (!args.no_copy and !is_plain_candidate) try policy.includeFor(arena, effective_root) else &.{};
+    const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
     var wt_opt: ?git_ops.WorktreeInfo = null;
     var plain_opt: ?plain.PlainSnapshot = null;
     if (!args.no_copy) {
         if (is_plain_candidate) {
-            const plain_res = try plain.inspectPlainDir(alloc, arena, effective_root, home, &state_dir);
+            const plain_res = try plain.inspectPlainDir(alloc, arena, effective_root, home, include_specs, &state_dir);
             switch (plain_res) {
                 .ok => |snap| plain_opt = snap,
                 else => {
@@ -476,7 +476,7 @@ pub fn execute(
         existing_box = try state.readBoxRecord(arena, &state_dir);
         if (!args.no_copy) {
             if (is_plain_candidate) {
-                const fresh_plain = try plain.inspectPlainDir(alloc, arena, effective_root, home, &state_dir);
+                const fresh_plain = try plain.inspectPlainDir(alloc, arena, effective_root, home, include_specs, &state_dir);
                 switch (fresh_plain) {
                     .ok => |snap| plain_opt = snap,
                     else => {

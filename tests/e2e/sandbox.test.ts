@@ -1891,4 +1891,64 @@ describe("fx sandbox run (PR 3)", () => {
       expect(allArgv).not.toContain(secretToken);
     }
   }, 60_000);
+
+  test("PR5 security regression (fx/186): plain-folder copies obey root and nested .gitignore, ignore .fx-cloud-include, require trusted config include, and fail closed on symlinked .gitignore", () => {
+    // 1. Root & nested .gitignore exclude .env / secrets while allowing negation and trusted config include.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      writeFileSync(join(env.workspace, ".gitignore"), ".env\n*.secret\n!public.secret\nsecrets/\n");
+      writeFileSync(join(env.workspace, ".env"), "ROOT_SECRET=1\n");
+      writeFileSync(join(env.workspace, "drop.secret"), "DROP_SECRET=1\n");
+      writeFileSync(join(env.workspace, "public.secret"), "PUBLIC_OK=1\n");
+      writeFileSync(join(env.workspace, "main.txt"), "MAIN_OK=1\n");
+      writeFileSync(join(env.workspace, ".fx-cloud-include"), ".env\ndrop.secret\n");
+
+      mkdirSync(join(env.workspace, "app"), { recursive: true });
+      writeFileSync(join(env.workspace, "app", ".gitignore"), "local.env\n");
+      writeFileSync(join(env.workspace, "app", "local.env"), "NESTED_SECRET=1\n");
+      writeFileSync(join(env.workspace, "app", "index.txt"), "APP_OK=1\n");
+
+      mkdirSync(join(env.workspace, "secrets"), { recursive: true });
+      writeFileSync(join(env.workspace, "secrets", "key.pem"), "DIR_SECRET=1\n");
+      writeFileSync(join(env.workspace, "secrets", "allowed.env"), "TRUSTED_OK=1\n");
+
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({
+          copy: "all",
+          include: { [env.workspace]: ["secrets/allowed.env"] },
+        }),
+      );
+
+      const res = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "cat main.txt public.secret app/index.txt secrets/allowed.env && test ! -e .env && test ! -e drop.secret && test ! -e app/local.env && test ! -e secrets/key.pem",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("MAIN_OK=1\nPUBLIC_OK=1\nAPP_OK=1\nTRUSTED_OK=1\n");
+    }
+
+    // 2. Symlinked .gitignore fails closed (refuses copy, 0 CLI calls) so ignored secrets never leak.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const outside = join(env.root, "ext-ignore");
+      writeFileSync(outside, ".env\n");
+      symlinkSync(outside, join(env.workspace, ".gitignore"));
+      writeFileSync(join(env.workspace, ".env"), "MUST_NOT_UPLOAD=1\n");
+
+      const res = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+  }, TIMEOUT);
 });

@@ -8,6 +8,7 @@
 //! filenames (spaces, quotes, newlines, long paths) never touch CLI argv or tar
 //! header path limits.
 const std = @import("std");
+const indexer = @import("../indexer/indexer.zig");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -628,19 +629,84 @@ fn nowWallNs() i64 {
     return clampNs(std.Io.Timestamp.now(io_mod.getIo(), .real).nanoseconds);
 }
 
+fn trimIncludeSpec(raw: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, raw, "/");
+}
+
+/// Reports whether `rel` is explicitly granted by the user's trusted profile
+/// `include` list (exact file/dir match or inside an explicitly included dir).
+pub fn isExplicitlyIncluded(include_specs: []const []const u8, rel: []const u8) bool {
+    for (include_specs) |raw_spec| {
+        const spec = trimIncludeSpec(raw_spec);
+        if (spec.len == 0) continue;
+        if (std.mem.eql(u8, rel, spec)) return true;
+        if (rel.len > spec.len and std.mem.startsWith(u8, rel, spec) and rel[spec.len] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Reports whether a skipped or `.gitignore`-excluded directory `dir_rel` must
+/// still be descended (in excluded mode) to reach an explicitly trusted `include`
+/// entry inside it.
+fn hasExplicitIncludeUnder(include_specs: []const []const u8, dir_rel: []const u8) bool {
+    for (include_specs) |raw_spec| {
+        const spec = trimIncludeSpec(raw_spec);
+        if (spec.len == 0) continue;
+        if (std.mem.eql(u8, spec, dir_rel)) return true;
+        if (spec.len > dir_rel.len and std.mem.startsWith(u8, spec, dir_rel) and spec[dir_rel.len] == '/') {
+            return true;
+        }
+        if (dir_rel.len > spec.len and std.mem.startsWith(u8, dir_rel, spec) and dir_rel[spec.len] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
 const ScanState = struct {
     arena: Allocator,
     zio: std.Io,
+    include_specs: []const []const u8 = &.{},
     files: std.ArrayList(FileEntry) = .empty,
     dirs: std.ArrayList([]const u8) = .empty,
     total_bytes: u64 = 0,
     cache_saved_ns: i64 = 0,
     cache_map: collections.StringArrayMap(HashCacheEntry) = .empty,
+    scan_error: []const u8 = "ScanFailed",
     read_buf: [stream_buf_bytes]u8 = undefined,
 
     const WalkOutcome = enum { ok, too_large, too_many_files };
 
-    fn walkDir(self: *ScanState, dir: std.Io.Dir, rel_prefix: []const u8, dir_basename: []const u8) !WalkOutcome {
+    fn walkDir(
+        self: *ScanState,
+        dir: std.Io.Dir,
+        rel_prefix: []const u8,
+        dir_basename: []const u8,
+        parent_lists: []const *const indexer.IgnorePatternList,
+        parent_excluded: bool,
+    ) !WalkOutcome {
+        // Apply the shared indexer's `.gitignore` semantics (bounded, no-follow,
+        // root + nested rules). Fail closed if a `.gitignore` is unreadable,
+        // oversized, or a symlink so ignored secrets can never leak (`vercel-labs/fx/186`).
+        var lists = parent_lists;
+        if (!parent_excluded) {
+            switch (try indexer.loadDirectoryIgnore(self.arena, dir, rel_prefix)) {
+                .list => |list| {
+                    const extended = try self.arena.alloc(*const indexer.IgnorePatternList, lists.len + 1);
+                    @memcpy(extended[0..lists.len], lists);
+                    extended[lists.len] = list;
+                    lists = extended;
+                },
+                .absent => {},
+                .unavailable => |reason| {
+                    self.scan_error = try self.arena.print("cannot read .gitignore ({s})", .{reason});
+                    return error.ScanFailed;
+                },
+            }
+        }
+
         var it = dir.iterate();
         while (it.next(self.zio) catch return error.ScanFailed) |entry| {
             const name = entry.name;
@@ -660,12 +726,16 @@ const ScanState = struct {
             }
 
             if (kind == .directory) {
-                if (shouldSkipEntry(dir_basename, name, true)) continue;
-                if (self.dirs.items.len >= max_plain_dirs) return .too_many_files;
+                if (std.mem.eql(u8, name, ".git")) continue;
                 const rel = if (rel_prefix.len == 0)
                     try self.arena.dupe(u8, name)
                 else
                     try self.arena.print("{s}/{s}", .{ rel_prefix, name });
+
+                const skip_dir = shouldSkipEntry(dir_basename, name, true);
+                const ignored_dir = parent_excluded or indexer.decideIgnore(lists, rel, true, false) == .excluded;
+                const child_excluded = skip_dir or ignored_dir;
+                if (child_excluded and !hasExplicitIncludeUnder(self.include_specs, rel)) continue;
 
                 var sub = dir.openDir(self.zio, name, .{
                     .iterate = true,
@@ -673,14 +743,26 @@ const ScanState = struct {
                 }) catch continue;
                 defer sub.close(self.zio);
 
-                try self.dirs.append(self.arena, rel);
-                const sub_res = try self.walkDir(sub, rel, name);
+                if (!child_excluded or isExplicitlyIncluded(self.include_specs, rel)) {
+                    if (self.dirs.items.len >= max_plain_dirs) return .too_many_files;
+                    try self.dirs.append(self.arena, rel);
+                }
+                const sub_res = try self.walkDir(sub, rel, name, lists, child_excluded);
                 if (sub_res != .ok) return sub_res;
                 continue;
             }
 
             if (kind != .file) continue;
-            if (shouldSkipEntry(dir_basename, name, false)) continue;
+            if (std.mem.eql(u8, name, ".git")) continue;
+            const rel = if (rel_prefix.len == 0)
+                try self.arena.dupe(u8, name)
+            else
+                try self.arena.print("{s}/{s}", .{ rel_prefix, name });
+
+            const skip_file = shouldSkipEntry(dir_basename, name, false);
+            const ignored_file = parent_excluded or indexer.decideIgnore(lists, rel, false, false) == .excluded;
+            if ((skip_file or ignored_file) and !isExplicitlyIncluded(self.include_specs, rel)) continue;
+
             if (self.files.items.len >= max_plain_files) return .too_many_files;
 
             const st = dir.statFile(self.zio, name, .{ .follow_symlinks = false }) catch continue;
@@ -690,11 +772,6 @@ const ScanState = struct {
             if (file_size > plain_limit_bytes or self.total_bytes > plain_limit_bytes - file_size) {
                 return .too_large;
             }
-
-            const rel = if (rel_prefix.len == 0)
-                try self.arena.dupe(u8, name)
-            else
-                try self.arena.print("{s}/{s}", .{ rel_prefix, name });
 
             const mtime_ns = clampNs(st.mtime.nanoseconds);
             const inode: u64 = @intCast(st.inode);
@@ -763,13 +840,15 @@ const ScanState = struct {
 };
 
 /// Scans a plain (non-git) folder safely without following symlinks, enforcing
-/// the refused-root policy (M12) and the exact 200 MiB size limit (M11).
-/// Returned snapshot slices live in `arena`.
+/// the refused-root policy (M12), root and nested `.gitignore` rules (overridden
+/// only by trusted profile `include_specs`), build-directory skips, and the
+/// exact 200 MiB size limit (M11). Returned snapshot slices live in `arena`.
 pub fn inspectPlainDir(
     alloc: Allocator,
     arena: Allocator,
     real_root: []const u8,
     home: []const u8,
+    include_specs: []const []const u8,
     state_dir_opt: ?*io_mod.VerifiedDir,
 ) Allocator.Error!InspectPlainResult {
     if (isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
@@ -785,6 +864,7 @@ pub fn inspectPlainDir(
     var scan = ScanState{
         .arena = arena,
         .zio = zio,
+        .include_specs = include_specs,
     };
 
     if (state_dir_opt) |sdir| {
@@ -797,9 +877,9 @@ pub fn inspectPlainDir(
     }
 
     const root_base = std.Io.Dir.path.basename(real_root);
-    const outcome = scan.walkDir(root_dir, "", root_base) catch |err| switch (err) {
+    const outcome = scan.walkDir(root_dir, "", root_base, &.{}, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .scan_failed = @errorName(err) },
+        else => return .{ .scan_failed = scan.scan_error },
     };
     switch (outcome) {
         .ok => {},
@@ -1126,7 +1206,7 @@ test "inspectPlainDir skips build dirs and symlinks, keeps empty dirs, and write
     var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp_iter_dir, "state");
     defer state_dir.close();
 
-    const res = try inspectPlainDir(std.testing.allocator, arena, root_real, "/Users/example", &state_dir);
+    const res = try inspectPlainDir(std.testing.allocator, arena, root_real, "/Users/example", &.{}, &state_dir);
     const snap = switch (res) {
         .ok => |s| s,
         else => return error.TestUnexpectedResult,
@@ -1152,6 +1232,65 @@ test "inspectPlainDir skips build dirs and symlinks, keeps empty dirs, and write
 
     forgetSentRecord(&state_dir);
     try std.testing.expectEqual(@as(?SentRecord, null), try readSentRecord(arena, &state_dir));
+}
+
+test "inspectPlainDir applies root and nested .gitignore, honors trusted include, and fails closed on symlinked .gitignore" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "proj/sub");
+    try tmp.dir.createDirPath(zio, "proj/secrets");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/.gitignore", .data = ".env\n*.key\n!keep.key\nsecrets/\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/.env", .data = "ROOT_SECRET=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/priv.key", .data = "KEY_SECRET=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/keep.key", .data = "NEGATED_OK=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/main.txt", .data = "MAIN_OK=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/sub/.gitignore", .data = "local.env\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/sub/local.env", .data = "NESTED_SECRET=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/sub/code.txt", .data = "SUB_OK=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/secrets/private.pem", .data = "PEM_SECRET=1\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/secrets/allowed.env", .data = "ALLOWED_OK=1\n" });
+
+    const root_real = try io_mod.dirRealpathAlloc(arena, tmp.dir, "proj");
+
+    // Without trusted includes, all ignored files (.env, priv.key, sub/local.env, secrets/*) are excluded.
+    const default_res = try inspectPlainDir(std.testing.allocator, arena, root_real, "/Users/example", &.{}, null);
+    const default_snap = switch (default_res) {
+        .ok => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    const expected_default = [_][]const u8{ ".gitignore", "keep.key", "main.txt", "sub/.gitignore", "sub/code.txt" };
+    try std.testing.expectEqual(expected_default.len, default_snap.files.len);
+    for (expected_default, default_snap.files) |want, got| {
+        try std.testing.expectEqualStrings(want, got.path);
+    }
+
+    // With explicit trusted include, only the named ignored file is added; sibling secrets remain excluded.
+    const inc_specs = [_][]const u8{"secrets/allowed.env"};
+    const inc_res = try inspectPlainDir(std.testing.allocator, arena, root_real, "/Users/example", &inc_specs, null);
+    const inc_snap = switch (inc_res) {
+        .ok => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    const expected_inc = [_][]const u8{ ".gitignore", "keep.key", "main.txt", "secrets/allowed.env", "sub/.gitignore", "sub/code.txt" };
+    try std.testing.expectEqual(expected_inc.len, inc_snap.files.len);
+    for (expected_inc, inc_snap.files) |want, got| {
+        try std.testing.expectEqualStrings(want, got.path);
+    }
+
+    // A symlinked .gitignore fails closed rather than silently uploading ignored files.
+    try tmp.dir.createDirPath(zio, "symproj");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "outside_ignore", .data = ".env\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "symproj/.env", .data = "SECRET=1\n" });
+    const outside_real = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside_ignore");
+    try tmp.dir.symLink(zio, outside_real, "symproj/.gitignore", .{});
+    const sym_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "symproj");
+    const sym_res = try inspectPlainDir(std.testing.allocator, arena, sym_root, "/Users/example", &.{}, null);
+    try std.testing.expect(sym_res == .scan_failed);
 }
 
 fn fuzzSandboxPlainManifest(_: void, smith: *std.testing.Smith) !void {
