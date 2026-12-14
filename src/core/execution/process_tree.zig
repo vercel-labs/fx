@@ -3540,6 +3540,33 @@ test "a child that ended stays uncollected until its owner collects it" {
     try std.testing.expectError(error.WaitForChildFailed, waitUntilExitedUncollected(pid));
 }
 
+test "a stopped child still runs and is held, and is no exited one" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    const pid = child.id.?;
+
+    try std.posix.kill(pid, .STOP);
+    // Blocks until the stop has landed, and leaves the stop to be reported again.
+    const wait_stopped: c_int = if (builtin.target.os.tag == .linux) 0x2 else 0x8;
+    var info: std.c.siginfo_t = undefined;
+    while (true) switch (std.c.errno(waitid(wait_for_pid, @intCast(pid), &info, wait_stopped | wait_leave_waitable))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(childIsRunning(pid));
+    try std.testing.expect(!exitedChildIsUncollected(pid));
+    try std.testing.expect(childHeldUntilCollected(pid));
+    try std.posix.kill(pid, .KILL);
+}
+
 test "a wait for a pid of 0 or less fails instead of waiting for another process" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expectError(error.WaitForChildFailed, waitUntilExitedUncollected(0));

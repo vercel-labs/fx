@@ -149,12 +149,17 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     // finds it.
     try process_tree.waitWhileRunning(io, pid);
     if (builtin.is_test) if (test_before_group_kill) |hook| hook(pid);
-    // A child that the kernel collected itself, under an inherited ignored
-    // SIGCHLD, leaves a pid that may name another program's group.
-    if (process_tree.childHeldUntilCollected(pid)) killGroup(pid);
-    release(slot);
+    // Only a child that exited and is not collected: one that the kernel
+    // collected itself, under an inherited ignored SIGCHLD, leaves a pid
+    // that may name another program's group, and one that still runs stays
+    // listed until the wait below reaps it.
+    if (process_tree.exitedChildIsUncollected(pid)) {
+        killGroup(pid);
+        release(slot);
+    }
     const term = try child.wait(io);
     reaped = true;
+    release(slot);
     const stdout_slice = try multi_reader.toOwnedSlice(0);
     errdefer gpa.free(stdout_slice);
     const stderr_slice = try multi_reader.toOwnedSlice(1);
