@@ -11536,6 +11536,51 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
     try std.testing.expectEqualStrings("ExecutionNotFound", failure.get("code").?.string);
 }
 
+test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+
+    var ctx = AskContext.init(alloc, testConfig(), .{
+        .context_registry = test_no_context_registry,
+        .tool_set = builtin_tools.advertisement_set,
+    }, root);
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    // A field toolbox does not take refuses the run, so it is not carried
+    // (`toolbox.carriedCall`), yet its URL shows as a direct fetch's does.
+    const calls = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"http://alice:hunter2@example.com/a\\\"}\",\"note\":1}",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    for (calls) |arguments| {
+        try recordToolCallRejected(@ptrCast(&ctx), arena_state.allocator(), .{
+            .id = "toolbox-fetch",
+            .name = "toolbox",
+            .arguments_json = arguments,
+        }, "toolbox does not take the field \"note\"", null, null);
+    }
+
+    const records = try takeToolCallRecords(&ctx, alloc);
+    const result = PromptRunResult{
+        .exit_code = 1,
+        .assistant_output = try alloc.dupe(u8, ""),
+        .tool_calls = records,
+    };
+    defer result.deinit(alloc);
+    const rendered = try renderFinalJsonResult(alloc, result);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "example.com") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "hunter2") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "alice") == null);
+}
+
 test "fx ask JSON preserves shell action and runtime error identity" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
