@@ -3178,13 +3178,16 @@ prompt back in the input box):
   smaller one, so each caller finds its own first page in it. When the
   file is missing, damaged, older, or names another index file, or rows
   past the boundary could fill the page or share its last row's time, the
-  caller lists. A full listing whose
-  writes the store took writes the file after its repairs; fx's own
+  caller lists, and the trace says why (`recent_file_unused`). A full
+  listing writes the file after its repairs, also when the store refused
+  one of them, as while another fx holds `index.lock`: the file takes no
+  lock, and a reader checks each row it shows against its log. fx's own
   rewrite of the index writes it for the new file; an append under
   `index.lock` folds its new lines into it once they pass 32 KiB, so many
   windows never push a reader past its bound. Writers write under a fresh
   name in `.tmp` and rename, unsynced: a kill leaves the old file, and a
-  temporary file is swept with `.tmp`'s other entries. The file is
+  temporary file is swept with `.tmp`'s other entries. A write that
+  fails is traced (`recent_file_not_written`) and leaves the old file. The file is
   derived: stable 0.0.20 lists only folders in the root and sweeps only
   `.tmp` and `.trash`, so it ignores the file, and when it writes the
   index, the stamp sends a reader to the index until a listing writes
