@@ -5363,6 +5363,7 @@ const TestAuth = struct {
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
     provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
+    preparation_cancelled: bool = false,
 
     pub fn providerPreparationPending(self: *const TestAuth) bool {
         return self.provider_preparation != null;
@@ -5370,6 +5371,19 @@ const TestAuth = struct {
 
     pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
         return self.provider_preparation;
+    }
+
+    fn cancelProviderPreparation(self: *TestAuth) bool {
+        if (self.provider_preparation == null) return false;
+        self.preparation_cancelled = true;
+        return true;
+    }
+
+    fn takeCancelledProviderPreparation(self: *TestAuth) bool {
+        if (!self.preparation_cancelled) return false;
+        self.preparation_cancelled = false;
+        self.provider_preparation = null;
+        return true;
     }
 
     fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
@@ -7217,6 +7231,27 @@ test "a prompt waits while a provider or team switch the person started prepares
         try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
         try std.testing.expect(!app.auth.picker_opened);
         try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+    }
+}
+
+test "a screen change cancels a provider switch still preparing, with a notice, and leaves a team change" {
+    const cases = [_]struct { kind: ?auth_runtime.ProviderPreparationKind, cancels: bool }{
+        .{ .kind = .provider, .cancels = true },
+        // A team change is the app's, not the leaving screen's.
+        .{ .kind = .team, .cancels = false },
+        .{ .kind = null, .cancels = false },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.provider_preparation = case.kind;
+
+        Runtime(TestApp).dropPreparationForScreenChange(&app, (&app).agent());
+
+        const left: ?auth_runtime.ProviderPreparationKind = if (case.cancels) null else case.kind;
+        try std.testing.expectEqual(left, app.auth.provider_preparation);
+        try std.testing.expectEqual(@as(usize, if (case.cancels) 1 else 0), app.notice_write_count);
+        try std.testing.expectEqual(case.cancels, std.mem.find(u8, app.transcript.items, "Provider not changed: you left this chat") != null);
     }
 }
 
