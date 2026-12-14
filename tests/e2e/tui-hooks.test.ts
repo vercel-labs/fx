@@ -316,19 +316,20 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "/trust inside fx's own agent is refused, and trusts no .mcp.json server, with hooks off",
+  "/trust inside fx's own agent is refused, and trusts no .fx/mcp.json server, with hooks off",
   async () => {
     const fixture = makeFixture();
     const settingsFile = join(fixture.home, ".fx", "settings.json");
     writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
-    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    mkdirSync(join(fixture.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
     const gateway = startFakeGateway([], { models: () => catalog });
     const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
 
     await session.sendText("/trust");
     await session.waitForText("/trust needs a person, so it does not run inside fx's own agent.", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
-    // No folder entry, so no server of .mcp.json is trusted.
+    // No folder entry, so no server of .fx/mcp.json is trusted.
     expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
   },
   TEST_TIMEOUT,
@@ -340,7 +341,8 @@ test.skipIf(!tmuxAvailable())(
     const fixture = makeFixture();
     const settingsFile = join(fixture.home, ".fx", "settings.json");
     writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
-    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    mkdirSync(join(fixture.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
     const gateway = startFakeGateway([], { models: () => catalog });
     const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
     const refusal = "/mcp approve needs a person, so it does not run inside fx's own agent.";

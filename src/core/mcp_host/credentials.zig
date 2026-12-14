@@ -54,7 +54,7 @@ const max_store_bytes: usize = 1024 * 1024;
 
 pub const Backend = enum { keychain, file };
 
-/// What a credential is saved under. A server from a workspace's `.mcp.json`
+/// What a credential is saved under. A server from a workspace's `.fx/mcp.json`
 /// has its own, kept apart from the profile's and from other workspaces'
 ///: `workspace` is that workspace's root, null for every other server.
 pub const Key = struct {
@@ -530,7 +530,7 @@ fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
 const Entry = struct {
     name: []u8,
     url: []u8,
-    /// The workspace a `.mcp.json` server's credential belongs to; null for others.
+    /// The workspace a `.fx/mcp.json` server's credential belongs to; null for others.
     workspace: ?[]u8 = null,
     /// The mod a `.mod` server's credential belongs to; null for others.
     mod_name: ?[]u8 = null,

@@ -459,8 +459,9 @@ describe("shared MCP servers", () => {
     const repos = ["alpha", "beta"].map((name) => {
       const repo = join(root.root, name);
       mkdirSync(repo, { recursive: true });
+      mkdirSync(join(repo, ".fx"), { recursive: true });
       writeFileSync(
-        join(repo, ".mcp.json"),
+        join(repo, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             fixture: {

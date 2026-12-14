@@ -12869,7 +12869,8 @@ describe("acp: model-independent", () => {
     writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: profile }));
     if (options.project) {
       // The session's own project servers, each approved, so they would run.
-      writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: options.project }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(root.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: options.project }));
       writeFileSync(
         join(root.home, ".fx", "settings.json"),
         JSON.stringify({ workspaces: { [root.workspace]: { enabledMcpjsonServers: Object.keys(options.project) } } }),
@@ -13001,8 +13002,9 @@ describe("acp: model-independent", () => {
           workspaces: { [root.external]: { enabledMcpjsonServers: ["project"] } },
         }),
       );
+      mkdirSync(join(root.external, ".fx"), { recursive: true });
       writeFileSync(
-        join(root.external, ".mcp.json"),
+        join(root.external, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             project: {
@@ -13806,8 +13808,9 @@ describe("acp: model-independent", () => {
       const root = createIsolatedRoot("fx-acp-project-mcp-");
       const pidPath = join(root.root, "project-mcp.pid");
       const wirePath = join(root.root, "project-mcp-wire.jsonl");
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
       writeFileSync(
-        join(root.workspace, ".mcp.json"),
+        join(root.workspace, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             fixture: {
@@ -13898,8 +13901,9 @@ describe("acp: model-independent", () => {
       // A path relative to the project: it only resolves when the server starts there.
       mkdirSync(join(root.workspace, "tools"), { recursive: true });
       writeFileSync(join(root.workspace, "tools", "server.mjs"), `import ${JSON.stringify(MCP_STDIO_FIXTURE)};\n`);
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
       writeFileSync(
-        join(root.workspace, ".mcp.json"),
+        join(root.workspace, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             fixture: {
@@ -13946,8 +13950,9 @@ describe("acp: model-independent", () => {
       const firstPid = join(root.root, "primary-first.pid");
       const secondPid = join(root.root, "primary-second.pid");
       const projectPid = join(root.root, "project-collision.pid");
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
       writeFileSync(
-        join(root.workspace, ".mcp.json"),
+        join(root.workspace, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             fixture: {
@@ -14031,8 +14036,9 @@ describe("acp: model-independent", () => {
           },
         }),
       );
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
       writeFileSync(
-        join(root.workspace, ".mcp.json"),
+        join(root.workspace, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             fixture: {

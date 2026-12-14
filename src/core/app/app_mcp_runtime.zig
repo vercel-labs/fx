@@ -1520,12 +1520,12 @@ pub const State = struct {
     }
 };
 
-pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
+pub const startup_trust_notice = "This repo contains .fx/mcp.json – it's ignored until you trust this folder. Run /trust.";
 
 pub const TrustRefusal = enum { special_folder, no_servers };
 
 /// Why `/trust` does nothing for the MCP servers of `workspace_root`: fx does not trust the folder as a whole (the
-/// rule `fx hook trust` keeps too), or its .mcp.json has no servers.
+/// rule `fx hook trust` keeps too), or its .fx/mcp.json has no servers.
 pub fn trustRefusal(
     workspace_root: []const u8,
     home: ?[]const u8,
@@ -1544,7 +1544,7 @@ fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
     return false;
 }
 
-/// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
+/// Whether the .fx/mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
 /// loads the change in the background, as for /mcp; nothing waits for that reload, which also pins the mods and can
 /// wait seconds on a pin another fx holds.
 pub fn hasProjectServers(app: anytype) bool {
@@ -1568,7 +1568,7 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
     return false;
 }
 
-/// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
+/// `/trust` for a folder whose hooks need no trust: trusts the servers of its .fx/mcp.json in one step.
 pub fn trustFolder(app: anytype) !void {
     if (try hooks_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
         try writeTrustRefusal(app, .special_folder);
@@ -1581,7 +1581,7 @@ pub fn trustFolder(app: anytype) !void {
     try trustProjectServers(app);
 }
 
-/// Trusts every server in the folder's .mcp.json, and says so.
+/// Trusts every server in the folder's .fx/mcp.json, and says so.
 pub fn trustProjectServers(app: anytype) !void {
     try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
 }
@@ -1592,7 +1592,7 @@ pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
         .tone = .neutral,
         .body = switch (refusal) {
             .special_folder => "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
-            .no_servers => "This folder's .mcp.json has no servers to trust.",
+            .no_servers => "This folder's .fx/mcp.json has no servers to trust.",
         },
     }, true);
 }
@@ -1620,7 +1620,7 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
     try app.writeDomainNotice(.{
         .topic = "mcp",
         .tone = .neutral,
-        .body = "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+        .body = "Trusted this folder. fx starts the servers in its .fx/mcp.json now, and servers added later when fx next starts.",
     }, true);
 }
 
@@ -2108,7 +2108,7 @@ test "the config stamp follows the MCP config files and project choices, and not
     );
     const profile = configStamp(alloc, home, root);
     try std.testing.expect(profile != blank);
-    try writeTestFile(&tmp, "workspace/.mcp.json",
+    try writeTestFile(&tmp, "workspace/.fx/mcp.json",
         \\{"mcpServers":{"p":{"command":"p-server"}}}
     );
     const project = configStamp(alloc, home, root);
@@ -2209,7 +2209,7 @@ test "the host loads again when its config files change outside the session, onc
 
     // A load that fails warns once for the change, not at every check.
     TestLoader.fail = true;
-    try writeTestFile(&tmp, "workspace/.mcp.json",
+    try writeTestFile(&tmp, "workspace/.fx/mcp.json",
         \\{"mcpServers":{"p":{"command":"p-server"}}}
     );
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
@@ -2453,7 +2453,7 @@ test "a change while the config loads loads once more after it, and the UI threa
     try std.testing.expect(!state.takeReload());
 
     // A change the running load may have read too early.
-    try writeTestFile(&dirs.tmp, "workspace/.mcp.json",
+    try writeTestFile(&dirs.tmp, "workspace/.fx/mcp.json",
         \\{"mcpServers":{"p":{"command":"p-server"}}}
     );
     try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
@@ -2500,7 +2500,7 @@ test "a reload a prompt started changes the host only between turns, or once a p
     try std.testing.expectEqual(@as(u32, 1), HeldReload.changed.load(.acquire));
 
     // During a turn, opening /mcp asks for MCP now.
-    try writeTestFile(&dirs.tmp, "workspace/.mcp.json",
+    try writeTestFile(&dirs.tmp, "workspace/.fx/mcp.json",
         \\{"mcpServers":{"p":{"command":"p-server"}}}
     );
     try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .prompt));

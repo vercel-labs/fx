@@ -158,7 +158,7 @@ pub fn duplicateNameMessage(alloc: Allocator, configs: *const OwnedServerConfigs
 pub fn prepare(
     alloc: Allocator,
     configs: *const OwnedServerConfigs,
-    /// The session's workspace, whose `.mcp.json` servers keep their own logins.
+    /// The session's workspace, whose `.fx/mcp.json` servers keep their own logins.
     workspace_root: []const u8,
     questions: elicitation.Capabilities,
     url_completions: ?tool_mcp_runtime.LegacyUrlCompletionSink,

@@ -1,6 +1,6 @@
 // ConfigEdit: the real `fx mcp add`, `remove` and `list --json`, each scenario
 // in its own HOME and workspace, over the files the commands edit: the
-// profile's ~/.fx/mcp.json and the workspace's .mcp.json. The harness records
+// profile's ~/.fx/mcp.json and the workspace's .fx/mcp.json. The harness records
 // what it saw of each command (its outcome from fx's own words, whether the
 // file's bytes changed) and what `list` loads, and checked against
 // ConfigEdit.tla. A test named "guard:" holds on the code before the reader
@@ -9,7 +9,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { artifacts, binary, targetHelpers } from "../lib/context";
 import { fixture, fxEnv, runFx, save, waitFor, type Fixture, type Ran } from "./driver";
 import { checkTrace, type TraceRecord, type Value } from "./trace";
@@ -67,7 +67,7 @@ class Scenario {
   readonly paths: Record<File, string>;
   constructor(name: string, profile: Spec, project: Spec) {
     this.f = fixture(artifacts, name);
-    this.paths = { profile: join(this.f.home, ".fx", "mcp.json"), project: join(this.f.workspace, ".mcp.json") };
+    this.paths = { profile: join(this.f.home, ".fx", "mcp.json"), project: join(this.f.workspace, ".fx/mcp.json") };
     const model = (file: File, spec: Spec) => ({
       st: spec.st,
       // What the misspelled key holds, as the model says it: nothing, a server of NAMES, or another one.
@@ -77,6 +77,7 @@ class Scenario {
       ent: Object.fromEntries(NAMES.map((n) => [n, spec.ent?.[n] ?? "none"])),
     });
     for (const [file, spec] of [["profile", profile], ["project", project]] as const) {
+      if (spec.st !== "absent") mkdirSync(dirname(this.paths[file]), { recursive: true });
       if (spec.st === "broken") writeFileSync(this.paths[file], "{ nope");
       if (spec.st === "ok" || spec.st === "deep") writeFileSync(this.paths[file], JSON.stringify(documentOf(spec)), { mode: file === "profile" ? 0o600 : 0o644 });
     }
@@ -124,7 +125,7 @@ class Scenario {
     const shown = mcp.servers.filter((server) => server.source === source && NAMES.includes(server.name)).map((server) => server.name).sort();
     const noted = mcp.configuration_issues
       .flatMap((issue) => {
-        const found = /^(~\/\.fx\/mcp\.json|\.mcp\.json) server '([^']+)' was skipped/.exec(issue);
+        const found = /^(~\/\.fx\/mcp\.json|\.fx\/mcp\.json) server '([^']+)' was skipped/.exec(issue);
         return found && (found[1] === "~/.fx/mcp.json") === (file === "profile") ? [found[2]!] : [];
       })
       .sort();
@@ -279,7 +280,7 @@ test("guard: an entry the reader skips, already in the file, doesn't stop an add
   await s.verify();
 }, 240_000);
 
-test("the profile refuses an entry the reader skips and one only .mcp.json loads; .mcp.json refuses only the first", async () => {
+test("the profile refuses an entry the reader skips and one only .fx/mcp.json loads; .fx/mcp.json refuses only the first", async () => {
   const s = new Scenario("config-edit-refuses", NONE, NONE);
   await s.add("profile", "a", "bad");
   await s.add("profile", "b", "auth");
@@ -291,7 +292,7 @@ test("the profile refuses an entry the reader skips and one only .mcp.json loads
   await s.verify();
 }, 240_000);
 
-test("a profile whose servers key looks misspelled is never rewritten by add or remove, and .mcp.json is not affected", async () => {
+test("a profile whose servers key looks misspelled is never rewritten by add or remove, and .fx/mcp.json is not affected", async () => {
   const s = new Scenario("config-edit-typo", { st: "ok", ent: { a: "ok" }, typo: "key" }, EMPTY);
   await s.add("profile", "b", "ok");
   await s.remove("profile", "a");
@@ -405,17 +406,18 @@ test("fault: add and remove fail cleanly when the project folder is read-only, o
   const s = new Scenario("config-edit-fault", { st: "ok", ent: { a: "ok" } }, { st: "ok", ent: { a: "ok" } });
   const before = sha(s.paths.project);
 
-  // The workspace folder is read-only: the project file can't be replaced. (fx makes ~/.fx private again itself, so only .mcp.json shows this.)
-  chmodSync(s.f.workspace, 0o500);
+  // The project's .fx folder is read-only: the project file can't be replaced. (fx makes ~/.fx private again itself, so only .fx/mcp.json shows this.)
+  const projectFolder = dirname(s.paths.project);
+  chmodSync(projectFolder, 0o500);
   try {
     const add = await s.run(["mcp", "add", "--no-login", "--project", "web", OK_URL]);
     expect(add.code, `${add.stdout}${add.stderr}`).toBe(1);
-    expect(add.stderr).toStartWith("Couldn't add web to .mcp.json: ");
+    expect(add.stderr).toStartWith("Couldn't add web to .fx/mcp.json: ");
     const remove = await s.run(["mcp", "remove", "--project", "a"]);
     expect(remove.code).toBe(1);
-    expect(remove.stderr).toStartWith("Couldn't remove a from .mcp.json: ");
+    expect(remove.stderr).toStartWith("Couldn't remove a from .fx/mcp.json: ");
   } finally {
-    chmodSync(s.f.workspace, 0o700);
+    chmodSync(projectFolder, 0o700);
   }
   expect(sha(s.paths.project)).toBe(before);
 
@@ -562,7 +564,7 @@ test("status skips a bad entry of the profile with a note, and still shows its g
   await s.verify();
 }, 240_000);
 
-test("status skips what each file's reader skips: an Authorization header is skipped from the profile and loads from .mcp.json (trace ACCEPTED)", async () => {
+test("status skips what each file's reader skips: an Authorization header is skipped from the profile and loads from .fx/mcp.json (trace ACCEPTED)", async () => {
   const s = new Scenario("config-edit-inspect-classes", { st: "ok", ent: { a: "auth", b: "ok", c: "bad" } }, { st: "ok", ent: { a: "auth", b: "bad" } });
   expect(await s.inspect("profile")).toEqual({ shown: ["b"], noted: ["a", "c"] });
   expect(await s.inspect("project")).toEqual({ shown: ["a"], noted: ["b"] });

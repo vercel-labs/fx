@@ -57,7 +57,7 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Servers,    \* server names
-    Project,    \* those from ./.mcp.json, which start waiting for approval
+    Project,    \* those from ./.fx/mcp.json, which start waiting for approval
     Reachable,  \* those whose command starts and answers
     NeedsAuth,  \* reachable HTTP servers that answer 401 until a sign-in
     MaxReloads, \* bound on config changes, each loaded by at most one reload

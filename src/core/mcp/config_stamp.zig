@@ -1,5 +1,5 @@
 //! The stamp of what decides the MCP servers fx runs in a workspace: the profile's `mcp.json`, the project's
-//! `.mcp.json`, the project servers the user approved or rejected, and the installed mods. A load takes it part by
+//! `.fx/mcp.json`, the project servers the user approved or rejected, and the installed mods. A load takes it part by
 //! part, of the bytes it read (`builtins/mcp.zig` `loadNativeConfigsStamped`), and a check takes it of the files as
 //! they are now (`builtins/mcp.zig` `configStamp`). The two are equal exactly when the load read what the files hold
 //! now, so a host keeps the stamp of the bytes it was loaded from, never of a later read: a change after the load

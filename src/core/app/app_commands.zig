@@ -4093,7 +4093,7 @@ test "collectMcpHostFacts emits startup trust notice once with empty topic when 
     try std.testing.expectEqualStrings("", app.last_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
     try std.testing.expectEqualStrings(
-        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+        "This repo contains .fx/mcp.json – it's ignored until you trust this folder. Run /trust.",
         app.last_body.items,
     );
 
@@ -4140,7 +4140,7 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
     try std.testing.expectEqualStrings(
-        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+        "Trusted this folder. fx starts the servers in its .fx/mcp.json now, and servers added later when fx next starts.",
         app.notice_body.items,
     );
 
@@ -4167,7 +4167,7 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
     try std.testing.expectEqualStrings(
-        "This folder's .mcp.json has no servers to trust.",
+        "This folder's .fx/mcp.json has no servers to trust.",
         app.notice_body.items,
     );
 }
@@ -4268,7 +4268,7 @@ test "takeStartupTrustNotice emits once on first load and never repeats on reloa
     try state.loadHost(Loader.load, alloc, home, root, registry, .{});
     const first = (try state.takeStartupTrustNotice(alloc, root)) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings(
-        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+        "This repo contains .fx/mcp.json – it's ignored until you trust this folder. Run /trust.",
         first,
     );
     try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));

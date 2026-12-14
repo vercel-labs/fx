@@ -79,8 +79,8 @@ function errorWords(name: string): string {
 // `notice` is what fx prints first, before the command runs.
 async function expectMcpTrustNotSaved(root: Root, why: string, commands: string[], notice = "") {
   const words: Record<string, { kind: string; words: string }> = {
-    trust: { kind: "hook_trust", words: `trusted the hooks, but could not trust the servers in .mcp.json: ${why}` },
-    untrust: { kind: "hook_untrust", words: `took back the hooks' trust, but could not take back the servers in .mcp.json: ${why}` },
+    trust: { kind: "hook_trust", words: `trusted the hooks, but could not trust the servers in .fx/mcp.json: ${why}` },
+    untrust: { kind: "hook_untrust", words: `took back the hooks' trust, but could not take back the servers in .fx/mcp.json: ${why}` },
   };
   const results = [];
   for (const command of commands) {
@@ -289,11 +289,12 @@ describe("fx hook", () => {
     expect(JSON.parse(again.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: false });
   });
 
-  test("untrust after a plain trust takes back the .mcp.json servers, and the settings file stays valid", async () => {
+  test("untrust after a plain trust takes back the .fx/mcp.json servers, and the settings file stays valid", async () => {
     const root = createRoot();
     const settingsFile = join(root.env.FX_HOME!, "settings.json");
     const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
-    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
 
     // No per-server choice first: after trust the folder's entry is the flag alone.
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
@@ -302,7 +303,7 @@ describe("fx hook", () => {
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.stderr).toBe("");
     expect(untrusted.code).toBe(0);
-    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .fx/mcp.json.");
     expect(settings().workspaces?.[root.workspace]).toBeUndefined();
 
     // The file still reads as settings: the hook list and the MCP list work, and docs waits for approval again.
@@ -316,12 +317,13 @@ describe("fx hook", () => {
     expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
   });
 
-  test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
+  test("untrust also takes back the .fx/mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
     const root = createRoot();
     const settingsFile = join(root.env.FX_HOME!, "settings.json");
     const folderSettings = () => JSON.parse(readFileSync(settingsFile, "utf8")).workspaces?.[root.workspace] ?? {};
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
     writeFileSync(
-      join(root.workspace, ".mcp.json"),
+      join(root.workspace, ".fx/mcp.json"),
       JSON.stringify({ mcpServers: { docs: { command: "true" }, other: { command: "true" } } }),
     );
     // The person turned one server off by itself before; that choice is theirs and stays.
@@ -329,12 +331,12 @@ describe("fx hook", () => {
 
     const trusted = await hook(root, ["hook", "trust"]);
     expect(trusted.code).toBe(0);
-    expect(trusted.stdout).toContain("Trusted the servers in .mcp.json.");
+    expect(trusted.stdout).toContain("Trusted the servers in .fx/mcp.json.");
     expect(folderSettings().enableAllProjectMcpServers).toBe(true);
 
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.code).toBe(0);
-    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .fx/mcp.json.");
     expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
     expect(folderSettings().disabledMcpjsonServers).toEqual(["other"]);
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
@@ -599,11 +601,12 @@ describe("fx hook", () => {
     expect(JSON.parse(disabledJson.stdout)).toEqual({ kind: "hook_state", error: lockWords, code: "DurablePathUnsafe" });
   });
 
-  // fx keeps the trust of the servers in .mcp.json in the profile's settings, never in .mcp.json, which is a regular file
+  // fx keeps the trust of the servers in .fx/mcp.json in the profile's settings, never in .fx/mcp.json, which is a regular file
   // in each of these tests. So the words name the path of the settings save that failed.
   test("trust and untrust name the settings file when it is what they cannot save", async () => {
     const root = createRoot();
-    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
     const settingsFile = join(root.env.FX_HOME!, "settings.json");
     rmSync(settingsFile, { force: true });
     mkdirSync(settingsFile);
@@ -614,7 +617,8 @@ describe("fx hook", () => {
 
   test("trust and untrust name the settings save's lock when it is what fails, and settings.json is a normal file", async () => {
     const root = createRoot();
-    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
     const lock = join(root.env.FX_HOME!, "settings.lock");
     mkdirSync(lock);
     const why = `could not lock ${lock} to save the settings: ${errorWords("DurablePathUnsafe")}`;
@@ -630,7 +634,8 @@ describe("fx hook", () => {
   test("trust names fx's folder when the folder is what it cannot save in", async () => {
     // No hook files, so the servers' trust is the only save. fx does not save its settings through a link to its folder.
     const root = createRoot({ hooks: {} });
-    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
     const link = join(dirname(root.env.FX_HOME!), "profile-link");
     symlinkSync(root.env.FX_HOME!, link);
     root.env.FX_HOME = link;
@@ -726,7 +731,7 @@ describe("fx hook", () => {
       ["list", "List the hooks for this workspace and whether each runs"],
       ["show ID", "Show one hook: its event, matcher, command, file, and trust"],
       ["trust", "Trust this folder's hooks and your own new or changed hook files, after a list of each hook"],
-      ["untrust", "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again"],
+      ["untrust", "Remove this folder's trust, so its hooks and the servers in .fx/mcp.json wait for trust again"],
       ["enable ID", "Let a disabled hook run again in this workspace"],
       ["disable ID", "Stop a hook from running in this workspace"],
       ["test EVENT", "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run"],

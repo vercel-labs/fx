@@ -53,7 +53,8 @@ export function writeProfile(f: Fixture, servers: Record<string, unknown>) {
   writeFileSync(join(f.home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2), { mode: 0o600 });
 }
 export function writeProject(f: Fixture, servers: Record<string, unknown>) {
-  writeFileSync(join(f.workspace, ".mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2));
+  mkdirSync(join(f.workspace, ".fx"), { recursive: true });
+  writeFileSync(join(f.workspace, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2));
 }
 
 // ---- sign-in against the fake HTTP server ----

@@ -21,7 +21,8 @@ await writeFile(join(runtimeWorkspace, ".fx.json"), `${JSON.stringify({ context:
 await mkdir(join(runtimeHome, ".fx"));
 await writeFile(join(runtimeHome, ".fx", "settings.json"), `${JSON.stringify({ ...routing, review_model: "openai/test-review-model" })}\n`);
 await writeFile(join(runtimeWorkspace, "AGENTS.md"), `# Context\n\n${workspaceMarker}\n`);
-await writeFile(join(runtimeWorkspace, ".mcp.json"), `${JSON.stringify({
+await mkdir(join(runtimeWorkspace, ".fx"), { recursive: true });
+await writeFile(join(runtimeWorkspace, ".fx/mcp.json"), `${JSON.stringify({
   mcpServers: {
     forbidden: {
       command: "/bin/sh",

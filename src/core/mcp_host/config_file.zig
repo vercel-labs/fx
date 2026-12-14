@@ -1,4 +1,4 @@
-//! `~/.fx/mcp.json` and `.mcp.json` edited in place. `add` and
+//! `~/.fx/mcp.json` and `.fx/mcp.json` edited in place. `add` and
 //! `remove` change one entry of the file's JSON tree, so keys fx doesn't
 //! know, the other top-level keys, the order, the spelling, and the text of
 //! numbers all stay as written. `update` writes only what fx's own reader
@@ -15,7 +15,7 @@ const Allocator = std.mem.Allocator;
 const json = std.json;
 
 /// Which file is edited: the profile reads `mcp` or `mcpServers`, a
-/// project's `.mcp.json` only `mcpServers`.
+/// project's `.fx/mcp.json` only `mcpServers`.
 pub const File = enum { profile, project };
 
 pub const Pair = struct { key: []const u8, value: []const u8 };
@@ -139,7 +139,7 @@ fn refusalOf(alloc: Allocator, file: File, before: ?[]const u8, after: []const u
 }
 
 /// The profile's misspelled servers key, found by reading every key; null for
-/// `.mcp.json`, whose keys fx doesn't check, and for a file that isn't there.
+/// `.fx/mcp.json`, whose keys fx doesn't check, and for a file that isn't there.
 fn misspelledIn(alloc: Allocator, file: File, text: ?[]const u8) Allocator.Error!?project_config.MisspelledKey {
     if (file != .profile) return null;
     return project_config.misspelledKey(alloc, text orelse return null);
@@ -183,7 +183,7 @@ pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []co
 
 /// The most of an MCP config file `read` takes, and the most an edit writes:
 /// a file of exactly this size is read, and a larger one fails with
-/// StreamTooLong. It is the `.mcp.json` reader's own limit.
+/// StreamTooLong. It is the `.fx/mcp.json` reader's own limit.
 pub const max_read_bytes: usize = workspace_config.max_config_bytes;
 
 /// The file's text, or null when it doesn't exist; owned by `alloc`. A path
@@ -225,11 +225,12 @@ fn profileDir(profile_path: []const u8) !io_mod.VerifiedDir {
     return io_mod.openOrCreateVerifiedPrivateDir(&enclosing, std.Io.Dir.path.basename(parent));
 }
 
-/// A project's `.mcp.json` is shared, so it keeps its mode.
+/// A project's `.fx/mcp.json` is shared, so it keeps its mode.
 fn write(alloc: Allocator, file: File, path: []const u8, text: []const u8) !void {
     switch (file) {
         .profile => try replaceProfile(alloc, path, text),
         .project => {
+            try openProjectFolder(path);
             // A link isn't replaced, which forks the file it points to, nor
             // followed, which could write outside the project.
             // The profile's own replace refuses one too.
@@ -239,6 +240,25 @@ fn write(alloc: Allocator, file: File, path: []const u8, text: []const u8) !void
             try io_mod.writeFileAtomic(alloc, path, text);
         },
     }
+}
+
+/// Makes the project's `.fx` folder when it is missing. A linked `.fx` is
+/// refused, as the reader refuses it, since following it could write outside
+/// the project.
+fn openProjectFolder(path: []const u8) !void {
+    const folder = std.Io.Dir.path.dirname(path) orelse return error.McpConfigPathInvalid;
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), folder, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.Io.Dir.cwd().createDir(io_mod.getIo(), folder, .default_dir) catch |create_err| switch (create_err) {
+                error.PathAlreadyExists => return openProjectFolder(path),
+                else => return create_err,
+            };
+            return;
+        },
+        else => return err,
+    };
+    if (stat.kind == .sym_link) return error.Linked;
+    if (stat.kind != .directory) return error.NotDir;
 }
 
 fn parse(a: Allocator, text: ?[]const u8) Error!json.Value {
@@ -429,8 +449,9 @@ test "update leaves a file nested past the limit as it was" {
     defer alloc.free(home);
     const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
     defer alloc.free(profile);
-    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, "workspace", project_config.project_file });
     defer alloc.free(project);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const deep = try nestedFile(alloc, 300);
     defer alloc.free(deep);
 
@@ -481,7 +502,7 @@ test "a linked config file is never edited, whether a symlink or a hard link" {
         .{ .name = "hard.json", .want = .linked },
         .{ .name = "plain.json", .want = .written },
         .{ .name = "missing.json", .want = .written },
-        .{ .name = "no-dir/mcp.json", .want = .no_dir },
+        .{ .name = "no-dir/.fx/mcp.json", .want = .no_dir },
     }) |case| {
         const path = try std.Io.Dir.path.join(alloc, &.{ root, case.name });
         defer alloc.free(path);
@@ -693,8 +714,9 @@ test "update writes what the reader loads, and a refused change writes nothing" 
     defer alloc.free(home);
     const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
     defer alloc.free(profile);
-    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, "workspace", project_config.project_file });
     defer alloc.free(project);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
     // A missing profile stays missing when the first add is refused.
     const refused = try update(alloc, profile, .profile, profile, .{ .add = .{ .name = "web", .entry = bad_entry } });
@@ -706,7 +728,7 @@ test "update writes what the reader loads, and a refused change writes nothing" 
     const before = (try read(alloc, profile)).?;
     defer alloc.free(before);
 
-    // An Authorization header is the profile's to refuse and .mcp.json's to take.
+    // An Authorization header is the profile's to refuse and .fx/mcp.json's to take.
     const auth = try update(alloc, profile, .profile, profile, .{ .add = .{ .name = "authd", .entry = authorized } });
     try testing.expectEqual(project_config.EntryProblem.authorization, try refusedEntry(auth));
     try testing.expect(try update(alloc, profile, .project, project, .{ .add = .{ .name = "authd", .entry = authorized } }) == .added);
@@ -724,15 +746,17 @@ test "update edits a file of exactly max_read_bytes, and refuses an edit that wo
     defer alloc.free(home);
     const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
     defer alloc.free(profile);
-    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, "workspace", project_config.project_file });
     defer alloc.free(project);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const head = "{\"mcpServers\":{\"a\":{\"command\":\"x\"}},\"pad\":\"";
     const full = try alloc.alloc(u8, max_read_bytes);
     defer alloc.free(full);
     @memcpy(full[0..head.len], head);
     @memset(full[head.len .. full.len - 2], 'x');
     @memcpy(full[full.len - 2 ..], "\"}");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = full });
+    try tmp.dir.createDirPath(io, "workspace/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.fx/mcp.json", .data = full });
 
     const grown = try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } });
     try testing.expect(grown == .refused and grown.refused == .too_large);
@@ -756,7 +780,8 @@ test "update edits a file of exactly max_read_bytes, and refuses an edit that wo
     try compact.appendSlice(alloc, "{\"mcpServers\":{\"a\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\"},\"b\":{\"command\":\"x\"}},\"pad\":[0");
     while (compact.items.len < max_read_bytes / 2) try compact.appendSlice(alloc, ",0");
     try compact.appendSlice(alloc, "]}");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = compact.items });
+    try tmp.dir.createDirPath(io, "workspace/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.fx/mcp.json", .data = compact.items });
     const kept = try update(alloc, profile, .project, project, .{ .remove = "a" });
     try testing.expect(kept == .refused and kept.refused == .too_large);
     const unchanged = (try read(alloc, project)).?;
@@ -773,8 +798,9 @@ test "update writes an add whose result is exactly max_read_bytes, and refuses o
     defer alloc.free(home);
     const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
     defer alloc.free(profile);
-    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, "workspace", project_config.project_file });
     defer alloc.free(project);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
     // The written file grows byte for byte with the pad, so one dry render
     // finds the pad whose add lands exactly on the limit.
@@ -788,7 +814,8 @@ test "update writes an add whose result is exactly max_read_bytes, and refuses o
         @memcpy(text[0..head.len], head);
         @memset(text[head.len .. text.len - 2], 'x');
         @memcpy(text[text.len - 2 ..], "\"}");
-        try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = text });
+        try tmp.dir.createDirPath(io, "workspace/.fx");
+        try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.fx/mcp.json", .data = text });
         const updated = try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } });
         const after = (try read(alloc, project)).?;
         defer alloc.free(after);
@@ -838,9 +865,10 @@ test "update never rewrites a profile whose servers key looks misspelled, and re
     try testing.expectEqualStrings("MCP-Servers", (try refusedKey(named)).key());
     try testing.expectEqualStrings("mcp", (try refusedKey(named)).real());
 
-    // .mcp.json has no such check.
-    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    // .fx/mcp.json has no such check.
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, "workspace", project_config.project_file });
     defer alloc.free(project);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     try write(alloc, .project, project, "{\"servers\":{\"b\":{\"command\":\"y\"}}}");
     try testing.expect(try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } }) == .added);
 }
@@ -858,7 +886,7 @@ const fuzz_env_names = [_][]const u8{ "K", "1X", "BAD NAME", "" };
 const fuzz_names = [_][]const u8{ "a", "web", "x-1", "s_2" };
 const fuzz_typo_keys = [_][]const u8{ "servers", "mcp_servers", "MCP-Servers", "mcpserver", "ModelContextProtocol", "notes", "mcp" };
 
-/// A profile or `.mcp.json` text: some unrelated top-level keys, the real
+/// A profile or `.fx/mcp.json` text: some unrelated top-level keys, the real
 /// servers key (or none), and a key that may or may not be a misspelling.
 fn fuzzBefore(a: Allocator, smith: *std.testing.Smith) Allocator.Error!?[]const u8 {
     if (smith.valueRangeAtMost(u8, 0, 5) == 0) return null;
@@ -928,7 +956,7 @@ fn writeTempFile(tmp: *testing.TmpDir, sub_path: []const u8, text: []const u8) !
 
 /// Whether fx's own loaders load `name` from `text`, written where they read it: the
 /// profile through `loadNativeConfigs`, which fx runs at start (with a folder of its
-/// own as HOME), and a project's `.mcp.json` through `workspace_config.load`, with
+/// own as HOME), and a project's `.fx/mcp.json` through `workspace_config.load`, with
 /// the server approved. A server held back only for a variable that isn't set counts
 /// as loaded: the loader says why in a note, and `add` saves such a server.
 fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !bool {
@@ -954,7 +982,7 @@ fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !b
             return loadedOrHeld(loaded.configs.items, loaded.diagnostics.items, name);
         },
         .project => {
-            try writeTempFile(&tmp, ".mcp.json", text);
+            try writeTempFile(&tmp, ".fx/mcp.json", text);
             var approved = [_][]u8{@constCast(name)};
             var result = workspace_config.load(a, root, .workspace, .{ .approved = &approved }) catch return false;
             defer result.deinit(a);
@@ -1048,7 +1076,7 @@ test "an add the reader's check accepts is loaded by the reader's own entry poin
         // A profile with servers and a misspelled key beside them, and an address with an
         // Authorization header from a variable.
         fuzz_seed.encode(&.{ yes, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, yes, .{ .int = 1 }, .{ .int = 0 }, yes, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 0 } }),
-        // No .mcp.json yet, and a command with arguments and a variable that are not all valid,
+        // No .fx/mcp.json yet, and a command with arguments and a variable that are not all valid,
         // beside a file nested 256 deep.
         fuzz_seed.encode(&.{ no, .{ .int = 0 }, .{ .int = 0 }, no, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 6 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 5 }, .{ .int = 0 }, .{ .int = 8 } }),
         // A profile of 80 other keys, servers under "mcp", and a wide misspelled key, and an address
@@ -1057,6 +1085,31 @@ test "an add the reader's check accepts is loaded by the reader's own entry poin
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzAddReaderAgree, &seeds);
     try std.testing.fuzz({}, fuzzAddReaderAgree, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_add_reader_agree.*) });
+}
+
+test "a project write makes the .fx folder, and refuses a linked one without writing through it" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "fresh");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.createDirPath(io, "linked");
+    try tmp.dir.symLink(io, "../elsewhere", "linked/.fx", .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const fresh = try std.Io.Dir.path.join(alloc, &.{ root, "fresh", project_config.project_file });
+    defer alloc.free(fresh);
+    try write(alloc, .project, fresh, "{}");
+    const written = (try read(alloc, fresh)).?;
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("{}", written);
+
+    const linked = try std.Io.Dir.path.join(alloc, &.{ root, "linked", project_config.project_file });
+    defer alloc.free(linked);
+    try std.testing.expectError(error.Linked, write(alloc, .project, linked, "{}"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/mcp.json", .{}));
 }
 
 test "project config write and read return NotDir when parent or ancestor is a regular file" {
@@ -1070,11 +1123,11 @@ test "project config write and read return NotDir when parent or ancestor is a r
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
 
-    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", ".mcp.json" });
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", ".fx/mcp.json" });
     defer alloc.free(missing_path);
     try std.testing.expectEqual(@as(?[]u8, null), try read(alloc, missing_path));
 
-    const project_path = try std.Io.Dir.path.join(alloc, &.{ root, "project", ".mcp.json" });
+    const project_path = try std.Io.Dir.path.join(alloc, &.{ root, "project", ".fx/mcp.json" });
     defer alloc.free(project_path);
     try write(alloc, .project, project_path, "{\"mcpServers\":{}}");
     const loaded = (try read(alloc, project_path)).?;
@@ -1082,12 +1135,12 @@ test "project config write and read return NotDir when parent or ancestor is a r
     try std.testing.expectEqualStrings("{\"mcpServers\":{}}", loaded);
 
     // Use failing_allocator so write() must reject at statFile rather than falling through to writeFileAtomic.
-    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", ".mcp.json" });
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", ".fx/mcp.json" });
     defer alloc.free(parent_blocked);
     try std.testing.expectError(error.NotDir, write(std.testing.failing_allocator, .project, parent_blocked, "{}"));
     try std.testing.expectError(error.NotDir, read(alloc, parent_blocked));
 
-    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", ".mcp.json" });
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", ".fx/mcp.json" });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectError(error.NotDir, write(std.testing.failing_allocator, .project, ancestor_blocked, "{}"));
     try std.testing.expectError(error.NotDir, read(alloc, ancestor_blocked));

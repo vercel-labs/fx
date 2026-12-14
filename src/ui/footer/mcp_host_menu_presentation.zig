@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const menu = @import("../../core/mcp_host/menu.zig");
+const project_config = @import("../../core/mcp/project_config.zig");
 const verbs = @import("../../core/mcp_host/verbs.zig");
 const status_words = @import("../../core/mcp_host/status_words.zig");
 const menu_frame = @import("menu_frame.zig");
@@ -75,7 +76,7 @@ pub const Projection = struct {
     sign_in_url: ?[]const u8 = null,
     /// The project config file, as shown. The profile file is named by
     /// `profile_paths.displayText`.
-    project_file: []const u8 = ".mcp.json",
+    project_file: []const u8 = project_config.project_file,
     /// The phase of fx's animation, which blinks the working marker of a
     /// server that loads.
     marker_phase: i16 = 0,

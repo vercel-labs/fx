@@ -2064,8 +2064,9 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
           },
         })}\n`,
       );
+      mkdirSync(join(repo, ".fx"), { recursive: true });
       writeFileSync(
-        join(repo, ".mcp.json"),
+        join(repo, ".fx/mcp.json"),
         `${JSON.stringify({
           mcpServers: {
             project: {
@@ -2170,7 +2171,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   );
 
   const TRUST_LINE =
-    "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
+    "This repo contains .fx/mcp.json – it's ignored until you trust this folder. Run /trust.";
 
   function writeTrustRepo(repo: string, pidPath: string, wireLogPath: string): void {
     mkdirSync(repo);
@@ -2179,8 +2180,9 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   }
 
   function writeTrustMcpJson(repo: string, pidPath: string, wireLogPath: string): void {
+    mkdirSync(join(repo, ".fx"), { recursive: true });
     writeFileSync(
-      join(repo, ".mcp.json"),
+      join(repo, ".fx/mcp.json"),
       `${JSON.stringify({
         mcpServers: {
           project: {
@@ -2227,7 +2229,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   }
 
   test(
-    "a repo's .mcp.json waits for /trust, which starts it and is remembered",
+    "a repo's .fx/mcp.json waits for /trust, which starts it and is remembered",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-remember-")));
       const home = realpathSync(createIsolatedTestHome());
@@ -2268,7 +2270,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         await session.waitForComposer(15_000);
         await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
         const restartGrid = await session.capturePaneGrid();
-        expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");
+        expect(restartGrid.join("\n")).not.toContain("This repo contains .fx/mcp.json");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         expect(readFileSync(restartStderrPath, "utf8")).toBe("");
       } finally {
@@ -2284,7 +2286,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   );
 
   test(
-    "/trust in a folder without .mcp.json servers saves nothing",
+    "/trust in a folder without .fx/mcp.json servers saves nothing",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-no-servers-")));
       const home = realpathSync(createIsolatedTestHome());
@@ -2300,10 +2302,10 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         session = await startTrustSession(repo, home, stderrPath);
         await session.waitForComposer(15_000);
         const grid = await session.capturePaneGrid();
-        expect(grid.join("\n")).not.toContain("This repo contains .mcp.json");
+        expect(grid.join("\n")).not.toContain("This repo contains .fx/mcp.json");
 
         await session.sendText("/trust");
-        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        await session.waitForText("This folder's .fx/mcp.json has no servers to trust.", 15_000);
         expect(trustSaved(settingsPath, repoKey)).toBe(false);
         if (existsSync(settingsPath)) {
           const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
@@ -2323,7 +2325,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   );
 
   test(
-    "/trust reads a .mcp.json added after fx started",
+    "/trust reads a .fx/mcp.json added after fx started",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-added-")));
       const home = realpathSync(createIsolatedTestHome());
@@ -2364,7 +2366,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   );
 
   test(
-    "/trust refuses when .mcp.json was deleted after fx started",
+    "/trust refuses when .fx/mcp.json was deleted after fx started",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-deleted-")));
       const home = realpathSync(createIsolatedTestHome());
@@ -2383,9 +2385,9 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         await session.waitForComposer(15_000);
         await session.waitForText(TRUST_LINE, 15_000);
 
-        rmSync(join(repo, ".mcp.json"));
+        rmSync(join(repo, ".fx/mcp.json"));
         await session.sendText("/trust");
-        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        await session.waitForText("This folder's .fx/mcp.json has no servers to trust.", 15_000);
         expect(trustSaved(settingsPath, repoKey)).toBe(false);
         expect(existsSync(pidPath)).toBe(false);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -2425,8 +2427,9 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(repo);
       execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      mkdirSync(join(repo, ".fx"), { recursive: true });
       writeFileSync(
-        join(repo, ".mcp.json"),
+        join(repo, ".fx/mcp.json"),
         `${JSON.stringify({
           mcpServers: {
             keep: projectServer(keepPidPath, keepWireLogPath),

@@ -42,7 +42,7 @@ SKILL.md's table "Built today and planned" says what works today.
 |---|---|
 | `--global` | The profile, `~/.fx/settings.json` |
 | `--workspace` | This folder's entry in the profile |
-| `--project` | A committed file in the repo, only for commands that write one (`fx mcp` and `.mcp.json`) |
+| `--project` | A committed file in the repo, only for commands that write one (`fx mcp` and `.fx/mcp.json`) |
 
 Removed. `fx mcp --profile` fails with exit 2 and names `--global`. `/allowlist user` and `/allowlist local` are refused with the usage line, which names `global` and `workspace`.
 
