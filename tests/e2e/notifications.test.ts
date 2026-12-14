@@ -448,9 +448,10 @@ function heldReply() {
 async function withSubagentRun(
   respond: (body: string) => Response | Promise<Response>,
   run: (session: TmuxSession, trace: () => string) => Promise<void>,
+  options: { permissionMode?: string; gateway?: Parameters<typeof startDynamicFakeGateway>[1] } = {},
 ) {
   const fixture = createNotificationRoot();
-  const gateway = startDynamicFakeGateway(respond);
+  const gateway = startDynamicFakeGateway(respond, options.gateway);
   const tracePath = join(fixture.root, "trace.log");
   const stderrPath = join(fixture.root, "stderr.log");
   writeFileSync(stderrPath, "");
@@ -462,7 +463,7 @@ async function withSubagentRun(
       cwd: fixture.workspace,
       env: {
         ...notificationEnv(fixture.home, gateway, tracePath),
-        FX_PERMISSION_MODE: "full-access",
+        FX_PERMISSION_MODE: options.permissionMode ?? "full-access",
         FX_TRACE_SCOPES: "notifications,program_status",
       },
       stderrPath,
@@ -572,6 +573,47 @@ test.skipIf(!tmuxAvailable())(
       const final = await endOneMoreTurn(session, trace);
       // One sound for the run with the subagent, one for the turn after it.
       expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+    });
+  },
+  TIMEOUT * 4,
+);
+
+// The safety reviewer's answer when it refuses the request, so no review completes.
+function reviewerRefuses(): Response {
+  return new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401, headers: { "content-type": "application/json" } });
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent's approval that its parent answers plays no attention sound",
+  async () => {
+    let childAsked = false;
+    await withSubagentRun((body) => {
+      if (!isMainRequest(body)) {
+        if (body.includes('"child_cmd"')) return sseText("child_done", "CHILD_DONE");
+        childAsked = true;
+        return sseToolCalls([{ id: "child_cmd", tool: "shell", input: { request: { action: "run", command: "curl -s -m 1 http://127.0.0.1:9/ || true" } } }]);
+      }
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      // Main answers its subagent's approval itself.
+      if (latest.includes("I wait for your approval")) {
+        return sseToolCalls([{ id: `main_deny_${body.length}`, tool: "subagent", input: { request: { action: "deny", agent: "worker", message: "Not needed." } } }]);
+      }
+      if (!body.includes('"main_sub"')) return sseToolCalls([messageSubagent("main_sub", "worker", "WORK_TASK")]);
+      return sseText(`main_reply_${body.length}`, `MAIN_REPLY_${body.length}`);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await session.waitForPane((pane) => pane.includes("worker finished"), TIMEOUT);
+      expect(childAsked).toBe(true);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      expect(traceLines(final, "sound play kind=attention_required")).toEqual([]);
+      // One sound for the run with the subagent, one for the turn after it.
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+    }, {
+      permissionMode: "auto",
+      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
     });
   },
   TIMEOUT * 4,

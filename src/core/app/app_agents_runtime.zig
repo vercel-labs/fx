@@ -3537,6 +3537,16 @@ pub fn Runtime(comptime App: type) type {
             return run.turn != null and run.startedByParent();
         }
 
+        /// Whether `agent`'s open approval waits on the person: an
+        /// instance's always does, and a subagent's unless its parent answers
+        /// it (`parentRoutedApproval`).
+        pub fn approvalWaitsOnPerson(app: *App, agent: *const agents.Agent) bool {
+            for (app.child_agents.items) |child| {
+                if (&child.agent == agent) return !parentRoutedApproval(app, child);
+            }
+            return true;
+        }
+
         /// A subagent's approval or question is lent to an instance's screen
         /// only when that instance's tree holds it: an instance's are its
         /// own, and a subagent of another instance belongs to that one.

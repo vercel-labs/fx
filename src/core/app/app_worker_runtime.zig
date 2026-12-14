@@ -1196,7 +1196,9 @@ pub fn Runtime(comptime App: type) type {
             if (approval_changed or review_changed) {
                 app.shell.render_requests.request(.modal);
             }
-            if (!was_approval_active and agent.approval_prompt.isActive()) {
+            // An approval the parent answers needs no one, so it plays no
+            // sound and runs no Notification hook.
+            if (!was_approval_active and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -1266,6 +1268,11 @@ pub fn Runtime(comptime App: type) type {
         fn subagentIdOf(app: *App, agent: *AppAgent) ?[]const u8 {
             if (comptime !@hasDecl(App, "subagentIdOf")) return null;
             return app.subagentIdOf(agent);
+        }
+
+        fn approvalWaitsOnPerson(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasDecl(App, "approvalWaitsOnPerson")) return true;
+            return app.approvalWaitsOnPerson(agent);
         }
 
         fn runWorkBesidesScreen(app: *App) bool {
