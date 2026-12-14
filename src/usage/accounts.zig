@@ -346,6 +346,46 @@ test "nothing is read or fetched before the first open, and the timer waits whil
     try testing.expectEqual(after_open, providers.count(.grok));
 }
 
+test "each account's 15-minute timer fires on its own while open, and a stalled one holds only itself" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var providers: FakeProviders = .{};
+    var accounts = Accounts.init(testing.allocator, providers.host(home));
+    defer accounts.deinit();
+
+    var connections: Connections = .{};
+    connections.built_in.set(.grok, .{ .credential = grok_plan });
+    connections.built_in.set(.google, .{ .credential = google_plan });
+    try accounts.open(connections);
+    accounts.waitForFetchesUnless(&never_stop);
+    try testing.expectEqual(@as(usize, 1), providers.count(.google));
+
+    providers.now_ms += usage.policy.timer_ms - 1;
+    accounts.tick();
+    accounts.waitForFetchesUnless(&never_stop);
+    try testing.expectEqual(@as(usize, 1), providers.count(.google));
+
+    providers.hold(.grok);
+    providers.now_ms += 1;
+    accounts.tick();
+    providers.waitEntered(.grok);
+    waitFor(&accounts, .google);
+    try testing.expectEqual(@as(usize, 2), providers.count(.google));
+    try testing.expectEqual(@as(usize, 3), providers.count(.grok));
+
+    // Grok's next timer waits for its stalled fetch; Google's does not.
+    providers.now_ms += usage.policy.timer_ms;
+    accounts.tick();
+    waitFor(&accounts, .google);
+    try testing.expectEqual(@as(usize, 3), providers.count(.google));
+    try testing.expectEqual(@as(usize, 3), providers.count(.grok));
+    providers.release(.grok);
+    waitFor(&accounts, .grok);
+}
+
 test "one open reads Gateway, Codex, Grok and Google and lists 32 configured connections without a fetch" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
