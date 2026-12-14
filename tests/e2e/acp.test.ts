@@ -9106,6 +9106,64 @@ describe("acp: model-independent", () => {
       TIMEOUT * 2,
     );
 
+    test("a client that answers the form with an error gives the model an error result, and fx goes on", async () => {
+      const { root, gateway, acp } = await startQuestionSession({ elicitation: { form: {} } });
+      try {
+        acp.setElicitationHandler((_params, id) => {
+          acp.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "form failed" } });
+          return undefined;
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me which branch.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        const output = resultOf(modelBodies(gateway)[1]!, "acp_question");
+        expect(output.type).toBe("error-text");
+        expect(output.value).toStartWith("ask_user_question failed:");
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    test("two question calls in one step each get their own form, one after the other", async () => {
+      const root = createIsolatedRoot("fx-acp-question-pair-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+      const ask = (id: string, question: string) => ({ type: "tool-call", toolCallId: id, toolName: "ask_user_question", input: { questions: [{ question, options: [{ label: "A" }, { label: "B" }] }] } });
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Question");
+        if (resultOf(body, "q_first") !== undefined) return finalText("ACP_QUESTION_PAIR_DONE");
+        return fakeGatewaySse([
+          ask("q_first", "ACP_PAIR_FIRST?"),
+          ask("q_second", "ACP_PAIR_SECOND?"),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      });
+      const acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      try {
+        await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }, 1);
+        await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+        await acp.readLine();
+        await acp.request("session/set_mode", { modeId: "auto" }, 3);
+        const asked: string[] = [];
+        acp.setElicitationHandler((params: any) => {
+          asked.push(params.toolCallId);
+          return { action: "accept", content: { answer_1: params.toolCallId === "q_first" ? "A" : "B" } };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me two things.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asked).toEqual(["q_first", "q_second"]);
+        const last = modelBodies(gateway).at(-1)!;
+        expect(resultOf(last, "q_first")).toEqual({ type: "text", value: JSON.stringify([{ question: "ACP_PAIR_FIRST?", answer: "A" }]) });
+        expect(resultOf(last, "q_second")).toEqual({ type: "text", value: JSON.stringify([{ question: "ACP_PAIR_SECOND?", answer: "B" }]) });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
     test("session/cancel while the form waits ends the turn as cancelled", async () => {
       const { root, gateway, acp } = await startQuestionSession({ elicitation: { form: {} } });
       try {
