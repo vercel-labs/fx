@@ -355,6 +355,7 @@ test {
     _ = @import("core/input/text_boundaries.zig");
     _ = @import("core/input/text_scalar.zig");
     _ = @import("core/input/vertical_navigation.zig");
+    _ = @import("core/live_steering/live_steering.zig");
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
     _ = @import("core/mcp/catalog_state.zig");
