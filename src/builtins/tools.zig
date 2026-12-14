@@ -148,7 +148,6 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "count" } } },
         },
         .required = &.{"pattern"},
-        .additional_properties = false,
     },
     .grep_files = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -179,7 +178,6 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "content", .json_type = .string },
         },
         .required = &.{ "path", "content" },
-        .additional_properties = false,
     },
     .edit_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -188,7 +186,6 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "new_string", .json_type = .string },
         },
         .required = &.{ "path", "old_string", "new_string" },
-        .additional_properties = false,
     },
     .web_fetch = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -238,7 +235,6 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "skill", .json_type = .string, .description = "Which skill to install from a source that has several." },
         },
         .required = &.{"source"},
-        .additional_properties = false,
     },
     .subagent = model_tool_schema.ObjectSchemaSpec{
         .properties = &subagent_properties,
@@ -998,9 +994,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3a410e2df4aa627150c8f7b0610984df8b32d1a8102ecde552976282641b133e"
+            "c3b8752f7b7d4a3a97f76a6c9f14401ac887fc039d5afbd40a7c9e22c7dbf7be"
         else
-            "ba177c622df827242913e64219f4a06db747876f0aa6cd236affbb29f646f957",
+            "0088f26bef17383fa105cef9b2731ee0902ea933189cee5d107d6d7fbe77f37a",
         &actual_hex,
     );
 }
@@ -1931,7 +1927,14 @@ test "intake uses a repair only when the tool accepts the repaired call" {
     try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
 }
 
-test "each tool that lists its fields advertises exactly them, closed, and read_file and grep_files their bounds" {
+// glob_files, write_file, edit_file, and install_skill refuse an unknown
+// field in their decode but keep open schemas: closing them lowered Kimi K3's
+// pass rate on write_file tasks in the tool schema A/B
+// (`tests/evals/tool-schema-ab.ts`), and the same binary with the open
+// schemas did not.
+const open_schema_tools = [_][]const u8{ "glob_files", "write_file", "edit_file", "install_skill" };
+
+test "each tool that lists its fields advertises exactly them, and read_file and grep_files their bounds" {
     inline for (.{
         .{ read_file, &read_file_impl.fields },
         .{ grep_files, &grep_files_impl.fields },
@@ -1944,7 +1947,6 @@ test "each tool that lists its fields advertises exactly them, closed, and read_
         .{ read_tool_result, &read_tool_result_impl.fields },
     }) |pair| {
         const schema = pair[0].model_schema.input_schema;
-        try std.testing.expectEqual(@as(?bool, false), schema.additionalProperties());
         try std.testing.expectEqual(pair[1].len, schema.propertyCount());
         for (pair[1], 0..) |name, index| try std.testing.expectEqualStrings(name, schema.propertyName(index));
     }
@@ -2005,7 +2007,7 @@ test "intake unwraps a shell cwd written as a link to itself" {
     try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
 }
 
-test "every built-in tool but ask_user_question advertises a closed schema and refuses a field outside it" {
+test "every built-in tool but ask_user_question refuses a field outside its schema" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2031,7 +2033,10 @@ test "every built-in tool but ask_user_question advertises a closed schema and r
     };
     try std.testing.expectEqual(all.len - 1, cases.len);
     for (cases) |case| {
-        try std.testing.expectEqual(@as(?bool, false), case.tool.model_schema.input_schema.additionalProperties());
+        const closed: ?bool = for (open_schema_tools) |name| {
+            if (std.mem.eql(u8, name, case.tool.name)) break null;
+        } else false;
+        try std.testing.expectEqual(closed, case.tool.model_schema.input_schema.additionalProperties());
         const valid = try arena.print("{s}}}", .{case.valid});
         try std.testing.expect(try case.tool.decode(.{ .allocator = arena }, valid) == .input);
         const extra = try arena.print("{s},\"line_cout\":1}}", .{case.valid});
