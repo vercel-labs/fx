@@ -32,10 +32,10 @@ import {
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stopBusyReader } from "./busy-terminal";
-import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
+import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
-import { writtenBytesHolding } from "./tape-writes";
+import { writtenBytes, writtenBytesHolding, writtenBytesWhenQuiet } from "./tape-writes";
 
 const TIMEOUT = 30_000;
 const MAXIMUM_WRITE_TIMEOUT = 120_000;
@@ -200,10 +200,10 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
   return rows;
 }
 
-/// The screen clears on the tape, counted over the joined writes, so a clear
+/// The screen clears in fx's writes, as `writtenBytes` joins them, so a clear
 /// that two writes split counts once (FXC-4009).
-async function fullDisplayClearCount(tapePath: string): Promise<number> {
-  return sequenceOffsets(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)), "\x1b[2J").length;
+function fullDisplayClears(bytes: Buffer): number {
+  return bytes.toString("latin1").split("\x1b[2J").length - 1;
 }
 
 /// The approval screen closes inside one synchronized update: the update
@@ -240,6 +240,34 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   expect(restoreIndex).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(restoreIndex);
   expect(payload.length).toBeGreaterThan(restore.length);
+}
+
+/// The tape's stdout frame count once the tape shows the approval screen
+/// open: its last alternate screen enter after its last leave. fx records a
+/// write after the terminal takes it, so a count read once could stop before
+/// an earlier leave, which the exit check would then take for the approval's
+/// own (FXC-4465).
+async function approvalScreenFrameCount(tapePath: string): Promise<number> {
+  await writtenBytesHolding(tapePath, "the approval screen open", (bytes) =>
+    bytes.lastIndexOf("\x1b[?1049h") > bytes.lastIndexOf("\x1b[?1049l"), TIMEOUT);
+  return (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
+}
+
+/// `expectAtomicApprovalExit` once the frames after `frameStart` hold the
+/// approval screen's leave and the end of the update around it, which fx can
+/// record after the screen already shows the inline view (FXC-4465). When
+/// they never come, the check runs on what the tape holds and names what is
+/// missing.
+async function expectAtomicApprovalExitWhenWritten(tapePath: string, frameStart: number) {
+  const deadline = Date.now() + TIMEOUT;
+  for (;;) {
+    const stdout = joinStdout((await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart)).text;
+    const leave = stdout.indexOf("\x1b[?1049l");
+    if (leave >= 0 && stdout.indexOf("\x1b[?2026l", leave) > leave) break;
+    if (Date.now() >= deadline) break;
+    await Bun.sleep(20);
+  }
+  await expectAtomicApprovalExit(tapePath, frameStart);
 }
 
 /// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
@@ -598,13 +626,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         expect(readFileSync(target, "utf8")).toBe("original line\n");
         await session.resizeWindow(72, 18, 400);
         await waitForFileApproval(session);
-        const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
+        const approvalExitFrameStart = await approvalScreenFrameCount(tapePath);
         await session.sendKeys(decision);
         await session.waitForPane((pane) => {
           const finished = readFileSync(tracePath, "utf8").match(/event=prompt_finish /g)?.length ?? 0;
           return finished === 2 && composerContains(pane, draft) && !pane.includes(APPLY_QUESTION);
         }, TIMEOUT);
-        await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+        await expectAtomicApprovalExitWhenWritten(tapePath, approvalExitFrameStart);
         await expectCompleteHistory();
         expect(readFileSync(target, "utf8")).toBe(
           decision === "1" ? "approved line\n" : "original line\n",
@@ -736,14 +764,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).not.toContain(marker);
       }
 
-      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
+      const approvalExitFrameStart = await approvalScreenFrameCount(tapePath);
       await decide(session, 3);
       await session.waitForText("file approval pacer gate completed", 5_000);
-      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExitWhenWritten(tapePath, approvalExitFrameStart);
 
-      const stdoutAfterDecision = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      const stdoutAfterDecision = (await writtenBytesHolding(tapePath, "the approval screen's leave", (bytes) =>
+        bytes.indexOf("\x1b[?1049l", approvalEnter) > approvalEnter, TIMEOUT)).toString();
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
       if (!publishedBeforeApproval) {
@@ -853,11 +880,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         ).join("\n") + "\n",
       );
       await waitForPaneGridChange(session, completeSgrApproval);
-      const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      const approvalFrames = await writtenBytesHolding(tapePath, "the approval's mouse reporting", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1000h\x1b[?1006h")), TIMEOUT);
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(tracePath, "utf8")).not.toContain("discard pending mouse report");
 
-      const clears_before_wheel = await fullDisplayClearCount(tapePath);
+      const beforeWheel = await writtenBytesWhenQuiet(tapePath, TIMEOUT);
+      const clears_before_wheel = fullDisplayClears(beforeWheel);
       expect(clears_before_wheel).toBeGreaterThan(0);
       await sendHexUntilPane(
         session,
@@ -869,7 +898,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       approval = (await session.capturePaneGrid()).join("\n");
       expect(approval).not.toContain(APPLY_QUESTION);
       expect(findActiveFileApprovalBlock(approval.split("\n"))).toBeNull();
-      expect(await fullDisplayClearCount(tapePath)).toBe(clears_before_wheel);
+      // The count waits for the scrolled review on the tape, so a clear the
+      // scroll wrote is in it.
+      const afterWheel = await writtenBytesHolding(tapePath, "the scrolled review", (bytes) =>
+        bytes.length > beforeWheel.length && bytes.subarray(beforeWheel.length).includes("review-line-01"), TIMEOUT);
+      expect(fullDisplayClears(afterWheel)).toBe(clears_before_wheel);
 
       for (let index = 0; index < 4; index++) {
         await session.sendHexBytes([
@@ -1040,9 +1073,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(rows[choiceThreeRow + 2]!.trim()).toMatch(/^─+$/);
       expect(hintRow).toBe(choiceThreeRow + 3);
 
-      const stdout = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      );
+      const stdout = await writtenBytesHolding(tapePath, "the approval's mouse reporting", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1000h\x1b[?1006h")), TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
 
       await session.sendHexBytes([
@@ -1055,10 +1087,10 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
 
-      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
+      const approvalExitFrameStart = await approvalScreenFrameCount(tapePath);
       await decide(session, 1);
       await session.waitForText("short review complete", TIMEOUT);
-      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExitWhenWritten(tapePath, approvalExitFrameStart);
       expectCleanStderr(stderrPath);
     },
     TIMEOUT,
@@ -1305,14 +1337,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
 
-      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
+      const approvalExitFrameStart = await approvalScreenFrameCount(tapePath);
       await launched.session.sendKeys("Escape");
       await launched.session.waitForPane(
         (pane) => !pane.includes(APPLY_QUESTION),
         TIMEOUT,
       );
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExitWhenWritten(tapePath, approvalExitFrameStart);
 
       expect(existsSync(target)).toBe(false);
       expect(gateway.requests).toHaveLength(1);
@@ -3249,14 +3280,14 @@ describe("expectAtomicApprovalExit over the joined writes", () => {
 
 // FXC-4009: the count matched each write on its own, so a clear that a write
 // cut was not counted.
-test("fullDisplayClearCount counts a screen clear that two writes split once", async () => {
+test("fullDisplayClears counts a screen clear that two writes split once", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-clear-count-joined-"));
   try {
     const text = "a\x1b[2Jb\x1b[2Jc";
     for (let cut = 1; cut < text.length; cut += 1) {
       const tapePath = join(dir, `cut-${cut}.fxtape`);
       writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: text.slice(cut) }]));
-      expect({ cut, clears: await fullDisplayClearCount(tapePath) }).toEqual({ cut, clears: 2 });
+      expect({ cut, clears: fullDisplayClears(await writtenBytes(tapePath, TIMEOUT)) }).toEqual({ cut, clears: 2 });
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

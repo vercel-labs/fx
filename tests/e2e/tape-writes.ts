@@ -58,6 +58,27 @@ export async function writtenBytesThroughEcho(session: TmuxSession, tapePath: st
   return bytes;
 }
 
+/// `writtenBytes` once the tape has not grown for `quietMs`, within
+/// `timeoutMs`, for a check of writes that no later write of fx's marks,
+/// such as a count of screen clears while an approval owns the keys, or of
+/// queries while fx sits idle. fx records a write after the terminal takes
+/// it, so a single read can stop before a write the screen already shows
+/// (FXC-4465). When the tape never goes quiet, it gives what the tape holds
+/// at the time limit.
+export async function writtenBytesWhenQuiet(tapePath: string, timeoutMs: number, quietMs = 300): Promise<Buffer> {
+  const deadline = Date.now() + timeoutMs;
+  const read = () => writtenBytesHolding(tapePath, "a write", (written) => written.length > 0, Math.max(1, deadline - Date.now()));
+  let bytes = await read();
+  let quietSince = Date.now();
+  while (Date.now() - quietSince < quietMs && Date.now() < deadline) {
+    await Bun.sleep(25);
+    const next = await read();
+    if (next.length !== bytes.length) quietSince = Date.now();
+    bytes = next;
+  }
+  return bytes;
+}
+
 /// `writtenBytes` for the tape of a session that has ended.
 export function writtenBytesAfterExit(tapePath: string): Buffer {
   return joinedBytes(stdoutFrames(tapePath));

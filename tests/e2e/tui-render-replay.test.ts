@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets, TAPE_BYTES_COLUMNS, TAPE_BYTES_ROWS, tapeBytes } from "./render-lab/joined-stdout";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
+import { readTapeFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import {
   assertPaneContains,
   assertSingleFooter,
@@ -85,6 +85,23 @@ async function launch(options: {
   session = s;
   await s.waitForComposer(10_000);
   return { session: s, tapePath, goldenPath, tracePath };
+}
+
+/// fx's writes through its first paint that shows `key` after the tape
+/// recorded `key` as input, for a session launched with `recordInput`. fx
+/// records a write after the terminal takes it, so a single read right after
+/// the screen showed the key can stop before that paint (FXC-4465).
+async function writtenThroughEchoOfInput(tapePath: string, key: string): Promise<Buffer> {
+  const deadline = Date.now() + TIMEOUT;
+  for (;;) {
+    const frames = await readWholeTape(tapePath, TIMEOUT);
+    const input = frames.findIndex((frame) => frame.kind === 2 && frame.payload.toString("binary").includes(key));
+    const echo = input < 0 ? -1 : frames.findIndex((frame, index) =>
+      index > input && frame.kind === 1 && frame.payload.toString("binary").includes(key));
+    if (echo >= 0) return Buffer.concat(frames.slice(0, echo + 1).filter((frame) => frame.kind === 1).map((frame) => frame.payload));
+    if (Date.now() >= deadline) throw new Error(`the tape ${tapePath} did not hold the paint of the typed ${JSON.stringify(key)} within ${TIMEOUT} ms`);
+    await Bun.sleep(20);
+  }
 }
 
 function parseReplayJson(output: string): {
@@ -249,9 +266,7 @@ describe("tui: render record/replay", () => {
       await session.sendLiteral("x");
       await session.waitForText("x", 5_000);
 
-      const stdout = Buffer.concat(
-        (await readWholeStdoutFrames(launched.tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString("binary");
+      const stdout = (await writtenThroughEchoOfInput(launched.tapePath, "x")).toString("binary");
       expect(stdout).not.toContain("\x1b[?2026h");
       expect(stdout).not.toContain("\x1b[?2026l");
 

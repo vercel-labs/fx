@@ -13447,7 +13447,19 @@ tmuxTest(
     );
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
 
-    const frames = await readWholeTape(tapePath, TIMEOUT);
+    // fx records a write after the terminal takes it, so the tape is read
+    // again until it holds the first paint after the Enter (FXC-4465).
+    let frames = await readWholeTape(tapePath, TIMEOUT);
+    const paintRecorded = (tape: typeof frames): boolean => {
+      const input = tape.findIndex((frame) => frame.kind === 2 && frame.payload.includes(prompt));
+      const pressed = tape.findIndex((frame, index) => index > input && frame.kind === 2 && frame.payload.equals(Buffer.from("\r")));
+      return input >= 0 && pressed > input && firstPaintAfter(tape, pressed) !== null;
+    };
+    const paintDeadline = Date.now() + TIMEOUT;
+    while (!paintRecorded(frames) && Date.now() < paintDeadline) {
+      await Bun.sleep(20);
+      frames = await readWholeTape(tapePath, TIMEOUT);
+    }
     const promptInput = frames.findIndex((frame) => frame.kind === 2 && frame.payload.includes(prompt));
     expect(promptInput).toBeGreaterThanOrEqual(0);
     const enter = frames.findIndex((frame, index) =>

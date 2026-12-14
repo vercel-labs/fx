@@ -4483,7 +4483,9 @@ test.skipIf(!tmuxAvailable())(
           input: {
             request: {
               action: "run",
-              command: `sh -c 'while [ ! -e ${handoffGate} ]; do sleep 0.05; done; printf "CTRL_O_HANDOFF_READY\\n"'`,
+              // The gate's path goes to sh as its own quoted word, so a
+              // temp folder with a space or a quote still works.
+              command: `sh -c 'while [ ! -e "$1" ]; do sleep 0.05; done; printf "CTRL_O_HANDOFF_READY\\n"' sh ${shellQuote(handoffGate)}`,
               yield_time_ms: 30_000,
               timeout_ms: 600_000,
             },

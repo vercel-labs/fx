@@ -33,12 +33,12 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
+import { stdoutFrames } from "./render-lab/tape";
 import { PtySession } from "./pty-session";
 import { startFakeHerdr } from "./fake-herdr";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
-import { writtenBytesThroughEcho } from "./tape-writes";
+import { writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
@@ -2038,8 +2038,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(initialRows[initialChoiceThreeRow + 1]!.trim()).toBe("");
       expect(initialRows[initialChoiceThreeRow + 2]!.trim()).toMatch(/^─+$/);
       expect(initialControlsRow).toBe(initialChoiceThreeRow + 3);
-      await sleep(250);
-      const initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      // fx records a write after the terminal takes it, so the check waits
+      // until the tape holds the approval's mouse reporting, and only then
+      // sends the wheel (FXC-4465).
+      const initialFrames = await writtenBytesHolding(tapePath, "the approval's mouse reporting", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1000h\x1b[?1006h")), TIMEOUT);
       expect(initialFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
 
       await ctx.session.sendHexBytes(completeWheel);
@@ -2062,7 +2065,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const fragmentedScrollback = await ctx.session.captureFullScrollbackEscapes();
       expect(fragmentedScrollback).not.toContain("Cancelled");
       expect(fragmentedScrollback).not.toContain("4;79;12M");
-      const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      const approvalFrames = await writtenBytesHolding(tapePath, "the approval's mouse reporting", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1000h\x1b[?1006h")), TIMEOUT);
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(ctx.tracePath, "utf8")).not.toContain("discard pending mouse report");
 
@@ -2117,7 +2121,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("fitting command approval denied handled", TIMEOUT);
-      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      // The check reads every write fx made before an echo typed after the
+      // reply, so a late write cannot hide an alternate screen (FXC-4465).
+      const stdout = await writtenBytesThroughEcho(ctx.session, tapePath, "tapebarrier", TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
       await assertProcessAliveAndClean(ctx);
@@ -2155,7 +2161,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(recovered).not.toContain(APPROVAL_PROMPT);
       expect(ctx.gateway.requests).toHaveLength(2);
 
-      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      const stdout = await writtenBytesHolding(tapePath, "the review screen's enter and its leave", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1049h")) && bytes.lastIndexOf("\x1b[?1049l") > bytes.indexOf("\x1b[?1049h"), TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(true);
       expect(stdout.includes(Buffer.from("\x1b[?1049l"))).toBe(true);
       await assertProcessAliveAndClean(ctx);
@@ -2190,7 +2197,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       );
       expectApprovalSelection(pane, 1, COMMAND_YES_CHOICE);
 
-      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      const stdout = await writtenBytesHolding(tapePath, "the review screen's enter and its leave", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1049h")) && bytes.lastIndexOf("\x1b[?1049l") > bytes.indexOf("\x1b[?1049h"), TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(true);
       expect(stdout.includes(Buffer.from("\x1b[?1049l"))).toBe(true);
       await assertProcessAliveAndClean(ctx);
@@ -2335,7 +2343,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         expect(afterApproval.split(marker).length - 1).toBe(1);
       }
 
-      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      const stdout = await writtenBytesThroughEcho(ctx.session, tapePath, "tapebarrier", TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const replay = await runFx(["replay", tapePath, "--frames"], {
         cwd: ctx.root.workspace,
