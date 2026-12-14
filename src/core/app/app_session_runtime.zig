@@ -3802,8 +3802,24 @@ pub fn Runtime(comptime App: type) type {
             };
             if (resumed_answer) |answer| app.settleResumedAskAnswer(answer, true);
             taken_owned_elsewhere = true;
+            recallContinuedPrompt(app, entry.user.text);
             debug_trace.logf("recovery", "event=turn_continued stop={s} tool_steps={d}", .{ @tagName(stop), entry.execution.tool_steps.len });
             types.freeHistoryTurn(app.alloc, taken.turn);
+        }
+
+        /// Puts the continued turn's prompt last in this launch's ↑ recall,
+        /// where it was when the person sent it, so a request that still
+        /// waits, such as one fx could not send ("↑ to edit"), is one ↑ away
+        /// rather than the /quit that ended the last launch. The saved
+        /// history keeps what the person typed, in order.
+        fn recallContinuedPrompt(app: *App, text: []const u8) void {
+            if (comptime !@hasField(App, "input_runtime") or !@hasField(App, "prompt_history")) return;
+            if (!app.prompt_history.enabled) return;
+            const recall = &app.input_runtime.composer_history;
+            // One entry past what the launch loaded, so none of those drops.
+            recall.record(app.alloc, recall.entries.items.len + 1, text, &.{}, &.{}, &.{}, &.{}) catch |err| {
+                debug_trace.logf("recovery", "event=continued_prompt_recall_skipped err={s}", .{@errorName(err)});
+            };
         }
 
         /// Saves the row of a call a command made through `fx mcp call` in

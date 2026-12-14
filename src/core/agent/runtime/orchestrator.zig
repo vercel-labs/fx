@@ -829,6 +829,32 @@ const StepCancel = struct {
         if (request_recovery.endedForSwitch()) restorePromptAfterSwitch(self.deps, self.job.*, self.origin);
     }
 
+    /// Ends the turn as failed after a provider switch ended its request's
+    /// wait for the person, once `handBackIfSwitched` handed the prompt back
+    /// (`tests/tla/recovery/Resume.tla` EndFail).
+    fn endTurnForSwitch(
+        self: *const StepCancel,
+        request_recovery: *runtime_request_recovery.RequestRecovery,
+        stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    ) !void {
+        request_recovery.endWithError();
+        if (endsSavedTurnAsFailed(self.finalization, request_recovery.isClosed())) {
+            try runtime_interruption.persistFailedTurnOnce(
+                self.deps,
+                self.finalization,
+                self.job.*,
+                stream_ctx.interruption_source_or(""),
+                self.interrupted_persisted,
+                self.step_ctx,
+                self.within_turn_suffix.items,
+                &self.stop_state.terminal_materializing,
+            );
+        } else {
+            try self.finalization.finish(.failed, null, null);
+        }
+        self.finish_trace.finish("provider_switch");
+    }
+
     /// Ends the step's request as cancelled before its reply came, and each
     /// call it shows as waiting to start, and returns the text it wrote, in
     /// this attempt or an earlier one cut off before it
@@ -12204,6 +12230,7 @@ fn processQueuedPromptLoop(
         request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.model_pick_flag = config.recovery_model_pick_flag;
         request_recovery.exit_flag = config.exit_flag;
+        request_recovery.resend_wait_flag = config.resend_wait_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12246,22 +12273,7 @@ fn processQueuedPromptLoop(
                 // EndFail).
                 if (request_recovery.endedForSwitch()) {
                     step_cancel.handBackIfSwitched(&request_recovery);
-                    request_recovery.endWithError();
-                    if (endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
-                        try runtime_interruption.persistFailedTurnOnce(
-                            deps,
-                            finalization,
-                            job,
-                            stream_ctx.interruption_source_or(""),
-                            &interrupted_persisted,
-                            step_ctx,
-                            within_turn_suffix.items,
-                            &stop_state.terminal_materializing,
-                        );
-                    } else {
-                        try finalization.finish(.failed, null, null);
-                    }
-                    finish_trace.finish("provider_switch");
+                    try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
                     return;
                 }
                 switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
@@ -13214,8 +13226,14 @@ fn processQueuedPromptLoop(
                 // the provider and no tool started, so sending it again
                 // repeats no work. A host that can ask keeps the turn and
                 // waits for the person, saying why, also across a relaunch
-                // (`tests/tla/recovery/Recovery.tla` NotSentAsks).
-                const not_sent = network_failure == null and
+                // (`tests/tla/recovery/Recovery.tla` NotSentAsks). A network
+                // failure is not fx's own, also one whose retry limit ended
+                // the request, and neither is running out of memory. Only the
+                // main conversation asks: a subagent's turn ends with the
+                // reason, as on a host that cannot ask.
+                const not_sent = gateway_attempt_evidence.network_failure == null and
+                    err != error.OutOfMemory and
+                    config.origin == .root and
                     !cancel_requested and
                     gateway_delivery.load() == .definitely_unsent and
                     !stream_ctx.saw_tool_start and
@@ -13225,10 +13243,12 @@ fn processQueuedPromptLoop(
                 // A custom connection's own words name what to fix, as the
                 // turn's error notice did before.
                 const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
-                const failure_cause_text = if (not_sent)
-                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
-                else
-                    cause_text;
+                const not_sent_reason = connection_words orelse failure_diagnostic.humanText(&not_sent_words);
+                const failure_cause_text = if (not_sent) notSentCause(&cause_text_buf, not_sent_reason) else cause_text;
+                // The status line cuts a long reason, and a narrow one shows
+                // none, so the transcript keeps it whole, as the turn's error
+                // notice did before.
+                if (not_sent) try deps.pushWarningNotice(try arena.print("Not sent: {s}", .{not_sent_reason}));
                 // Network failures wait and resend through the recovery
                 // module, and so does a send fx could not make. Any other
                 // thrown error keeps its terminal path.
@@ -13297,6 +13317,12 @@ fn processQueuedPromptLoop(
                         delay_completed = wait != .stopped;
                         steered_during_wait = wait == .steered_resend;
                     }
+                }
+                // The wait handed the prompt back (`waitForResend`); an
+                // interrupted turn would drop it.
+                if (request_recovery.endedForSwitch()) {
+                    try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
+                    return;
                 }
                 const cancelled_now = cancel_requested or config.cancel_flag.load(.seq_cst);
                 if (cancelled_now or (!request_recovery.budgetExhausted() and !delay_completed)) {
