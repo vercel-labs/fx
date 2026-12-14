@@ -21839,6 +21839,21 @@ test "a decision's stalled paste holds the keys across a quiet gap in its next b
     }
 }
 
+test "an amendment's stalled paste holds the keys across a quiet gap, so a late Enter approves nothing" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.agent().stream.active = true;
+    // The amendment on Yes: its Enter approves and runs the command.
+    try openRoutingLateHoldDecision(&app, .amendment);
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    try pauseRoutingLatePaste(&app);
+    try std.testing.expect(app.input_runtime.late_paste.active());
+    try feedRoutingBytes(&app, "\r");
+    try expectRoutingLateHoldDecisionOpen(&app, .amendment);
+}
+
 const RoutingCancelOutcome = struct { approval_open: bool, permission: ?ToolPermissionDecision, exit_armed: bool };
 
 fn routingCancelOutcome(app: *RoutingFakeApp) RoutingCancelOutcome {
