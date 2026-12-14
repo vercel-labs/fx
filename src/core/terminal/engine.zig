@@ -3877,11 +3877,10 @@ fn rawStyleSequence(bytes: []const u8, start: usize, osc_unended: *bool) ?RawSty
     if (osc_unended.* or !std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
     const end = display_width.ansiSequenceEnd(bytes, start);
     if (builtin.is_test) test_osc8_read_bytes += end - start;
-    if (!display_width.ansiSequenceComplete(bytes, start, end)) {
-        osc_unended.* = true;
+    if (link_rows.linkAddress(bytes[start..end]) == null) {
+        osc_unended.* = !display_width.ansiSequenceComplete(bytes, start, end);
         return null;
     }
-    if (link_rows.linkAddress(bytes[start..end]) == null) return null;
     return .{ .kind = .hyperlink, .end = end };
 }
 
