@@ -4648,6 +4648,21 @@ pub fn isSecretKey(key: []const u8) bool {
 const secret_key_names = [_][]const u8{ "passwd", "database_url" };
 const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
+/// Whether a key under the key rule names a count, whose number holds no
+/// secret: it ends in `tokens`, such as `max_tokens`, or names a count after
+/// a separator or in camel case, such as `token_count`, `token-count`, or
+/// `tokenCount`. `account` does not, so the number under `account_pin` hides.
+pub fn isCountKey(key: []const u8) bool {
+    if (std.ascii.endsWithIgnoreCase(key, "tokens")) return true;
+    if (key.len > "Count".len and std.mem.endsWith(u8, key, "Count")) return true;
+    return std.ascii.endsWithIgnoreCase(key, "_count") or std.ascii.endsWithIgnoreCase(key, "-count");
+}
+
+test "isCountKey names counts, not words that end in count" {
+    for ([_][]const u8{ "max_tokens", "token_count", "token-count", "tokenCount", "INPUT_TOKEN_COUNT" }) |key| try std.testing.expect(isCountKey(key));
+    for ([_][]const u8{ "account", "account_pin", "token", "secretcount", "Count" }) |key| try std.testing.expect(!isCountKey(key));
+}
+
 /// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
 /// also written with `-` or with no separator in place of `_`, such as
 /// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
@@ -4685,18 +4700,35 @@ pub const secret_key_word_max_bytes: usize = blk: {
     break :blk longest;
 };
 
+/// Each name and part of the key rule, also with `-` and with no separator
+/// in place of `_`, each spelling once, so a scan compares each only once.
 const secret_key_words: []const []const u8 = blk: {
     var words: []const []const u8 = &.{};
     for (secret_key_names ++ secret_key_parts) |name| {
-        words = words ++ &[_][]const u8{ name, replaceUnderscores(name, "-"), replaceUnderscores(name, "") };
+        for ([_][]const u8{ name, replaceUnderscores(name, "-"), replaceUnderscores(name, "") }) |spelling| {
+            if (!containsWord(words, spelling)) words = words ++ &[_][]const u8{spelling};
+        }
     }
     break :blk words;
 };
+
+fn containsWord(comptime words: []const []const u8, comptime word: []const u8) bool {
+    for (words) |known| {
+        if (std.mem.eql(u8, known, word)) return true;
+    }
+    return false;
+}
 
 fn replaceUnderscores(comptime name: []const u8, comptime separator: []const u8) []const u8 {
     comptime var out: []const u8 = "";
     inline for (name) |byte| out = out ++ if (byte == '_') separator else &[_]u8{byte};
     return out;
+}
+
+test "the key rule's words hold each spelling once" {
+    for (secret_key_words, 0..) |word, index| {
+        for (secret_key_words[index + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, word, other));
+    }
 }
 
 test "hasSecretKeyPart finds the key rule's names and parts with any separator and in any case" {
