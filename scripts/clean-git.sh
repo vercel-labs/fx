@@ -23,7 +23,7 @@ clean_git() {
   (
     # Every variable whose name starts with GIT_, listed by bash itself.
     for name in "${!GIT_@}"; do
-      export -n "$name"
+      export -n "${name?}"
     done
     export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C || exit 1
     exec git -C "$root" -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null "$@"
@@ -42,7 +42,7 @@ fetch_git() {
   shift
   (
     while IFS= read -r name; do
-      export -n "$name"
+      export -n "${name?}"
     done < <(git rev-parse --local-env-vars)
     exec git -C "$root" "$@"
   )
