@@ -15018,12 +15018,6 @@ pub const TranscriptRuntime = struct {
         return transcript_io.owedOutputHandle(self);
     }
 
-    /// False while a busy terminal still cannot take the rest of the last
-    /// write; no frame is built until it can (`transcript_io.terminalTakesBytes`).
-    pub fn terminalTakesBytes(self: *TranscriptRuntime) bool {
-        return transcript_io.terminalTakesBytes(self);
-    }
-
     /// The terminal holds the last frame fx committed, whole: no frame a busy
     /// terminal cut is being recovered from, and no byte is owed to it. Only
     /// then does its cursor stand where the committed footer says, so only
