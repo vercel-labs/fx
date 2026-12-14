@@ -153,14 +153,16 @@ fn misspelledIn(alloc: Allocator, file: File, text: ?[]const u8) Allocator.Error
 pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []const u8, change: Change) !Updated {
     var lock = try lockProfile(profile_path);
     defer lock.release();
-    const text = try read(alloc, path);
+    var target = try Target.open(file, path);
+    defer target.close();
+    const text = try target.text(alloc);
     defer if (text) |t| alloc.free(t);
     switch (change) {
         .add => |a| {
             const next = try add(alloc, file, text, a.name, a.entry);
             defer alloc.free(next);
             if (try refusalOf(alloc, file, text, next, a.name)) |refusal| return .{ .refused = refusal };
-            try write(alloc, file, path, next);
+            try target.replace(alloc, next);
             return .added;
         },
         .remove => |name| {
@@ -175,7 +177,7 @@ pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []co
                 if (removed.url) |u| alloc.free(u);
                 return .{ .refused = .too_large };
             }
-            try write(alloc, file, path, removed.text);
+            try target.replace(alloc, removed.text);
             return .{ .removed = removed.url };
         },
     }
@@ -190,7 +192,12 @@ pub const max_read_bytes: usize = workspace_config.max_config_bytes;
 /// that isn't a regular file, such as a fifo, fails with DurablePathUnsafe
 /// instead of waiting for a writer.
 pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
-    var f = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
+    return readIn(alloc, std.Io.Dir.cwd(), path);
+}
+
+/// `read` of `sub_path` in `dir`.
+fn readIn(alloc: Allocator, dir: std.Io.Dir, sub_path: []const u8) !?[]u8 {
+    var f = io_mod.openExistingReadOnlyRegularFile(dir, sub_path, .follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -225,40 +232,96 @@ fn profileDir(profile_path: []const u8) !io_mod.VerifiedDir {
     return io_mod.openOrCreateVerifiedPrivateDir(&enclosing, std.Io.Dir.path.basename(parent));
 }
 
-/// A project's `.fx/mcp.json` is shared, so it keeps its mode.
 fn write(alloc: Allocator, file: File, path: []const u8, text: []const u8) !void {
-    switch (file) {
-        .profile => try replaceProfile(alloc, path, text),
-        .project => {
-            try openProjectFolder(path);
-            // A link isn't replaced, which forks the file it points to, nor
-            // followed, which could write outside the project.
-            // The profile's own replace refuses one too.
-            if (io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false })) |stat| {
-                if (stat.kind == .sym_link or stat.nlink > 1) return error.Linked;
-            } else |err| if (err != error.FileNotFound) return err;
-            try io_mod.writeFileAtomic(alloc, path, text);
-        },
-    }
+    var target = try Target.open(file, path);
+    defer target.close();
+    try target.replace(alloc, text);
 }
 
-/// Makes the project's `.fx` folder when it is missing. A linked `.fx` is
-/// refused, as the reader refuses it, since following it could write outside
-/// the project.
-fn openProjectFolder(path: []const u8) !void {
-    const folder = std.Io.Dir.path.dirname(path) orelse return error.McpConfigPathInvalid;
-    const stat = io_mod.statFile(std.Io.Dir.cwd(), folder, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => {
-            std.Io.Dir.cwd().createDir(io_mod.getIo(), folder, .default_dir) catch |create_err| switch (create_err) {
-                error.PathAlreadyExists => return openProjectFolder(path),
-                else => return create_err,
-            };
-            return;
-        },
+/// Where one edit reads and writes, open for the whole edit. The profile file
+/// is named by its path, since its own replace checks its folder. A project's
+/// `mcp.json` is named in its `.fx` folder, which stays open from the read to
+/// the write, so a person who swaps the folder for a link meanwhile can move
+/// neither the read nor the write outside the project.
+const Target = struct {
+    file: File,
+    path: []const u8,
+    /// The project's `.fx` folder, or null while it doesn't exist.
+    folder: ?std.Io.Dir = null,
+
+    fn open(file: File, path: []const u8) !Target {
+        return .{ .file = file, .path = path, .folder = if (file == .project) try openProjectFolder(path, .existing) else null };
+    }
+
+    fn close(self: *Target) void {
+        if (self.folder) |*folder| folder.close(io_mod.getIo());
+        self.folder = null;
+    }
+
+    fn text(self: *const Target, alloc: Allocator) !?[]u8 {
+        return switch (self.file) {
+            .profile => read(alloc, self.path),
+            .project => readIn(alloc, self.folder orelse return null, std.Io.Dir.path.basename(self.path)),
+        };
+    }
+
+    fn replace(self: *Target, alloc: Allocator, bytes: []const u8) !void {
+        switch (self.file) {
+            .profile => try replaceProfile(alloc, self.path, bytes),
+            .project => {
+                if (self.folder == null) self.folder = try openProjectFolder(self.path, .create);
+                try replaceProjectFile(self.folder.?, std.Io.Dir.path.basename(self.path), bytes);
+            },
+        }
+    }
+};
+
+/// Opens the `.fx` folder of the project file at `path` without following a
+/// link: a linked `.fx` is refused, as the reader refuses it, since following
+/// it could reach outside the project. With `.create`, a missing folder is made
+/// first; with `.existing`, a missing folder gives null.
+fn openProjectFolder(path: []const u8, mode: enum { existing, create }) !?std.Io.Dir {
+    const io = io_mod.getIo();
+    const folder_path = std.Io.Dir.path.dirname(path) orelse return error.McpConfigPathInvalid;
+    const root_path = std.Io.Dir.path.dirname(folder_path) orelse return error.McpConfigPathInvalid;
+    const name = std.Io.Dir.path.basename(folder_path);
+    var root = try std.Io.Dir.openDirAbsolute(io, root_path, .{});
+    defer root.close(io);
+    if (mode == .create) root.createDir(io, name, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
         else => return err,
     };
-    if (stat.kind == .sym_link) return error.Linked;
-    if (stat.kind != .directory) return error.NotDir;
+    return root.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => if (mode == .existing) null else err,
+        error.SymLinkLoop, error.NotDir => {
+            const stat = try io_mod.statFile(root, name, .{ .follow_symlinks = false });
+            return if (stat.kind == .sym_link) error.Linked else error.NotDir;
+        },
+        else => err,
+    };
+}
+
+/// Replaces the file `name` in the project's open `.fx` folder. The file is
+/// shared, so it keeps its mode, and every step names it in that folder.
+fn replaceProjectFile(folder: std.Io.Dir, name: []const u8, text: []const u8) !void {
+    io_mod.e2eFailIfDurableMutationAttempted();
+    const io = io_mod.getIo();
+    var permissions: std.Io.File.Permissions = .default_file;
+    // A link isn't replaced, which forks the file it points to, nor
+    // followed, which could write outside the project.
+    // The profile's own replace refuses one too.
+    if (io_mod.statFile(folder, name, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .sym_link or stat.nlink > 1) return error.Linked;
+        if (stat.kind == .file) {
+            if (stat.permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+            permissions = stat.permissions;
+        }
+    } else |err| if (err != error.FileNotFound) return err;
+    var atomic = try folder.createFileAtomic(io, name, .{ .permissions = permissions, .replace = true });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, text);
+    try atomic.file.sync(io);
+    try atomic.replace(io);
 }
 
 fn parse(a: Allocator, text: ?[]const u8) Error!json.Value {
@@ -1110,6 +1173,81 @@ test "a project write makes the .fx folder, and refuses a linked one without wri
     defer alloc.free(linked);
     try std.testing.expectError(error.Linked, write(alloc, .project, linked, "{}"));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/mcp.json", .{}));
+}
+
+/// Test only: swaps a project's `.fx` folder for a link to another folder at fx's second look at `mcp.json`, as a
+/// person sharing the checkout could between the write's check and the write. An edit looks twice: the read's open
+/// checks the file, then the write checks it again.
+const swap_after_check = struct {
+    var root: []const u8 = "";
+    var swapped = false;
+    var looks: u32 = 0;
+    const swap_at_look = 2;
+    var vtable: std.Io.VTable = undefined;
+    const base = std.testing.io;
+
+    fn io(project_root: []const u8) std.Io {
+        root = project_root;
+        swapped = false;
+        looks = 0;
+        vtable = base.vtable.*;
+        vtable.dirStatFile = dirStatFile;
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn swap(path: []const u8) void {
+        if (swapped or !std.mem.eql(u8, std.Io.Dir.path.basename(path), project_config.project_file_name)) return;
+        looks += 1;
+        if (looks < swap_at_look) return;
+        swapped = true;
+        var dir = std.Io.Dir.openDirAbsolute(base, root, .{}) catch return;
+        defer dir.close(base);
+        dir.rename(project_config.project_folder, dir, "moved", base) catch return;
+        dir.symLink(base, "../elsewhere", project_config.project_folder, .{ .is_directory = true }) catch return;
+    }
+
+    fn dirStatFile(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        defer swap(sub_path);
+        return base.vtable.dirStatFile(u, dir, sub_path, options);
+    }
+
+    /// Where a stat skips the Io's own `dirStatFile`, as on macOS, the swap comes just before it.
+    fn statCheck(path: []const u8) std.Io.Dir.StatFileError!void {
+        swap(path);
+    }
+};
+
+test "a project edit stays in the .fx folder it checked, even when the folder is swapped for a link before the write" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.createDirPath(io, "project/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.fx/mcp.json", .data = "{\"mcpServers\":{}}" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const profile = try std.Io.Dir.path.join(alloc, &.{ root, "home", ".fx", "mcp.json" });
+    defer alloc.free(profile);
+    const project_root = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    defer alloc.free(project_root);
+    const project = try std.Io.Dir.path.join(alloc, &.{ project_root, project_config.project_file });
+    defer alloc.free(project);
+
+    {
+        const previous = io_mod.replaceIoForTest(swap_after_check.io(project_root));
+        defer io_mod.restoreIoForTest(previous);
+        io_mod.stat_check_for_test = &swap_after_check.statCheck;
+        defer io_mod.stat_check_for_test = null;
+        _ = try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } });
+    }
+    try testing.expect(swap_after_check.swapped);
+    // Nothing reached the folder the link points to; the edit landed in the folder fx checked.
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/mcp.json", .{}));
+    const kept = try tmp.dir.readFileAlloc(io, "project/moved/mcp.json", alloc, .limited(4096));
+    defer alloc.free(kept);
+    try testing.expect(std.mem.find(u8, kept, "\"web\"") != null);
 }
 
 test "project config write and read return NotDir when parent or ancestor is a regular file" {
