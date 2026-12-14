@@ -898,7 +898,6 @@ test {
     _ = @import("ui/render_engine/frame_layout.zig");
     _ = @import("ui/render_engine/frame_retention.zig");
     _ = @import("ui/render_engine/frame_scroll_plan.zig");
-    _ = @import("ui/render_engine/frame_recolor.zig");
     _ = @import("ui/render_engine/frame_surface.zig");
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");

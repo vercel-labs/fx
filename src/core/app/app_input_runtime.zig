@@ -2226,7 +2226,7 @@ pub fn Runtime(comptime App: type) type {
                                 app.slashRegistry(),
                                 items,
                             ) orelse return;
-                            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+                            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
                             if (try bindSelectedSlashSkill(app, idx)) {
                                 app.shell.render_requests.request(.footer);
                             } else if (command_specs.nthSlashCompletion(app.slashRegistry(), prefix, idx)) |completion| {
@@ -3975,7 +3975,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             if (count == 0) return false;
-            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
             if (!picker_presentation.mixedSlashCompletionIsSkill(
                 app.slashRegistry(),
                 prefix,
