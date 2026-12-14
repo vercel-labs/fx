@@ -54,7 +54,7 @@ fn readFile(alloc: Allocator, path: []const u8) ?[]u8 {
         return null;
     };
     defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_file_bytes) catch |err| {
+    return io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch |err| {
         debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
         return null;
     };
@@ -228,6 +228,33 @@ test "token pass memory: a FIFO in place of the file reads as no answer" {
 
     var id_buf: [token_pass.identity_len]u8 = undefined;
     const id = token_pass.identity(&id_buf, .api_key, "vck_example_key", null);
+    try std.testing.expect(load(alloc, home, id) == null);
+}
+
+test "token pass memory: a file of exactly max_file_bytes loads, and one byte more reads as no answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    const root = try profile_paths.rootDir(alloc, home);
+    defer alloc.free(root);
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
+    const path = try profile_paths.rootPath(alloc, home, &.{file_name});
+    defer alloc.free(path);
+    var id_buf: [token_pass.identity_len]u8 = undefined;
+    const id = token_pass.identity(&id_buf, .api_key, "vck_example_key", null);
+
+    const saved = try encodeWith(alloc, null, id, .has_pass);
+    defer alloc.free(saved);
+    const text = try alloc.alloc(u8, max_file_bytes + 1);
+    defer alloc.free(text);
+    @memcpy(text[0..saved.len], saved);
+    @memset(text[saved.len..], ' ');
+    try io_mod.writeFileAtomic(alloc, path, text[0..max_file_bytes]);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, id).?);
+
+    try io_mod.writeFileAtomic(alloc, path, text);
     try std.testing.expect(load(alloc, home, id) == null);
 }
 

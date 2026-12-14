@@ -1188,11 +1188,40 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     defer file.close(io);
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
-    return io_mod.readFileToEnd(arena, &file, max_bytes);
+    return io_mod.readFileToEnd(arena, &file, max_bytes + 1);
 }
 
 fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
     return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
+}
+
+test "a profile file of exactly the size a profile file may hold loads, and one byte more is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const head = "{\"description\": \"Full\"}";
+    const settings = try arena.alloc(u8, max_settings_bytes + 1);
+    @memcpy(settings[0..head.len], head);
+    @memset(settings[head.len..], ' ');
+    const prompt = try arena.alloc(u8, max_prompt_bytes + 1);
+    @memset(prompt, 'x');
+    try writeTestProfile(tmp.dir, "home/full", settings[0..max_settings_bytes]);
+    try writeTestFile(tmp.dir, "home/full/prompt.md", prompt[0..max_prompt_bytes]);
+    try writeTestProfile(tmp.dir, "home/settings", settings);
+    try writeTestProfile(tmp.dir, "home/prompt", head);
+    try writeTestFile(tmp.dir, "home/prompt/prompt.md", prompt);
+    const roots: Roots = .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home") };
+
+    var failure: ?[]const u8 = null;
+    const full = try load(arena, roots, "full", &failure);
+    try testing.expectEqualStrings("Full", full.description);
+    try testing.expectEqual(max_prompt_bytes, full.prompt.len);
+    try testing.expectError(error.InvalidProfile, load(arena, roots, "settings", &failure));
+    try testing.expect(std.mem.find(u8, failure.?, "larger than the 64 KiB") != null);
+    try testing.expectError(error.InvalidProfile, load(arena, roots, "prompt", &failure));
+    try testing.expect(std.mem.find(u8, failure.?, "larger than the 256 KiB") != null);
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.

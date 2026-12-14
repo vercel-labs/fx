@@ -481,7 +481,7 @@ const Run = struct {
                 if (try runStore(arena, self.store_ready, self.store, .{ .read_tree = self.facts.head }, .{ .deadline = first_deadline, .cancel = self.request.cancel })) |failure| return self.gitFail(failure);
                 self.outcome.index = .rebuilt;
             } else {
-                copyPreservingTime(arena, io, user_index, self.store.index_file) catch |err| return self.ioFail("index_copy", user_index, err);
+                copyPreservingTime(arena, io, user_index, self.store.index_file, max_index_bytes) catch |err| return self.ioFail("index_copy", user_index, err);
                 self.outcome.index = .copied;
             }
         }
@@ -1880,13 +1880,13 @@ fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
     }
 }
 
-/// Copies `from` to `to` through a temporary file and gives the copy the
-/// original's modification time.
-fn copyPreservingTime(arena: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
+/// Copies `from`, of at most `max_bytes`, to `to` through a temporary file and
+/// gives the copy the original's modification time.
+fn copyPreservingTime(arena: Allocator, io: std.Io, from: []const u8, to: []const u8, max_bytes: usize) !void {
     var source = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), from, .follow);
     defer source.close(io);
     const stat = try source.stat(io);
-    const bytes = try io_mod.readFileToEnd(arena, &source, max_index_bytes);
+    const bytes = try io_mod.readFileToEnd(arena, &source, max_bytes + 1);
     const temporary = try fmt_rt.allocPrint(arena, "{s}.tmp", .{to});
     {
         var copy = try std.Io.Dir.createFileAbsolute(io, temporary, .{});
@@ -3010,9 +3010,27 @@ test "FXC-2533: copyPreservingTime refuses a FIFO index at once instead of waiti
     try guard.start(fifo.ptr);
     defer guard.finish();
 
-    const result = copyPreservingTime(arena_state.allocator(), std.testing.io, fifo, to);
+    const result = copyPreservingTime(arena_state.allocator(), std.testing.io, fifo, to, max_index_bytes);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expectError(error.DurablePathUnsafe, result);
+}
+
+test "copyPreservingTime copies an index of exactly its limit, as copyableIndex allows, and refuses one byte more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const limit: usize = 4096;
+    const index: [limit + 1]u8 = @splat('i');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full.index", .data = index[0..limit] });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "over.index", .data = &index });
+    const copy = try std.Io.Dir.path.join(arena, &.{ root, "index.copy" });
+
+    try copyPreservingTime(arena, std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "full.index" }), copy, limit);
+    try std.testing.expectEqualSlices(u8, index[0..limit], try tmp.dir.readFileAlloc(std.testing.io, "index.copy", arena, .limited(limit + 2)));
+    try std.testing.expectError(error.StreamTooLong, copyPreservingTime(arena, std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "over.index" }), copy, limit));
 }
 
 test "capture store: dirty worktree matches the user's git, restores byte for byte and leaves the repository untouched" {

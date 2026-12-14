@@ -30,7 +30,7 @@ pub fn read(
     const head = io_mod.readFileToEnd(
         alloc,
         &head_file,
-        max_metadata_bytes,
+        max_metadata_bytes + 1,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -164,4 +164,25 @@ test "current branch rejects missing detached malformed oversized and symlinked 
     const linked_cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "linked");
     defer alloc.free(linked_cwd);
     try std.testing.expect(try read(alloc, linked_cwd) == null);
+}
+
+test "current branch reads a HEAD of exactly max_metadata_bytes, as its size check allows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ref = "ref: refs/heads/full\n";
+    const head = try alloc.alloc(u8, max_metadata_bytes + 1);
+    defer alloc.free(head);
+    @memcpy(head[0..ref.len], ref);
+    @memset(head[ref.len..], '\n');
+    try writeTestFile(tmp.dir, "repo/.git/HEAD", head[0..max_metadata_bytes]);
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "repo");
+    defer alloc.free(cwd);
+
+    const branch = (try read(alloc, cwd)) orelse return error.TestExpectedEqual;
+    defer alloc.free(branch);
+    try std.testing.expectEqualStrings("full", branch);
+
+    try writeTestFile(tmp.dir, "repo/.git/HEAD", head);
+    try std.testing.expect(try read(alloc, cwd) == null);
 }

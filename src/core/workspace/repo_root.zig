@@ -81,7 +81,7 @@ fn readMetadataFile(alloc: std.mem.Allocator, path: []const u8) error{OutOfMemor
         .no_follow,
     ) catch return null;
     defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_metadata_bytes) catch |err| switch (err) {
+    return io_mod.readFileToEnd(alloc, &file, max_metadata_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -161,4 +161,24 @@ test "a symlinked, malformed, or oversized .git ends the walk with no repository
     try expectRoot(base, "outer/junk/src", null);
     try expectRoot(base, "outer/huge/src", null);
     try expectRoot(base, "outer", "outer");
+}
+
+test "a gitdir file of exactly max_metadata_bytes is read, as its size check allows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git");
+    try tmp.dir.createDirPath(std.testing.io, "full/src");
+    try tmp.dir.createDirPath(std.testing.io, "over/src");
+    const line = "gitdir: ../repo/.git\n";
+    const text = try std.testing.allocator.alloc(u8, max_metadata_bytes + 1);
+    defer std.testing.allocator.free(text);
+    @memcpy(text[0..line.len], line);
+    @memset(text[line.len..], '\n');
+    try writeTestFile(tmp.dir, "full/.git", text[0..max_metadata_bytes]);
+    try writeTestFile(tmp.dir, "over/.git", text);
+    const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(base);
+
+    try expectRoot(base, "full/src", "full");
+    try expectRoot(base, "over/src", null);
 }
