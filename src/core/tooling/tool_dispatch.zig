@@ -1815,6 +1815,8 @@ test "the denied web_search trace masks a key the query cut short" {
 
     const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why is ghp_SplitSecret123456... rejected\"}" };
     traceDeniedWebSearch(.{}, call, .user_denied);
+    const styled: message.ToolCall = .{ .id = "c2", .name = "web_search", .arguments_json = "{\"query\":\"\\u001b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m\"}" };
+    traceDeniedWebSearch(.{}, styled, .user_denied);
     debug_trace.shutdown();
 
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
@@ -1824,6 +1826,8 @@ test "the denied web_search trace masks a key the query cut short" {
     try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
     try std.testing.expect(std.mem.find(u8, trace, "ghp_Sp") == null);
     try std.testing.expect(std.mem.find(u8, trace, "query=why is [redacted]... rejected") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c2") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
 }
 
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {

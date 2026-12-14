@@ -3314,11 +3314,27 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
             var end = start + prefix.len;
             while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
             const total = end - start;
-            if (total >= 16) return .{ .prefix_end = start, .value_len = total, .kind = "token" };
+            if (total >= 16) return throughAssignment(text, .{ .prefix_end = start, .value_len = total, .kind = "token" });
         }
     }
-    if (matchesGithubToken(text, start)) |span| return span;
+    if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
     return null;
+}
+
+/// `token`, run on to the end of a sensitive assignment's value when the
+/// token's last word is that assignment's name, as in
+/// `Bearer OPENAI_API_KEY=...`: a token stops at `=`, and the scan goes on
+/// past the name, so it would not find the value, which need not look like
+/// a token.
+fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
+    const end = token.prefix_end + token.value_len;
+    if (end >= text.len or text[end] != '=') return token;
+    var key_start = end;
+    while (key_start > token.prefix_end and isAssignmentKeyChar(text[key_start - 1])) key_start -= 1;
+    const assignment = sensitiveAssignmentFrom(text, key_start) orelse return token;
+    const value_end = assignment.prefix_end + assignment.value_len;
+    if (value_end <= end) return token;
+    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind };
 }
 
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
@@ -3372,7 +3388,12 @@ fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
 
 fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
     if (start > 0 and isAssignmentKeyChar(text[start - 1])) return null;
-    if (!isAssignmentKeyChar(text[start])) return null;
+    return sensitiveAssignmentFrom(text, start);
+}
+
+/// `matchesSensitiveAssignment` with no check of the byte before `start`.
+fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
+    if (start >= text.len or !isAssignmentKeyChar(text[start])) return null;
 
     var eq = start;
     while (eq < text.len and isAssignmentKeyChar(text[eq])) : (eq += 1) {}
@@ -6408,6 +6429,21 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
     try std.testing.expectEqualStrings(spaced, try maskSecretsCutShort(arena, spaced));
     const designated = try std.mem.concat(arena, u8, &.{ "\x1b", spaces, "0", github });
     try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, designated), " 0[redacted]"));
+
+    // A token that runs into the name of a sensitive assignment is masked
+    // with the assignment's value, which is not token-shaped.
+    for ([_][]const u8{
+        "\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\x1b[0m",
+        "curl -H Bearer OPENAI_API_KEY=opaque/secret+value",
+        "\x1b[1mAIza" ++ repeat("X", 12) ++ "_API_KEY=opaque/secret+value",
+        "sk-proj-abcdefghijklmnopOPENAI_API_KEY=opaque/secret+value",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "abcdefghijklmnop") == null);
+        }
+    }
 
     // A key start inside a word is still not a key, escape or not.
     for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
