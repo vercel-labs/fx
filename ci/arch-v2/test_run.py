@@ -138,10 +138,46 @@ class KindTests(RepoTestCase):
     def test_build_and_ci_path_rewrites_pass_in_a_move(self) -> None:
         self.repo.write("build.zig", 'const root = b.path("src/main.zig");\n')
         self.repo.write("scripts/detect-ci-need.sh", "  src/acp/*|src/core/hosts/) need=1 ;;\n")
+        self.repo.write("scripts/baseline.json", '{\n  "src/ui/x.zig": 3\n}\n')
         base = self.repo.commit()
+        self.repo.write("scripts/baseline.json", '{\n  "src/frontend/tui/x.zig": 3\n}\n')
         self.repo.write("build.zig", 'const root = b.path("src/host/main.zig");\n')
         self.repo.write("scripts/detect-ci-need.sh", "  src/host/serve/*|src/host/) need=1 ;;\n")
         self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+
+    def test_planted_move_that_reorders_lines_fails(self) -> None:
+        text = "const a = 1;\nconst b = 2;\nconst c = 3;\n"
+        self.repo.write("src/main.zig", text)
+        base = self.repo.commit()
+        self.repo.write("src/main.zig", "const b = 2;\nconst a = 1;\nconst c = 3;\n")
+        self.assertEqual(
+            ["src/main.zig: a move PR changes only path lines"],
+            pr_rules.kind_problems("move", self.changes(base)),
+        )
+
+    def test_planted_move_with_a_binary_or_mode_change_fails(self) -> None:
+        self.repo.write("src/data.bin", "")
+        (self.repo.root / "src/data.bin").write_bytes(b"\x00\x01" * 50)
+        self.repo.write("src/run.sh", "exit 0\n")
+        base = self.repo.commit()
+        (self.repo.root / "src/data.bin").write_bytes(b"\x00\x02" * 50)
+        (self.repo.root / "src/run.sh").chmod(0o755)
+        self.assertEqual(
+            ["src/data.bin: a move PR changes only path lines", "src/run.sh: a move PR changes only path lines"],
+            pr_rules.kind_problems("move", self.changes(base)),
+        )
+
+    def test_a_pure_binary_rename_passes_in_a_move(self) -> None:
+        self.repo.write("src/data.bin", "")
+        (self.repo.root / "src/data.bin").write_bytes(b"\x00\x01" * 50)
+        base = self.repo.commit()
+        self.repo.move("src/data.bin", "src/host/data.bin")
+        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+
+    def test_a_long_word_is_scanned_in_linear_time(self) -> None:
+        started = time.monotonic()
+        pr_rules.without_paths("a" * 40_000)
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_an_empty_pull_request_fails(self) -> None:
         base = self.move_base()
@@ -188,6 +224,14 @@ class KindTests(RepoTestCase):
         self.repo.write("src/main.zig", "")
         self.assertEqual(
             ["src/main.zig: a docs PR changes only Markdown files"],
+            pr_rules.kind_problems("docs", self.changes(base)),
+        )
+
+    def test_planted_docs_that_renames_code_to_markdown_fails(self) -> None:
+        base = self.move_base()
+        self.repo.move("src/a.zig", "docs/a.md")
+        self.assertEqual(
+            ["docs/a.md: a docs PR changes only Markdown files"],
             pr_rules.kind_problems("docs", self.changes(base)),
         )
 
@@ -313,25 +357,46 @@ class SizeTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = pathlib.Path(folder.name)
 
+    BASE_SHA = "b" * 40
+    MERGE_SHA = "m" * 40
+
     def report(self, base: int, head: int, delta: int) -> pathlib.Path:
         path = self.folder / "report.json"
-        body = {"target": "x86_64-linux", "base": {"size_bytes": base}, "head": {"size_bytes": head}, "delta": {"size_bytes": delta}}
+        body = {
+            "target": "x86_64-linux",
+            "base": {"size_bytes": base, "source_sha": self.BASE_SHA},
+            "head": {"size_bytes": head, "source_sha": self.MERGE_SHA},
+            "delta": {"size_bytes": delta},
+        }
         path.write_text(json.dumps(body), encoding="utf-8")
         return path
 
     def test_a_report_gives_the_delta(self) -> None:
-        size = size_report.read_report("x86_64-linux", self.report(100, 90, -10))
+        size = size_report.read_report("x86_64-linux", self.report(100, 90, -10), self.main_did_not_move)
         self.assertEqual(-10, size.delta_bytes)
         self.assertEqual("x86_64-linux: -10 bytes (base 100, head 90)", size.line())
 
+    def main_did_not_move(self, sha: str) -> str:
+        return self.BASE_SHA if sha == self.MERGE_SHA else "x" * 40
+
+    def test_planted_report_after_main_moved_is_unknown(self) -> None:
+        # binary-size.yml compares the merge commit with the PR's recorded
+        # base; once main moves, its delta holds main's own changes too.
+        size = size_report.read_report("x86_64-linux", self.report(100, 90, -10), lambda sha: "c" * 40)
+        self.assertIsNone(size.delta_bytes)
+        self.assertIn("-10 bytes", size.line())
+        self.assertIn("include main's own changes", size.line())
+        unreadable = size_report.read_report("x86_64-linux", self.report(100, 90, -10), lambda sha: None)
+        self.assertIsNone(unreadable.delta_bytes)
+
     def test_a_missing_base_is_unknown_never_zero(self) -> None:
-        size = size_report.read_report("x86_64-linux", self.folder / "report.json")
+        size = size_report.read_report("x86_64-linux", self.folder / "report.json", self.main_did_not_move)
         self.assertIsNone(size.delta_bytes)
         self.assertTrue(size.line().startswith("x86_64-linux: unknown"))
 
     def test_a_report_that_does_not_add_up_is_unknown(self) -> None:
-        self.assertIsNone(size_report.read_report("x86_64-linux", self.report(100, 90, 0)).delta_bytes)
-        self.assertIsNone(size_report.read_report("aarch64-linux", self.report(100, 90, -10)).delta_bytes)
+        self.assertIsNone(size_report.read_report("x86_64-linux", self.report(100, 90, 0), self.main_did_not_move).delta_bytes)
+        self.assertIsNone(size_report.read_report("aarch64-linux", self.report(100, 90, -10), self.main_did_not_move).delta_bytes)
 
     def test_a_gh_error_is_unknown_never_zero(self) -> None:
         error = subprocess.CalledProcessError(1, ["gh"], "", "HTTP 500")
@@ -339,6 +404,12 @@ class SizeTests(unittest.TestCase):
             sizes = size_report.fetch("o/r", "0" * 40, 1, self.folder, 0)
         self.assertEqual([None, None], [size.delta_bytes for size in sizes])
         self.assertIn("cannot be read", sizes[0].line())
+
+    def test_a_gh_reply_that_is_not_an_object_is_unknown(self) -> None:
+        for reply in ([], None, "text"):
+            with self.subTest(reply), mock.patch.object(size_report, "gh_json", return_value=reply):
+                sizes = size_report.fetch("o/r", "0" * 40, 1, self.folder, 0)
+                self.assertEqual([None, None], [size.delta_bytes for size in sizes])
 
     def test_artifact_names_match_binary_size_yml(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "binary-size.yml").read_text(encoding="utf-8")

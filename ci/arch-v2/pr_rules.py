@@ -23,7 +23,8 @@ FROZEN_PATHS = ("tests/e2e/*.test.ts", "tests/tla/*.tla", "tests/tla/*.cfg")
 # path has a slash. With a slash, it also ends in an extension, `/` or `*`, or
 # starts at `./`, `../`, or a top folder of the repository.
 QUOTED_WORD = re.compile(r"""(["'])([^"'\s]*)\1""")
-BARE_WORD = re.compile(r"[\w.*/-]*/[\w.*/-]*")
+# Whole runs only, so the scan never backtracks: each run is one word.
+BARE_WORD = re.compile(r"[\w.*/-]+")
 FILE_END = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
 TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".github")
 
@@ -35,6 +36,8 @@ class FileChange:
     new_path: str
     added: tuple[str, ...]
     removed: tuple[str, ...]
+    opaque: bool = False  # a binary or file mode change: it has no lines to judge
+    hunks: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()  # (removed, added) for each hunk
 
 
 def text_problems(body: str) -> tuple[str | None, list[str]]:
@@ -90,7 +93,13 @@ def without_paths(line: str) -> str:
 
 
 def only_paths_changed(change: FileChange) -> bool:
-    return sorted(map(without_paths, change.removed)) == sorted(map(without_paths, change.added))
+    """In each hunk, the removed lines come back as its added lines, in the
+    same order, with only their paths changed. A line that moves elsewhere is
+    a removal in one hunk and an addition in another, so it fails. A binary or
+    mode change has no lines, so it fails too."""
+    if change.opaque:
+        return False
+    return all(list(map(without_paths, removed)) == list(map(without_paths, added)) for removed, added in change.hunks)
 
 
 def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
@@ -126,7 +135,7 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
         if added_lines >= removed_lines:
             problems.append(f"a delete PR removes more lines than it adds ({added_lines} added, {removed_lines} removed)")
     elif kind == "docs":
-        refuse([c for c in changes if not c.new_path.endswith(".md")], "changes only Markdown files")
+        refuse([c for c in changes if not (c.old_path.endswith(".md") and c.new_path.endswith(".md"))], "changes only Markdown files")
     return problems
 
 
@@ -142,7 +151,7 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     lines = [changed_lines(block) for block in re.split(r"(?m)^(?=diff --git )", patch) if block.startswith("diff --git ")]
     if len(entries) != len(lines):
         raise RuntimeError(f"git listed {len(entries)} changed files but {len(lines)} patches")
-    return [FileChange(status, old, new, added, removed) for (status, old, new), (added, removed) in zip(entries, lines)]
+    return [FileChange(status, old, new, *patch_lines) for (status, old, new), patch_lines in zip(entries, lines)]
 
 
 def git(repo: pathlib.Path, *args: str) -> str:
@@ -169,16 +178,23 @@ def parse_name_status(text: str) -> list[tuple[str, str, str]]:
     return entries
 
 
-def changed_lines(block: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """The added and removed lines of one file's -U0 patch."""
-    added: list[str] = []
-    removed: list[str] = []
-    in_hunk = False
+def changed_lines(
+    block: str,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]]:
+    """The added and removed lines of one file's -U0 patch, whether it changes
+    binary content or the file mode, which have no lines, and the removed and
+    added lines of each hunk."""
+    hunks: list[tuple[list[str], list[str]]] = []
+    opaque = False
     for line in block.split("\n"):
-        if line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and line.startswith("+"):
-            added.append(line[1:])
-        elif in_hunk and line.startswith("-"):
-            removed.append(line[1:])
-    return tuple(added), tuple(removed)
+        if not hunks and line.startswith(("Binary files ", "old mode ", "new mode ")):
+            opaque = True
+        elif line.startswith("@@"):
+            hunks.append(([], []))
+        elif hunks and line.startswith("-"):
+            hunks[-1][0].append(line[1:])
+        elif hunks and line.startswith("+"):
+            hunks[-1][1].append(line[1:])
+    added = tuple(line for _, hunk_added in hunks for line in hunk_added)
+    removed = tuple(line for hunk_removed, _ in hunks for line in hunk_removed)
+    return added, removed, opaque, tuple((tuple(r), tuple(a)) for r, a in hunks)
