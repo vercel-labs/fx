@@ -3093,6 +3093,40 @@ not drop the cached prompt):
   person's answer. **Alternative:** show the box from the app before the
   turn is queued, which needs a second question path beside the worker's.
 
+Settled for forking a chat as it stands (2026-12-11, after a person could
+fork only before a prompt, which took the last reply away and put the
+prompt back in the input box):
+- **D119 Decision (amends D58):** `/fork`'s menu has one more row, `Fork
+  at this exact point`, below the newest prompt, without a number, and the
+  menu opens on it. It forks the session as it stands: the manager's fork
+  point `.now` ends at the source's last line, before any damage, where no
+  turn is open. So the fork holds every turn with its reply and tool
+  results, and every line after the last turn, such as a `/model` change,
+  a `/rename`, or a compaction, and it takes the preferences the source has
+  now. A close line is never that end, since it is the source's and the
+  fork writes its own. The input box keeps what it holds: nothing goes back
+  into it. The rows above work as D58 says. While a turn runs, its lines
+  are not whole, so the row does not fork: `/fork` does not open, and when
+  a turn starts while the menu is open, such as one a subagent's report
+  opens, Enter on the row says `/fork is available once the current turn
+  finishes` and the menu stays. A subagent question the row asked closes
+  then too, so it holds no key and covers no sign-in picker, and Enter
+  asks again once the turn ends. `.now` moves as the session grows, so
+  Enter on the row pins it: the manager names the line `.now` ends at
+  (`forkPointLine`), and the question's subagents, the preferences, and
+  the copied lines all read that line, `ForkPoint.line`, which is a fork
+  point only while it is a line where no turn is open. A subagent that
+  finishes while the question waits is then copied as it stood at the pin,
+  with the outcome its registration says. `Fork.tla` already lets a fork
+  end at any line where no turn is open, and `trace/ForkLog.tla`
+  AtBoundary checks a kept fork's copied lines. **Why:** the last reply is
+  part of what the person forks, and a fork that ends at a turn's end loses
+  what was set after it. **Alternative:** a fork after the newest turn's
+  end, which loses the lines after it; a fork of the finished part while a
+  turn runs, which loses what the person sees that turn write; or reading
+  `.now` again for each step, which let a subagent's copy and its
+  registration disagree when it finished in between.
+
 ## Design Risks And Failure Behavior
 
 - **Stale index.** A crash between publish and the index append hides a

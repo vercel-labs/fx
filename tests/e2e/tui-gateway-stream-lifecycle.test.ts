@@ -1140,16 +1140,6 @@ async function waitForCondition(
   throw new Error(`timed out waiting for ${description}`);
 }
 
-/**
- * Waits for one capture that shows every text in `texts` and returns it. A
- * wait for one text alone can return a pane drawn before the others, such as
- * the cancel row while it still reads "Cancelling…", so a test that checks
- * several texts in one capture waits for all of them here.
- */
-function waitForAllText(session: TmuxSession, texts: string[], timeoutMs = TIMEOUT): Promise<string> {
-  return session.waitForPane((pane) => texts.every((text) => pane.includes(text)), timeoutMs);
-}
-
 async function waitForEscapedScrollback(
   session: TmuxSession,
   predicate: (scrollback: string) => boolean,
@@ -3592,6 +3582,70 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT * 2,
   );
 
+  // A GFM row holds no newline, so models break a cell's line with `<br>`,
+  // and GitHub draws a line break (google/gemini-4-neon wrote one in a table).
+  test(
+    "TUI breaks a table cell's line at <br> and shows no part of one while it streams",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-table-br-")));
+      const home = join(root, "home");
+      const workspacePath = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspacePath, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const held = heldFakeGatewayFinalText();
+      const streamGateway = startGateway(() => held.response);
+      gateway = streamGateway;
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspacePath),
+        width: 100,
+        height: 40,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-tui-table-br-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: streamGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: streamGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: streamGateway.chatUrl,
+          FX_MODEL: MODEL,
+        },
+      });
+      const rows = (text: string) => text.split("\n").map((row) => row.trimEnd());
+      const rowAfter = (text: string, marker: string) => {
+        const all = rows(text);
+        return all[all.findIndex((row) => row.includes(marker)) + 1] ?? "";
+      };
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the phases.");
+      held.send(
+        "A paragraph keeps <br> as text.\n\n" +
+          "| Phase | Status |\n| --- | --- |\n" +
+          "| two | all ABIs.<br>Running now |\n" +
+          "| open | one<b",
+      );
+      const open = await session.waitForStableScrollback((value) => value.includes("│ open"), 5_000, 300);
+      expect(open).toContain("A paragraph keeps <br> as text.");
+      expect(rows(open).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
+      expect(rowAfter(open, "all ABIs.")).toMatch(/│\s+│ Running now\s+│$/);
+      expect(rows(open).filter((row) => row.includes("│")).join("\n")).not.toContain("<");
+
+      held.send("r>two |\n| code | `a<br>b` |\n\nDone.\n");
+      held.release("");
+      await session.waitForText("Done.", TIMEOUT);
+      const settled = await session.waitForStableScrollback((value) => value.includes("│ code"), 5_000, 300);
+      expect(rowAfter(settled, "all ABIs.")).toMatch(/│\s+│ Running now\s+│$/);
+      expect(rows(settled).find((row) => row.includes("│ open"))).toMatch(/│ open\s+│ one\s+│$/);
+      expect(rowAfter(settled, "│ open")).toMatch(/│\s+│ two\s+│$/);
+      expect(rows(settled).find((row) => row.includes("│ code"))).toMatch(/│ code\s+│ a<br>b\s+│$/);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "assistant publishes a complete markdown block before the following tool",
     async () => {
@@ -4581,7 +4635,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // keeps each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
-      const full = await waitForAllText(session, ["recovered on try 2", "Gateway error · retrying (try 2)", "server asked to wait 4 s"]);
+      const full = await session.waitForAllText(["recovered on try 2", "Gateway error · retrying (try 2)", "server asked to wait 4 s"], TIMEOUT);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
@@ -4660,7 +4714,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const expectFinalFailure = async (who: TmuxSession) => {
         await who.resizeWindow(110, 40);
         await who.sendKeys("C-o");
-        const full = await who.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
+        const full = await who.waitForPane(
+          (pane) => pane.includes("recovered on try 2") && pane.split("\n").some((row) => failureRow.test(row.trimEnd())),
+          TIMEOUT,
+        );
         const rows = full.split("\n").map((row) => row.trimEnd());
         expect(rows.filter((row) => failureRow.test(row))).toHaveLength(1);
         expect(full).not.toContain("retrying (try");
@@ -4711,7 +4768,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Answer once credits are back.");
-      const pane = await waitForAllText(session!, ["I added credits, retry", "Switch to another model", "Cancel this turn"]);
+      const pane = await session!.waitForAllText(["I added credits, retry", "Switch to another model", "Cancel this turn"], TIMEOUT);
       expect(pane).toContain("Switch to another model");
       expect(pane).toContain("Cancel this turn");
       await session!.sendKeys("Enter");
@@ -6162,7 +6219,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await waitForCondition(() => stream.started, "stream start");
       await session.waitForText("Working", TIMEOUT);
       await session.sendLiteral(draft);
-      const pane = await waitForAllText(session, [draft, "Working"]);
+      const pane = await session.waitForAllText([draft, "Working"], TIMEOUT);
 
       // fx records a write after the terminal takes it, so the tape can still
       // lack the draw the screen shows.
@@ -7450,7 +7507,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendText(`/image ${imagePath}`);
       await session.waitForText("attached image: steering-image.png", TIMEOUT);
       await session.sendText(steering);
-      const pendingPane = await waitForAllText(session, ["┋", steering]);
+      const pendingPane = await session.waitForAllText(["┋", steering], TIMEOUT);
       expect(pendingPane).toContain(steering);
       expect(pendingPane).not.toContain("Esc to steer now");
       expect(steeringGateway.requests).toHaveLength(1);
@@ -9031,10 +9088,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendKeys("C-c");
       // The question shows on the row while it still reads "▪ Cancelling…",
       // before the cancel is kept, so the wait is for the kept row too.
-      const afterFirst = await waitForAllText(session, [
+      const afterFirst = await session.waitForAllText([
         "What can fx do differently?",
         "▪ Cancelled",
-      ]);
+      ], TIMEOUT);
       await waitForCondition(() => hold.cancelled, "stream cancellation");
       expect(afterFirst).toContain("▪ Cancelled");
       expect(afterFirst).not.toContain("⊘ Cancelled");
@@ -9689,8 +9746,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // wraps a row between "output" and "for", so rows are read with their
       // line breaks and indents joined into single spaces.
       const unwrapped = (pane: string) => pane.replace(/\s+/g, " ");
-      const full = unwrapped(await session.waitForPane((pane) => unwrapped(pane).includes('output for "gamma"'), TIMEOUT));
-      for (const word of words) expect(full).toMatch(new RegExp(`Searched \\S*/reference-notes\\.md output for "${word}"`));
+      const searched = (word: string) => new RegExp(`Searched \\S*/reference-notes\\.md output for "${word}"`);
+      const full = unwrapped(await session.waitForPane((pane) => words.every((word) => searched(word).test(unwrapped(pane))), TIMEOUT));
+      for (const word of words) expect(full).toMatch(searched(word));
       expect(full).not.toContain('output for "alpha", "beta"');
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -9931,7 +9989,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // Ctrl+O keeps core's row, with the whole command.
       await session.sendKeys("C-o");
-      const full = await waitForAllText(session, ['output for "blob"', "Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1"]);
+      const full = await session.waitForAllText(['output for "blob"', "Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1"], TIMEOUT);
       expect(full).toContain("Searched gh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1");
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -10331,7 +10389,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
           await session.waitForComposer(TIMEOUT);
           await session.sendText("Run the MCP fixture with the exact sentinel.");
-          const approval = await waitForAllText(session, [
+          const approval = await session.waitForAllText([
             "Allow this MCP tool call?",
             "MCP tool",
             "Arguments for this request",
@@ -10340,7 +10398,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             "Deny",
             "Fixture to echo · Arguments for this request",
             `{"text":"${argumentSentinel}"}`,
-          ]);
+          ], TIMEOUT);
           expect(approval).toContain("MCP tool");
           expect(approval).toContain("Arguments for this request");
           expect(approval).toContain("Allow once");
@@ -10447,12 +10505,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the MCP fixture with overlong arguments.");
-      const approval = await waitForAllText(session, [
+      const approval = await session.waitForAllText([
         "Allow this MCP tool call?",
         "Fixture to echo · ",
         "FXC194_OVER",
         "…",
-      ]);
+      ], TIMEOUT);
       expect(approval).toContain("Fixture to echo · ");
       expect(approval).not.toContain(dynamicToolName);
       expect(approval).toContain("FXC194_OVER");
@@ -10689,17 +10747,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(compact).not.toContain(`Running ${unsupportedToolName}`);
 
       await session.resizeWindow(72, 24);
-      const resized = await waitForAllText(session, [header, `Couldn't run ${unsupportedToolName}`, `Ran ${supportedCommand}`]);
+      const resized = await session.waitForAllText([header, `Couldn't run ${unsupportedToolName}`, `Ran ${supportedCommand}`], TIMEOUT);
       expect(resized).toContain(`Couldn't run ${unsupportedToolName}`);
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
       // Ctrl+O gives each call its own line with its mark, without the tree
       // marks, and a failed call says what it tried, as its compact row does.
-      const full = await waitForAllText(session, [
+      const full = await session.waitForAllText([
         `● Couldn't run ${unsupportedToolName}`,
         `● Ran ${supportedCommand}`,
-      ]);
+      ], TIMEOUT);
       expect(full).toContain(`● Couldn't run ${unsupportedToolName}`);
       expect(full).toContain(`● Ran ${supportedCommand}`);
       expect(countOccurrences(full, `Couldn't run ${unsupportedToolName}`)).toBe(1);
@@ -11537,7 +11595,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.resizeWindow(80, 24);
       await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
       await session.sendKeys("C-o");
-      const fullAtTail = await waitForAllText(session, [finalText, `● Ran ${thirdCommand}`]);
+      const fullAtTail = await session.waitForAllText([finalText, `● Ran ${thirdCommand}`], TIMEOUT);
       let fullAtNested = fullAtTail;
       for (let page = 0; page < 10 && !fullAtNested.includes(
         "● Ran cd ./vercel/packages/cli/test/fixtures/unit/commands/git/connect/unlink",

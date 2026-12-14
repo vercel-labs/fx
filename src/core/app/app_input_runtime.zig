@@ -111,7 +111,7 @@ test {
 const ModelPickerStage = picker_state.ModelPickerStage;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 
-pub const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
+const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
 const ctrl_g_upgrade_byte: u8 = 7;
 
 const classifyResumeFailure = session_catalog.classifyResumeFailure;
@@ -335,12 +335,11 @@ pub fn Runtime(comptime App: type) type {
         const routeApprovalEscapeAction = approval_rt.routeApprovalEscapeAction;
         const routeQuestionEscapeAction = question_rt.routeQuestionEscapeAction;
         const submitQuestionBatch = question_rt.submitQuestionBatch;
-        pub const rerenderQuestionBlock = question_rt.rerenderQuestionBlock;
         const finishPaste = paste_rt.finishPaste;
         const finalizePastedBlock = paste_rt.finalizePastedBlock;
         const handlePastedBytes = paste_rt.handlePastedBytes;
         const submit = submit_rt.submit;
-        pub const installPromptHistory = history_rt.installPromptHistory;
+        const installPromptHistory = history_rt.installPromptHistory;
         pub const loadAndInstallPromptHistory = history_rt.loadAndInstallPromptHistory;
 
         fn readClipboardText(app: *App) !?[]u8 {
@@ -861,7 +860,7 @@ pub fn Runtime(comptime App: type) type {
                     .remapped_byte => |byte| byte == ctrl_c_byte,
                     .paste_end => {
                         late.keepEvent();
-                        try endLatePaste(app, .late_end_marker);
+                        if (late.noteEndMarker()) try endLatePaste(app, .late_end_marker);
                         return true;
                     },
                     .paste_start => {
@@ -878,6 +877,15 @@ pub fn Runtime(comptime App: type) type {
             }
             late.dropEvent();
             return true;
+        }
+
+        /// Ends a decision's late drop at the end of the delivery that carried
+        /// its paste's end marker: every byte in that delivery came with the
+        /// paste, and only a later delivery holds the person's key
+        /// (`paste_framing.LateRest`, vercel-labs/fx/164).
+        pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
+            if (!app.input_runtime.late_paste.endsAtDelivery()) return;
+            try endLatePaste(app, .late_end_marker);
         }
 
         /// Ends the drop of a stalled paste's late bytes once none came for
@@ -935,7 +943,12 @@ pub fn Runtime(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
-                .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.droppedPasteNotice(owner),
+                .body = if (takes_text)
+                    "The paste stopped before it finished, so fx dropped it. Paste again."
+                else if (owner == .decision_prompt)
+                    input_paste_runtime.decision_paste_open_notice
+                else
+                    input_paste_runtime.droppedPasteNotice(owner),
             });
         }
 
@@ -1269,6 +1282,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             input_limits: paste_framing.InputLimits,
         ) !void {
+            try settleLatePasteAtDeliveryEnd(app);
             const paste_was_active = terminalPasteActive(app);
             if (!paste_was_active) return;
             defer if (!terminalPasteActive(app)) {
@@ -2227,11 +2241,13 @@ pub fn Runtime(comptime App: type) type {
                                 app.slashRegistry(),
                                 items,
                             ) orelse return;
-                            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+                            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
                             if (try bindSelectedSlashSkill(app, idx)) {
                                 app.shell.render_requests.request(.footer);
                             } else if (command_specs.nthSlashCompletion(app.slashRegistry(), prefix, idx)) |completion| {
-                                if (command_specs.slashCompletionHasArgs(app.slashRegistry(), completion)) {
+                                if (command_specs.keepsTypedArguments(app.slashRegistry(), prefix, completion)) {
+                                    // `/rename name` keeps its title, as on Enter.
+                                } else if (command_specs.slashCompletionHasArgs(app.slashRegistry(), completion)) {
                                     try typeCommandAwaitingArgument(app, completion);
                                 } else {
                                     try app.input_runtime.textReplacementState().replace(app.alloc, completion);
@@ -2362,9 +2378,12 @@ pub fn Runtime(comptime App: type) type {
                     }
                     // Enter on a composer that sends nothing answers a request
                     // that waits for the user, which resends it. Its blanks and
-                    // a stray image leave, as when no request waits.
+                    // a stray image leave, as when no request waits. A wait that
+                    // takes no resend, such as a daily limit, gets no answer:
+                    // the module would drop it, and the answer it waits for
+                    // would hold a provider switch back for the rest of the wait.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        if (recoveryWaitsForUser(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
+                        if (recoveryTakesContinue(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
@@ -2873,9 +2892,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Forks before the selected prompt and puts its text in the composer.
-        /// Enter on `/fork`'s prompts (`bring` null), or the answer to its
-        /// question whether the fork takes copies of the subagents (D97).
+        /// Forks at the selected row: before a prompt, which puts its text in
+        /// the composer, or as the session stands, which leaves the composer
+        /// as it is (D119). Enter on `/fork`'s rows (`bring` null), or the
+        /// answer to its question whether the fork takes copies of the
+        /// subagents (D97).
         fn submitForkMenuSelection(app: *App, agent: *AppAgent, bring: ?bool, max_input_len: usize) !bool {
             if (comptime !@hasDecl(App, "submitForkMenu")) return false;
             if (!forkMenuActive(agent)) return false;
@@ -2889,10 +2910,12 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return true;
             };
-            // The menu asks its question first.
-            const prompt = forked orelse {
-                app.shell.render_requests.request(.footer);
-                return true;
+            const prompt = switch (forked) {
+                .before_prompt => |text| text,
+                .menu_open, .as_it_stands => {
+                    app.shell.render_requests.request(.footer);
+                    return true;
+                },
             };
             defer app.alloc.free(prompt);
             if (prompt.len > max_input_len) {
@@ -3001,7 +3024,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// While `/fork` asks whether the fork takes copies of the session's
         /// subagents (D97), Enter or y answers yes and n answers no; Esc
-        /// also answers no (`answerForkQuestionOnEscape`). Typed text, Ctrl+V,
+        /// also answers no (`answerForkQuestionOnEscape`), except while a
+        /// paste over the question is open, when Esc only closes it. Typed text, Ctrl+V,
         /// Ctrl+D, Tab, Ctrl+J, and Ctrl+K are dropped with a trace line so they
         /// never edit the hidden composer, quit fx, or move a hidden picker;
         /// other control bytes pass so Ctrl+C still works.
@@ -3033,6 +3057,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (!agent.session_persistence.fork_menu.asking()) return false;
+            // The question is a decision, so a paste over it can stall and
+            // send an Esc byte of its own. While that paste is open, Esc only
+            // closes the question and never forks (vercel-labs/fx/181).
+            if (app.input_runtime.late_paste.holdsDecisionPaste()) {
+                debug_trace.logf("input", "fork question closed reason=decision_paste_open", .{});
+                return cancelForkMenu(app, agent);
+            }
             return submitForkMenuSelection(app, agent, false, forkPromptLimit());
         }
 
@@ -3541,8 +3572,16 @@ pub fn Runtime(comptime App: type) type {
             // the query's place. When the menu set a draft aside, the draft
             // comes back first and the skill goes at its end.
             const draft_back = !origin.isMention() and app_commands.Handlers(App).giveBackQueryMenuDraft(app, "skill_chosen");
-            const separated = draft_back and try appendBlankAfterDraft(app);
+            // The draft is back in the composer, so the menu that set it aside
+            // closes now: left open after a failure, its close would clear
+            // the composer as its query and take the draft with it.
+            if (draft_back) app.skills.closeMenu();
+            var blank_added = draft_back and try appendBlankAfterDraft(app);
             const draft_end = app.input_runtime.edit_state.input.items.len;
+            // A skill that cannot join the draft leaves it as it came back.
+            errdefer if (blank_added) {
+                _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+            };
             const target = if (draft_back)
                 skill_runtime.SkillMenuTarget{ .start = draft_end, .end = draft_end }
             else if (!origin.isMention())
@@ -3563,7 +3602,8 @@ pub fn Runtime(comptime App: type) type {
                 raw_len,
                 max_input_len,
             )) {
-                if (separated) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+                if (blank_added) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+                blank_added = false;
                 app.skills.closeMenu();
                 app.shell.render_requests.request(.footer);
                 try input_limit_feedback.report(App, app, .composer, raw_len);
@@ -3899,11 +3939,26 @@ pub fn Runtime(comptime App: type) type {
             // fast stages. A Ctrl+P draft stays stashed while those stages
             // borrow the composer; settleModelPickerDraft hands it back once
             // the flow ends, and a failure here hands it back immediately.
-            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
-            app.model_cache.closeMenu();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            try completion_rt.beginExactModelSelection(app, agent, selected);
+            //
+            // The next column's text is staged while the menu still holds its
+            // query, so a pick that cannot allocate leaves both as they were.
+            var pick = try completion_rt.prepareExactModelPick(app, selected);
+            defer pick.deinit(app.alloc);
+            switch (pick) {
+                .option_column => |*prepared| {
+                    app.model_cache.closeMenu();
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                    paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                    completion_rt.commitModelOptionColumn(app, prepared);
+                },
+                .apply => |raw| {
+                    errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
+                    app.model_cache.closeMenu();
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                    paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                    try completion_rt.applyModelPickWithoutOptions(app, agent, selected, raw);
+                },
+            }
             return true;
         }
 
@@ -3944,13 +3999,13 @@ pub fn Runtime(comptime App: type) type {
                 // `/rename` typed in full waits for its title, as when it is
                 // picked from a prefix below. `/rename ` with nothing after
                 // it is sent on purpose, so it runs and says how to use it.
-                if (count == 0 or !exact.command.requires_args) return false;
+                if (count == 0 or !enterOpensArgumentList(exact.command)) return false;
                 if (std.mem.trimEnd(u8, prefix, " \t").len != prefix.len) return false;
                 try typeCommandAwaitingArgument(app, prefix);
                 return true;
             }
             if (count == 0) return false;
-            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
             if (!picker_presentation.mixedSlashCompletionIsSkill(
                 app.slashRegistry(),
                 prefix,
@@ -3964,7 +4019,7 @@ pub fn Runtime(comptime App: type) type {
                     idx,
                 ) orelse return false;
                 const spec = app.slashRegistry().matchExact(selected) orelse return false;
-                if (spec.command.requires_args) {
+                if (enterOpensArgumentList(spec.command)) {
                     // Only while the name is still being typed: text after it
                     // is the argument, and Enter sends it as it is.
                     if (std.mem.findAny(u8, prefix, " \t") != null) return false;
@@ -3976,6 +4031,15 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             return try bindSelectedSlashSkill(app, idx);
+        }
+
+        /// Enter on the command in the slash list writes it with a space,
+        /// so it waits for its argument: a command that needs one, and
+        /// `/theme`, whose list then opens on the theme in use, as bare
+        /// `/model` opens the model list. Sent as typed, after Esc hid the
+        /// list, bare `/theme` names the theme in use and the choices.
+        fn enterOpensArgumentList(command: *const command_specs.PackedSlashSpec) bool {
+            return command.requires_args or command.kind == .theme;
         }
 
         /// Replaces the composer text with `command` and a space, so the
@@ -4709,6 +4773,11 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        fn recoveryTakesContinue(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().takesContinue();
         }
 
         fn cancelCompactCommandMenu(app: *App) bool {
@@ -6174,6 +6243,54 @@ test "app_input_runtime help menu leaves the draft and the menu when an argument
     }
 }
 
+/// A model with levels opens the effort column; a model with only a speed
+/// opens the speed column at its default level.
+const ModelPickColumn = enum { effort, speed };
+
+fn checkModelMenuPickIsAtomic(failing: *std.testing.FailingAllocator, column: ModelPickColumn) !void {
+    const alloc = failing.allocator();
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    switch (column) {
+        .effort => app.setGatewayControls("alpha/one", &efforts, false),
+        .speed => app.setGatewayControls("alpha/one", &.{}, true),
+    }
+    try openRoutingModelMenu(&app, &.{"alpha/one"});
+    try app.input_runtime.textReplacementState().replace(alloc, "alpha");
+
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100) catch |err| {
+        try std.testing.expectEqualStrings("alpha", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.model_cache.menu.active);
+        return err;
+    };
+    try std.testing.expect(!app.model_cache.menu.active);
+    const expected = switch (column) {
+        .effort => "/model alpha/one ",
+        .speed => "/model alpha/one default ",
+    };
+    try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime model menu leaves the query and the menu when a pick cannot allocate" {
+    for ([_]ModelPickColumn{ .effort, .speed }) |column| {
+        var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        try checkModelMenuPickIsAtomic(&probe, column);
+        const allocation_count = probe.alloc_index;
+
+        var failures: usize = 0;
+        for (0..allocation_count) |fail_index| {
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+            checkModelMenuPickIsAtomic(&failing, column) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failures += 1;
+            };
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+        try std.testing.expect(failures > 0);
+    }
+}
+
 test "app_input_runtime help menu submits an exact slash command on first Enter" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -6785,6 +6902,97 @@ test "a skill picked from a typed /skills over a draft goes after the draft" {
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     }
+}
+
+/// The draft is back in the composer, so the `/skills` menu that set it
+/// aside is closed, and a later Esc keeps the draft.
+fn expectSkillsMenuGaveDraftBack(app: *RoutingFakeApp, failing: *std.testing.FailingAllocator) !void {
+    try std.testing.expect(!app.skills.menu.active);
+    failing.fail_index = std.math.maxInt(usize);
+    try Runtime(RoutingFakeApp).resolveEscape(app, app.agent(), false, 1);
+    try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+}
+
+fn checkSkillPickOverDraftIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep this");
+    // No spare room, so the blank added after the draft must allocate too.
+    app.input_runtime.edit_state.input.shrinkAndFree(alloc, app.input_runtime.edit_state.input.items.len);
+    app.input_runtime.setDraftAsideForQueryMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
+    try feedRoutingBytes(&app, "rev");
+
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100) catch |err| {
+        // The draft came back for the skill, but the skill could not join
+        // it, so the draft is as the person left it, with no blank added.
+        try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        try expectSkillsMenuGaveDraftBack(&app, failing);
+        return err;
+    };
+    try std.testing.expectEqualStrings("keep this $review ", app.input_runtime.edit_state.input.items);
+}
+
+fn checkSkillOverDraftPastTheLimitIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep this");
+    app.input_runtime.setDraftAsideForQueryMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
+    try feedRoutingBytes(&app, "rev");
+
+    // "keep this $review " does not fit in 12 bytes, so the skill is
+    // refused and the limit notice is written.
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', 12, 100) catch |err| {
+        try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        try expectSkillsMenuGaveDraftBack(&app, failing);
+        return err;
+    };
+    try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expect(!app.skills.menu.active);
+}
+
+test "a skill over a draft that does not fit leaves the draft as it came back, also when the limit notice cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkSkillOverDraftPastTheLimitIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    var failures: usize = 0;
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkSkillOverDraftPastTheLimitIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(failures > 0);
+}
+
+test "a skill picked over a draft adds no blank to it when the skill cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkSkillPickOverDraftIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    var failures: usize = 0;
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkSkillPickOverDraftIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(failures > 0);
 }
 
 test "the model picker's shortcut exit returns false over a worker's Gemini key field that takes keys and leaves the field open" {
@@ -9737,10 +9945,13 @@ test "model picker pick of a model with no levels and no speed reads its capabil
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.setGatewayControls("acme/plain-1", &.{}, false);
+    try openRoutingModelMenu(&app, &.{"acme/plain-1"});
+    try app.input_runtime.textReplacementState().replace(alloc, "plain");
     app.capability_reads = 0;
 
     // With no effort or speed stage to open, the pick applies at once.
-    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).beginExactModelSelection(&app, (&app).agent(), "acme/plain-1");
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("acme/plain-1", app.selected_model.items);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
@@ -13456,7 +13667,7 @@ test "app_input_runtime ctrl+p model stage never submits the borrowed composer" 
     try std.testing.expect(app.input_runtime.model_picker_draft == null);
 }
 
-test "app_input_runtime ctrl+p catalog enter failure restores the draft without later input" {
+test "app_input_runtime ctrl+p catalog enter failure keeps the catalog over the draft, and Esc gives the draft back" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     const alloc = failing.allocator();
     var app = try RoutingFakeApp.init(alloc);
@@ -13475,6 +13686,13 @@ test "app_input_runtime ctrl+p catalog enter failure restores the draft without 
         Runtime(RoutingFakeApp).submitModelMenuSelection(&app, (&app).agent()),
     );
 
+    // The pick changed nothing: the catalog stays open over its empty
+    // query, and the draft stays set aside for it.
+    try std.testing.expect(app.model_cache.menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.model_picker_draft != null);
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("fragile draft", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft == null);
@@ -20774,7 +20992,7 @@ test "a bracketed paste that stalls over a compact command menu ends, says so on
     }
 }
 
-test "a bracketed paste that stalls over an approval ends, says the prompt takes no paste, traces its bytes, and gives the keys back" {
+test "a bracketed paste that stalls over an approval ends, says the paste is still open, traces its bytes, and gives the keys back after its end marker" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20798,7 +21016,15 @@ test "a bracketed paste that stalls over an approval ends, says the prompt takes
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
-    try std.testing.expectEqualStrings(input_paste_runtime.no_text_notice, app.notice_body.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
+
+    // Until its end marker, the paste may only have paused: an arrow and an
+    // Enter are dropped, however long the gap (vercel-labs/fx/163).
+    try feedRoutingBytes(&app, "\x1b[C\r");
+    try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try feedRoutingBytes(&app, "\x1b[201~");
+    try std.testing.expect(!app.input_runtime.late_paste.active());
 
     // An arrow moves the choice, and Enter answers the prompt.
     try feedRoutingBytes(&app, "\x1b[C");
@@ -20848,7 +21074,7 @@ fn stallRoutingPasteAt(app: *RoutingFakeApp, at: i64) !i64 {
 /// and without text before its Enter, and an Enter whose end marker never comes.
 const late_paste_tails = [_][]const u8{ "part2\rpart3\x1b[201~", "\r\x1b[201~", "\r" };
 
-test "the late rest of a stalled paste never answers an approval, and keys after a quiet gap do" {
+test "the late rest of a stalled paste never answers an approval, and keys after its end marker's delivery do, however long the gap" {
     const alloc = std.testing.allocator;
     for (late_paste_tails) |tail| {
         errdefer std.log.err("tail={f}", .{std.ascii.hexEscape(tail, .lower)});
@@ -20862,8 +21088,16 @@ test "the late rest of a stalled paste never answers an approval, and keys after
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
 
-        // A quiet gap ends whatever the paste left.
+        // A quiet gap ends nothing: only the paste's end marker does, with
+        // its delivery (vercel-labs/fx/163).
         at = try stallRoutingPasteAt(&app, at + 1);
+        if (std.mem.find(u8, tail, "\x1b[201~") == null) {
+            try feedRoutingBytes(&app, "\x1b[C\r");
+            try std.testing.expect(app.agent().worker.submitted_permission == null);
+            try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+            try feedRoutingBytes(&app, "\x1b[201~");
+        }
+        try std.testing.expect(!app.input_runtime.late_paste.active());
         try std.testing.expect(!app.input_runtime.paste.active());
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -20901,7 +21135,7 @@ test "the late rest of a stalled paste never sends an approval's amendment, and 
     }
 }
 
-test "the late rest of a stalled paste never answers a question, and keys after a quiet gap do" {
+test "the late rest of a stalled paste never answers a question, and keys after a quiet gap, or a choice's end marker, do" {
     const alloc = std.testing.allocator;
     const opts = [_]types.QuestionOption{
         .{ .label = "Alpha", .description = null },
@@ -20924,7 +21158,16 @@ test "the late rest of a stalled paste never answers a question, and keys after 
             var at = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
             try feedRoutingBytes(&app, tail);
             at = try stallRoutingPasteAt(&app, at + 1);
+            // A choice is a decision: only its paste's end marker ends the
+            // drop (vercel-labs/fx/163). A free-form answer takes text, and
+            // a quiet gap ends its drop.
+            if (!freeform and std.mem.find(u8, tail, "\x1b[201~") == null) {
+                try feedRoutingBytes(&app, "2");
+                try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
+                try feedRoutingBytes(&app, "\x1b[201~");
+            }
 
+            try std.testing.expect(!app.input_runtime.late_paste.active());
             try std.testing.expect(!app.input_runtime.paste.active());
             try std.testing.expect(app.agent().question_prompt.isActive());
             try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);

@@ -42,9 +42,24 @@ fn holdsSecret(owner: Owner) bool {
 /// ends the drop too, so a key after a quiet gap is the person's. The caller
 /// still lets Esc and Ctrl+C act as keys while it drops, so a person can
 /// always get out. Its trace has the count and the reason, never the text.
+///
+/// A decision's paste is the exception: a paste can pause in transit for any
+/// length of time, so no quiet gap tells that it ended, and a digit or an
+/// Enter it sends late would decide (vercel-labs/fx/163). Its drop ends only
+/// at the end of the delivery that carried its end marker, since the bytes
+/// in that delivery came with the paste (vercel-labs/fx/164). No key ends
+/// it, and it holds every screen: while the paste is open, no byte can be
+/// told from typing, and a paste can carry an Esc or a Ctrl+C byte of its
+/// own that clears the decision (vercel-labs/fx/177, vercel-labs/fx/181).
+/// Esc and Ctrl+C still cancel, deny, or arm the exit. A new paste ends it,
+/// and its text goes to its owner as a paste.
 pub const LateRest = struct {
     /// The owner of the paste that stalled, or `.none` when nothing is dropped.
     owner: Owner = .none,
+    /// The drop ends only at its end marker's delivery, never by a quiet gap.
+    until_end_marker: bool = false,
+    /// The end marker came: the drop ends with the delivery that carried it.
+    end_marker_seen: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
@@ -60,7 +75,26 @@ pub const LateRest = struct {
     /// The paste owned by `owner` stalled at `now_ms`.
     pub fn begin(self: *LateRest, owner: Owner, now_ms: i64) void {
         std.debug.assert(owner != .none);
-        self.* = .{ .owner = owner, .last_byte_ms = now_ms };
+        self.* = .{ .owner = owner, .last_byte_ms = now_ms, .until_end_marker = owner == .decision_prompt };
+    }
+
+    /// Whether a decision's paste is open: until its end marker's delivery,
+    /// no byte can be told from the person's typing, on any screen.
+    pub fn holdsDecisionPaste(self: *const LateRest) bool {
+        return self.active() and self.until_end_marker;
+    }
+
+    /// The paste's late end marker came. Returns whether the drop ends now;
+    /// a decision's drop goes on to the end of this delivery (`endsAtDelivery`).
+    pub fn noteEndMarker(self: *LateRest) bool {
+        if (!self.until_end_marker) return true;
+        self.end_marker_seen = true;
+        return false;
+    }
+
+    /// Whether the drop ends where the current delivery ends.
+    pub fn endsAtDelivery(self: *const LateRest) bool {
+        return self.active() and self.end_marker_seen;
     }
 
     /// A byte came at `now_ms`, before the decoder makes it into an event.
@@ -82,9 +116,10 @@ pub const LateRest = struct {
         self.undecided_bytes = 0;
     }
 
-    /// Whether no byte came for `paste_stall_ms` up to `now_ms`.
+    /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
+    /// drop is never quiet: only its end marker's delivery ends it.
     pub fn quiet(self: *const LateRest, now_ms: i64) bool {
-        return self.active() and now_ms - self.last_byte_ms >= paste_stall_ms;
+        return self.active() and !self.until_end_marker and now_ms - self.last_byte_ms >= paste_stall_ms;
     }
 
     /// Ends the drop for `reason`, traces it, and returns how many bytes it
@@ -1363,7 +1398,7 @@ test "a stalled paste's late rest counts the bytes it drops, not a kept key or t
     late.noteByte(5);
     try std.testing.expect(!late.quiet(60_000));
 
-    late.begin(.decision_prompt, 1_000);
+    late.begin(.composer, 1_000);
     // `part2` and an Enter are dropped.
     for (0..6) |_| late.noteByte(1_200);
     late.dropEvent();
@@ -1386,6 +1421,26 @@ test "a stalled paste's late rest counts the bytes it drops, not a kept key or t
     late.noteByte(10);
     late.noteByte(11);
     try std.testing.expectEqual(@as(usize, 2), late.end(.stalled));
+}
+
+test "a decision's late rest is never quiet, and its end marker ends it only with the marker's delivery" {
+    var late: LateRest = .{};
+    late.begin(.decision_prompt, 0);
+    late.noteByte(10);
+    late.dropEvent();
+    // However long the pause (vercel-labs/fx/163).
+    try std.testing.expect(!late.quiet(10 + 24 * 3600 * 1000));
+    try std.testing.expect(!late.endsAtDelivery());
+    // The bytes after the end marker in its delivery came with the paste
+    // (vercel-labs/fx/164).
+    try std.testing.expect(!late.noteEndMarker());
+    try std.testing.expect(late.endsAtDelivery());
+    try std.testing.expectEqual(@as(usize, 1), late.end(.late_end_marker));
+
+    // Any other owner's end marker ends its drop at once.
+    late.begin(.composer, 0);
+    try std.testing.expect(late.noteEndMarker());
+    _ = late.end(.late_end_marker);
 }
 
 test "a sign-in paste that kept no bytes still traces every byte it brought when it is dropped" {

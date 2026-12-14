@@ -5147,21 +5147,18 @@ pub const Session = struct {
         return childrenOf(alloc, &state);
     }
 
-    /// The children this session had at the end of the turn before
-    /// `before_turn`, a `ForkPoint.turn`, each as its newest work stood
+    /// The children this session had at `at`, each as its newest work stood
     /// then: what `fork` can copy (D97). Free with `freeChildren`.
-    pub fn forkChildren(self: *Session, alloc: Allocator, before_turn: u64) ![]Child {
-        if (before_turn == 0) return error.InvalidForkPoint;
-        var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
+    pub fn forkChildren(self: *Session, alloc: Allocator, at: ForkAt) ![]Child {
+        var state = try self.store.manager.stateAt(self.id(), try at.point());
         defer state.deinit(self.store.manager.gpa);
         return childrenOf(alloc, &state);
     }
 
-    /// The preferences this session had at the end of the turn before
-    /// `before_turn`, a `ForkPoint.turn`: the ones `fork` copies. Caller owns.
-    pub fn forkPreferences(self: *Session, alloc: Allocator, before_turn: u64) !session_codec.DurableSessionPreferences {
-        if (before_turn == 0) return error.InvalidForkPoint;
-        var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
+    /// The preferences this session had at `at`: the ones `fork` copies.
+    /// Caller owns.
+    pub fn forkPreferences(self: *Session, alloc: Allocator, at: ForkAt) !session_codec.DurableSessionPreferences {
+        var state = try self.store.manager.stateAt(self.id(), try at.point());
         defer state.deinit(self.store.manager.gpa);
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
@@ -5827,9 +5824,35 @@ pub const Session = struct {
         alloc.free(points);
     }
 
-    pub const Fork = struct {
-        /// The fork holds every turn before this one (a `ForkPoint.turn`).
+    /// Where a fork of this session ends.
+    pub const ForkAt = union(enum) {
+        /// Before the prompt that opened this turn (a `ForkPoint.turn`): the
+        /// fork holds every turn before it (D58).
         before_turn: u64,
+        /// The session as it stands: every turn, and every line after the
+        /// last one, up to a turn that still runs (D119).
+        now,
+        /// The session as it stood when `pinNow` read `.now`: the line it
+        /// named stays the end while the session grows, so the subagents,
+        /// the preferences, and the lines a fork takes come from one point.
+        pinned: u64,
+
+        fn point(at: ForkAt) error{InvalidForkPoint}!sm.ForkPoint {
+            return switch (at) {
+                .before_turn => |turn| if (turn == 0) error.InvalidForkPoint else .{ .turn = turn - 1 },
+                .now => .now,
+                .pinned => |line| .{ .line = line },
+            };
+        }
+    };
+
+    /// `.now` fixed to the line it names at this moment (D119).
+    pub fn pinNow(self: *Session) !ForkAt {
+        return .{ .pinned = try self.store.manager.forkPointLine(self.id(), .now) };
+    }
+
+    pub const Fork = struct {
+        at: ForkAt,
         workspace: []const u8,
         host: Host,
         /// The title the source shows; the fork gets it marked as a fork.
@@ -5840,16 +5863,16 @@ pub const Session = struct {
 
     pub const ChildCopy = sm.ChildCopy;
 
-    /// A new session holding this one's log up to the end of the turn before
-    /// `options.before_turn`, under a new id (D58). The manager copies the
-    /// lines and hard-links the blobs; this session is never written. The
-    /// caller owns the fork, open for writing.
+    /// A new session holding this one's log up to `options.at`, under a new
+    /// id (D58, D119). The manager copies the lines and hard-links the blobs;
+    /// this session is never written. The caller owns the fork, open for
+    /// writing.
     pub fn fork(self: *Session, alloc: Allocator, options: Fork) !*Session {
-        if (options.before_turn == 0) return error.InvalidForkPoint;
+        const at = try options.at.point();
         io_mod.e2eFailIfDurableMutationAttempted();
         const handle = try self.store.manager.openFork(.{
             .source = self.id(),
-            .at = .{ .turn = options.before_turn - 1 },
+            .at = at,
             .workspace = options.workspace,
             .host = options.host,
             .children = options.children,
@@ -6133,6 +6156,7 @@ fn listFolder(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, folde
             debug_trace.logf("session", "event=sessions_v2_move_dropped session={s} folder={s} kind={s}", .{ handle.id(), folder, @tagName(entry.kind) });
             continue;
         }
+        // check_alloc_literals: `a` is an arena: both callers of `sideFileLines`, which passes it here, give one.
         try bodies.append(a, .{ .dir = dir, .name = try a.dupe(u8, entry.name), .key = try a.print("{s}/{s}", .{ folder, entry.name }) });
     }
 }
@@ -17530,7 +17554,7 @@ test "workspace capture: a fork keeps the captures of the turns it copies, and o
     defer Session.freeForkPoints(testing.allocator, points);
     try testing.expectEqual(@as(usize, 2), points.len);
 
-    const copy = try s.fork(testing.allocator, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[1].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     const first_turn: []const []const u8 = &.{
         "turn_started",
@@ -18973,7 +18997,7 @@ test "a fork holds the turns before its prompt under a new id and leaves the sou
     const points = try s.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
 
-    const copy = try s.fork(testing.allocator, .{ .before_turn = points[2].turn, .workspace = "/w", .host = .app, .title = "Plan" });
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app, .title = "Plan" });
     defer copy.close();
     try testing.expect(!std.mem.eql(u8, s.id(), copy.id()));
     try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
@@ -18987,6 +19011,43 @@ test "a fork holds the turns before its prompt under a new id and leaves the sou
     try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
 }
 
+test "a fork now holds every turn with its reply and the preferences set after it, and leaves the source as it was (D119)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPrompt(s, "first");
+    try commitPrompt(s, "second");
+    // A model change after the last reply, as `/model` saves it between turns.
+    var later = "later-model".*;
+    try s.setPreferences(.{ .model = &later, .effort = types.ReasoningEffort.literal("high"), .fast_mode = true });
+    const source_lines = try lineCount(t.store.manager, s.id());
+
+    var preferences = try s.forkPreferences(testing.allocator, .now);
+    defer preferences.deinit(testing.allocator);
+    try testing.expectEqualStrings("later-model", preferences.model);
+    const children = try s.forkChildren(testing.allocator, .now);
+    defer freeChildren(testing.allocator, children);
+    try testing.expectEqual(@as(usize, 0), children.len);
+
+    const copy = try s.fork(testing.allocator, .{ .at = .now, .workspace = "/w", .host = .app, .title = "Plan" });
+    defer copy.close();
+    try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
+    var restored = try copy.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expectEqualStrings("second", restored.history[1].assistant.user.text);
+    try testing.expectEqualStrings("ok", restored.history[1].assistant.assistant);
+    try testing.expectEqualStrings("later-model", restored.preferences.?.model);
+    try testing.expect(restored.preferences.?.fast_mode);
+    try testing.expectEqualStrings("Plan (fork)", restored.title.?);
+    // The fork goes on with a turn of its own; the source is still untouched.
+    try commitPrompt(copy, "third, in the fork");
+    try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
+}
+
 test "a fork of a fork keeps one fork mark, and a fork before the first prompt is empty (D58)" {
     var t: TestHome = undefined;
     try t.init();
@@ -18997,13 +19058,13 @@ test "a fork of a fork keeps one fork mark, and a fork before the first prompt i
     try commitPrompt(s, "first");
     const points = try s.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try s.fork(testing.allocator, .{ .before_turn = points[0].turn, .workspace = "/w", .host = .app, .title = "Plan (fork)" });
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[0].turn }, .workspace = "/w", .host = .app, .title = "Plan (fork)" });
     defer copy.close();
     var restored = try copy.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), restored.history.len);
     try testing.expectEqualStrings("Plan (fork)", restored.title.?);
-    try testing.expectError(error.InvalidForkPoint, s.fork(testing.allocator, .{ .before_turn = 0, .workspace = "/w", .host = .app }));
+    try testing.expectError(error.InvalidForkPoint, s.fork(testing.allocator, .{ .at = .{ .before_turn = 0 }, .workspace = "/w", .host = .app }));
 }
 
 /// Applies `event` to `rules` and saves the result to `s`, as
@@ -19066,7 +19127,7 @@ test "a fork takes every saved permission rule its source has when it forks, and
     const points = try s.forkPoints(alloc);
     defer Session.freeForkPoints(alloc, points);
 
-    const copy = try s.fork(alloc, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    const copy = try s.fork(alloc, .{ .at = .{ .before_turn = points[1].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var fork_rules: session_permission_state.State = blk: {
         var restored = try copy.restore(alloc);
@@ -20816,7 +20877,7 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
     // A fork copies the turns before its point with their items.
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try r.fork(testing.allocator, .{ .before_turn = points[2].turn, .workspace = "/w", .host = .app });
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var forked = try copy.restore(testing.allocator);
     defer forked.deinit(testing.allocator);
@@ -21309,7 +21370,7 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     // A fork copies the turns before its point with their items.
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try r.fork(testing.allocator, .{ .before_turn = points[3].turn, .workspace = "/w", .host = .app });
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[3].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var forked = try copy.restore(testing.allocator);
     defer forked.deinit(testing.allocator);
@@ -21361,7 +21422,7 @@ test "a cancel's line keeps on resume and in a fork whether it asked, in an item
     }
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try r.fork(testing.allocator, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[1].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var forked = try copy.restore(testing.allocator);
     defer forked.deinit(testing.allocator);
@@ -27073,7 +27134,7 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
         const expected_copied = src_bytes[src_line1_end..cut_end];
 
         const forked = try s.fork(testing.allocator, .{
-            .before_turn = before_turn,
+            .at = .{ .before_turn = before_turn },
             .workspace = "/w",
             .host = .app,
         });
