@@ -1650,8 +1650,9 @@ const App = struct {
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
-        // No turn runs now, so nothing reads the named theme: the resume line
-        // the exit prints next takes fx's own dim style.
+        // No turn runs now, so only a handed-off finalize left past the
+        // handover can read the named theme, which keeps it; otherwise the
+        // resume line the exit prints next takes fx's own dim style.
         RenderAppRuntime.releaseAppliedThemes(self);
         // The MCP host signals its servers and waits for none
         // (`tests/tla/mcp_host/HostLifecycle.tla` Quit). The save and stop
@@ -2088,8 +2089,10 @@ const App = struct {
 
     /// A theme change waits while any agent's picker open replays or
     /// finalizes a transcript, since the worker's finalize reads the theme
-    /// (`SessionPickerOpen.holdsTheme`).
+    /// (`SessionPickerOpen.holdsTheme`), and while a closed agent's open
+    /// still finalizes (`session_persistence.handedOffHoldsTheme`).
     fn sessionPickerOpenHoldsTheme(self: *App) bool {
+        if (session_persistence.handedOffHoldsTheme()) return true;
         if (self.main_agent.session_persistence.session_picker_open.holdsTheme()) return true;
         for (self.child_agents.items) |child| {
             if (child.agent.session_persistence.session_picker_open.holdsTheme()) return true;
@@ -13028,6 +13031,146 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     try std.testing.expect(app.child_handoffs.posts.items[0] == &post);
     try std.testing.expect(child.agent.child_run == null);
     try std.testing.expect(app.screenAgent() == &app.main_agent);
+}
+
+test "main's screen takes inbox commands only while the first instance is open and no scrollback handoff is pending" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const runtime = App.AgentsAppRuntime;
+    try std.testing.expect(runtime.mainReachable(&app));
+
+    // Even on main's own screen, a command can visit a lent question's
+    // subagent (`answerLentQuestion`), which `swapSlot` refuses while the
+    // handoff's rows own the transcript on the screen.
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    try std.testing.expect(!runtime.mainReachable(&app));
+    app.shell.pending_session_scrollback_handoff = null;
+
+    const child = try addTestChildAgent(&app, "child");
+    try runtime.show(&app, child);
+    try std.testing.expect(runtime.mainReachable(&app));
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    try std.testing.expect(!runtime.mainReachable(&app));
+    app.shell.pending_session_scrollback_handoff = null;
+
+    // A closed first instance's screen is reset and never visited.
+    app.instances.first_open = false;
+    defer app.instances.first_open = true;
+    try std.testing.expect(!runtime.mainReachable(&app));
+}
+
+test "onMainScreen runs with main in context and main's own transcript on the screen, also while a subagent is shown" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const runtime = App.AgentsAppRuntime;
+    const Probe = struct {
+        fn run(body: []const u8, a: *App, agent: *agents.Agent) anyerror!void {
+            try std.testing.expect(agent == &a.main_agent);
+            try std.testing.expect(a.screenAgent() == &a.main_agent);
+            try a.writeDomainNotice(.{ .topic = "control", .tone = .neutral, .body = body }, true);
+        }
+    };
+
+    try runtime.onMainScreen(&app, @as([]const u8, "WHILE_SHOWN"), Probe.run);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "WHILE_SHOWN") != null);
+
+    const child = try addTestChildAgent(&app, "child");
+    try runtime.show(&app, child);
+    try runtime.onMainScreen(&app, @as([]const u8, "WHILE_HIDDEN"), Probe.run);
+    try std.testing.expect(app.screenAgent() == &child.agent);
+    try std.testing.expect(std.mem.find(u8, app.main_screen.transcript.notebook.transcript.items, "WHILE_HIDDEN") != null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "WHILE_HIDDEN") == null);
+}
+
+test "inbox commands wait in inbox/ while a scrollback handoff is pending, also on main's own screen, and run once it ends" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try @import("core/session/session_adapter.zig").Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    app.main_agent.session_persistence.v2 = try testExitSession(alloc, &store, home, false);
+    defer {
+        app.main_agent.session_persistence.v2.?.close();
+        app.main_agent.session_persistence.v2 = null;
+    }
+    app.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "control" });
+    defer app.control.deinit(alloc);
+    const Control = App.ControlAppRuntime;
+    Control.tick(&app);
+    const dirs = app.control.dirs orelse return error.TestExpectedControlDirs;
+
+    const child = try addTestChildAgent(&app, "child");
+    for ([_]?*app_agents_runtime.ChildAgent{ null, child }, [_][]const u8{ "on-main.json", "on-child.json" }) |shown, name| {
+        errdefer std.debug.print("file: {s}\n", .{name});
+        try App.AgentsAppRuntime.show(&app, shown);
+        // Any command in inbox/ shows whether the poll took it: an unsigned
+        // one moves to rejected/.
+        try dirs.inbox.writeFile(io, .{ .sub_path = name, .data = "not a signed command" });
+
+        app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        app.shell.pending_session_scrollback_handoff = null;
+        try dirs.inbox.access(io, name, .{});
+
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        try std.testing.expectError(error.FileNotFound, dirs.inbox.access(io, name, .{}));
+        try dirs.rejected.access(io, name, .{});
+    }
+}
+
+test "a control dir that cannot be used says so on main's own transcript, after a pending scrollback handoff ends" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try @import("core/session/session_adapter.zig").Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    app.main_agent.session_persistence.v2 = try testExitSession(alloc, &store, home, false);
+    defer {
+        app.main_agent.session_persistence.v2.?.close();
+        app.main_agent.session_persistence.v2 = null;
+    }
+    // A file where the control dir's parent must be.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-a-dir", .data = "" });
+    app.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "not-a-dir", "control" });
+    defer app.control.deinit(alloc);
+    const child = try addTestChildAgent(&app, "child");
+    try App.AgentsAppRuntime.show(&app, child);
+    const Control = App.ControlAppRuntime;
+    const said = "could not use the control dir";
+
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    Control.tick(&app);
+    app.shell.pending_session_scrollback_handoff = null;
+    try std.testing.expect(app.control.root_dir != null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, said) == null);
+    try std.testing.expect(std.mem.find(u8, app.main_screen.transcript.notebook.transcript.items, said) == null);
+
+    Control.tick(&app);
+    try std.testing.expect(app.control.root_dir == null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, said) == null);
+    try std.testing.expect(std.mem.find(u8, app.main_screen.transcript.notebook.transcript.items, said) != null);
 }
 
 /// A scrollback handoff that still has rows to write, for tests.

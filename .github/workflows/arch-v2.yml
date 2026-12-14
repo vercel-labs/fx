@@ -34,11 +34,13 @@ jobs:
       - name: Run the arch-v2 checks
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: >-
-          python3 ci/arch-v2/run.py ci
-          --base "$BASE_SHA"
-          --head "$HEAD_SHA"
-          --event "$GITHUB_EVENT_PATH"
-          --repo "$GITHUB_REPOSITORY"
+        # The base is main as the merge commit has it, its first parent: the
+        # base the pull request recorded lags behind once main moves.
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          python3 ci/arch-v2/run.py ci \
+            --base "$base" \
+            --head "$HEAD_SHA" \
+            --event "$GITHUB_EVENT_PATH" \
+            --repo "$GITHUB_REPOSITORY"
