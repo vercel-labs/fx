@@ -124,6 +124,9 @@ pub const Settings = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, profile-only: offer the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.intercom`, read only from the profile's top level, so
+    /// neither `.fx.json` nor a workspace entry changes it.
+    experimental_intercom: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
     /// Owned absolute directories whose contents symlinked skills may resolve
@@ -2318,12 +2321,13 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
 }
 
 /// The settings a profile's workspace entry may hold but never sets: the
-/// update channel is fx's own, for every folder, and the status line's
-/// workspace switch says whether to show the folder at all. The merge drops
-/// them (`dropWorkspaceEntryUnread`, and the workspace parse leaves out
-/// `status_line.workspace`), so `fx config` names no workspace entry as their
-/// origin.
-const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace" };
+/// update channel is fx's own, for every folder, the status line's
+/// workspace switch says whether to show the folder at all, and Intercom
+/// links sessions across folders, so one folder's entry cannot turn it on or
+/// off. The merge drops them (`dropWorkspaceEntryUnread`, and the workspace
+/// parse leaves out `status_line.workspace`), so `fx config` names no
+/// workspace entry as their origin.
+const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace", "experimental.intercom" };
 
 /// Whether a profile's workspace entry sets `key`, as the merge reads it.
 fn workspaceEntrySets(key: []const u8) bool {
@@ -2336,6 +2340,7 @@ fn workspaceEntrySets(key: []const u8) bool {
 fn dropWorkspaceEntryUnread(settings: *Settings) void {
     settings.update_channel = null;
     settings.statusline_workspace = null;
+    settings.experimental_intercom = null;
 }
 
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
@@ -2981,6 +2986,10 @@ fn parseProfileOnlyFields(
                 if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
                 settings.experimental_sandbox_execution = value.bool;
             }
+            if (experimental_value.object.get("intercom")) |value| {
+                if (value != .bool) return error.InvalidExperimentalIntercomType;
+                settings.experimental_intercom = value.bool;
+            }
             // The browser build has no monitor tool, so it reads no such setting.
             if (comptime !host_target.is_wasm) {
                 if (experimental_value.object.get("monitor")) |value| {
@@ -3196,6 +3205,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
     if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
     if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
+    if (incoming.experimental_intercom) |value| target.experimental_intercom = value;
 
     if (incoming.has_permission_rules) {
         target.permission_rules.deinit(alloc);
@@ -5344,6 +5354,77 @@ test "a workspace entry never sets the keys workspaceEntrySets refuses, in ordin
     try std.testing.expect(detailed.settings.update_channel == null);
     try std.testing.expect(detailed.settings.statusline_workspace == null);
     try std.testing.expect(std.meta.activeTag(detailed.settings.provider.?) == .codex);
+}
+
+test "experimental.intercom is read only as a boolean at the profile's top level and stays off by default" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), absent.experimental_intercom);
+    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":true}}");
+    defer on.deinit(alloc);
+    try std.testing.expectEqual(true, on.experimental_intercom.?);
+    var off = try parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":false}}");
+    defer off.deinit(alloc);
+    try std.testing.expectEqual(false, off.experimental_intercom.?);
+    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"intercom\":true}}", .project);
+    defer project.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), project.experimental_intercom);
+    try std.testing.expectError(error.InvalidExperimentalIntercomType, parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":\"true\"}}"));
+    try std.testing.expectError(error.InvalidExperimentalIntercomType, parseSettingsJson(alloc, "{\"experimental\":{\"intercom\":1}}"));
+}
+
+test "neither a workspace entry nor .fx.json changes experimental.intercom, in ordinary and detailed loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const alloc = std.testing.allocator;
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"experimental\":{\"intercom\":true}}");
+
+    for ([_]struct { top: []const u8, entry: []const u8, expected: ?bool }{
+        .{ .top = "{}", .entry = "true", .expected = null },
+        .{ .top = "{\"intercom\":false}", .entry = "true", .expected = false },
+        .{ .top = "{\"intercom\":true}", .entry = "false", .expected = true },
+    }) |case| {
+        const user_settings = try alloc.print(
+            "{{\"experimental\":{s},\"workspaces\":{{\"{s}\":{{\"experimental\":{{\"intercom\":{s}}}}}}}}}\n",
+            .{ case.top, workspace_root, case.entry },
+        );
+        defer alloc.free(user_settings);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+
+        var ordinary = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+        defer ordinary.deinit(alloc);
+        try std.testing.expectEqual(case.expected, ordinary.experimental_intercom);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(case.expected, detailed.settings.experimental_intercom);
+        // fx tells the person that .fx.json can't set it; the workspace entry
+        // needs no notice, as for update_channel.
+        try std.testing.expectEqual(@as(usize, 1), detailed.diagnostics.len);
+        try std.testing.expectEqual(ConfigDiagnosticCause.ignored_project_user_only_setting, detailed.diagnostics[0].cause);
+        try std.testing.expectEqualStrings("experimental", detailed.diagnostics[0].setting_key.?);
+        try std.testing.expect(!detailed.layer_uses.sets(.user_workspace, "experimental.intercom"));
+    }
+
+    // A profile fx can't read as settings leaves it off, even when its text says true.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"intercom\":true}");
+    var malformed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer malformed.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), malformed.settings.experimental_intercom);
+    try std.testing.expect(malformed.diagnostics.len > 0);
+
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
+    var unreadable = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), unreadable.settings.experimental_intercom);
 }
 
 test "layer_uses records the loader's decision for the top level and the workspace entry apart" {

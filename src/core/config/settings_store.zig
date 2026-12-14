@@ -142,6 +142,8 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.intercom`, the profile-only switch for Intercom.
+    experimental_intercom: ?bool = null,
     /// `experimental.mods`, the secret switch in `experiments.zig`.
     experimental_mods: ?bool = null,
     /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
@@ -197,6 +199,7 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
+            self.experimental_intercom == null and
             self.experimental_mods == null and
             self.experimental_inline_tool_images == null and
             self.experimental_child_cooperation == null and
@@ -1517,11 +1520,12 @@ fn applyUserPatchToRoot(
     }
 
     for ([_]struct { name: []const u8, enabled: ?bool }{
+        .{ .name = "intercom", .enabled = patch.experimental_intercom },
         .{ .name = "mods", .enabled = patch.experimental_mods },
         .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
         .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
-    }) |secret| {
-        const enabled = secret.enabled orelse continue;
+    }) |experiment| {
+        const enabled = experiment.enabled orelse continue;
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
             break :blk value;
@@ -1529,7 +1533,7 @@ fn applyUserPatchToRoot(
             try root.object.put(arena, "experimental", .{ .object = .empty });
             break :blk root.object.getPtr("experimental").?;
         };
-        application.changed = try putBool(arena, &experimental.object, secret.name, enabled) or application.changed;
+        application.changed = try putBool(arena, &experimental.object, experiment.name, enabled) or application.changed;
     }
 
     // The browser build has no monitor tool, so it writes no such setting.
@@ -3226,6 +3230,34 @@ test "experimental user patch writes the switch and removes it on unset" {
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("hooks") == null);
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.intercom is saved as a JSON boolean and keeps every other setting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"theme\":\"light\",\"experimental\":{\"monitor\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    for ([_]bool{ true, false }) |enabled| {
+        var outcome = try store.applyUserPatch(alloc, .{ .experimental_intercom = enabled });
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .committed);
+
+        const bytes = try store.readPrimaryForTest(alloc);
+        defer alloc.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("light", parsed.value.object.get("theme").?.string);
+        const experimental = parsed.value.object.get("experimental").?.object;
+        try std.testing.expectEqual(enabled, experimental.get("intercom").?.bool);
+        try std.testing.expectEqual(true, experimental.get("monitor").?.bool);
+    }
 }
 
 test "the secret experiment switches are written and unset in the experimental group" {
