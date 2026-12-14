@@ -4733,12 +4733,15 @@ fn startsToken(text: []const u8, start: usize) bool {
 /// Whether a terminal escape sequence ends right before `end` (ECMA-48): a
 /// control sequence (`ESC [` or C1 CSI, then parameter and intermediate
 /// bytes, then a final byte), or `ESC`, intermediate bytes, and a final byte,
-/// such as `ESC ( B` or `ESC 7`. The walk back covers only the bytes of one
-/// sequence, so the checks of a text's starts stay linear.
+/// such as `ESC ( B` or `ESC 7`. Only the two-byte form ends in a digit,
+/// so the walk back starts only from a final byte (0x40 to 0x7e) and covers
+/// the parameter bytes before it, which no other start's walk covers: the
+/// checks of a text's starts stay linear.
 fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
     const esc = 0x1b;
     if (end < 2 or text[end - 1] < 0x30 or text[end - 1] > 0x7e) return false;
     if (text[end - 2] == esc) return true;
+    if (text[end - 1] < 0x40) return false;
     var at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
     if (at == 0) return false;
@@ -6350,6 +6353,14 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
     for (cut_cases) |case| {
         try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.text));
     }
+
+    // A long run of digits, which can sit inside a control sequence but
+    // cannot end one, is walked once, not once for each start in it.
+    const digits = try arena.alloc(u8, 400_000);
+    @memset(digits, '1');
+    try std.testing.expectEqualStrings(digits, try maskSecretsCutShort(arena, digits));
+    const styled = try std.mem.concat(arena, u8, &.{ "\x1b[", digits, "m", github });
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, styled), "m[redacted]"));
 
     // A key start inside a word is still not a key, escape or not.
     for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
