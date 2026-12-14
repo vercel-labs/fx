@@ -6685,6 +6685,18 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
+  test("with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
+    const root = bridgeRoot("bridge-session-info", { experimental: { child_cooperation: true } });
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" session info --json > info.json; echo "info=$?"; ${callTo("out.txt")}`);
+    expect(seen).toContain("info=0");
+    expect(seen).toContain("exit=0");
+    const info = JSON.parse(readFileSync(join(root.workspace, "info.json"), "utf8"));
+    expect(info.ops).toEqual(["hello", "info", "call", "list", "search", "help"]);
+    // `fx ask --no-save` runs with no chat.
+    expect(info.session_id).toBeNull();
+    expect(info.agent).toBeNull();
+  }, 120_000);
+
   // ---- a shell command's `fx mcp call` on a tool whose first answer is an input_required round ----
   // The round reaches the session's input responder, as any call's does. Without a terminal there is none, so the
   // host ends the call; with one, the user answers and the call finishes. fx mcp call itself never reports that the
@@ -8106,6 +8118,78 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     } finally {
       clearTimeout(valve);
       promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  // fx ask in its terminal view, with no --json: its presentation draws the run's rows while the prompt waits.
+  // `line` runs it in the pane's shell.
+  const askInTerminalView = (root: ReturnType<typeof bridgeRoot>, line: (ask: string) => string) => {
+    const ask = `${shellQuote(FX_BIN)} ask --auto "Run the command."`;
+    return TmuxSession.create({
+      cmd: `/bin/sh -c ${shellQuote(line(ask))}`,
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+    });
+  };
+  const heldTtyCall = (reply: Parameters<typeof startFakeGateway>[0][number]) => startFakeGateway([
+    fakeGatewayToolCall("run_0", "shell", {
+      action: "run",
+      tty: true,
+      yield_time_ms: 0,
+      command: `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt`,
+    }),
+    reply,
+  ], {
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: Array.from({ length: 4 }, () => fakeGatewayPermissionDecision("clear")),
+  });
+
+  test.skipIf(!tmuxAvailable())("fx ask in its terminal view exits at once when its run ends while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-exit", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The reply comes once the prompt shows, so the run pushes it while the prompt waits.
+    let promptShown: () => void = () => {};
+    const shown = new Promise<void>((resolve) => { promptShown = resolve; });
+    const valve = setTimeout(promptShown, 20_000);
+    gateway = heldTtyCall(async () => {
+      await shown;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_EXIT");
+    });
+    try {
+      tui = await askInTerminalView(root, (ask) => `${ask}; echo "__ASK_EXIT_$?__"`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      promptShown();
+      // The prompt stays unanswered: the run's end stops it, and the reply shows below it.
+      await tui.waitForText("__ASK_EXIT_0__", 10_000);
+      const screen = await tui.captureFullScrollback();
+      expect(screen.indexOf("BRIDGE_TTY_VIEW_EXIT")).toBeGreaterThan(screen.indexOf("Approve? [y/N]"));
+    } finally {
+      clearTimeout(valve);
+      promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+C ends fx ask in its terminal view while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-interrupt", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The run's reply never comes, so only the Ctrl+C ends it.
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    gateway = heldTtyCall(async () => {
+      await held;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_LATE");
+    });
+    try {
+      // The pane runs fx itself, so its end is fx's: a shell around it would end on the same Ctrl+C.
+      tui = await askInTerminalView(root, (ask) => `exec ${ask}`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      await tui.sendKeys("C-c");
+      await tui.waitForPane(() => tui!.paneStatus().dead, 10_000);
+    } finally {
+      release();
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);

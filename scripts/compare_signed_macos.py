@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.model import PgsoError
 from scripts.pgso.qualify import MeasurementResult, measure_startup
 from scripts.zig_imports import show_error
@@ -43,8 +44,8 @@ def run(argv: list[str], timeout_s: float, **options: object) -> subprocess.Comp
         raise ValueError(f"{argv[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
 
 
-def query(argv: list[str], cwd: pathlib.Path | None = None) -> str:
-    return run(argv, QUERY_SECONDS, cwd=cwd, stderr=None, text=True).stdout.strip()
+def query(argv: list[str], cwd: pathlib.Path | None = None, env: dict[str, str] | None = None) -> str:
+    return run(argv, QUERY_SECONDS, cwd=cwd, env=env, stderr=None, text=True).stdout.strip()
 
 
 def measurement_record(result: MeasurementResult) -> dict:
@@ -147,7 +148,7 @@ def main() -> None:
         raise ValueError(f"{args.output} already exists; remove it or choose another --output") from None
     manifest.update({
         "artifact_source_sha": args.source_sha,
-        "driver_sha": query(["git", "rev-parse", "HEAD"], cwd=repo),
+        "driver_sha": query(git_command(repo, "rev-parse", "HEAD"), cwd=repo, env=clean_git_environment()),
         "platform": platform.platform(),
         "cpu": query(["sysctl", "-n", "machdep.cpu.brand_string"]),
         "hyperfine": query(["hyperfine", "--version"]),

@@ -2171,6 +2171,113 @@ test "streamed H1 keeps bold underline through shrink and grow" {
     try std.testing.expect(wide_cell.style.flags.underline);
 }
 
+/// Streams plain lines that fill the screen, then `span_line`, in pieces of
+/// a few bytes until just after `cut_after` inside its span, so the frame
+/// ends with the span open. One piece then closes the span, ends the line,
+/// and adds a plain line, so that append starts inside the span and the
+/// stream scrolls; the rest goes in small pieces, so later frames scroll
+/// past it. After each frame, every row that shows a plain line must draw
+/// with no style and no link: the span's style belongs only to its row.
+fn expectStreamedSpanLeavesPlainRowsPlain(span_line: []const u8, cut_after: []const u8) !void {
+    const piece_bytes = 5;
+    const plain_line_count = 16;
+    const tail_line_count = 6;
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    for (0..plain_line_count) |index| try source.print(alloc, "- plain {d}\n", .{index});
+    try source.print(alloc, "\n{s}\n\n", .{span_line});
+    for (0..tail_line_count) |index| try source.print(alloc, "- plain tail {d}\n", .{index});
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var formatted: std.ArrayList(u8) = .empty;
+    defer formatted.deinit(alloc);
+    try processor.push(alloc, source.items, &formatted);
+    try processor.flush(alloc, &formatted);
+    const cut_start = std.mem.find(u8, formatted.items, cut_after) orelse return error.TestMissingCut;
+    const cut = cut_start + cut_after.len;
+    const first_tail_line = "plain tail 0";
+    const first_tail_start = std.mem.findPos(u8, formatted.items, cut, first_tail_line) orelse return error.TestMissingTail;
+    const span_piece_end = first_tail_start + first_tail_line.len;
+
+    var start: usize = 0;
+    var plain_rows_checked: usize = 0;
+    while (start < formatted.items.len) {
+        const end = if (start < cut)
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, cut))
+        else if (start < span_piece_end)
+            span_piece_end
+        else
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, formatted.items.len));
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, formatted.items[start..end]);
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        start = end;
+        plain_rows_checked += try expectPlainRowsUnstyled(&h);
+    }
+    try std.testing.expect(plain_rows_checked > 0);
+}
+
+/// `wanted`, moved past any escape sequence or UTF-8 sequence it would cut,
+/// as a model's stream never cuts either.
+fn nextPieceEnd(bytes: []const u8, start: usize, wanted: usize) usize {
+    var end = wanted;
+    var scan = start;
+    while (scan < end) {
+        if (bytes[scan] == 0x1b) {
+            scan = display_width.ansiSequenceEnd(bytes, scan);
+            end = @max(end, scan);
+        } else scan += 1;
+    }
+    while (end < bytes.len and bytes[end] & 0xc0 == 0x80) end += 1;
+    return end;
+}
+
+/// Fails when a row that shows a plain list item has a cell with a style or
+/// a link in its gutter or from its text to the row's end; only its bullet
+/// is dim. Returns how many such rows it checked.
+fn expectPlainRowsUnstyled(h: *Harness) !usize {
+    const gutter_cols = 2;
+    var checked: usize = 0;
+    var row: u16 = 1;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(h.alloc);
+        try h.vt.rowTextTrimmed(row, &text);
+        const text_start = std.mem.find(u8, text.items, "plain ") orelse continue;
+        checked += 1;
+        const text_col: u16 = @intCast(display_width.visibleWidth(text.items[0..text_start]) + 1);
+        var col: u16 = 1;
+        while (col <= h.vt.cols) : (col += 1) {
+            if (col > gutter_cols and col < text_col) continue;
+            const cell = h.vt.cellAt(row, col) orelse return error.TestMissingCell;
+            errdefer std.debug.print("row {d} col {d} \"{s}\" drew with another row's style\n", .{ row, col, text.items });
+            try std.testing.expect(cell.style.eql(.{}));
+        }
+    }
+    return checked;
+}
+
+test "a heading streamed on a full screen leaves the plain rows above it without underline" {
+    try expectStreamedSpanLeavesPlainRowsPlain("### Short heading", "Short he");
+}
+
+test "bold text streamed on a full screen leaves the plain rows above it without bold" {
+    try expectStreamedSpanLeavesPlainRowsPlain("1. **Bold *and italic* span.** Then.", "and ita");
+}
+
+test "a link streamed on a full screen leaves the plain rows above it without its style or link" {
+    try expectStreamedSpanLeavesPlainRowsPlain("See [the doc](https://example.com/doc) end.", "the d");
+}
+
 test "streamed link with parenthesized destination keeps the full URL" {
     var h = try Harness.init(std.testing.allocator, 40, 40, 4);
     defer h.deinit();
@@ -4588,8 +4695,10 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\rMK 日", .drawn = "\\x0dMK 日" },
         .{ .cell = "MK\r日", .drawn = "MK\\x0d日" },
         .{ .cell = "\r", .drawn = "\\x0d" },
-        .{ .cell = "MK 日\r\n", .drawn = "MK 日\\x0d\\x0a" },
-        .{ .cell = "MK\n日", .drawn = "MK\\x0a日" },
+        // A line break is the cell's own, from a `<br>` (`table_cell_line_break`):
+        // the cell starts a new line there, inside its column.
+        .{ .cell = "MK 日\r\n", .drawn = "│ MK 日\\x0d │" },
+        .{ .cell = "MK\n日", .drawn = "│ MK │ MK │" },
         .{ .cell = "MK\t日", .drawn = "MK 日" },
         .{ .cell = "MK\x00\x07\x08日", .drawn = "MK\\x00\\x07\\x08日" },
         .{ .cell = "MK\x0b\x0c\x7f日", .drawn = "MK\\x0b\\x0c\\x7f日" },
@@ -4708,7 +4817,9 @@ test "settled cancel projection keeps the retained transcript aligned with the f
     try h.flush();
 
     const settled_footer_row = try findFirstDividerRowAfter(&h, cancel_row);
-    try std.testing.expectEqual(TestBodyDisposition.paint, h.last_frame.body_disposition);
+    // The close's reset painted its own reanchor, so the next frame keeps the
+    // body it shows (FXC-4207).
+    try std.testing.expectEqual(TestBodyDisposition.retain, h.last_frame.body_disposition);
     try std.testing.expectEqual(initial_footer_row, settled_footer_row);
     try expectExactlyOneBlankRowBetween(&h, cancel_row, settled_footer_row);
 }
@@ -6005,6 +6116,153 @@ test "welcome logo stays pinned during footer-reserved overflow" {
     try expectGridContains(&h, "Run /help for commands");
     try expectGridNotContains(&h, "content line 0");
     try expectGridContains(&h, "content line 44");
+}
+
+/// A launch on a 40x7 terminal: the welcome and four rows that a 3-row area
+/// cannot hold, so the first frame pins the welcome above the last row.
+fn startPinnedWelcome(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewportWithReservedRows(&h.metrics, 1, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(h.alloc);
+    defer h.alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, welcome, true, .welcome);
+    try h.shell.writeTranscript(h.alloc, &h.metrics, "note 1\nnote 2\nnote 3\nnote 4\n", true);
+    try fillFrame(h, screen, input, approval);
+}
+
+/// How many of `rows` hold `needle`.
+fn rowsHolding(rows: []const []u8, needle: []const u8) usize {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (std.mem.find(u8, row, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "a first frame that pins the welcome above the last rows writes every row once" {
+    // The pinned welcome shows rows that do not follow each other in the
+    // flow (the welcome, then the last note). Its commit claimed the screen
+    // held the flow's first rows in order, so the next frame scrolled the
+    // last note into scrollback where the first one belonged (FXC-4206).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &.{ "note 1", "note 2", "note 3", "note 4" });
+}
+
+test "a pinned welcome over a long overflow writes every row once" {
+    // The setup of "welcome logo stays pinned during footer-reserved
+    // overflow": 45 rows under the welcome, of which the first frame shows
+    // only the last.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 96, 43, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(96, 43);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(alloc);
+    defer alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, welcome, true, .welcome);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var names: [45][]const u8 = undefined;
+    var name_bufs: [45][24]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| {
+        name.* = try std.mem.print(buf, "content line {d}", .{i});
+        try body.appendSlice(alloc, name.*);
+        try body.append(alloc, '\n');
+    }
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, body.items, true, .subagent_status);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
+}
+
+test "frames after a pinned welcome reach a stable commit while rows keep arriving, and write every row once" {
+    // The pin lasts while no frame reached the terminal whole
+    // (`has_committed_frame`), so a busy terminal that cuts the first frames
+    // repeats it. The first frame after a whole one has no pin and commits
+    // stable, whatever arrives meanwhile.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var names: [12][]const u8 = undefined;
+    var name_bufs: [12][16]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| name.* = try std.mem.print(buf, "note {d}", .{i + 1});
+
+    var cut = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    var next: usize = 4;
+    while (next < 7) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        // No frame reached the terminal whole, so this one pins the welcome
+        // again.
+        errdefer std.debug.print("a cut frame counted as whole before frame {d}\n", .{next});
+        try std.testing.expect(!h.shell.has_committed_frame);
+        var again = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+        h.shell.test_frame_sink = again.sink();
+        try fillFrame(&h, &screen, &input, &approval);
+        h.shell.test_frame_sink = null;
+    }
+
+    var whole_frames: usize = 0;
+    while (h.shell.transcriptCommitDiagnostic().state != .stable) : (whole_frames += 1) {
+        if (whole_frames >= 3) return error.TestPinnedWelcomeNeverStable;
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        next += 1;
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+        // The first whole frame still pins the welcome: none reached the
+        // terminal whole before it.
+        if (whole_frames == 0) {
+            errdefer std.debug.print("the first whole frame did not pin the welcome\n", .{});
+            try std.testing.expect(h.shell.last_visible_transcript_split_active);
+        }
+    }
+    while (next < names.len) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
 }
 
 test "welcome pinning does not hide submitted user prompt" {
@@ -7478,6 +7736,50 @@ test "a footer surface closed after transcript growth leaves the composer on the
     for ([_][]const u8{ "line 17", "line 18", "line 19", "line 20", "line 21", "line 22", "line 23", "line 24" }) |needle| {
         try expectGridRowCount(&h, needle, 1);
     }
+}
+
+test "the frame after a footer closes with a reset appends its rows, and a folded row lands once" {
+    // The reset frame paints from the viewport it anchors, so that anchor's
+    // invalidation is its own: left pending, the next frame refused its
+    // append while its plan counted the rows as written (FXC-4207).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        try h.shell.writeTranscript(alloc, &h.metrics, try std.mem.print(&buf, "row {d:0>2}\n", .{i}), true);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_offset = try h.file.length(io_mod.getIo());
+    input.inputResetState().clearCurrent(alloc);
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+    if (std.mem.find(u8, close_bytes, "\x1b[3J") == null) return error.TestFooterCloseDidNotReset;
+    for (h.shell.render_requests.pendingInvalidations().ranges()) |range| {
+        if (range.reason == .viewport_reanchor) return error.TestResetLeftItsReanchorPending;
+    }
+
+    try h.shell.writeTranscript(alloc, &h.metrics, "row 14 abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopq\nrow 15\n", true);
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.document_append_bytes == 0) return error.TestFrameAfterResetDidNotAppend;
+    var frames: usize = 0;
+    while (!try fillWritten(&h) or h.shell.hasOwedBytes()) : (frames += 1) {
+        if (frames >= 60) return error.TestRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try capturePhysicalFrameInto(&h, &screen);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
 }
 
 test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
@@ -16871,7 +17173,7 @@ test "four rows that land in one frame after a resize to 40x9 land once" {
 
 /// The chain `seed` names with the short screens in its resize list: its
 /// start, 24 random steps, a resize, then its settle and check.
-fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
+fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64, with_output: bool) !void {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -16883,19 +17185,27 @@ fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true, .resize_sizes = &small_chain_resize_sizes };
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output, .resize_sizes = &small_chain_resize_sizes };
     defer h.shell.test_tty = null;
-    errdefer std.debug.print("small-screen chain seed {d}\n", .{seed});
+    errdefer std.debug.print("small-screen chain seed {d} output {}\n", .{ seed, with_output });
     try chain.start(rnd);
     for (0..24) |_| try chain.step(rnd, rnd.enumValue(ChainOp));
     try chain.step(rnd, .resize);
     try chain.settleAndCheck();
 }
 
+test "the plain small-screen chain that lost a folded row keeps every row once" {
+    // Seed 20207: a footer closed with a reset while the terminal was busy;
+    // the next frame refused its append on the reset's own pending reanchor
+    // while its plan counted the new rows as written, so a folded row
+    // scrolled into scrollback as blank rows (FXC-4207).
+    try expectSmallScreenChainKeepsEveryRowOnce(20207, false);
+}
+
 test "the small-screen chains that wrote a row twice keep every row once" {
     // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
     // with a row shown twice (FXC-4077).
-    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
+    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed, true);
 }
 
 /// What a short-screen chain reached: its frames that found their append

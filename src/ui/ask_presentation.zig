@@ -23,6 +23,7 @@ const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const late_answers = @import("terminal/late_answers.zig");
+pub const paste_marks = @import("terminal/paste_marks.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 const signal_disposition = @import("../core/shared/signal_disposition.zig");
 const job_stop = @import("../core/shared/job_stop.zig");
@@ -217,6 +218,58 @@ var test_room_stops_inside: std.atomic.Value(u32) = .init(0);
 var test_room_stops_most: std.atomic.Value(u32) = .init(0);
 /// Tests only: runs inside `Runtime.stopRoomWait`, before it stops the task.
 var test_in_room_stop: ?*const fn () void = null;
+/// Tests only: runs on the room task after it decided to end and let go of
+/// the lock, before it returns, on every way out.
+var test_at_room_exit: ?*const fn (*Runtime) void = null;
+/// Tests only: runs on the room task where a wake ended its wait for room.
+var test_at_room_woken: ?*const fn (*Runtime) void = null;
+/// Tests only: runs in `Runtime.waitForTerminal` where a wake ended its wait.
+var test_at_wait_woken: ?*const fn (*Runtime) void = null;
+
+/// Tests only: brackets each taker's await of the room task, so a test can
+/// count the takers inside one at once and run a hook there
+/// (vercel-labs/fx/125).
+fn enterRoomStopForTest() void {
+    if (!builtin.is_test) return;
+    const inside = test_room_stops_inside.fetchAdd(1, .acq_rel) + 1;
+    _ = test_room_stops_most.fetchMax(inside, .acq_rel);
+    if (test_in_room_stop) |hook| hook();
+}
+
+fn leaveRoomStopForTest() void {
+    if (!builtin.is_test) return;
+    _ = test_room_stops_inside.fetchSub(1, .acq_rel);
+}
+
+fn runTestHook(hook: ?*const fn (*Runtime) void, runtime: *Runtime) void {
+    if (!builtin.is_test) return;
+    if (hook) |run| run(runtime);
+}
+
+/// Tests only: whether a Ctrl+C asked fx ask to stop waiting.
+pub fn stopWaitingRequestedForTest() bool {
+    return giveback.stop_waiting.load(.acquire);
+}
+
+/// Forgets an earlier Ctrl+C. The Ctrl+C handler's install calls it, before
+/// any probe or presentation, so a Ctrl+C from then on stays for the run
+/// (R2.5); tests call it so one test's stop does not reach the next.
+pub fn clearStopWaiting() void {
+    giveback.stop_waiting.store(false, .release);
+}
+
+/// The room task's life (`Runtime.room`).
+const RoomLife = enum {
+    /// No task, or one awaited.
+    stopped,
+    /// A task runs; it sees new bytes on its next step.
+    running,
+    /// The task decided to end, under the lock, and never takes it again.
+    exiting,
+    /// A taker asked it to end and awaits it with the lock released; only
+    /// that taker awaits it.
+    stopping,
+};
 
 pub const Runtime = struct {
     alloc: Allocator,
@@ -238,25 +291,33 @@ pub const Runtime = struct {
     /// What names a started command's row as the TUI does (R1.4); `fx ask`
     /// sets it once its tools are known. Null leaves core's status line.
     command_rows: ?CommandRows = null,
-    /// The one task that sends what fx ask owes a busy terminal once it
-    /// takes bytes again, and the frame that waited for it, while no push
-    /// comes (`roomWait`). It runs only while the terminal would block and
-    /// something waits for it; every exit stops it (`takeOverTerminal`).
+    /// True while a command's request prompt owns the screen
+    /// (`beginRequestPrompt`): pushes go on into the live area, which is drawn
+    /// below the prompt once it ends.
+    request_prompt_open: bool = false,
+    // Who owns the terminal's output, all under `mutex`: the takers, which
+    // wait for the terminal themselves, and the room task's life
+    // (`tests/tla/ask_presentation/RoomOwner.tla`). Only one record says it,
+    // so a start is never lost and each task is awaited exactly once.
+
+    /// The callers that wait for the terminal themselves: `finish`, an
+    /// outside prompt, teardown, and init while `self` may still move. No
+    /// room task starts while one is counted, and each stops the running
+    /// task before it writes (`takeOverTerminal`).
+    takers: u32 = 0,
+    /// The life of the one task that sends what fx ask owes a busy terminal
+    /// once it takes bytes again, and the frame that waited for it, while
+    /// no push comes (`roomWait`).
+    room: RoomLife = .stopped,
+    /// The task while `room` is running, exiting or stopping.
     room_task: ?std.Io.Future(void) = null,
-    /// True from the task's start until its last step, after its last unlock.
-    room_task_running: std.atomic.Value(bool) = .init(false),
-    /// Set before a wake that must end the task.
-    room_task_stop: std.atomic.Value(bool) = .init(false),
-    /// No task starts: `finish`, `deinit` and an outside prompt wait for the
-    /// terminal themselves.
-    room_task_held: bool = false,
-    /// Held by the one caller that takes over the terminal, from
-    /// `takeOverTerminal` to `releaseTerminal`, and by `deinit`. Concurrent
-    /// MCP prompts, permission prompts and `finish` take turns on it, so only
-    /// one of them joins and clears `room_task`, and only that one lets a
-    /// task start again (vercel-labs/fx/125). It is taken before `mutex`,
-    /// and neither a push nor the task takes it.
-    handoff: std.Io.Mutex = .init,
+    /// A task that decided to end, which a start replaced before anyone
+    /// awaited it. It never takes the lock again, so whoever comes next, a
+    /// start, a taker or teardown, awaits it under the lock. At most one.
+    room_retired: ?std.Io.Future(void) = null,
+    /// Signalled when a stopping task is stopped, for a taker that found it
+    /// stopping and waits behind the taker that awaits it.
+    room_stopped: std.Io.Condition = .init,
     /// Wakes the task or a wait for room: its read end is polled with the
     /// terminal, and a Ctrl+C writes to it (`stopWaitingForTerminal`).
     wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
@@ -320,17 +381,16 @@ pub const Runtime = struct {
         errdefer self.deinit();
         self.activity_row = .working;
         // `self` moves when it returns, so no task may hold its address yet:
-        // a first frame the terminal did not take waits for the first push,
-        // or for `finish`.
-        self.room_task_held = true;
+        // init counts as a taker. A first frame the terminal did not take
+        // waits for the first push, or for `finish`.
+        self.takers = 1;
         self.wake_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| blk: {
             debug_trace.logf("ask", "wake pipe not made err={s}: a wait for the terminal cannot be woken", .{@errorName(err)});
             break :blk .{ -1, -1 };
         };
-        if (stdout_file.handle == std.posix.STDOUT_FILENO) {
-            giveback.stop_waiting.store(false, .release);
-            giveback.wake_fd.store(self.wake_pipe[1], .release);
-        }
+        // A Ctrl+C that came before, during the probe, stays: the Ctrl+C
+        // handler's install clears the stop, not this (`clearStopWaiting`).
+        if (stdout_file.handle == std.posix.STDOUT_FILENO) giveback.wake_fd.store(self.wake_pipe[1], .release);
 
         const banner = try ui_render.askHeaderMessage(alloc, header);
         defer alloc.free(banner);
@@ -342,7 +402,7 @@ pub const Runtime = struct {
             .welcome,
         );
         try self.render();
-        self.room_task_held = false;
+        self.takers = 0;
         return self;
     }
 
@@ -400,16 +460,15 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         // The task uses the shell, so it ends first, on every way out: an
         // error, a hang-up and a Ctrl+C alike. Teardown waits for no
-        // terminal (R2.5). A prompt that still owns the terminal holds the
-        // handoff, so this waits for it as it waits for the lock.
-        self.handoff.lockUncancelable(io_mod.getIo());
+        // terminal (R2.5). Teardown is a taker: a prompt that still owns the
+        // terminal holds the lock, so this waits for it, and no task starts
+        // again, since teardown stays counted.
         self.mutex.lockUncancelable(io_mod.getIo());
-        self.room_task_held = true;
-        self.mutex.unlock(io_mod.getIo());
-        self.stopRoomWait();
+        self.takers += 1;
+        self.stopRoomTask();
         // Only the probe of fx ask's own terminal leaves answers owed.
         abandonLateAnswers("teardown");
-        self.handoff.unlock(io_mod.getIo());
+        self.mutex.unlock(io_mod.getIo());
         if (!self.finished) {
             if (self.activity_row != .hidden and self.pending_error == null) {
                 self.activity_row = .hidden;
@@ -540,16 +599,41 @@ pub const Runtime = struct {
         defer self.releaseTerminalKeepingTasksOff();
         try self.checkPendingError();
         if (self.finished) return;
+        // `fx ask` ends its commands' requests, and so their prompts, before
+        // it finishes; a prompt still open here loses the rows pushed since.
+        if (self.request_prompt_open) debug_trace.logf("ask", "the presentation finished while a request prompt was open; the rows pushed since it began are dropped", .{});
+        if (giveback.stop_waiting.load(.acquire)) return self.finishAfterCancel();
         self.activity_row = .hidden;
         self.markTurnEnd() catch |err| return self.failWith(err);
         try self.render();
         try self.waitForTerminal();
+        if (giveback.stop_waiting.load(.acquire)) try self.dropReplyAfterCancel();
         try self.restoreTerminal();
         try self.waitForTerminal();
         // The terminal took the output, which came after the probe's
         // questions, so their answers have come.
         settleLateAnswers("finish");
         self.finished = true;
+    }
+
+    /// The end after a Ctrl+C: no last frame and no wait, so nothing more of
+    /// the reply goes out, even when the terminal has room again; the
+    /// terminal only gets its modes and colors back, best effort (R2.5).
+    fn finishAfterCancel(self: *Runtime) !void {
+        debug_trace.logf("ask", "finish after a cancel: no last frame owed={d}", .{self.shell.terminal_owed.totalOwed()});
+        try self.dropReplyAfterCancel();
+        try self.restoreTerminal();
+        // A Ctrl+C skips the read; the terminal's own mode still goes back.
+        settleLateAnswers("finish");
+        self.finished = true;
+    }
+
+    /// Drops the rest of the reply that the terminal is still owed, so the
+    /// restore bytes do not wait behind it. CAN first ends a sequence the
+    /// dropped bytes would have ended, so the terminal reads the restore
+    /// bytes whole.
+    fn dropReplyAfterCancel(self: *Runtime) !void {
+        if (self.shell.terminal_owed.dropAll("cancel")) try self.writeTerminalBytes("\x18");
     }
 
     fn pushTable(raw: *anyopaque, table: assistant_presentation.TablePayload) !void {
@@ -596,7 +680,8 @@ pub const Runtime = struct {
     /// after an outside prompt, whose next frame sets the theme's colors
     /// again (`tests/tla/theme/TerminalColors.tla` Shows).
     fn restartAfterResume(self: *Runtime) void {
-        if (self.finished or !self.terminal_prepared) return;
+        // A request prompt's end finds the cursor and starts the area anyway.
+        if (self.finished or !self.terminal_prepared or self.request_prompt_open) return;
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
@@ -630,97 +715,138 @@ pub const Runtime = struct {
         self.mutex.unlock(io_mod.getIo());
     }
 
-    /// Ends the task and takes the lock, so the caller alone writes to the
-    /// terminal and waits for it; no task starts until `releaseTerminal`.
-    /// The task takes the lock, so it ends before the caller holds it. The
-    /// caller holds `handoff` throughout, so a second caller waits for the
-    /// first to release the terminal before it stops a task.
+    /// Counts the caller as a taker and stops the room task, then holds the
+    /// lock, so the caller alone writes to the terminal and waits for it; no
+    /// task starts until `releaseTerminal`. A Ctrl+Z that stopped fx ask
+    /// meanwhile restarts below the shell only once the task is stopped.
     fn takeOverTerminal(self: *Runtime) void {
-        self.handoff.lockUncancelable(io_mod.getIo());
         self.mutex.lockUncancelable(io_mod.getIo());
-        self.room_task_held = true;
-        self.mutex.unlock(io_mod.getIo());
-        self.stopRoomWait();
-        self.lock();
+        self.takers += 1;
+        self.stopRoomTask();
+        if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
     }
 
-    /// Lets a task start again and releases the lock and the handoff that
-    /// `takeOverTerminal` took.
+    /// Uncounts the caller and releases the lock `takeOverTerminal` took.
     fn releaseTerminal(self: *Runtime) void {
-        self.room_task_held = false;
+        self.takers -= 1;
         self.unlock();
-        self.handoff.unlock(io_mod.getIo());
     }
 
-    /// Releases the lock and the handoff that `takeOverTerminal` took, and
-    /// keeps tasks off: after `finish` nothing waits for the terminal.
+    /// Releases the lock `takeOverTerminal` took and keeps the caller
+    /// counted: after `finish` nothing waits for the terminal.
     fn releaseTerminalKeepingTasksOff(self: *Runtime) void {
         self.unlock();
-        self.handoff.unlock(io_mod.getIo());
     }
 
     /// Starts the task that sends what waits for a busy terminal, unless one
-    /// runs or a caller waits for the terminal itself. Under the lock.
+    /// runs, a taker is counted, or a Ctrl+C came. Under the lock. A task
+    /// that decided to end is retired, not awaited here, so a start never
+    /// waits on a task.
     fn startRoomWait(self: *Runtime) void {
-        if (self.room_task_held or self.finished) return;
+        if (self.takers > 0 or self.finished) return;
+        if (giveback.stop_waiting.load(.acquire)) return;
         if (comptime builtin.single_threaded) return;
         if (self.wake_pipe[0] < 0) return;
-        if (self.room_task) |*task| {
-            if (self.room_task_running.load(.acquire)) return;
-            // It ended on its own, after its last unlock.
-            task.await(io_mod.getIo());
-            self.room_task = null;
+        switch (self.room) {
+            // It sees the new bytes on its next step.
+            .running => return,
+            // Only a counted taker stops a task.
+            .stopping => unreachable,
+            .exiting => self.retireRoomTask(),
+            .stopped => {},
         }
-        self.room_task_stop.store(false, .release);
-        self.room_task_running.store(true, .release);
         self.room_task = std.Io.concurrent(io_mod.getIo(), roomWait, .{self}) catch |err| {
-            self.room_task_running.store(false, .release);
             debug_trace.logf("ask", "room wait not started err={s}: what waits goes out with the next push", .{@errorName(err)});
             return;
         };
+        self.room = .running;
         debug_trace.logf("ask", "room wait started owed={d}", .{self.shell.terminal_owed.totalOwed()});
     }
 
-    /// Ends the task, if one runs, and waits for it. Called without the
-    /// lock, after `room_task_held` was set under it, so no task starts
-    /// meanwhile, and with `handoff` held, so no other caller joins or
-    /// clears the same task.
+    /// Moves a task that decided to end to the retired slot, after awaiting
+    /// the one already there. Under the lock: a retired task never takes it
+    /// again, so the await only waits for it to return.
+    fn retireRoomTask(self: *Runtime) void {
+        self.awaitRetiredRoomTask();
+        self.room_retired = self.room_task;
+        self.room_task = null;
+        self.room = .stopped;
+    }
+
+    fn awaitRetiredRoomTask(self: *Runtime) void {
+        if (self.room_retired) |*task| task.await(io_mod.getIo());
+        self.room_retired = null;
+    }
+
+    /// Ends the room task, if one runs, and awaits it and a retired one, for
+    /// a taker that is counted, so no task starts meanwhile. Called and
+    /// returns with the lock held. A running task is marked stopping and
+    /// awaited with the lock released, since it takes the lock to see the
+    /// mark; only the taker that marked it awaits it. Another taker waits on
+    /// `room_stopped` until it is stopped. A Ctrl+C needs no exit here: the
+    /// task ends on its next step after the wake, so the wait ends too.
+    fn stopRoomTask(self: *Runtime) void {
+        while (true) {
+            self.awaitRetiredRoomTask();
+            switch (self.room) {
+                .stopped => return,
+                .exiting => {
+                    enterRoomStopForTest();
+                    defer leaveRoomStopForTest();
+                    if (self.room_task) |*task| task.await(io_mod.getIo());
+                    self.room_task = null;
+                    self.room = .stopped;
+                },
+                .running => {
+                    self.room = .stopping;
+                    self.mutex.unlock(io_mod.getIo());
+                    self.stopRoomWait();
+                    self.mutex.lockUncancelable(io_mod.getIo());
+                    self.room_task = null;
+                    self.room = .stopped;
+                    self.room_stopped.broadcast(io_mod.getIo());
+                },
+                .stopping => self.room_stopped.waitUncancelable(io_mod.getIo(), &self.mutex),
+            }
+        }
+    }
+
+    /// Wakes the stopping task and awaits it, without the lock. Only the
+    /// taker that marked it stopping calls this; while it is stopping, no
+    /// other code touches `room_task`.
     fn stopRoomWait(self: *Runtime) void {
         const task = if (self.room_task) |*task| task else return;
-        if (builtin.is_test) {
-            const inside = test_room_stops_inside.fetchAdd(1, .acq_rel) + 1;
-            _ = test_room_stops_most.fetchMax(inside, .acq_rel);
-            if (test_in_room_stop) |hook| hook();
-        }
-        defer if (builtin.is_test) {
-            _ = test_room_stops_inside.fetchSub(1, .acq_rel);
-        };
-        self.room_task_stop.store(true, .release);
+        enterRoomStopForTest();
+        defer leaveRoomStopForTest();
         self.wake();
         task.await(io_mod.getIo());
-        self.room_task = null;
         self.drainWakePipe();
     }
 
     /// The task: each time the terminal has room, it sends what fx ask owes
     /// it and draws the frame that waited, under the lock, as the TUI's loop
-    /// does after its poll; it ends once nothing waits for the terminal.
+    /// does after its poll. It ends once nothing waits for the terminal, a
+    /// taker stops it, or a Ctrl+C came, and it marks its end under the lock
+    /// before its last unlock (`RoomOwner.tla` NoLostStart).
     fn roomWait(self: *Runtime) void {
-        defer self.room_task_running.store(false, .release);
+        defer runTestHook(test_at_room_exit, self);
         while (true) {
             self.lock();
             const watch = self.roomWaitStep();
+            if (watch == null and self.room == .running) self.room = .exiting;
             self.unlock();
             const output = watch orelse return;
             switch (transcript_io.waitForRoom(output, self.wake_pipe[0])) {
                 .room => {},
+                // The next step sees a stop or a Ctrl+C before it sends.
                 .woken => {
                     self.drainWakePipe();
-                    if (self.room_task_stop.load(.acquire)) return;
+                    runTestHook(test_at_room_woken, self);
                 },
                 .hung_up => {
                     self.lock();
                     self.rememberFailure(error.TerminalHungUp);
+                    if (self.room == .running) self.room = .exiting;
                     self.unlock();
                     debug_trace.logf("ask", "room wait ended: the terminal hung up", .{});
                     return;
@@ -730,8 +856,14 @@ pub const Runtime = struct {
     }
 
     /// Sends what waited and returns the terminal to watch for room, or null
-    /// once nothing waits for it. Under the lock.
+    /// once nothing waits for it, a taker stops the task, or a Ctrl+C came,
+    /// after which nothing more goes out (R2.5). Under the lock.
     fn roomWaitStep(self: *Runtime) ?std.posix.fd_t {
+        if (self.room == .stopping) return null;
+        if (giveback.stop_waiting.load(.acquire)) {
+            debug_trace.logf("ask", "room wait ended by a cancel owed={d}", .{self.shell.terminal_owed.totalOwed()});
+            return null;
+        }
         if (self.pending_error != null or self.finished) return null;
         self.sendWhatWaited() catch |err| {
             self.rememberFailure(err);
@@ -767,7 +899,12 @@ pub const Runtime = struct {
             }
             switch (transcript_io.waitForRoom(output, self.wake_pipe[0])) {
                 .room => {},
-                .woken => self.drainWakePipe(),
+                // The loop's top sees a Ctrl+C before anything more goes out.
+                .woken => {
+                    self.drainWakePipe();
+                    runTestHook(test_at_wait_woken, self);
+                    continue;
+                },
                 .hung_up => return error.TerminalHungUp,
             }
             // A Ctrl+Z stopped fx ask while it waited: the shell wrote below
@@ -811,6 +948,8 @@ pub const Runtime = struct {
     }
     fn render(self: *Runtime) !void {
         if (!self.shell.render_requests.hasPending()) self.shell.render_requests.request(.transcript);
+        // The request stays pending for the draw at the prompt's end.
+        if (self.request_prompt_open) return;
         // The TUI's rule (`transcript_io.frameMayGoOut`): owed bytes first,
         // and no new frame while a busy terminal holds the last one back.
         // The request stays, and the task sends it once the terminal takes
@@ -984,6 +1123,8 @@ pub const Runtime = struct {
         self.takeOverTerminal();
         errdefer self.releaseTerminal();
         try self.checkPendingError();
+        // `fx ask` lets one prompt at a time own the rows below (`cli_prompt_mutex`).
+        if (self.request_prompt_open) debug_trace.logf("ask", "an outside prompt began while a request prompt was open; the rows pushed since it began are dropped at its end", .{});
         if (self.finished or !self.terminal_prepared) return;
         if (self.activity_row != .hidden) {
             self.activity_row = .hidden;
@@ -1000,6 +1141,9 @@ pub const Runtime = struct {
         // The presentation's last row can end mid-line, so the prompt starts on a fresh row.
         if (self.shell.shadow_vt.?.cursor_col > 1) self.writeTerminalBytes("\r\n") catch |err| return self.failWith(err);
         self.writeTerminalBytes(outside_prompt_terminal_sequence) catch |err| return self.failWith(err);
+        // The prompt prints right after them, so a busy terminal takes the
+        // fresh row and autowrap first.
+        self.waitForTerminal() catch |err| return self.failWith(err);
     }
 
     /// Called after a prompt has read its answers. The rows the prompt wrote
@@ -1019,6 +1163,71 @@ pub const Runtime = struct {
         // The terminal keeps the text color and background the old area gave
         // it, so the new area gives them back at fx ask's end and on a signal.
         self.restartBelow(layout, cursor, self.heldColors()) catch |err| self.rememberFailure(err);
+    }
+
+    /// Called before the prompt of a command's request, which another thread
+    /// than the run's asks, writes below the presentation. As with
+    /// `beginOutsidePrompt`, pending rows are drawn first and autowrap is on
+    /// while the prompt prints, and a busy terminal takes the whole screen
+    /// first. The terminal is not kept: the run goes on while the person
+    /// reads the prompt, so its end can end the prompt
+    /// (`mcp_call_bridge.agentEnded`). Its pushes go to a new live area,
+    /// drawn below the prompt once `endRequestPrompt` finds the cursor.
+    pub fn beginRequestPrompt(self: *Runtime) !void {
+        self.takeOverTerminal();
+        defer self.releaseTerminal();
+        try self.checkPendingError();
+        if (self.finished or !self.terminal_prepared or self.request_prompt_open) return;
+        if (self.activity_row != .hidden) {
+            self.activity_row = .hidden;
+            self.render() catch |err| return self.failWith(err);
+        } else {
+            self.renderPending() catch |err| return self.failWith(err);
+        }
+        // As for an outside prompt: the prompt writes below what the screen
+        // shows, and reads and echoes the terminal, so a busy terminal takes
+        // the screen first and the probe's late answers are read before.
+        self.waitForTerminal() catch |err| return self.failWith(err);
+        settleLateAnswers("request_prompt");
+        if (self.shell.shadow_vt.?.cursor_col > 1) self.writeTerminalBytes("\r\n") catch |err| return self.failWith(err);
+        const layout = self.shell.layout;
+        const cursor: shell_runtime.CursorPosition = .{ .row = self.shell.shadow_vt.?.cursor_row, .col = 1 };
+        self.restartBelow(layout, cursor, self.heldColors()) catch |err| return self.failWith(err);
+        // After the new area's own prepare, which turns autowrap off.
+        self.writeTerminalBytes(outside_prompt_terminal_sequence) catch |err| return self.failWith(err);
+        // The prompt prints right after them, so a busy terminal takes the
+        // fresh row and autowrap first, as for an outside prompt.
+        self.waitForTerminal() catch |err| return self.failWith(err);
+        self.request_prompt_open = true;
+    }
+
+    /// Called after a command's request prompt has read its answer or was
+    /// cancelled. The live area that the pushes since `beginRequestPrompt`
+    /// went to starts below the cursor, which comes from the terminal, and
+    /// is drawn.
+    pub fn endRequestPrompt(self: *Runtime) void {
+        self.takeOverTerminal();
+        defer self.releaseTerminal();
+        if (!self.request_prompt_open) return;
+        self.request_prompt_open = false;
+        if (self.finished or !self.terminal_prepared) return;
+        const layout = self.shell.layout;
+        var terminal = shell_runtime.TerminalState{};
+        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
+        debug_trace.logf("ask", "presentation starts below a request prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
+        self.anchorAt(layout, cursor) catch |err| return self.rememberFailure(err);
+        self.renderPending() catch |err| self.rememberFailure(err);
+    }
+
+    /// Moves a live area that has drawn nothing yet to `cursor`.
+    fn anchorAt(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
+        const start = shell_runtime.normalizeStartCursor(layout, cursor);
+        self.shell.shadow_vt.?.cursor_row = start.row;
+        self.shell.shadow_vt.?.cursor_col = start.col;
+        self.shell.cursor_row = start.row;
+        self.shell.cursor_col = start.col;
+        try self.writeTerminalBytes(prepare_terminal_sequence);
+        try self.shell.initViewport(&self.metrics, start.row);
     }
 
     /// Replaces the finished live area with an empty one at `cursor`, on a
@@ -1188,7 +1397,7 @@ fn settleLateAnswers(at: []const u8) void {
     const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
         .{ .outcome = .stopped }
     else
-        probe_answers.answers.read(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting);
+        probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
     releaseLateAnswers();
 }
@@ -1477,7 +1686,7 @@ test "an install that returns early under an ignored SIGTSTP keeps no forecast f
     try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
 }
 
-test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
+test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside or a request prompt too" {
     const alloc = std.testing.allocator;
     const saved = shared_theme.current();
     defer ui_render.applyTheme(saved, null);
@@ -1485,7 +1694,7 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
     defer arena.deinit();
     ui_render.applyTheme(try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{}), null);
 
-    for ([_]bool{ false, true }) |outside_prompt| {
+    for ([_]enum { none, outside, request }{ .none, .outside, .request }) |prompt| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var output = try tmp.dir.createFile(std.testing.io, "ask-background.log", .{ .read = true });
@@ -1501,13 +1710,20 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
         );
         defer runtime.deinit();
         try runtime.pushText("answer\n");
-        if (outside_prompt) {
-            try runtime.beginOutsidePrompt();
-            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
-            runtime.releaseTerminalKeepingTasksOff();
-            try runtime.restoreTerminal();
-        } else {
-            try runtime.finish();
+        switch (prompt) {
+            .none => try runtime.finish(),
+            .outside => {
+                try runtime.beginOutsidePrompt();
+                try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
+                runtime.releaseTerminalKeepingTasksOff();
+                try runtime.restoreTerminal();
+            },
+            .request => {
+                try runtime.beginRequestPrompt();
+                try runtime.pushText("later\n");
+                runtime.endRequestPrompt();
+                try runtime.finish();
+            },
         }
 
         var bytes: [64 * 1024]u8 = undefined;
@@ -1731,7 +1947,7 @@ fn askReplyOnTerminal(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count
         tty.budget = 20;
         // The test lets the terminal take bytes again itself, so no task
         // watches it beside the test.
-        runtime.room_task_held = true;
+        runtime.takers += 1;
     }
     for (1..count + 1) |n| {
         var buf: [64]u8 = undefined;
@@ -2215,6 +2431,54 @@ test "an outside prompt holds the presentation lock until it ends" {
     runtime.unlock();
 }
 
+test "a request prompt lets the run's pushes go on, and draws them below the prompt once it ends" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-request-prompt.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    const layout = zeroFooterLayout(.{
+        .rows = 20,
+        .cols = 60,
+        .content_bottom = 20,
+        .divider_top_row = 20,
+        .input_row = 20,
+        .divider_bottom_row = 20,
+        .hint_row = 20,
+    });
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        layout,
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    try runtime.pushText("alpha line\n");
+
+    try runtime.beginRequestPrompt();
+    // The run's thread can take the lock while the prompt waits for its answer.
+    try std.testing.expect(runtime.mutex.tryLock());
+    runtime.unlock();
+    try output.writeStreamingAll(io_mod.getIo(), "Approve? [y/N] \n");
+    const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
+    try runtime.pushText("gamma line\n");
+    // Nothing is drawn over the open prompt.
+    try std.testing.expectEqual(after_prompt, @as(usize, @intCast(try output.length(io_mod.getIo()))));
+    runtime.endRequestPrompt();
+    try runtime.finish();
+
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+    defer alloc.free(bytes);
+    const below = bytes[after_prompt..];
+    try std.testing.expect(std.mem.find(u8, below, prepare_terminal_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, below, "gamma line") != null);
+    try std.testing.expect(std.mem.find(u8, below, "alpha line") == null);
+}
+
 fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
     runtime.pushText("worker line\n") catch return;
     pushed.store(true, .seq_cst);
@@ -2287,6 +2551,367 @@ test "two outside prompts at once take turns to stop the room task" {
     second.join();
     try std.testing.expectEqual(@as(u32, 1), test_room_stops_most.load(.acquire));
     try std.testing.expect(runtime.room_task == null);
+}
+
+fn roomTestLayout() types.Layout {
+    return zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    });
+}
+
+fn roomTestTimeout() std.Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } };
+}
+
+/// No room task starts on `runtime`, as while a caller waits for the terminal
+/// itself.
+fn keepRoomTasksOff(runtime: *Runtime) void {
+    runtime.lock();
+    defer runtime.unlock();
+    runtime.takers += 1;
+}
+
+test "many outside prompts at once, while the room task runs, take turns to stop it and never write beside it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-many-prompts.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output };
+    runtime.shell.test_tty = &tty;
+
+    const Prompts = struct {
+        fn ask(presentation: *Runtime, rounds: usize) void {
+            for (0..rounds) |_| {
+                presentation.beginOutsidePrompt() catch return;
+                presentation.endOutsidePrompt();
+            }
+        }
+    };
+    test_room_stops_most.store(0, .release);
+    for (0..40) |round| {
+        // A frame the busy terminal takes only part of starts the task, and
+        // the terminal reads again as the prompts come.
+        runtime.lock();
+        tty.budget = 20;
+        runtime.unlock();
+        var line_buf: [32]u8 = undefined;
+        try runtime.pushText(try std.mem.print(&line_buf, "reply row {d:0>3}\n", .{round}));
+        runtime.lock();
+        tty.budget = std.math.maxInt(usize);
+        runtime.unlock();
+        var threads: [3]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Prompts.ask, .{ &runtime, 2 });
+        for (threads) |thread| thread.join();
+    }
+    try std.testing.expect(test_room_stops_most.load(.acquire) <= 1);
+    try std.testing.expect(runtime.room_task == null);
+}
+
+test "a push that comes while the room task ends after its last step gets a task that sends it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-room-exit.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+
+    const Exit = struct {
+        var tty_ptr: *transcript_io.TestTty = undefined;
+        var pushed: std.atomic.Value(bool) = .init(false);
+        var later_end: std.Io.Event = .unset;
+
+        // At the first task's end, after its last step, a push comes that
+        // the busy terminal takes only part of; then the terminal reads
+        // again. Any later task's end says it sent the rest.
+        fn atExit(presentation: *Runtime) void {
+            if (pushed.swap(true, .acq_rel)) {
+                later_end.set(io_mod.getIo());
+                return;
+            }
+            presentation.lock();
+            tty_ptr.budget = 20;
+            presentation.unlock();
+            presentation.pushText("reply row 002, longer than the terminal takes\n") catch return;
+            presentation.lock();
+            tty_ptr.budget = std.math.maxInt(usize);
+            presentation.unlock();
+        }
+    };
+    Exit.tty_ptr = &tty;
+    test_at_room_exit = Exit.atExit;
+    defer test_at_room_exit = null;
+
+    try runtime.pushText("reply row 001\n");
+    runtime.lock();
+    tty.budget = std.math.maxInt(usize);
+    runtime.unlock();
+    Exit.later_end.waitTimeout(io_mod.getIo(), roomTestTimeout()) catch return error.TestPushLeftWithoutTask;
+    runtime.lock();
+    defer runtime.unlock();
+    try std.testing.expect(runtime.shell.owedOutputHandle() == null);
+}
+
+test "two room tasks that end in a row before any taker are each awaited once, the first when the second retires" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-room-retired.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+
+    const Exits = struct {
+        var tty_ptr: *transcript_io.TestTty = undefined;
+        var ends: std.atomic.Value(u32) = .init(0);
+        var third_end: std.Io.Event = .unset;
+
+        // At each of the first two tasks' ends a push comes that the busy
+        // terminal takes only part of, then it reads again; the third end
+        // is the last.
+        fn atExit(presentation: *Runtime) void {
+            const end = ends.fetchAdd(1, .acq_rel) + 1;
+            if (end >= 3) {
+                third_end.set(io_mod.getIo());
+                return;
+            }
+            presentation.lock();
+            tty_ptr.budget = 20;
+            presentation.unlock();
+            presentation.pushText("one more reply row, longer than the terminal takes\n") catch return;
+            presentation.lock();
+            tty_ptr.budget = std.math.maxInt(usize);
+            presentation.unlock();
+        }
+    };
+    Exits.tty_ptr = &tty;
+    test_at_room_exit = Exits.atExit;
+    defer test_at_room_exit = null;
+
+    try runtime.pushText("reply row 001\n");
+    runtime.lock();
+    tty.budget = std.math.maxInt(usize);
+    runtime.unlock();
+    Exits.third_end.waitTimeout(io_mod.getIo(), roomTestTimeout()) catch return error.TestRoomTaskMissing;
+    runtime.lock();
+    defer runtime.unlock();
+    // The second task waits in the slot, the first was awaited when it came,
+    // and teardown awaits the rest.
+    try std.testing.expect(runtime.room_retired != null);
+    try std.testing.expect(runtime.shell.owedOutputHandle() == null);
+}
+
+test "a Ctrl+C while the room task waits for the terminal ends it before it sends more" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-room-cancel.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    defer clearStopWaiting();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+
+    const Cancel = struct {
+        var tty_ptr: *transcript_io.TestTty = undefined;
+        var ended: std.Io.Event = .unset;
+
+        // The Ctrl+C came before the wake that ends the wait, and the
+        // terminal reads again right then.
+        fn atWoken(_: *Runtime) void {
+            giveback.stop_waiting.store(true, .release);
+            tty_ptr.budget = std.math.maxInt(usize);
+        }
+
+        fn atExit(_: *Runtime) void {
+            ended.set(io_mod.getIo());
+        }
+    };
+    Cancel.tty_ptr = &tty;
+    test_at_room_woken = Cancel.atWoken;
+    defer test_at_room_woken = null;
+    test_at_room_exit = Cancel.atExit;
+    defer test_at_room_exit = null;
+
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.room_task != null);
+    runtime.wake();
+    Cancel.ended.waitTimeout(io_mod.getIo(), roomTestTimeout()) catch return error.TestRoomTaskKeptRunning;
+    // Nothing went out after the Ctrl+C.
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), tty.budget);
+}
+
+test "a Ctrl+C while finish waits for the terminal sends nothing more of the reply" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-wait-cancel.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    defer clearStopWaiting();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    keepRoomTasksOff(&runtime);
+
+    const Cancel = struct {
+        var tty_ptr: *transcript_io.TestTty = undefined;
+
+        fn atWoken(_: *Runtime) void {
+            giveback.stop_waiting.store(true, .release);
+            tty_ptr.budget = std.math.maxInt(usize);
+        }
+    };
+    Cancel.tty_ptr = &tty;
+    test_at_wait_woken = Cancel.atWoken;
+    defer test_at_wait_woken = null;
+
+    try runtime.pushText("reply row 001\n");
+    // The wake waits in the pipe, so finish's wait for the terminal ends on it.
+    runtime.wake();
+    try runtime.finish();
+    var buf: [8192]u8 = undefined;
+    const n = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
+    try std.testing.expect(std.mem.find(u8, buf[0..n], "reply row 001") == null);
+}
+
+test "after a Ctrl+C, finish sends no last frame when the terminal has room again, only the restore bytes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-cancel-then-room.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    defer clearStopWaiting();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    keepRoomTasksOff(&runtime);
+
+    // The busy terminal takes part of the reply's frame and owes the rest.
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+    var buf: [8192]u8 = undefined;
+    const before = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
+
+    // A Ctrl+C, then the terminal reads again before finish.
+    giveback.stop_waiting.store(true, .release);
+    tty.budget = std.math.maxInt(usize);
+    const colors = if (runtime.shell.shadow_vt) |shadow|
+        ui_terminal.themeColorsResetSequence(shadow.default_foreground != null, shadow.default_background != null)
+    else
+        "";
+    try runtime.finish();
+
+    const after = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
+    var expected_buf: [256]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "\x18{s}{s}", .{ colors, restore_terminal_sequence });
+    try std.testing.expectEqualStrings(expected, buf[before..after]);
+}
+
+test "a Ctrl+Z while a taker stops the room task puts the terminal back and restarts below" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-stop-suspend.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+
+    const Suspend = struct {
+        var tty_ptr: *transcript_io.TestTty = undefined;
+
+        // What the suspend handler does, with no lock: the give-back, then
+        // the mark of a resume.
+        fn duringStop() void {
+            giveBackTerminal();
+            giveback.resumed.store(true, .release);
+        }
+
+        // The task no longer touches the terminal here.
+        fn atExit(_: *Runtime) void {
+            tty_ptr.budget = std.math.maxInt(usize);
+        }
+    };
+    Suspend.tty_ptr = &tty;
+    test_in_room_stop = Suspend.duringStop;
+    defer test_in_room_stop = null;
+    test_at_room_exit = Suspend.atExit;
+    defer test_at_room_exit = null;
+
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.room_task != null);
+    try runtime.finish();
+    try std.testing.expect(runtime.restarted_below_prompt);
+    try std.testing.expect(!giveback.resumed.load(.acquire));
+}
+
+test "a push while teardown stops the room task starts no task, and none outlives teardown" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-teardown-push.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    var torn_down = false;
+    defer if (!torn_down) runtime.deinit();
+    // The terminal takes part of the first frame and then nothing, so the
+    // task runs until teardown stops it.
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+
+    const Teardown = struct {
+        var presentation: *Runtime = undefined;
+        var pushed: bool = false;
+        var still_stopping: bool = false;
+        var task_kept: bool = false;
+
+        // Teardown awaits the task here with the lock released, and a push
+        // comes.
+        fn duringStop() void {
+            pushed = if (presentation.pushText("reply row 002\n")) true else |_| false;
+            presentation.lock();
+            defer presentation.unlock();
+            still_stopping = presentation.room == .stopping;
+            task_kept = presentation.room_task != null;
+        }
+    };
+    Teardown.presentation = &runtime;
+    test_in_room_stop = Teardown.duringStop;
+    defer test_in_room_stop = null;
+
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.room == .running);
+    torn_down = true;
+    runtime.deinit();
+    try std.testing.expect(Teardown.pushed);
+    try std.testing.expect(Teardown.still_stopping);
+    try std.testing.expect(Teardown.task_kept);
+    try std.testing.expect(runtime.room == .stopped);
+    try std.testing.expect(runtime.room_task == null);
+    try std.testing.expect(runtime.room_retired == null);
 }
 
 test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-file errors" {

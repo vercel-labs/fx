@@ -3059,7 +3059,7 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
                 .elapsed_ms = attempt.elapsed_ms,
                 .@"error" = optText(attempt.errorName()),
                 .http_status = nzU64(attempt.http_status),
-                .gateway_reason = optText(attempt.gatewayReason()),
+                .gateway_reason = optMasked(attempt.gatewayReason()),
             });
         }
         try r.endArray();
@@ -8684,6 +8684,32 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
 }
 
+test "a review record masks a secret in AI Gateway's reason" {
+    diagnostics.resetSession();
+    defer diagnostics.resetSession();
+    const sends = [_]diagnostics.AutoReviewAttempt{
+        .init(.permanent_failure, 5, "", 401, "Key sk-ant-api03-AbCdEf0123456789AbCdEf0123456789 refused (HTTP 401)"),
+    };
+    diagnostics.recordAutoReview(.{
+        .outcome = .unavailable,
+        .call_id = "call_refused",
+        .tool_name = "shell",
+        .attempts = &sends,
+        .at_ms = 1_700_000_000_000,
+    });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeAutoReviews(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const items = (try trace.nth("auto_review", 0)).get("attempts").?.array.items;
+    const reason = try testString(items[0].object, "gateway_reason");
+    try std.testing.expect(std.mem.find(u8, reason, "sk-ant-api03-AbCdEf") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, reason, "refused (HTTP 401)"));
+}
+
 test "a review record lists each send to the reviewer" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
@@ -8952,7 +8978,7 @@ test "trace skills records list each skill with its source and each load problem
     };
     const problems = [_]skill_runtime.SkillDiagnostic{
         .{ .path = "/Users/example/w/.agents/skills/broken/SKILL.md", .source = .workspace_agents, .scope = .candidate, .cause = .{ .invalid_metadata = .missing_name } },
-        .{ .path = "/Users/example/w/.claude/skills", .source = .workspace_claude, .scope = .root, .cause = .unreadable },
+        .{ .path = "/Users/example/w/.agents/skills", .source = .workspace_agents, .scope = .root, .cause = .unreadable },
     };
     const w = try TestWriter.create();
     defer w.destroy();

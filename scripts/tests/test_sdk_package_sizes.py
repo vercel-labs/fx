@@ -30,6 +30,7 @@ CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
 BASE_SCRIPT = REPO_ROOT / "scripts" / "sdk-package-size-base.sh"
 DIFF_BASE_SCRIPT = REPO_ROOT / "scripts" / "ci-diff-base.sh"
+CLEAN_GIT_SCRIPT = REPO_ROOT / "scripts" / "clean-git.sh"
 
 JOB = "sdk-package-guards"
 PERMISSIONS = ("contents: read", "actions: read", "pull-requests: read")
@@ -262,7 +263,7 @@ class BaseScriptTests(unittest.TestCase):
         self.assertEqual(self.base, git(self.checkout, "rev-parse", "HEAD^1"))
         scripts = self.checkout / "scripts"
         scripts.mkdir()
-        for script in (BASE_SCRIPT, DIFF_BASE_SCRIPT):
+        for script in (BASE_SCRIPT, DIFF_BASE_SCRIPT, CLEAN_GIT_SCRIPT):
             (scripts / script.name).write_bytes(script.read_bytes())
             (scripts / script.name).chmod(0o755)
         self.gh_dir = root / "gh"

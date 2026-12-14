@@ -9,10 +9,7 @@ const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
-const chat_completions_protocol = @import("../../gateway/chat_completions_protocol.zig");
-const gateway_error_format = @import("../../core/shared/gateway_error_format.zig");
-const fmt_rt = @import("../../core/shared/fmt_rt.zig");
-const secret = @import("../../core/auth/secret.zig");
+const refusal_reason = @import("refusal_reason.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -217,11 +214,7 @@ fn sendGatewayReview(
     }
     if (stream.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
-        failure.gateway_reason = refusalReason(alloc, stream.status, stream.err_body, config.api_key) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // A body fx cannot format leaves the status alone to show.
-            else => .{},
-        };
+        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key);
         debug_trace.logf(
             "permission",
             "event=auto_review_transport result=failed kind={s} http_status={d}",
@@ -255,30 +248,6 @@ fn sendGatewayReview(
         .context = @ptrCast(owned),
         .deinit_fn = deinitOwnedStream,
     } };
-}
-
-/// AI Gateway's reason for a refused review, as chat errors show it: the
-/// message, then the status and code. The key this send held is masked in
-/// the whole body before any cut (R4.8), and the text is terminal-safe
-/// (R4.6). Empty when the answer had no body.
-fn refusalReason(
-    alloc: Allocator,
-    status: std.http.Status,
-    body: ?[]const u8,
-    api_key: ?[]const u8,
-) !permission_auto_classifier.GatewayReason {
-    const raw = body orelse return .{};
-    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return .{};
-    var key_slot: [1][]const u8 = undefined;
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, raw, chat_completions_protocol.secretList(&key_slot, api_key));
-    defer secret.zeroAndFree(alloc, masked);
-    const notice = try gateway_error_format.formatHttpErrorNotice(alloc, status, masked);
-    defer notice.deinit(alloc);
-    // Rows after the first line, such as Token Pass links, are for the transcript.
-    const message = notice.body[0 .. std.mem.findScalar(u8, notice.body, '\n') orelse notice.body.len];
-    const line = try fmt_rt.allocPrint(alloc, "{s} ({s})", .{ message, notice.codes });
-    defer alloc.free(line);
-    return .init(line);
 }
 
 fn mapTransportError(

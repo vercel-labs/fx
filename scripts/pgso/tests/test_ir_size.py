@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -433,7 +435,7 @@ class ZeroFilledCopyTests(LlvmCase):
 
     def test_zero_filled_copy_coalesces_nonzero_byte_array_runs(self) -> None:
         url = b"https://ai-gateway.vercel.sh/v4/ai/language-model"
-        assert len(url) == 49
+        self.assertEqual(49, len(url))
         padded = url + b"\x00" * (512 - len(url))
         ir_bytes = "".join(f"\\{b:02X}" if b < 32 or b >= 127 or b in (34, 92) else chr(b) for b in padded)
         source = self.assemble(
@@ -2603,6 +2605,202 @@ class ColdMemopsTests(LlvmCase):
         cleaned = self.cleaned_ir(output)
         self.assertNotIn("@memcpy.1", cleaned)
         self.assertIn("llvm.memcpy.p0.p0.i64", cleaned)
+
+    def test_fixed_helpers_rewrite_frequent_cold_memops_with_no_rep_xmm_call_or_jmp(self) -> None:
+        sizes_cpy = (17, 20, 24, 33, 64, 65, 128)
+        sizes_set = ((19, 0), (48, 0), (64, 170), (128, 255))
+        lines = [
+            'target triple = "x86_64-unknown-linux-musl"',
+            self.MEMOPS_DECLS,
+            "declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias writeonly, ptr addrspace(1) noalias readonly, i64, i1 immarg)",
+            "define void @cold_many(ptr %dst, ptr %src, i8 %dyn, ptr addrspace(1) %ad, ptr addrspace(1) %as) minsize {",
+        ]
+        # Two sites per key, tested with --min-helper-uses 2.
+        for n in sizes_cpy:
+            lines.append(f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 {n}, i1 false)")
+            lines.append(f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 {n}, i1 false)")
+        for n, fill in sizes_set:
+            lines.append(f"  call void @llvm.memset.p0.i64(ptr %dst, i8 {fill}, i64 {n}, i1 false)")
+            lines.append(f"  call void @llvm.memset.p0.i64(ptr %dst, i8 {fill}, i64 {n}, i1 false)")
+        # Edge cases that must NOT use fixed helpers:
+        lines.extend([
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 28, i1 false)",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 160, i1 false)",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 160, i1 false)",
+            "  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)",
+            "  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 true)",
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 %dyn, i64 32, i1 false)",
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 %dyn, i64 32, i1 false)",
+            "  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %ad, ptr addrspace(1) %as, i64 32, i1 false)",
+            "  ret void",
+            "}",
+            "define void @hot_fn(ptr %dst, ptr %src) {",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 33, i1 false)",
+            "  ret void",
+            "}",
+        ])
+        ll_path = self.root / "fixed_helpers.ll"
+        bc_path = self.root / "fixed_helpers.bc"
+        ll_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+
+        result, output = self.run_cold_memops(
+            bc_path, "--fixed-helpers", "--min-bytes", "16", "--max-helper-bytes", "128", "--min-helper-uses", "2"
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["fixed_helpers"])
+        self.assertEqual(len(sizes_cpy) + len(sizes_set), summary["helper_functions"])
+        self.assertEqual(2 * (len(sizes_cpy) + len(sizes_set)), summary["helper_calls"])
+        self.assertEqual(0, summary["skipped_helper_collision"])
+
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("define internal preserve_allcc void @__pgso_cold_memcpy_17(", cleaned)
+        self.assertIn("define internal preserve_allcc void @__pgso_cold_memcpy_128(", cleaned)
+        self.assertIn("define internal preserve_allcc void @__pgso_cold_memset_64_170(", cleaned)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memcpy_33(ptr %dst, ptr %src)", cleaned)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memset_128_255(ptr %dst)", cleaned)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 28)", cleaned)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 160)", cleaned)
+        self.assertIn("call ptr @memmove(ptr %dst, ptr %src, i64 32)", cleaned)
+        self.assertIn("llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 true)", cleaned)
+        self.assertIn("call ptr @memset(ptr %dst, i32 %", cleaned)
+        self.assertIn("llvm.memcpy.p1.p1.i64(", cleaned)
+        hot_body = cleaned.split("define void @hot_fn")[1].split("}")[0]
+        self.assertIn("llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 33, i1 false)", hot_body)
+
+        # Compile for x86_64 and disassemble EVERY generated helper: no rep, no xmm, no call/jmp.
+        obj_path = self.root / "fixed_helpers.o"
+        subprocess.run(
+            [str(LLVM_BIN / "llc"), "-mtriple=x86_64-unknown-linux-musl", "-filetype=obj", "-O=2", "-function-sections", str(output), "-o", str(obj_path)],
+            check=True,
+        )
+        helper_syms = [f"__pgso_cold_memcpy_{n}" for n in sizes_cpy] + [
+            f"__pgso_cold_memset_{n}_{fill}" for n, fill in sizes_set
+        ]
+        dis = subprocess.check_output(
+            [str(LLVM_BIN / "llvm-objdump"), "-d", "--disassemble-symbols=" + ",".join(helper_syms), str(obj_path)],
+            text=True,
+        )
+        for sym in helper_syms:
+            self.assertIn(f"<{sym}>:", dis)
+        insns = [line for line in dis.splitlines() if re.match(r"^\s+[0-9a-f]+:", line)]
+        self.assertGreater(len(insns), 0)
+        for line in insns:
+            self.assertIsNone(re.search(r"\brep\b|\brepe\b|\brepne\b|\bmovsb\b|\bstosb\b|\bmovsq\b|\bstosq\b", line), line)
+            self.assertNotIn("xmm", line.lower(), line)
+            self.assertNotIn("ymm", line.lower(), line)
+            self.assertIsNone(re.search(r"\t(?:call|jmp)", line), line)
+
+    @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64", "runs native x86_64 Linux executable")
+    def test_fixed_helpers_runtime_exact_odd_tails_unaligned_and_xmm_preservation(self) -> None:
+        sizes_cpy = (17, 19, 24, 33, 64, 65, 97, 128)
+        sizes_set = ((17, 0), (33, 170), (64, 0), (65, 255), (128, 170))
+        ir_lines = [
+            'target triple = "x86_64-unknown-linux-gnu"',
+            self.MEMOPS_DECLS,
+        ]
+        for n in sizes_cpy:
+            ir_lines.extend([
+                f"define void @do_cpy_{n}(ptr %dst, ptr %src) minsize {{",
+                f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 {n}, i1 false)",
+                "  ret void",
+                "}",
+            ])
+        for n, fill in sizes_set:
+            ir_lines.extend([
+                f"define void @do_set_{n}_{fill}(ptr %dst) minsize {{",
+                f"  call void @llvm.memset.p0.i64(ptr %dst, i8 {fill}, i64 {n}, i1 false)",
+                "  ret void",
+                "}",
+            ])
+        ll_path = self.root / "rt_helpers.ll"
+        bc_path = self.root / "rt_helpers.bc"
+        ll_path.write_text("\n".join(ir_lines) + "\n", encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_cold_memops(
+            bc_path, "--fixed-helpers", "--min-bytes", "16", "--max-helper-bytes", "128", "--min-helper-uses", "1"
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(len(sizes_cpy) + len(sizes_set), summary["helper_functions"])
+
+        obj_path = self.root / "rt_helpers.o"
+        subprocess.run([str(LLVM_BIN / "llc"), "-filetype=obj", "-O=2", "-relocation-model=pic", str(output), "-o", str(obj_path)], check=True)
+        c_decls = "\n".join(
+            [f"extern void do_cpy_{n}(unsigned char*, const unsigned char*);" for n in sizes_cpy]
+            + [f"extern void do_set_{n}_{fill}(unsigned char*);" for n, fill in sizes_set]
+        )
+        c_checks_cpy = "\n".join(f"  check_cpy({n}, do_cpy_{n});" for n in sizes_cpy)
+        c_checks_set = "\n".join(f"  check_set({n}, {fill}, do_set_{n}_{fill});" for n, fill in sizes_set)
+        c_src = self.root / "driver.c"
+        c_src.write_text(
+            "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+            + c_decls
+            + "\nstatic void check_cpy(size_t n, void (*fn)(unsigned char*, const unsigned char*)) {\n"
+            "  unsigned char src_buf[256], dst_buf[256];\n"
+            "  for (size_t off = 1; off <= 7; off += 2) {\n"
+            "    for (size_t i = 0; i < 256; ++i) { src_buf[i] = (unsigned char)((i * 37 + off) & 0xFF); dst_buf[i] = 0x5A; }\n"
+            "    double live = 1234.5 + (double)n + (double)off;\n"
+            "    fn(dst_buf + off, src_buf + (8 - off));\n"
+            "    if (live != 1234.5 + (double)n + (double)off) { fprintf(stderr, \"xmm clobber\\n\"); exit(1); }\n"
+            "    for (size_t i = 0; i < off; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"pre-guard %zu\\n\", n); exit(2); }\n"
+            "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != src_buf[8 - off + i]) { fprintf(stderr, \"body %zu at %zu\\n\", n, i); exit(3); }\n"
+            "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"post-guard %zu\\n\", n); exit(4); }\n"
+            "  }\n}\n"
+            "static void check_set(size_t n, unsigned char fill, void (*fn)(unsigned char*)) {\n"
+            "  unsigned char dst_buf[256];\n"
+            "  for (size_t off = 1; off <= 7; off += 2) {\n"
+            "    memset(dst_buf, 0x5A, sizeof(dst_buf));\n"
+            "    fn(dst_buf + off);\n"
+            "    for (size_t i = 0; i < off; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"set pre %zu\\n\", n); exit(5); }\n"
+            "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != fill) { fprintf(stderr, \"set body %zu at %zu\\n\", n, i); exit(6); }\n"
+            "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"set post %zu\\n\", n); exit(7); }\n"
+            "  }\n}\n"
+            "int main(void) {\n" + c_checks_cpy + "\n" + c_checks_set + "\n  return 0;\n}\n",
+            encoding="utf-8",
+        )
+        exe = self.root / "rt_driver"
+        subprocess.run(["zig", "cc", "-O2", str(c_src), str(obj_path), "-o", str(exe)], check=True)
+        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        self.assertEqual(0, run.returncode, run.stderr)
+
+    def test_fixed_helpers_collision_falls_back_to_libc_and_validates_flags(self) -> None:
+        ir = (
+            'target triple = "x86_64-unknown-linux-musl"\n'
+            + self.MEMOPS_DECLS
+            + "@__pgso_cold_memcpy_32 = global i32 0\n"
+            "define void @cold_collide(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 24, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 24, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        ll_path = self.root / "helper_collide.ll"
+        bc_path = self.root / "helper_collide.bc"
+        ll_path.write_text(ir, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_cold_memops(bc_path, "--fixed-helpers", "--min-helper-uses", "2")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["helper_functions"])
+        self.assertEqual(2, summary["helper_calls"])
+        self.assertEqual(1, summary["skipped_helper_collision"])
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("__pgso_cold_memcpy_32.1", cleaned)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 32)", cleaned)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memcpy_24(ptr %dst, ptr %src)", cleaned)
+
+        bad = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "name-functions", "--fixed-helpers", str(bc_path), str(self.root / "bad.bc")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(2, bad.returncode)
+        self.assertIn("--fixed-helpers goes only with cold-memops", bad.stderr)
 
     def test_skips_private_internal_and_external_definitions(self) -> None:
         cases = (

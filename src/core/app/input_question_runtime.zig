@@ -17,7 +17,7 @@ pub fn QuestionRuntime(comptime App: type) type {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         const interrupt = input_interrupt_runtime.InterruptRuntime(App);
 
-        pub fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
+        fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
             return switch (try handleQuestionActionWithLimit(app, agent, action, null)) {
                 .consumed => true,
                 .ignored => false,
@@ -127,7 +127,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn rerenderQuestionBlock(app: *App) !void {
+        fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
 
