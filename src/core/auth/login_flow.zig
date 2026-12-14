@@ -1443,7 +1443,14 @@ pub const SignInRuntime = struct {
                 self.mutex.unlock(io);
                 return error.TimedOut;
             }
-            self.state_changed.waitTimeout(io, &self.mutex, .{ .duration = remaining }) catch {};
+            // A spurious wakeup also reports a timeout, so the deadline above decides.
+            self.state_changed.waitTimeout(io, &self.mutex, .{ .duration = remaining }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    self.mutex.unlock(io);
+                    return error.Canceled;
+                },
+            };
         }
         const ended = self.attempt;
         self.mutex.unlock(io);
