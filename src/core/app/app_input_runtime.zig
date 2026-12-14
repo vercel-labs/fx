@@ -1325,36 +1325,58 @@ pub fn Runtime(comptime App: type) type {
         /// Cmd+C and Cmd+X start the copy of the composer's selection off the
         /// input loop and return at once (`composer_clipboard.zig`); the tick
         /// applies it (`collectComposerClipboardFacts`). The key keeps what it
-        /// saw, so a cut deletes only the selection it copied.
+        /// saw, so a cut deletes only the selection it copied. A cut closes
+        /// the menus a composer edit closes here, at the key, as typing
+        /// does, and keeps what still covers the composer then: its landing
+        /// closes nothing, and deletes nothing under a picker, prompt, or
+        /// menu that opened since.
         fn startComposerCopy(app: *App, agent: *AppAgent, kind: composer_clipboard.Kind) !void {
             if (comptime !@hasDecl(App, "clipboard") or !@hasField(App, "composer_clipboard")) return;
             const edit = &app.input_runtime.edit_state;
             const selection = edit.selectionRange() orelse return;
-            const press: composer_clipboard.Press = .{
+            if (app.composer_clipboard.running()) return showComposerCopyNotStarted(app, kind, error.JobBusy);
+            var copy = try composer_clipboard.Copy.init(app.alloc, app.clipboard(), edit.input.items[selection.start..selection.end], .{
                 .kind = kind,
                 .requester = agent,
                 .text_revision = edit.text_revision,
                 .selection = .{ .start = selection.start, .end = selection.end },
-            };
-            var copy = try composer_clipboard.Copy.init(app.clipboard(), edit.input.items[selection.start..selection.end], press);
+            });
+            if (kind == .cut) dismissActiveMenusThenRedraw(app, agent);
+            copy.press.covers = composerCovers(app, agent);
             app.composer_clipboard.job.begin(app.alloc, copy) catch |err| {
                 copy.deinit();
-                debug_trace.logf("input", "composer selection {t} not started err={s}", .{ kind, @errorName(err) });
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = if (err == error.JobBusy) .neutral else .@"error",
-                    .body = if (err == error.JobBusy) "already copying to clipboard" else composer_clipboard.failedNote(kind),
-                });
-                return;
+                return showComposerCopyNotStarted(app, kind, err);
+            };
+        }
+
+        fn showComposerCopyNotStarted(app: *App, kind: composer_clipboard.Kind, err: anyerror) !void {
+            debug_trace.logf("input", "composer selection {t} not started err={s}", .{ kind, @errorName(err) });
+            try status_note.showOn(app, .{
+                .topic = "clipboard",
+                .tone = if (err == error.JobBusy) .neutral else .@"error",
+                .body = if (err == error.JobBusy) "already copying to clipboard" else composer_clipboard.failedNote(kind),
+            });
+        }
+
+        /// What covers `agent`'s composer or takes it from the person now
+        /// (`composer_clipboard.Covers`).
+        fn composerCovers(app: *App, agent: *AppAgent) composer_clipboard.Covers {
+            const key_rules = provider_picker_runtime.Runtime(App);
+            return .{
+                .surfaces = composer_menus.openSurfaces(app, agent),
+                .model_picker_holds_draft = app.input_runtime.modelPickerHoldingDraft() != null,
+                .key_entry_holds = key_rules.keyEntryHoldsComposer(app),
+                .key_entries_opened = key_rules.keyEntriesOpened(app),
             };
         }
 
         /// Takes the finished copy of the composer's selection. A failed
         /// copy says so on the status line, and a cut keeps its text. A cut
         /// whose copy worked deletes the selection only when the composer
-        /// still shows the same agent, text, and selection as at the key
-        /// (`composer_clipboard.cutLanding`); otherwise the text stays, and
-        /// the status line says the clipboard has the copy.
+        /// still shows the same agent, text, and selection as at the key,
+        /// and nothing opened over it since (`composer_clipboard.cutLanding`);
+        /// otherwise the text stays, and the status line says the clipboard
+        /// has the copy. The landing closes no menu: the key closed them.
         pub fn collectComposerClipboardFacts(app: *App) !void {
             if (comptime !@hasField(App, "composer_clipboard")) return;
             var copy = app.composer_clipboard.job.take() orelse return;
@@ -1365,6 +1387,7 @@ pub fn Runtime(comptime App: type) type {
                 .screen_agent = agent,
                 .text_revision = edit.text_revision,
                 .selection = if (edit.selectionRange()) |selection| .{ .start = selection.start, .end = selection.end } else null,
+                .covers = composerCovers(app, agent),
             };
             const landing: composer_clipboard.CutLanding = switch (copy.press.kind) {
                 .copy => if (copy.copied) return else .copy_failed,
@@ -1374,7 +1397,6 @@ pub fn Runtime(comptime App: type) type {
             switch (landing) {
                 .delete => {
                     if (!app.input_runtime.selectionState().delete(app.alloc, &agent.pending_images)) return;
-                    dismissActiveMenusThenRedraw(app, agent);
                     syncCatalogMenus(app, agent);
                     app.shell.render_requests.request(.footer);
                 },
@@ -13590,6 +13612,9 @@ test "Cmd+C copies the composer's selection off the input loop, and says on the 
         defer app.deinit();
         try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
         var hold: std.Io.Event = .unset;
+        // Released on every exit, so a failed check never leaves the copy's
+        // task waiting for app.deinit to cancel it.
+        defer hold.set(io);
         app.composer_copy.hold = &hold;
         app.composer_copy.succeeds = succeeds;
         const notices_before = app.notice_write_count;
@@ -13642,6 +13667,9 @@ test "Cmd+X keeps the text when the composer changed before its copy landed, and
         defer app.deinit();
         try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
         var hold: std.Io.Event = .unset;
+        // Released on every exit, so a failed check never leaves the copy's
+        // task waiting for app.deinit to cancel it.
+        defer hold.set(io);
         app.composer_copy.hold = &hold;
 
         try pressComposerShortcut(&app, .cut_selection);
@@ -13686,6 +13714,9 @@ test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only
     defer app.deinit();
     try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
     var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io);
     app.composer_copy.hold = &hold;
 
     try pressComposerShortcut(&app, .copy_selection);
@@ -13698,6 +13729,63 @@ test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only
     try landComposerCopy(&app);
     try std.testing.expectEqual(@as(u32, 1), app.composer_copy.copies.load(.acquire));
     try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+}
+
+test "a sign-in picker that opens during Cmd+X's copy stays open with its prompt retry, and the cut keeps the text" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io);
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    app.composer_copy.entered.waitUncancelable(io);
+    // A turn's sign-in failure opens the picker while the copy runs. The
+    // person never saw it at the key, so the cut's landing must not close
+    // it or cancel the prompt that waits for the sign-in.
+    app.auth.source_inventory = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+    app.auth.openPicker(alloc);
+    app.prompt_retry_after_auth = true;
+    hold.set(io);
+    try landComposerCopy(&app);
+
+    try std.testing.expect(app.auth.pickerView().active);
+    try std.testing.expect(app.prompt_retry_after_auth);
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+    try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+}
+
+test "Cmd+X over a shown sign-in picker closes it at the key, as an edit does, and the copy then cuts" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    app.auth.source_inventory = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+    app.auth.openPicker(alloc);
+    app.prompt_retry_after_auth = true;
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io);
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    app.composer_copy.entered.waitUncancelable(io);
+    // Closed at the key, while the copy still runs.
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(!app.prompt_retry_after_auth);
+    hold.set(io);
+    try landComposerCopy(&app);
+
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
 }
 
 fn primeComposerHistoryForTest(comptime App: type, app: *App, draft: []const u8) !void {

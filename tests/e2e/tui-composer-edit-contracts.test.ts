@@ -930,7 +930,7 @@ tmuxTest(
     await active.sendLiteralText("!");
     await active.waitForText("cut this line!", TIMEOUT);
     releaseFakeCopies();
-    let pane = await active.waitForText("The selection changed during the copy, so it was not cut.", TIMEOUT);
+    let pane = await active.waitForText("The composer changed during the copy, so the selection was not cut.", TIMEOUT);
     expect(pane).toContain("cut this line!");
     expect(fakeCopies()).toBe("cut this line\n");
     expect(await waitUntil(() => newSessionDraft() === "cut this line!")).toBe(true);

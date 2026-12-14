@@ -2,19 +2,20 @@
 //! (`RULES.md` R2.1). The key starts one copy as a `loop_job.Job` task and
 //! returns at once, so the composer keeps drawing and taking keys while
 //! `pbcopy` or `xclip` runs; the tick takes the finished copy and applies it
-//! (`app_input_runtime` `collectComposerClipboardFacts`). A cut deletes the
-//! selection only when the copy worked and the composer still shows the same
-//! agent, text, and selection as at the key (`cutLanding`). Otherwise the
-//! text stays and the status line says why. One copy runs at a time. The
-//! App owns the job, and its shutdown leaves or frees it (R3.9).
+//! (`app_input_runtime` `collectComposerClipboardFacts`). A cut closes the
+//! menus a composer edit closes at the key, as the edit itself did before
+//! the copy left the loop. It deletes the selection only when the copy
+//! worked, the composer still shows the same agent, text, and selection as
+//! at the key, and nothing opened over the composer or took it since
+//! (`cutLanding`), so the landing closes and cancels nothing the person did
+//! not see at the key. Otherwise the text stays and the status line says
+//! why. One copy runs at a time. The App owns the job, and its shutdown
+//! leaves or frees it (R3.9).
 
 const std = @import("std");
 const host = @import("../hosts/host.zig");
 const loop_job = @import("../shared/loop_job.zig");
-
-/// The allocator the copy owns its text in: the task reads it, and the loop
-/// frees it, so it must work from any thread.
-const text_alloc = std.heap.c_allocator;
+const composer_menu = @import("composer_menu.zig");
 
 pub const Kind = enum { copy, cut };
 
@@ -22,7 +23,7 @@ pub const Kind = enum { copy, cut };
 /// text.
 pub const copy_failed_note = "Failed to copy to clipboard.";
 pub const cut_failed_note = "Failed to copy to clipboard, so the selection was not cut.";
-pub const changed_note = "The selection changed during the copy, so it was not cut. The clipboard has it.";
+pub const changed_note = "The composer changed during the copy, so the selection was not cut. The clipboard has it.";
 
 pub fn failedNote(kind: Kind) []const u8 {
     return switch (kind) {
@@ -36,14 +37,38 @@ pub const Selection = struct {
     end: usize,
 };
 
+/// What shows over the composer or takes it from the person: the surfaces
+/// open on the screen (`composer_menu.Surface`: the prompts, the sign-in
+/// picker, and the menus, which borrow the composer's text as their query),
+/// the model picker holding the draft aside, and the secret entries that
+/// hold the composer's line, with how many have opened so far
+/// (`provider_picker_runtime.keyEntriesOpened`).
+pub const Covers = struct {
+    surfaces: composer_menu.SurfaceSet = .empty,
+    model_picker_holds_draft: bool = false,
+    key_entry_holds: bool = false,
+    key_entries_opened: u32 = 0,
+
+    /// Whether something opened since `before`. One that closed since does
+    /// not count: the person saw it at the key.
+    pub fn openedSince(self: Covers, before: Covers) bool {
+        if (!self.surfaces.subsetOf(before.surfaces)) return true;
+        if (self.model_picker_holds_draft and !before.model_picker_holds_draft) return true;
+        if (self.key_entry_holds and !before.key_entry_holds) return true;
+        return self.key_entries_opened != before.key_entries_opened;
+    }
+};
+
 /// What the key saw: the agent whose composer the person pressed in, the
-/// text's revision (`editor_state.State.text_revision`), and the selection.
+/// text's revision (`editor_state.State.text_revision`), the selection, and
+/// what covered the composer once the key closed what a cut closes.
 pub const Press = struct {
     kind: Kind,
     /// Compared by address only, never read.
     requester: *const anyopaque,
     text_revision: u64,
     selection: Selection,
+    covers: Covers = .{},
 };
 
 /// What the composer shows when the copy lands.
@@ -51,6 +76,7 @@ pub const Now = struct {
     screen_agent: *const anyopaque,
     text_revision: u64,
     selection: ?Selection,
+    covers: Covers = .{},
 };
 
 pub const CutLanding = enum {
@@ -65,10 +91,13 @@ pub const CutLanding = enum {
 
 /// Whether a cut deletes the selection it copied. Deleting after the person
 /// typed, moved the selection, or switched agents would remove text the
-/// key did not select.
+/// key did not select. Deleting under a picker, a prompt, or a menu that
+/// opened since, such as the sign-in picker a turn's failure opens, would
+/// edit a composer the person no longer sees as theirs.
 pub fn cutLanding(press: Press, now: Now, copied: bool) CutLanding {
     if (!copied) return .copy_failed;
     if (now.screen_agent != press.requester) return .changed;
+    if (now.covers.openedSince(press.covers)) return .changed;
     if (now.text_revision != press.text_revision) return .changed;
     const selection = now.selection orelse return .changed;
     if (selection.start != press.selection.start or selection.end != press.selection.end) return .changed;
@@ -78,14 +107,17 @@ pub fn cutLanding(press: Press, now: Now, copied: bool) CutLanding {
 /// One copy of the selection's text, which the task makes.
 pub const Copy = struct {
     clipboard: host.Clipboard,
-    /// Owned in `text_alloc`.
+    /// The App's allocator. Only the loop allocates and frees `text`; the
+    /// task only reads it.
+    alloc: std.mem.Allocator,
+    /// Owned in `alloc`.
     text: []u8,
     /// Only the loop reads it.
     press: Press,
     copied: bool = false,
 
-    pub fn init(clipboard: host.Clipboard, text: []const u8, press: Press) !Copy {
-        return .{ .clipboard = clipboard, .text = try text_alloc.dupe(u8, text), .press = press };
+    pub fn init(alloc: std.mem.Allocator, clipboard: host.Clipboard, text: []const u8, press: Press) !Copy {
+        return .{ .clipboard = clipboard, .alloc = alloc, .text = try alloc.dupe(u8, text), .press = press };
     }
 
     pub fn run(self: *Copy) void {
@@ -93,7 +125,7 @@ pub const Copy = struct {
     }
 
     pub fn deinit(self: *Copy) void {
-        text_alloc.free(self.text);
+        self.alloc.free(self.text);
         self.* = undefined;
     }
 };
@@ -156,6 +188,35 @@ test "a cut deletes its selection only when the copy worked and the composer is 
     }
 }
 
+test "a cut keeps its text when a picker, a prompt, a menu, or a key entry opened over the composer since the key" {
+    const fork_question_at_key: Covers = .{ .surfaces = .initOne(.fork_question) };
+    var press = pressed;
+    press.covers = fork_question_at_key;
+    var now = unchanged;
+
+    const Case = struct { covers: Covers, why: []const u8 };
+    const opened = [_]Case{
+        .{ .covers = .{ .surfaces = .initMany(&.{ .fork_question, .sign_in }) }, .why = "the sign-in picker opened" },
+        .{ .covers = .{ .surfaces = .initMany(&.{ .fork_question, .skills }) }, .why = "a menu that borrows the composer opened" },
+        .{ .covers = .{ .surfaces = .initOne(.agents) }, .why = "another surface took the question's place" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .model_picker_holds_draft = true }, .why = "the model picker set the draft aside" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .key_entry_holds = true, .key_entries_opened = 1 }, .why = "a key field holds the composer" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .key_entries_opened = 1 }, .why = "a key field opened and closed" },
+    };
+    for (opened) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.why});
+        now.covers = case.covers;
+        try testing.expectEqual(CutLanding.changed, cutLanding(press, now, true));
+    }
+
+    // What the person saw at the key, still open or closed since, changes
+    // nothing.
+    for ([_]Covers{ fork_question_at_key, .{} }) |covers| {
+        now.covers = covers;
+        try testing.expectEqual(CutLanding.delete, cutLanding(press, now, true));
+    }
+}
+
 /// A clipboard that waits until the test releases it, then answers
 /// `succeeds`, and keeps what it was given.
 const HeldClipboard = struct {
@@ -188,13 +249,13 @@ test "a copy runs off the calling thread with its own copy of the text, and one 
         var state: State = .{};
         defer state.deinit();
         var text = "selected".*;
-        try state.job.begin(testing.allocator, try Copy.init(held.clipboard(), &text, pressed));
+        try state.job.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), &text, pressed));
         // The task reads its copy, not the composer's buffer.
         @memset(&text, 'x');
         held.entered.waitUncancelable(io);
         try testing.expect(state.running());
         try testing.expect(state.job.take() == null);
-        var second = try Copy.init(held.clipboard(), "second", pressed);
+        var second = try Copy.init(testing.allocator, held.clipboard(), "second", pressed);
         try testing.expectError(error.JobBusy, state.job.begin(testing.allocator, second));
         second.deinit();
 
