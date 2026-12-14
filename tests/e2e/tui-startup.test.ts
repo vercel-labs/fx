@@ -765,7 +765,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   test(
-    "an unresponsive MCP server blocks neither startup nor quitting",
+    "a launch starts no MCP server, and an unresponsive one blocks neither /mcp nor quitting",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-startup-")));
       const home = join(root, "home");
@@ -806,8 +806,10 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        // After the first frame the shell starts every server in the
-        // background; this one never answers. Quitting waits for no server.
+        // A launch starts no server: nothing reached this one by the time the composer is up. The first `/mcp`
+        // command starts it in the background; it never answers, and quitting waits for no server.
+        expect(requests).toBe(0);
+        await session.sendText("/mcp list");
         const connectDeadline = Date.now() + 5_000;
         while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
@@ -2266,6 +2268,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
 
         session = await startTrustSession(repo, home, restartStderrPath);
         await session.waitForComposer(15_000);
+        // The trust is remembered: the next launch starts no server, and `/mcp show` needs it, which starts it.
+        await session.sendText("/mcp show project");
         await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
         const restartGrid = await session.capturePaneGrid();
         expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");

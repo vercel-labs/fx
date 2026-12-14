@@ -1643,6 +1643,8 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
         },
         .outcome => {},
     }
+    // The person just trusted these servers to run: a use of MCP, as a first prompt is, so the reload starts them.
+    app.mcp.noteFirstUse();
     app.mcp.host_reload_requested.store(true, .release);
     if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) {
         app.applyMcpHostReload(app.screenAgent());
@@ -2408,7 +2410,8 @@ test "a launch starts no MCP server, and the first prompt starts only the ones w
 
     state.dismissHostStatus();
     state.noteFirstUse();
-    // A request after the start: the owner took the start first.
+    // Two requests after the start: the owner took the start first, then the need it queued for each server.
+    _ = try host.runtime.knownTools(a, "fake");
     _ = try host.runtime.knownTools(a, "fake");
     const statuses = try host.runtime.statuses(a);
     try std.testing.expectEqualStrings("fake", statuses[0].name);

@@ -2151,7 +2151,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "the MCP servers that connect at launch show nowhere, and the footer stays on the last row of a full screen",
+    "an MCP server that connects after the first /mcp command shows nowhere, and the footer stays on the last row of a full screen",
     async () => {
       const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
       const home = join(root, "home");
@@ -2217,6 +2217,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
       await session.waitForPane((text) => text.includes(markers.at(-1)!) && lastRow(text).trim() !== "", 15_000);
+      // A launch starts no server: the first `/mcp` command starts `slow`.
+      await session.sendText("/mcp list");
       // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
       let wrong = "";
       await session.waitForPane((pane) => {
