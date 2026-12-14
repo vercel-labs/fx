@@ -13,8 +13,15 @@
 # that calls it fails instead of passing on a partial diff.
 set -euo pipefail
 
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
+
 if [ "${GITHUB_EVENT_NAME:-}" != merge_group ]; then
-  if ! git rev-parse --verify --quiet "HEAD^1^{commit}"; then
+  if ! clean_git . rev-parse --verify --quiet "HEAD^1^{commit}"; then
     echo "error: HEAD has no first parent; fetch at least 2 commits" >&2
     exit 1
   fi
@@ -26,8 +33,8 @@ if ! base="$(jq -er '.merge_group.base_sha | strings | select(test("\\A[0-9a-f]{
   echo "error: the merge_group event has no base_sha" >&2
   exit 1
 fi
-git fetch --quiet --no-tags --depth=1 origin "$base" >&2
-if ! git rev-parse --verify --quiet "$base^{commit}"; then
+fetch_git . fetch --quiet --no-tags --depth=1 origin "$base" >&2
+if ! clean_git . rev-parse --verify --quiet "$base^{commit}"; then
   echo "error: cannot read the merge queue base $base" >&2
   exit 1
 fi
