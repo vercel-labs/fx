@@ -29,7 +29,6 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const poll_once = @import("../shared/poll_once.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -5403,7 +5402,12 @@ fn readAskMcpAnswers(
         // shows is dropped, and a pasted line chooses nothing. A free-text
         // answer takes pasted text.
         const choice = entry.options.len > 0;
-        if (choice) _ = dropWaitingDecisionInput("before a choice");
+        if (choice and dropWaitingDecisionInput("before a choice").tainted) {
+            // Nothing is chosen, as when input ends.
+            debug_trace.logf("cli_ask", "choice answers nothing: input from a paste was still arriving", .{});
+            try ctx.writeStderr("\nInput from a paste was still arriving, so nothing was chosen.\n");
+            return false;
+        }
         try ctx.writeStderr("\n");
         try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
@@ -5440,7 +5444,7 @@ fn readAskMcpAnswers(
         // The rest of a paste, such as its end marker after the line's end,
         // is read now, so the tracker sees it before anything else reads
         // the terminal, and no later prompt takes it.
-        const rest_dropped = if (pasted) dropWaitingDecisionInput("rest of a paste") else 0;
+        const rest_dropped = if (pasted) dropWaitingDecisionInput("rest of a paste").text_bytes else 0;
         if (!choice and rest_dropped > 0) {
             // A free-text answer is one line: the rest of the paste would
             // answer the next question or decision, so it is dropped, and
@@ -6291,18 +6295,27 @@ fn promptRealPermissionApproval(
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
     if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!stdin_tty) return .unavailable;
-    if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    // With no cancel of its own, the prompt ends at fx ask's Ctrl+C, at once
+    // (R2.5): a blocking read would start again after the signal. It is also
+    // the way out of a paste whose end marker never comes.
+    const stop = cancel orelse ctrlCFlag();
+    if (stop) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
     // Only keys typed after the prompt showed approve: what waits now came
     // before it (vercel-labs/fx/160).
-    _ = dropWaitingDecisionInput("before the approval prompt");
+    const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
     try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
+    if (before.tainted) {
+        debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
+        try write_stderr(stderr_ctx, "\n" ++ tainted_decision_notice);
+        return .deny;
+    }
     notify_attention(attention_ctx);
 
     var read_buf: [256]u8 = undefined;
-    const read = if (cancel) |flag| readApprovalLineUntil(&read_buf, flag) else readApprovalLine(&read_buf);
+    const read = if (stop) |flag| readApprovalLineUntil(&read_buf, flag) else readApprovalLine(&read_buf);
     const line = read catch |err| switch (err) {
         error.TerminalHungUp => return err,
         error.Cancelled => {
@@ -6335,6 +6348,12 @@ fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
     return line;
 }
 
+/// fx ask's Ctrl+C flag (`headless_interrupt`), or null where it has none.
+fn ctrlCFlag() ?*const std.atomic.Value(bool) {
+    if (comptime !supports_headless_interrupt) return null;
+    return &headless_interrupt.cancel_requested;
+}
+
 /// The most bytes one drop of a decision's waiting input reads, so input
 /// that never stops cannot hold the prompt.
 const decision_drop_max_bytes = 64 * 1024;
@@ -6348,24 +6367,30 @@ const decision_drop_max_bytes = 64 * 1024;
 /// the input left unfinished is read too, and it never waits, so no timer
 /// decides anything: input that comes later is a delivery of its own. The
 /// terminal's mode goes back on every path. Never its bytes in the trace.
-/// Returns how many bytes it dropped that were no paste marker.
-fn dropWaitingDecisionInput(reason: []const u8) usize {
-    if (comptime host_target.is_wasm) return 0;
+fn dropWaitingDecisionInput(reason: []const u8) DecisionDrop {
+    if (comptime host_target.is_wasm) return .{};
     const fd = std.posix.STDIN_FILENO;
-    const own = io_mod.tcgetattr(fd) catch return 0;
+    const own = io_mod.tcgetattr(fd) catch return .{};
     var reading = own;
     reading.lflag.ICANON = false;
     reading.lflag.ECHO = false;
     reading.cc[@backingInt(std.posix.V.MIN)] = 0;
     reading.cc[@backingInt(std.posix.V.TIME)] = 0;
-    io_mod.tcsetattr(fd, .NOW, reading) catch return 0;
+    io_mod.tcsetattr(fd, .NOW, reading) catch return .{};
     defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
         debug_trace.logf("cli_ask", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
     };
     const marks = &ask_presentation.paste_marks.fx_ask_stdin;
     var dropped: usize = 0;
-    var text_bytes: usize = 0;
-    while (dropped < decision_drop_max_bytes) {
+    var result: DecisionDrop = .{};
+    var end_marker_seen = false;
+    while (true) {
+        if (dropped >= decision_drop_max_bytes) {
+            // Input that never stops: it may be a paste whose rest is still
+            // in transit (vercel-labs/fx/175).
+            if (inputWaits(fd)) result.tainted = true;
+            break;
+        }
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, 0) catch break;
         if (ready == 0 or fds[0].revents & std.posix.POLL.IN == 0) break;
@@ -6373,14 +6398,42 @@ fn dropWaitingDecisionInput(reason: []const u8) usize {
         const n = std.posix.read(fd, &bytes) catch break;
         if (n == 0) break;
         for (bytes[0..n]) |byte| {
-            if (marks.feed(byte) != .marker) text_bytes += 1;
+            const was_inside = marks.inside;
+            if (marks.feed(byte) != .marker) {
+                result.text_bytes += 1;
+                // Bytes after a paste's end marker, in the input that kept
+                // coming: a forged end marker's paste goes on here.
+                if (end_marker_seen) result.tainted = true;
+            }
+            if (was_inside and !marks.inside) end_marker_seen = true;
         }
         dropped += n;
     }
-    if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s}", .{ dropped, reason });
+    if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s} tainted={}", .{ dropped, reason, result.tainted });
     if (marks.inside) debug_trace.logf("cli_ask", "a paste is still open: its lines decide nothing until its end marker", .{});
-    return text_bytes;
+    return result;
 }
+
+/// What a decision's drop of waiting input found.
+const DecisionDrop = struct {
+    /// Dropped bytes that were no paste marker.
+    text_bytes: usize = 0,
+    /// The input may still hold a paste's rest: the drop stopped at its cap
+    /// with input still waiting, or bytes came after a paste's end marker.
+    /// Then the decision takes no line from the terminal: it counts as the
+    /// default, and the next prompt drops again.
+    tainted: bool = false,
+};
+
+/// Whether input waits on `fd` now.
+fn inputWaits(fd: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+}
+
+/// The line a decision prompt writes when its drop was tainted.
+const tainted_decision_notice = "Input from a paste was still arriving, so this counts as no.\n";
 
 /// Turns bracketed paste mode on for fx ask's whole run on a terminal, so a
 /// paste comes between markers whenever it comes, and the paste tracker

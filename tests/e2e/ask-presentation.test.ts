@@ -4700,6 +4700,64 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(pty.output()).toContain("__MODE_SAME__");
   }, TIMEOUT * 3);
 
+  test("Ctrl+C at an approval prompt after a paste that never ended ends fx ask at once and approves nothing", async () => {
+    // No presentation: stdout goes to a file, the prompts stay on the terminal.
+    const { root, home, workspace } = createShortRoot();
+    const files = { trace: join(root, "trace.log"), first: join(root, "approved-a"), second: join(root, "approved-b"), out: join(root, "out.txt") };
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
+    const gateway = startFakeGateway([
+      fakeShellRun("approve_a", `touch ${shellQuote(files.first)}`),
+      fakeShellRun("approve_b", `touch ${shellQuote(files.second)}`),
+      fakeGatewayFinalText("Done.\n"),
+    ]);
+    gateways.push(gateway);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    const pty = await PtySession.launch({
+      bin: "/bin/sh",
+      args: ["-c", `exec "$0" ask --no-save "do the task" 2>&1 >${shellQuote(files.out)}`, FX_BIN],
+      env: ptyAskEnv(home, gateway, files.trace),
+      cwd: workspace,
+      dir,
+    });
+    ptys.push(pty);
+    const prompts = () => pty.output().split("Approve? [y/N]").length - 1;
+    expect(await pty.waitForOutput(() => prompts() >= 1, TIMEOUT)).toBe(true);
+    await pty.waitForOutput((output) => pasteModeOn(output), 5_000);
+    // A paste whose end marker never comes: its line counts as no, and it
+    // stays open for every later decision of this run.
+    pty.write("\x1b[200~no\r");
+    expect(await pty.waitForOutput(() => prompts() >= 2, TIMEOUT)).toBe(true);
+    await pty.waitForQuietOutput(300, TIMEOUT);
+    // The way out: Ctrl+C ends fx ask; the next run starts fresh. The
+    // terminal driver sends a Ctrl+C as SIGINT.
+    process.kill(pty.pid, "SIGINT");
+    const exit = await pty.waitForExit(TIMEOUT);
+    // fx ends by raising SIGINT again, which a shell reports as 130.
+    expect(exit?.signal ?? String(exit?.code)).toMatch(/SIGINT|130/);
+    expect(pasteModeOn(pty.output())).toBe(false);
+    expect(existsSync(files.first)).toBe(false);
+    expect(existsSync(files.second)).toBe(false);
+    expect(readFileSync(files.trace, "utf8")).toContain("[cli_ask] a paste is still open: its lines decide nothing until its end marker");
+  }, TIMEOUT * 3);
+
+  test("a paste with a forged end marker and a long rest, made while fx ask works, does not approve", async () => {
+    const ask = await startOnTestTerminal();
+    await answerProbe(ask.pty);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    // The terminal's start marker, a forged end marker in the pasted text,
+    // about 92 KB of padded "y" lines, and the real end marker: the rest
+    // after the forged marker is still arriving when the prompt shows
+    // (vercel-labs/fx/175).
+    ask.pty.write(`\x1b[200~\x1b[201~${`${" ".repeat(15)}y\r`.repeat(5_400)}\x1b[201~`);
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]") || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
+    await typeNoUnlessEnded(ask.pty);
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(false);
+  }, TIMEOUT * 3);
+
   test("a long paste with a forged reply before the approval prompt, while late answers are owed, does not approve", async () => {
     const ask = await startOnTestTerminal();
     await probeGaveUp(ask.trace);

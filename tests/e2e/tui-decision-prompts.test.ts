@@ -2907,6 +2907,40 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // A paste whose end marker never comes is the one state the rule can
+  // leave a person in: its drop never ends by itself. Esc, which only
+  // cancels, is the way out, and the next approval takes a typed key.
+  test(
+    "Esc at an approval whose paste never ends cancels it, and the next approval takes a typed key",
+    async () => {
+      const ctx = await launchScenario(
+        [outerCommandCall(), outerCommandCall(), outerText("stuck paste second approval handled")],
+        "input",
+        {},
+      );
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendKeys("Escape");
+      await ctx.session.waitForText(CANCELLED_NOTICE, TIMEOUT);
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=0 reason=person_key");
+      expect(existsSync(accepted)).toBe(false);
+      expect(ctx.gateway.requests).toHaveLength(1);
+
+      await ctx.session.sendText("Run it again.");
+      expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
+      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT));
+      await ctx.session.sendLiteralText("1");
+      await ctx.session.waitForText("stuck paste second approval handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   test(
     "false paste starts do not pin ownership under approval or question prompts",
     async () => {

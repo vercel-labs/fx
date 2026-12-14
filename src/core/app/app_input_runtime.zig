@@ -874,6 +874,8 @@ pub fn Runtime(comptime App: type) type {
             };
             if (kept_key) {
                 late.keepEvent();
+                // The way out of a decision paste whose end never comes.
+                late.notePersonKey();
                 return false;
             }
             late.dropEvent();
@@ -885,8 +887,9 @@ pub fn Runtime(comptime App: type) type {
         /// paste, and only a later delivery holds the person's key
         /// (`paste_framing.LateRest`, vercel-labs/fx/164).
         pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
-            if (!app.input_runtime.late_paste.endsAtDelivery()) return;
-            try endLatePaste(app, .late_end_marker);
+            const late = &app.input_runtime.late_paste;
+            if (!late.endsAtDelivery()) return;
+            try endLatePaste(app, late.ends_at_delivery.?);
         }
 
         /// Ends the drop of a stalled paste's late bytes once none came for
@@ -1151,6 +1154,9 @@ pub fn Runtime(comptime App: type) type {
                         disarmCtrlCExit(app, "semantic_action");
                         defer settleModelPickerDraft(app);
                         try resolveEscape(app, agent, decoded.cancel_pending, now);
+                        // The way out of a decision paste whose end never
+                        // comes: this Esc's delivery is already over.
+                        if (app.input_runtime.late_paste.until_end_marker) try endLatePaste(app, .person_key);
                     },
                     .paste_byte, .raw => unreachable,
                 }
