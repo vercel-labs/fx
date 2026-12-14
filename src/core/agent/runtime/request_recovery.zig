@@ -124,6 +124,12 @@ pub const RequestRecovery = struct {
     /// request waits for their answer: the wait ends with no send
     /// (`endedForSwitch`).
     end_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person picks another model for this
+    /// subagent request while it waits (`recovery.Event.model_picked`).
+    model_pick_flag: ?*std.atomic.Value(bool) = null,
+    /// Set once fx exits (`Config.exit_flag`): a cancel then leaves a waiting
+    /// request for the next launch (`cancel`).
+    exit_flag: ?*const std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
@@ -250,6 +256,9 @@ pub const RequestRecovery = struct {
         };
         if (self.end_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=start reason=nothing_waits_for_it", .{});
+        };
+        if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=model_picked origin=start reason=nothing_waits_for_it", .{});
         };
         const from = resumed orelse Resume{};
         return self.event(.{ .start = .{
@@ -546,6 +555,9 @@ pub const RequestRecovery = struct {
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=failed_send reason=the_failed_send_tried_the_saved_login", .{});
         };
+        if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            _ = try self.deliverAnswer(.model_picked, "failed_send");
+        };
         const send = try self.event(.{ .failed = failure });
         // fx compacts a request before it reports it too long, so the turn
         // loop reports a compacted send's failure again at once
@@ -585,6 +597,15 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return recovery.waitsForUser(&self.state);
+    }
+
+    /// Whether the request waits, for time or for the user, with no send on
+    /// the wire (`recovery.waitsToResend`).
+    pub fn waitsToResend(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.waitsToResend(&self.state);
     }
 
     /// Takes a provider switch the person made while the request waits for
@@ -630,6 +651,9 @@ pub const RequestRecovery = struct {
             if (self.cancel_flag.load(.seq_cst)) return null;
             if (self.budgetExhausted()) return null;
             if (self.takeEndForSwitch()) return null;
+            if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+                if (try self.deliverAnswer(.model_picked, "wait")) |send| return send;
+            };
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };
@@ -691,8 +715,28 @@ pub const RequestRecovery = struct {
     }
 
     /// Esc or quitting: ends the request and clears its status.
+    /// Ends the request for the person's cancel, or for fx's exit. Quitting
+    /// is not a cancel of what the person sent: an exit while the request
+    /// waits to be sent again, with its record saved, closes it as a closed
+    /// window does and fails with `error.TurnYielded`, so the turn stays open
+    /// and the next launch resumes it (`recovery.zig` resumeFrom,
+    /// `tests/tla/recovery/Resume.tla` QuitKeepsWait).
     pub fn cancel(self: *RequestRecovery) !void {
+        if (self.leavesForExit()) return error.TurnYielded;
         _ = try self.event(.user_cancel);
+    }
+
+    /// Closes a request that waits when fx exits (`cancel`). False for a
+    /// request with a send on the wire or no saved record, or whose clean
+    /// record does not land: such a request ends as cancelled, as before.
+    fn leavesForExit(self: *RequestRecovery) bool {
+        const exiting = self.exit_flag orelse return false;
+        if (!exiting.load(.seq_cst) or !self.waitsToResend() or !self.recordSaved()) return false;
+        // The turn's start capture is saved first (D98), as for a yield.
+        if (self.deps.start_workspace_capture) |capture| capture(self.deps.ctx, false, .settle);
+        if (!self.closeForYield()) return false;
+        debug_trace.eventf("recovery", "left_for_resume", self.trace_ctx, "reason=exit_while_waiting", .{});
+        return true;
     }
 
     /// fx's own terminal status replaces the module's on the host. Terminal

@@ -66,6 +66,8 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
+const agents = @import("../agents/agents.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1085,6 +1087,7 @@ pub fn Runtime(comptime App: type) type {
         const QuestionRt = input_question_runtime.QuestionRuntime(App);
         const ApprovalRt = input_approval_runtime.ApprovalRuntime(App);
         const SubmitRt = input_submit_runtime.SubmitRuntime(App);
+        const AgentsRt = app_agents_runtime.Runtime(App);
         const AppAgent = @FieldType(App, "main_agent");
 
         pub fn tick(app: *App) void {
@@ -1254,6 +1257,12 @@ pub fn Runtime(comptime App: type) type {
             defer arena_state.deinit();
             const names = inboxNames(arena_state.allocator(), dirs.inbox);
             for (names) |name| {
+                // Every command runs on main's screen (`applyCommand`), so
+                // the rest wait in inbox/ for a later poll while it cannot.
+                if (!AgentsRt.mainReachable(app)) {
+                    debug_trace.logf("control", "inbox_poll_deferred reason=scrollback_handoff_pending", .{});
+                    break;
+                }
                 processInboxFile(app, dirs, name);
                 if (app.should_exit) break;
             }
@@ -1497,8 +1506,29 @@ pub fn Runtime(comptime App: type) type {
             exit_now: bool = false,
         };
 
+        /// Applies `cmd` to main with main's own transcript and pacer on the
+        /// screen, even while a subagent's screen is shown, so the lines it
+        /// writes, such as a question's answer or its cancel's "Cancelling…",
+        /// are main's, and settle there (`tui-control-dir.test.ts` "while a
+        /// subagent's screen is shown, main's answer and cancel from the
+        /// inbox go to main's transcript, and main's cancel line settles
+        /// there").
         fn applyCommand(app: *App, cmd: Command) Outcome {
-            const agent = &app.main_agent;
+            const Apply = struct {
+                cmd: Command,
+                outcome: *Outcome,
+
+                fn run(self: @This(), visited: *App, agent: *agents.Agent) anyerror!void {
+                    self.outcome.* = applyOnMain(visited, agent, self.cmd);
+                }
+            };
+            var outcome: Outcome = undefined;
+            // Apply.run returns no error, and only its error can end a visit.
+            AgentsRt.onMainScreen(app, Apply{ .cmd = cmd, .outcome = &outcome }, Apply.run) catch unreachable;
+            return outcome;
+        }
+
+        fn applyOnMain(app: *App, agent: *AppAgent, cmd: Command) Outcome {
             switch (cmd.op) {
                 .answer_question => |q| {
                     if (askMismatch(q.wait_id, q.call_id, .{ .wait_id = app.control.active_wait_id })) |why| {
@@ -1537,10 +1567,16 @@ pub fn Runtime(comptime App: type) type {
                     if (approvalMismatch(answer, shown, open)) |why| {
                         return .{ .status = .rejected, .reason = why };
                     }
-                    const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
+                    const outcome = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
                     };
-                    return if (applied) .{ .status = .applied } else .{ .status = .rejected, .reason = "no_active_approval" };
+                    return switch (outcome) {
+                        .applied => .{ .status = .applied },
+                        // A file allow also needs the TUI to have shown it; it
+                        // waits, and the controller sends it again.
+                        .not_shown => .{ .status = .busy, .reason = "approval_not_shown" },
+                        .no_active_approval => .{ .status = .rejected, .reason = "no_active_approval" },
+                    };
                 },
                 .answer_recovery => |r| {
                     if (!agent.question_prompt.isActive() or

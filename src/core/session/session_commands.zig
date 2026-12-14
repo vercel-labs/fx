@@ -183,6 +183,7 @@ fn postCommitResolutionError(
             .invalid_tool_placement => return error.InvalidSettingsFormat,
             .invalid_additional_directories => return error.InvalidSettingsFormat,
             .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -1843,7 +1844,7 @@ pub fn Commands(comptime App: type) type {
                 const waits_for_user = if (comptime @hasDecl(App, "requestWaitsForUser")) app.requestWaitsForUser(agent) else false;
                 if (waits_for_user) {
                     agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
+                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryModelPick")) agent.worker.requestRecoveryModelPick();
                 }
             }
         }

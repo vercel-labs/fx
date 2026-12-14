@@ -28,13 +28,13 @@ import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
-  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
+  isComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -54,6 +54,8 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
+/** The composer's row: the last row that starts like one, below sent prompts in the transcript. */
+const activeComposerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
 // How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
 const WAIT_GRACE_MS = 300;
@@ -559,6 +561,9 @@ function startFakeOAuth(
      * authorization_pending until this approves the code, as a person does
      * in the browser. */
     approveDeviceCode?: (code: string) => boolean;
+    /** Holds every device code token answer until it settles, as a token
+     * request already on the wire. */
+    tokenGate?: Promise<void>;
   } = {},
 ) {
   const providerDetail = `provider rejected ${LOGIN_TOKEN}, ${ENV_TOKEN}, and seeded-refresh-token`;
@@ -626,6 +631,9 @@ function startFakeOAuth(
           recordedRequest.grantType = typeof grantType === "string" ? grantType : undefined;
           if (grantType === "refresh_token") {
             await options.beforeRefreshResponse?.();
+          }
+          if (options.tokenGate && grantType === "urn:ietf:params:oauth:grant-type:device_code") {
+            await options.tokenGate;
           }
           if (options.expireDeviceCode && grantType === "urn:ietf:params:oauth:grant-type:device_code") {
             return Response.json({ error: "expired_token" }, { status: 400 });
@@ -2530,7 +2538,12 @@ const GATEWAY_NO_CREDIT_BODY = JSON.stringify({
 
 /// Starts fx on the Gateway with a saved Codex login, whose requests the
 /// Gateway answers with `failures`, one each.
-async function startWaitingForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
+async function startWaitingForProviderSwitch(
+  prefix: string,
+  failures: Array<() => Response>,
+  extraEnv: Record<string, string | undefined> = {},
+  extraSettings: Record<string, unknown> = {},
+): Promise<void> {
   home = mkdtempSync(join(tmpdir(), prefix));
   stderrPath = join(home, "stderr.log");
   gateway = startFakeGateway(failures);
@@ -2539,8 +2552,9 @@ async function startWaitingForProviderSwitch(prefix: string, failures: Array<() 
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
     provider: "gateway",
     models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+    ...extraSettings,
   }), { mode: 0o600 });
-  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, ...extraEnv });
   await session.waitForComposer(TIMEOUT);
 }
 
@@ -2556,7 +2570,7 @@ async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): P
   await session!.waitForText("/provider codex", TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("Switched to Codex subscription", TIMEOUT);
-  await session!.waitForPane((pane) => composerContains(pane, prompt), TIMEOUT);
+  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
   const scrollback = await session!.captureFullScrollback();
@@ -2607,6 +2621,173 @@ tmuxTest("/provider during a content-filter wait puts the prompt back and sends 
   await session!.waitForText("rephrase", TIMEOUT);
   await session!.sendText("/provider");
   await switchToCodexAndSendAgain(prompt, 4);
+}, TIMEOUT * 2);
+
+const GATEWAY_REFUSED = () => new Response(
+  JSON.stringify({ error: { message: "unsupported parameter", type: "invalid_request_error" } }),
+  { status: 400, headers: { "content-type": "application/json" } },
+);
+
+tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request waits", async () => {
+  // A custom connection, whose row takes Space without typing it.
+  await startWaitingForProviderSwitch("fx-provider-keys-wait-", [GATEWAY_REFUSED], {}, {
+    providers: { local: { protocol: "openai-chat-completions", base_url: "http://127.0.0.1:9/v1", auth: { type: "none" } } },
+  });
+  const prompt = "Answer after the picker keys.";
+  await session!.sendText(prompt);
+  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.sendText("/provider");
+  await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+  // Right acts as Enter on the highlighted row: into vercel's methods.
+  await session!.sendKeys("Right");
+  await session!.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+  // Left steps back to the providers.
+  await session!.sendKeys("Left");
+  await session!.waitForPane((pane) => pane.includes("codex") && pane.includes("grok") && !pane.includes("api-key"), TIMEOUT);
+  // Tab completes a typed provider.
+  await session!.sendLiteral("ve");
+  await session!.waitForText("/provider ve", TIMEOUT);
+  await session!.sendKeys("Tab");
+  await session!.waitForText("/provider vercel", TIMEOUT);
+  // Space after a provider with more than one method goes on to them.
+  await session!.sendKeys("Space");
+  await session!.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+  // On a connection's row the picker takes Space, so the next key lands
+  // right after the name; a Space the composer typed would sit between.
+  await session!.sendKeys("C-u");
+  await session!.sendText("/provider");
+  await session!.waitForPane((pane) => pane.includes("local") && pane.includes("codex"), TIMEOUT);
+  await session!.sendLiteral("local");
+  await session!.waitForText("/provider local", TIMEOUT);
+  await session!.sendKeys("Space");
+  await session!.sendLiteral("Z");
+  await session!.waitForPane((pane) => pane.includes("/provider localZ") || pane.includes("/provider local Z"), TIMEOUT);
+  expect(await session!.capturePane()).toContain("/provider localZ");
+  await session!.sendKeys("C-u");
+  // None of the keys answered the wait: it never sent again.
+  expect(gateway!.requests).toHaveLength(1);
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, TIMEOUT * 2);
+
+// A sign-in that /login opens during the wait shows over it, so it takes
+// the keys and pastes: a pasted code goes to its masked field, never to the
+// composer, where Enter could send it (R4.8).
+tmuxTest("a sign-in opened while a refused request waits takes the pasted code, and the switch puts the prompt back", async () => {
+  const grok = startFakeGrokOAuth();
+  try {
+    await startWaitingForProviderSwitch("fx-provider-signin-wait-", [GATEWAY_REFUSED], grok.env);
+    const prompt = "Answer after the Grok sign-in.";
+    await session!.sendText(prompt);
+    await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+    await session!.sendText("/login");
+    await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Enter");
+    await session!.waitForText("Browser didn't return? press tab to enter a code", TIMEOUT);
+    await session!.pasteText("grok-code");
+    await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submits"), TIMEOUT);
+    expect(await session!.capturePane()).not.toContain("grok-code");
+    await session!.sendKeys("Enter");
+    await session!.waitForText("Switched to Grok subscription", TIMEOUT);
+    await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+    const scrollback = await session!.captureFullScrollback();
+    expect(scrollback).not.toContain("grok-code");
+    expect(grok.tokenCalls()).toBe(1);
+    // The wait ended on the switch: AI Gateway got the first request only.
+    expect(gateway!.requests).toHaveLength(1);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  } finally {
+    grok.stop();
+  }
+}, TIMEOUT * 2);
+
+const GATEWAY_NO_CREDIT = () => new Response(GATEWAY_NO_CREDIT_BODY, { status: 402, headers: { "content-type": "application/json" } });
+
+/// Starts fx on the Gateway with a saved Codex login and two instances, and
+/// moves to the second, whose requests the Gateway answers with `failures`.
+async function startSecondInstanceForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
+  home = mkdtempSync(join(tmpdir(), prefix));
+  stderrPath = join(home, "stderr.log");
+  gateway = startFakeGateway(failures);
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededChatGptLogin(home);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+    provider: "gateway",
+    models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+  }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, FX_TEST_INSTANCES: "2" });
+  await session.waitForText("fx 1/2", TIMEOUT);
+  // Ctrl+X lists the open instances; the second is below the first.
+  await session.sendKeys("C-x");
+  await session.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+  await session.sendKeys("Down");
+  await session.sendKeys("Enter");
+  await session.waitForText("fx 2/2", TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+}
+
+/// Picks "Switch provider", the third choice, on the out-of-credits question.
+async function chooseSwitchProviderForCredits(): Promise<void> {
+  const pane = await session!.waitForText("Out of credits. What should fx do?", TIMEOUT);
+  expect(pane).toContain("Switch provider");
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Enter");
+}
+
+tmuxTest("out of credits in a second instance offers a switch that ends the wait and sends the prompt on Codex alone", async () => {
+  await startSecondInstanceForProviderSwitch("fx-provider-no-credit-2of2-", [GATEWAY_NO_CREDIT]);
+  const prompt = "Second instance answers on Codex.";
+  await session!.sendText(prompt);
+  await chooseSwitchProviderForCredits();
+  await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("out of credits after a /fork made inside a second instance offers a switch that ends the wait and sends the prompt on Codex alone", async () => {
+  const done = (text: string) => () => fakeGatewayFinalText(text);
+  await startSecondInstanceForProviderSwitch("fx-provider-no-credit-fork-", [done("FORK_ONE_DONE"), done("FORK_TWO_DONE"), done("FORK_THREE_DONE"), GATEWAY_NO_CREDIT]);
+  for (const [prompt, answer] of [["Fork prompt one.", "FORK_ONE_DONE"], ["Fork prompt two.", "FORK_TWO_DONE"], ["Fork prompt three.", "FORK_THREE_DONE"]] as const) {
+    await session!.sendText(prompt);
+    await session!.waitForText(answer, TIMEOUT);
+    await session!.waitForComposer(TIMEOUT);
+  }
+  // Fork before the second prompt, which comes back to the composer.
+  await session!.sendText("/fork");
+  await session!.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+  await session!.sendKeys("Up");
+  await session!.sendKeys("Up");
+  await session!.sendKeys("Enter");
+  const prompt = "Fork prompt two.";
+  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt) && !pane.includes("enter fork"), TIMEOUT);
+  await session!.sendKeys("Enter");
+  await chooseSwitchProviderForCredits();
+  await switchToCodexAndSendAgain(prompt, 4);
+}, TIMEOUT * 3);
+
+tmuxTest("Enter on an empty composer still resends a content-filter wait", async () => {
+  const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+  await startWaitingForProviderSwitch("fx-filter-enter-", [blocked, blocked, blocked, blocked, () => fakeGatewayFinalText("FILTER_ANSWERED_AFTER_ENTER")]);
+  await session!.sendText("Enter resends after the filter.");
+  await session!.waitForText("rephrase", TIMEOUT);
+  await session!.sendKeys("Enter");
+  await session!.waitForText("FILTER_ANSWERED_AFTER_ENTER", TIMEOUT);
+  expect(gateway!.requests).toHaveLength(5);
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, TIMEOUT * 2);
+
+tmuxTest("Enter on an empty composer still resends an out-of-credits wait after /provider closes", async () => {
+  await startWaitingForProviderSwitch("fx-credits-enter-", [GATEWAY_NO_CREDIT, () => fakeGatewayFinalText("CREDITS_RESENT_ANSWER")]);
+  await session!.sendText("The credits wait answers on Enter.");
+  await chooseSwitchProviderForCredits();
+  await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+  await session!.sendKeys("Escape");
+  await session!.sendKeys("C-u");
+  await session!.sendKeys("Enter");
+  await session!.waitForText("CREDITS_RESENT_ANSWER", TIMEOUT);
+  expect(gateway!.requests).toHaveLength(2);
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, TIMEOUT * 2);
 
 tmuxTest(
@@ -5696,6 +5877,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
 
@@ -5876,6 +6059,8 @@ async function openForkQuestionOverSignInWait(
   }
   await session.sendText("/fork");
   await session.waitForText("enter fork", TIMEOUT);
+  // Up from the row below the newest prompt to that prompt (D119).
+  await session.sendKeys("Up");
   await session.sendKeys("Enter");
   await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
   releaseChild();
@@ -6070,6 +6255,67 @@ tmuxTest(
   60_000,
 );
 
+// The deep review of #6142: a turn of the original session waits, hidden, for
+// a Vercel sign-in. The fork on screen signs out of its fx login, which leaves
+// no selection, and another fx session then saves another Vercel account's
+// login before its team is chosen. That login names no team, and nothing ties
+// it to the hidden turn, so the turn never sends it with its own team.
+tmuxTest(
+  "a hidden turn waiting for a Vercel sign-in never sends another account's login that names no team, after the fork on screen signed out",
+  async () => {
+    const tracePath = await openForkQuestionOverSignInWait("fx-tui-fork-teamless-login-", {
+      env: { FX_TRACE_SCOPES: "input,auth,host,recovery,gateway" },
+    });
+    await session.sendKeys("n");
+    await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"), TIMEOUT);
+    await waitForTrace(tracePath, "instance_launched");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Vercel team · Search:") && pane.includes("fx 2/2"), TIMEOUT);
+    await session.sendKeys("C-u");
+    await session.sendText("/logout vercel");
+    await session.waitForText("Signed out of fx.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // Another fx session signs in to another Vercel account and saves the
+    // login before the person chooses a team there.
+    const otherToken = "other-account-teamless-token";
+    const authPath = join(home!, ".fx", "auth.json");
+    const traceBeforeSave = readFileSync(tracePath, "utf8").length;
+    writeFileSync(
+      authPath,
+      JSON.stringify({
+        version: 1,
+        issuer: oauth!.issuerUrl,
+        client_id: "test-client",
+        access_token: otherToken,
+        refresh_token: "other-account-refresh-token",
+        expires_at_ms: Date.now() + 60 * 60 * 1000,
+        scope: "openid",
+        token_type: "Bearer",
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    chmodSync(authPath, 0o600);
+
+    // The hidden turn's watch reads the saved login about once a second.
+    // It either refuses it or sends it; both end the wait.
+    const traceSinceSave = () => readFileSync(tracePath, "utf8").slice(traceBeforeSave);
+    const sentOtherToken = () =>
+      gateway!.requests
+        .filter((request) => request.headers.get("authorization") === `Bearer ${otherToken}`)
+        .map((request) => ({ team: request.headers.get("x-vercel-ai-gateway-team"), waitedTurn: request.body.includes("FORK_SIGN_IN_CHILD_DONE") }));
+    const refused = /event=credential_refresh_failed .*source=fx_login mode=stored err=CredentialAuthorityChanged/;
+    await waitUntil(() => refused.test(traceSinceSave()) || sentOtherToken().length > 0, "the hidden turn's check of the saved login");
+    expect(sentOtherToken()).toEqual([]);
+    expect(traceSinceSave()).toMatch(refused);
+    expect(traceSinceSave()).not.toContain("signed in; continuing the waiting request");
+    expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 /** Opens the agent list, checks that it shows both instances, and closes it. */
 async function expectBothInstancesListed(): Promise<void> {
   await session!.sendKeys("C-x");
@@ -6218,6 +6464,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6325,6 +6573,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6452,6 +6702,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6611,6 +6863,8 @@ for (const fork of ["gateway-key", "fx-login-signed-out"] as const) for (const m
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/fork");
       await session.waitForText("enter fork", TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await session.sendKeys("Up");
       await session.sendKeys("Enter");
       await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
       releaseChild();
@@ -6775,6 +7029,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     const forked = await session.waitForText("session forked", TIMEOUT);
     expect(forked).not.toContain("fx 2/2");
@@ -7629,7 +7885,7 @@ test("Codex refresh save failure retires the consumed session", async () => {
   expect(gateway.requests).toHaveLength(0);
 });
 
-test("Grok refresh save failure retires the consumed session", async () => {
+test("Grok refresh save failure keeps the saved login and says it could not be saved", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-grok-refresh-save-failure-"));
   gateway = startFakeGateway([]);
   const authPath = join(home, ".fx", "grok-auth.json");
@@ -7663,7 +7919,12 @@ test("Grok refresh save failure retires the consumed session", async () => {
       result.code,
       `signal: ${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
     ).toBe(1);
-    expect(existsSync(authPath)).toBe(false);
+    expect(JSON.parse(result.stdout).error).toBe("CredentialRefreshPersistenceUncertain");
+    // The read-only file refused the refreshed login and the kept one with the
+    // rotated token, so the saved login is as it was.
+    const saved = JSON.parse(readFileSync(authPath, "utf8"));
+    expect(saved.refresh_token).toBe("grok-refresh");
+    expect(saved.access_token).toBe(grok.initialAccessToken);
     expect(gateway.requests).toHaveLength(0);
   } finally {
     grok.stop();
@@ -10105,7 +10366,8 @@ async function runGrokTeamRefreshRefusal(refreshTeamPrincipalId: string | null):
     expect(ask.code, `stdout: ${ask.stdout}\nstderr: ${ask.stderr}`).toBe(1);
     expect(ask.stdout).toContain("Grok subscription authentication failed");
     expect(ask.stdout).not.toContain("GROK_DIRECT_RESPONSE");
-    expect(readFileSync(tracePath, "utf8")).toContain("reason=GrokAccountChanged");
+    // The person sees only the failed request, so the trace tells why the login went.
+    expect(readFileSync(tracePath, "utf8")).toContain("Grok refresh failed reason=account_changed saved_login=clear");
 
     const refreshes = grok.requests.filter((request) =>
       request.path === "/oauth2/token" && new URLSearchParams(request.body ?? "").get("grant_type") === "refresh_token"
@@ -10124,7 +10386,7 @@ async function runGrokTeamRefreshRefusal(refreshTeamPrincipalId: string | null):
 }
 
 test(
-  "a Grok Team login whose refresh returns another Team is refused, and its saved login is retired",
+  "a Grok Team login whose refresh returns another Team is refused, and its saved login is deleted",
   async () => {
     await runGrokTeamRefreshRefusal("team_grok_other");
   },
@@ -10132,7 +10394,7 @@ test(
 );
 
 test(
-  "a Grok Team login whose refresh returns a personal account is refused, and its saved login is retired",
+  "a Grok Team login whose refresh returns a personal account is refused, and its saved login is deleted",
   async () => {
     await runGrokTeamRefreshRefusal(null);
   },
@@ -13618,7 +13880,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "refresh save failure retires the session and starts a fresh sign-in",
+  "a refresh save failure keeps the saved login and starts no sign-in it cannot save",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-refresh-save-failure-"));
     stderrPath = join(home, "stderr.log");
@@ -13646,11 +13908,15 @@ tmuxTest(
       TIMEOUT,
     );
     await session.sendKeys("Enter");
-    await session.waitForText("Waiting for authorization", TIMEOUT);
+    // The kept login's file is still read-only, so a new sign-in could not be saved either.
+    await session.waitForText("fx login: Saved credential storage is unavailable. Check the saved credential, then retry.", TIMEOUT);
 
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
-    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(1);
-    expect(existsSync(authPath)).toBe(false);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(0);
+    // Both saves failed, the refreshed login's and the kept one's with the rotated token.
+    const saved = JSON.parse(readFileSync(authPath, "utf8"));
+    expect(saved.refresh_token).toBe("seeded-refresh-token");
+    expect(saved.access_token).toBe(LOGIN_TOKEN);
     expect(gateway.requests).toHaveLength(0);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -13967,7 +14233,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "an immediately expired prewarm retires the login and keeps model discovery anonymous",
+  "an immediately expired refresh keeps the login with the rotated token and keeps model discovery anonymous",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-expired-refresh-models-"));
     stderrPath = join(home, "stderr.log");
@@ -13995,18 +14261,23 @@ tmuxTest(
 
     const firstPrompt = "prompt blocked by an immediately expired refresh";
     await session.sendText(firstPrompt);
+    // A lifetime of zero is no usable reply, so the refresh failed for now
+    // and the login keeps the token the issuer rotated.
     const firstFailure = await session.waitForPane(
       (pane) =>
         pane.includes(firstPrompt) &&
-        pane.includes("fx login sign-in expired.") &&
-        pane.includes("press enter to sign in again.") &&
+        pane.includes("fx login credential refresh failed.") &&
+        pane.includes("press enter to retry.") &&
         !pane.includes("Model provider"),
       TIMEOUT,
     );
     expect(firstFailure).not.toContain("Choose another source");
+    expect(firstFailure).not.toContain("sign in again");
     expect(gateway.requests).toHaveLength(0);
     expect(gateway.modelRequests).toHaveLength(1);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    const kept = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+    expect(kept.refresh_token).toBe("acquired-refresh-token");
+    expect(kept.access_token).toBe(LOGIN_TOKEN);
     expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       "GET /.well-known/openid-configuration",
       "POST /oauth/token",
@@ -16622,6 +16893,49 @@ tmuxTest("Esc after Vercel granted a /login revokes the new login", async () => 
     await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
     await session.sendKeys("Enter");
     await cancelGrantedSignIn(() => { approved = true; }, join(home, ".fx", "auth.json"), null, release);
+  } finally {
+    release();
+  }
+}, 60_000);
+
+tmuxTest("Esc while the /login token request is on the wire ends the sign-in at once and saves nothing", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-login-cancel-held-poll-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teams: [SAVED_TEAM],
+    tokenGate: held,
+  });
+  try {
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("TEST-CODE", TIMEOUT);
+    await session.waitForPane(() => oauth!.requests.some((request) => request.path === "/oauth/token"), TIMEOUT);
+
+    // The cancel never waits for the poll; the strict input loop guard ends
+    // fx on a wait there.
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("TEST-CODE"), TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // The cancel stopped the request on the wire, so the answer Vercel sends
+    // now reaches nothing, and fx asks no more.
+    release();
+    await session.sendText("/status");
+    await session.waitForText("Auth", TIMEOUT);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(1);
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    const transcript = collapsedText(await session.captureFullScrollback());
+    expect(transcript).not.toContain("Signed in to Vercel.");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
     release();
   }

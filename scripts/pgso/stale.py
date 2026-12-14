@@ -70,6 +70,7 @@ import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from scripts import release_dry_run
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso import platforms
 from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, text_lines, write_text
 from scripts.pgso.pipeline import (
@@ -577,9 +578,9 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
 
 def checkout_sha(log_dir: pathlib.Path) -> str:
     result = run_checked(
-        ("git", "rev-parse", "HEAD"),
+        git_command(REPO_ROOT, "rev-parse", "HEAD"),
         cwd=REPO_ROOT,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=log_dir / "source-sha.json",
         require_empty_stderr=True,
