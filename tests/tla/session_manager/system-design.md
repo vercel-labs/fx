@@ -3185,9 +3185,11 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   session's entry at each turn's start and end (D104, D107), so a session
   the app worked in or that stopped lately is in that tail. A rewrite of
   the index, by compaction or `rebuild`, writes its entries oldest
-  activity first, the newest of each entry's message time and host open
-  times, so the tail holds the sessions worked in last after a rewrite
-  too; the fold does not depend on the order, and `Catalog.tla` lets a
+  message first, `list`'s order reversed, and a host's open time is the
+  message time it worked at (D110), so the tail holds the sessions worked
+  in last after a rewrite too. It sorts with `list`'s own sort, since a
+  second one grew libfx's addon by 22 KB. The fold does not depend on the
+  order, and `Catalog.tla` lets a
   rebuild write any order. `fx -c`, `--resume last`, `fx sessions`, and
   the picker still read the whole index as D107 says. **Why:** the check
   runs at every launch, and R2.2 does not let its cost grow with saved

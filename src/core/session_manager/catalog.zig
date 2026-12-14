@@ -348,20 +348,6 @@ const Index = struct {
     }
 };
 
-/// Pure: when an entry last changed as far as its own times say: its
-/// tombstone's time, or its newest message or host open. A rewrite writes
-/// entries in this order, so the most recently worked ones end the file.
-fn lastActivityMs(entry: *const Entry) u64 {
-    if (entry.deleted) return entry.summary.updated_ms;
-    var newest = entry.summary.updated_ms;
-    for (entry.summary.opened_ms) |ts| newest = @max(newest, ts);
-    return newest;
-}
-
-fn olderActivity(_: void, a: *const Entry, b: *const Entry) bool {
-    return lastActivityMs(a) < lastActivityMs(b);
-}
-
 const LineKey = struct { op: []const u8, id: []const u8 };
 
 /// Pure: the op and id an index line names, read from the start
@@ -716,13 +702,18 @@ pub const Catalog = struct {
         const gpa = env.gpa;
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
-        // The entries worked in last end the file, where `resolveRecent`
-        // reads; the fold itself does not depend on the order.
-        const ordered = try gpa.alloc(*const Entry, index.entries.count());
-        defer gpa.free(ordered);
-        for (ordered, index.entries.values()) |*slot, *entry| slot.* = entry;
-        std.mem.sort(*const Entry, ordered, {}, olderActivity);
-        for (ordered) |entry| {
+        // Oldest message first, `list`'s order reversed with its own sort,
+        // so the entries worked in last end the file, where `resolveRecent`
+        // reads. A host's open time is its message time then (D110). The
+        // fold itself does not depend on the order.
+        const newest_first = try gpa.alloc(*const Summary, index.entries.count());
+        defer gpa.free(newest_first);
+        for (newest_first, index.entries.values()) |*slot, *entry| slot.* = &entry.summary;
+        std.mem.sortUnstable(*const Summary, newest_first, {}, newerFirst);
+        var remaining = newest_first.len;
+        while (remaining > 0) {
+            remaining -= 1;
+            const entry: *const Entry = @fieldParentPtr("summary", newest_first[remaining]);
             const record: Record = if (entry.deleted)
                 .{ .del = .{ .id = entry.summary.id, .ts_ms = entry.summary.updated_ms } }
             else
@@ -1440,14 +1431,14 @@ test "a rewritten index ends with the entries worked in last" {
     defer arena.deinit();
     const a = arena.allocator();
     var out: std.ArrayList(u8) = .empty;
-    var worked = sample("worked-last", 2);
-    worked.opened_ms[@backingInt(schema.Host.acp)] = 90;
-    try encodeRecord(a, &out, .{ .put = worked });
-    try encodeRecord(a, &out, .{ .put = sample("newest-message", 70) });
+    // Made first, worked in last: its newest put names its newest message.
+    try encodeRecord(a, &out, .{ .put = sample("worked-last", 2) });
+    try encodeRecord(a, &out, .{ .put = sample("middle", 50) });
     // A tombstone keeps the time of the entry it ends.
-    try encodeRecord(a, &out, .{ .put = sample("deleted", 3) });
+    try encodeRecord(a, &out, .{ .put = sample("deleted", 30) });
     try encodeRecord(a, &out, .{ .del = .{ .id = "deleted", .ts_ms = 80 } });
     try encodeRecord(a, &out, .{ .put = sample("oldest", 1) });
+    try encodeRecord(a, &out, .{ .put = sample("worked-last", 90) });
     var index = try Index.fold(testing.allocator, out.items);
     defer index.deinit();
     const cat = t.catalog();
@@ -1467,7 +1458,7 @@ test "a rewritten index ends with the entries worked in last" {
             .opened => unreachable,
         });
     }
-    const expected = [_][]const u8{ "oldest", "deleted", "newest-message", "worked-last" };
+    const expected = [_][]const u8{ "oldest", "deleted", "middle", "worked-last" };
     try testing.expectEqualDeep(@as([]const []const u8, &expected), ids.items);
 }
 
