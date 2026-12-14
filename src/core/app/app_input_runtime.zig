@@ -17696,6 +17696,33 @@ test "app_input_runtime ctrl+v text lands where the cursor was at the key, befor
     try std.testing.expectEqual(@as(usize, "abXYcd".len), app.input_runtime.edit_state.cursor);
 }
 
+test "app_input_runtime ctrl+v image lands where the cursor was at the key, spaced from what was typed while the read ran" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snapshot_dir = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(snapshot_dir);
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer freeRoutingPendingImages(&app);
+    app.image_snapshot_dir = snapshot_dir;
+    app.clipboard_read.loader = .{ .ctx = &app.clipboard_image_reads, .load = loadClipboardPng };
+    try feedRoutingBytes(&app, "see ");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "typed");
+    try std.testing.expectEqualStrings("see typed", app.input_runtime.edit_state.input.items);
+    try waitClipboardReadDone(&app.clipboard_read);
+    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+    // The placeholder keeps its space from the text after it, as an image
+    // pasted before text does.
+    try std.testing.expectEqualStrings("see [Image #1] typed", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "see [Image #1] typed".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+}
+
 test "app_input_runtime ctrl+v text follows its place through edits before it, and replaces the selection only when nothing changed" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
