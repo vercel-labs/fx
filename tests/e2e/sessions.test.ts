@@ -2739,7 +2739,7 @@ test.skipIf(!tmuxAvailable())("the picker lists v2 sessions, /rename sticks, and
 test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as busy at once, and opens it once the owner quits", async () => {
   const fixture = createFixture("fx-v2-app-picker-busy-");
   const gateway = replyToLatest([["Hold this session open.", "PICKER_BUSY_SAVED"]]);
-  const busy = "This session is open in another fx. Close it there, then press enter to retry.";
+  const busy = "This session is open in another fx. Fork it, or close it there and retry.";
   let contender: TmuxSession | null = null;
   try {
     const owner = await startApp(fixture, gateway, []);
@@ -9027,7 +9027,7 @@ test("ACP killed between prompts loads with its last turn whole", async () => {
   }
 }, TIMEOUT * 3);
 
-test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged session, a busy one and a read-only one, and says which", async () => {
+test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged session and a read-only one and says which, and shows a busy one's busy row", async () => {
   const fixture = createFixture("fx-v2-app-faults-");
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FAULT_ANSWER"));
   try {
@@ -9058,9 +9058,21 @@ test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged ses
     expect(readFileSync(log)).toEqual(good);
 
     const owner = await startApp(fixture, gateway, ["--resume", id]);
-    const busy = await appExit(fixture, gateway, ["--resume", id]);
-    expect(busy.status).toBe(1);
-    expect(busy.stderr).toContain("another fx process may be using this session");
+    // A second launch on the session shows the picker's busy row on it.
+    const busyStderr = join(fixture.root, "busy-stderr.log");
+    writeFileSync(busyStderr, "");
+    const busy = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume ${id}`,
+      cwd: fixture.workspace,
+      env: { ...env(fixture, gateway), NO_COLOR: "1" },
+      stderrPath: busyStderr,
+    });
+    try {
+      await busy.waitForPane((pane) => pane.includes(GRID_BUSY_ROW), TIMEOUT);
+      expect(readFileSync(busyStderr, "utf8")).toBe("");
+    } finally {
+      await busy.kill();
+    }
     await quitApp(owner);
     expect(gateway.requests.length).toBe(requests);
     expectWholeLog(fixture, id);
@@ -9623,11 +9635,15 @@ const gridHost = (entry: GridEntry) => entry.slice(0, entry.indexOf("-")) as Gri
 /// macOS fills a real disk image; elsewhere a file-size limit stands in.
 const REAL_FULL_DISK = process.platform === "darwin";
 
+/// The row the app's picker shows for a session another fx holds, which a
+/// launch that names that session opens on.
+const GRID_BUSY_ROW = "This session is open in another fx. Fork it, or close it there and retry.";
+
 /// What each host says when it refuses, by cause.
 const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost, RegExp>> = {
   damaged: { ask: /InvalidSessionFormat/, app: /saved session is unreadable/, acp: /^Session could not be loaded$/ },
   denied: { ask: /AccessDenied/, app: /permission denied|AccessDenied/, acp: /permission denied/ },
-  busy: { ask: /SessionBusy/, app: /another fx process may be using this session/, acp: /^Session is busy$/ },
+  busy: { ask: /SessionBusy/, app: /^This session is open in another fx\./, acp: /^Session is busy$/ },
   // The app's pattern leaves out the terminal recording's line, which names
   // the same fault: a recording that started on the full disk is a leak from
   // the environment, not the session's refusal this row checks.
@@ -10404,21 +10420,31 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
         }
       };
       try {
-        // Either the composer shows or the app refuses and exits.
+        // Either the composer shows, the app refuses and exits, or, for a
+        // session another fx holds, the picker shows its busy row.
         let settled = false;
         const died = (async () => {
           while (!settled && !exited()) await Bun.sleep(50);
           return "exited" as const;
         })();
-        let started: "composer" | "restored" | "neither" | "exited" = await Promise.race([
+        const composerOrBusy = (pane: string) =>
+          pane.includes(GRID_BUSY_ROW) || (hasEmptyComposer(pane) && !/^Sessions \d+ /m.test(pane));
+        let started: "composer" | "restored" | "busy" | "neither" | "exited" = await Promise.race([
           acceptRestoredPrior
-            ? session.waitForPane(paneShowsRestoredPrior, TIMEOUT).then(() => "restored" as const, () => "neither" as const)
-            : session.waitForComposer(TIMEOUT).then(() => "composer" as const, () => "neither" as const),
+            ? session.waitForPane((pane) => paneShowsRestoredPrior(pane) || pane.includes(GRID_BUSY_ROW), TIMEOUT).then(
+                (pane) => (pane.includes(GRID_BUSY_ROW) ? "busy" as const : "restored" as const),
+                () => "neither" as const,
+              )
+            : session.waitForPane(composerOrBusy, TIMEOUT).then(
+                (pane) => (pane.includes(GRID_BUSY_ROW) ? "busy" as const : "composer" as const),
+                () => "neither" as const,
+              ),
           died,
         ]);
         settled = true;
         if (started === "neither" && exited()) started = "exited";
         if (started === "exited") return { entered: false, said: readFileSync(stderrPath, "utf8") };
+        if (started === "busy") return { entered: false, said: GRID_BUSY_ROW };
         if (started === "neither") throw new Error(`${entry}: the app neither showed its composer nor exited`);
         if (started === "restored") {
           await session.sendKeys("C-u");
