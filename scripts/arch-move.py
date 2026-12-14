@@ -27,9 +27,12 @@ nothing when a check fails:
   path misses, the new path is added to that arm. Every workflow's `paths:`
   and `paths-ignore:` filter must match the new path as it matched the old one.
 
-Zig names a symbol after its file's path from src/, such as
-`core.app.crash_panic.prepare`. Those names are not paths, so the script only
-lists the quoted ones outside src/ that start with a moved file's namespace.
+Two kinds of names are listed for a person to check, not rewritten. Zig
+names a symbol after its file's path from src/, such as
+`core.app.crash_panic.prepare`, so the quoted ones outside src/ that start
+with a moved file's namespace are listed. A Zig import in other text, such as
+a test fixture's source, is relative to where the fixture pretends to be, so
+one whose path ends with a moved file's path is listed.
 
 Then it moves the files with `git mv`, writes and stages the rewritten files,
 runs `zig fmt` on the Zig files it changed, and runs `zig build`. `--no-zig`
@@ -99,6 +102,7 @@ class MoveError(Exception):
 class Moves:
     files: dict[str, str]  # each moved file: old path to new path
     names: dict[str, str]  # each map entry without its trailing `/`, for the text rewrite
+    folders: frozenset[str]  # the names that were folder entries
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,6 +111,7 @@ class Plan:
     texts: dict[str, str]  # each file whose text changes: new path to new text
     kept: list[str]  # `path:line` where a file kept as written names an old path
     symbols: list[str]  # `path:line` where a quoted Zig namespace of a moved file appears
+    imports: list[str]  # `path:line` where text outside Zig source has a Zig import of a moved file
     arms_added: int
 
 
@@ -165,18 +170,23 @@ def expand(pairs: list[tuple[str, str]], tracked: set[str]) -> Moves:
             raise MoveError(f"two files move to {new_path}")
         if new_path in tracked:
             raise MoveError(f"{new_path} is a tracked file already")
-    return Moves(files=files, names={old.removesuffix("/"): new.removesuffix("/") for old, new in pairs})
+    return Moves(
+        files=files,
+        names={old.removesuffix("/"): new.removesuffix("/") for old, new in pairs},
+        folders=frozenset(old.removesuffix("/") for old, _ in pairs if old.endswith("/")),
+    )
 
 
 class PathRewriter:
     """Rewrites each path from the repository root that names a moved file or
     a path under a moved folder."""
 
-    def __init__(self, names: dict[str, str]) -> None:
+    def __init__(self, names: dict[str, str], folders: frozenset[str] = frozenset()) -> None:
         self.names = names
         # A top folder's bare name, such as `benchmarks`, is also a word, so
         # it counts as a path only with the `/` after it.
-        alternatives = "|".join(re.escape(old) + ("" if "/" in old else "(?=/)") for old in sorted(names, key=len, reverse=True))
+        word_like = {old for old in folders if "/" not in old}
+        alternatives = "|".join(re.escape(old) + ("(?=/)" if old in word_like else "") for old in sorted(names, key=len, reverse=True))
         # A name ends where a path cannot go on: `src/a.zig.` at the end of a
         # sentence counts, `src/a.zig.bak` and `src/ab` do not.
         self.pattern = re.compile(rf"(?<![\w.-])(?:{alternatives})(?![\w-]|\.\w)")
@@ -553,13 +563,18 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
             folder = "/".join(parts[:end])
             if folder in tracked or folder in targets or (repo / folder).is_file():
                 raise MoveError(f"{new_path}: its folder {folder} is a file")
-    rewriter = PathRewriter(moves.names)
+    rewriter = PathRewriter(moves.names, moves.folders)
+    # Each tail of a moved file's path, such as `regex/regex.zig`: a Zig
+    # import in other text, as in a test fixture, names a file from where the
+    # fixture pretends to be, so it is listed, not rewritten.
+    tails = {old.split("/", end)[-1] for old in moves.files for end in range(old.count("/") + 1)}
     frozen = frozen_patterns(repo)
     symbols_re = symbol_pattern(moves)
     olds: dict[str, str] = {}
     texts: dict[str, str] = {}
     kept: list[str] = []
     symbols: list[str] = []
+    imports: list[str] = []
     for old_path in sorted(tracked):
         if modes[old_path] in SYMLINK_OR_SUBMODULE:
             continue
@@ -570,6 +585,11 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
         new_path = moves.files.get(old_path, old_path)
         if symbols_re is not None and not old_path.startswith("src/"):
             symbols += [f"{new_path}:{text.count(chr(10), 0, m.start()) + 1}" for m in symbols_re.finditer(text)]
+        if not old_path.endswith(".zig"):
+            for match in ZIG_PATH_BUILTIN.finditer(text):
+                tail = "/".join(part for part in match.group(3).split("/") if part not in (".", ".."))
+                if tail in tails:
+                    imports.append(f"{new_path}:{text.count(chr(10), 0, match.start()) + 1}")
         if old_path in KEEP_AS_WRITTEN or any(fnmatch.fnmatchcase(old_path, pattern) for pattern in frozen):
             kept += [f"{old_path}:{line}" for line in rewriter.mention_lines(text)]
             continue
@@ -598,7 +618,7 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
                         texts[moves.files.get(detector, detector)] = new
     for workflow in sorted(path for path in olds if path.startswith(WORKFLOWS) and path.endswith((".yml", ".yaml"))):
         check_workflow(workflow, olds[workflow], now(workflow), moves.files)
-    return Plan(files=moves.files, texts=texts, kept=kept, symbols=symbols, arms_added=arms_added)
+    return Plan(files=moves.files, texts=texts, kept=kept, symbols=symbols, imports=imports, arms_added=arms_added)
 
 
 def run(argv: list[str], repo: pathlib.Path, what: str, timeout_s: float) -> None:
@@ -652,6 +672,9 @@ def report(plan: Plan) -> str:
     if plan.kept:
         lines.append("kept as written, though it names an old path:")
         lines += [f"  {where}" for where in plan.kept]
+    if plan.imports:
+        lines.append("names a moved file in a Zig import outside Zig source; check it by hand:")
+        lines += [f"  {where}" for where in plan.imports]
     if plan.symbols:
         lines.append("names a moved file's Zig namespace; check it by hand:")
         lines += [f"  {where}" for where in plan.symbols]

@@ -143,11 +143,31 @@ class RootPathsTest(unittest.TestCase):
                 self.assertEqual(rewriter.rewrite(text), expected)
 
     def test_a_top_folder_name_is_a_path_only_with_its_slash(self) -> None:
-        rewriter = arch_move.PathRewriter({"benchmarks": "perf"})
+        rewriter = arch_move.PathRewriter({"benchmarks": "perf"}, folders=frozenset({"benchmarks"}))
         self.assertEqual(
             rewriter.rewrite("The benchmarks folder holds `benchmarks/check_budgets.py` and benchmarks/*."),
             "The benchmarks folder holds `perf/check_budgets.py` and perf/*.",
         )
+
+    def test_a_top_file_name_is_a_path_without_a_slash(self) -> None:
+        rewriter = arch_move.PathRewriter({"RULES.md": "docs/RULES.md"}, folders=frozenset())
+        self.assertEqual(rewriter.rewrite("Read `RULES.md` first; see RULES.md."), "Read `docs/RULES.md` first; see docs/RULES.md.")
+
+    def test_a_zig_import_in_other_text_is_listed(self) -> None:
+        # A test fixture's Zig source pretends to sit somewhere, so its
+        # relative imports cannot be rewritten from where the fixture is.
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(
+                pathlib.Path(folder),
+                {
+                    "src/core/regex/regex.zig": "",
+                    "scripts/tests/test_x.py": 'SOURCE = \'const regex = @import("../core/regex/regex.zig");\'\nOTHER = \'@import("../core/other.zig")\'\n',
+                },
+            )
+            status, out, err = move(repo, "src/core/regex/ -> src/core/pattern/\n")
+            self.assertEqual(status, 0, err)
+            self.assertIn("names a moved file in a Zig import outside Zig source; check it by hand:\n  scripts/tests/test_x.py:1\n", out)
+            self.assertNotIn("test_x.py:2", out)
 
     def test_baselines_checks_and_docs_are_rewritten_and_frozen_files_listed(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
