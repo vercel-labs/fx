@@ -183,6 +183,22 @@ test("a change fx mcp makes outside the session waits for the next check: a remo
   } finally { await shell.stop(); }
 }, 150_000);
 
+// The exit asks each server to end once: the host's own stop and the save
+// and stop after it send one SIGTERM between them (`mcp.stdio.signalAllForExit`),
+// and the stop then kills a server that ignores it (`process_group.stopEvery`).
+test("a normal exit SIGTERMs each server once, also one that ignores it", async () => {
+  const keep = { FIXTURE_KEEP_ON_TERM: "1" };
+  const shell = new Shell(setup("hl-one-sigterm", ["a", "b"], [], [], { a: keep, b: keep }));
+  try {
+    await shell.start();
+    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
+    const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
+    await shell.quit();
+    await waitFor("every server gone", () => pids.every((pid) => !alive(pid)), 5_000);
+    expect(serverEvents(shell.f).filter((e) => e.ev === "sigterm").map((e) => e.name).sort()).toEqual(["a", "b"]);
+  } finally { await shell.stop(); }
+}, 120_000);
+
 // A cut that runs after the waits' deadline, as on a machine that gave fx no
 // CPU until then, still gives the servers it SIGTERMs at least 50 ms to end
 // before it kills them (`closer.signalled_floor_ms`, D13). SIGSTOP holds every

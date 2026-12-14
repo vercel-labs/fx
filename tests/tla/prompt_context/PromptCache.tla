@@ -104,6 +104,12 @@
 (* and needs Notes. Mutation "attach_in_instructions" is fx before that:   *)
 (* the rules join the instructions for that turn and are gone from the     *)
 (* next one, which MidSessionKeepsHistory catches.                         *)
+(* Event "edit" is a user turn after the person edited a rule file the     *)
+(* instructions hold, between turns. With Notes the instructions keep the  *)
+(* rules the conversation took, and the change rides on that turn's user   *)
+(* message (src/core/agent/runtime/orchestrator.zig queueRuleUpdates).     *)
+(* Mutation "edit_in_instructions" is fx before that: the turn gathers the *)
+(* rules again into the instructions, for that turn and every later one.  *)
 (* Event "outside" is a user turn after the runtime context changed        *)
 (* outside the session's own tool steps: the date rolled over, the branch  *)
 (* was switched outside fx, or the permission mode or workspace            *)
@@ -156,7 +162,7 @@ CONSTANTS
   Limit,        \* blocks per request that may carry a cache marker
   PathScoped,   \* toolbox menu and project rules embed the worktree path
   Family,       \* "anthropic" | "openai": the provider's cache rules
-  Events,       \* mid-session events: a subset of {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "effort", "summary"}
+  Events,       \* mid-session events: a subset of {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "effort", "summary"}
   Notes,        \* mid-session changes join the conversation, not the instructions
   Carrier       \* "message" | "note": where such a change goes
 
@@ -166,11 +172,11 @@ ASSUME Mutation \in {"none", "mark_every_system", "fence_after_context", "no_aut
                      "note_not_saved", "contract_late", "remind_old_result",
                      "stale_in_instructions", "overlay_rebuilt", "overlay_not_saved",
                      "skill_swapped", "attach_in_instructions", "effort_follows_current",
-                     "summary_stale", "anchor_restarts_at_effort"}
+                     "summary_stale", "anchor_restarts_at_effort", "edit_in_instructions"}
 ASSUME Carrier \in {"message", "note"}
 ASSUME MaxSessions \in Nat /\ MaxSteps \in Nat /\ Limit \in Nat
 ASSUME PathScoped \in BOOLEAN
-ASSUME Events \subseteq {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "effort", "summary"} /\ Notes \in BOOLEAN
+ASSUME Events \subseteq {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "effort", "summary"} /\ Notes \in BOOLEAN
 ASSUME "attach" \in Events => Notes
 
 Block(k, v) == [k |-> k, v |-> v]
@@ -281,7 +287,8 @@ NoSession == [on |-> FALSE, w |-> "none", s |-> 0, n |-> 0, br |-> "b1", br0 |->
               carrierAt |-> 0, remindable |-> FALSE, reminded |-> FALSE,
               resumed |-> FALSE, stale |-> FALSE, out |-> FALSE, out0 |-> FALSE,
               attached |-> FALSE, attach |-> FALSE, effort |-> "e1", effortChanged |-> FALSE, anchor |-> "e1",
-              own |-> FALSE, pending |-> FALSE, summarized |-> FALSE]
+              own |-> FALSE, pending |-> FALSE, summarized |-> FALSE,
+              edited |-> FALSE, editInLead |-> FALSE]
 
 (* Whether the request's turn context and runtime block show the outside  *)
 (* change, and which branch they show.                                    *)
@@ -310,6 +317,13 @@ LeadBlocks(a) ==
          \o (IF a.skill THEN << Block("skill", "k") >> ELSE << >>)
          \o Overlay(a.w, LeadBranch(a))
 
+(* The project rules as the request's instructions hold them: edited once  *)
+(* the turn gathered them again.                                           *)
+WithEdit(a, lead) ==
+  IF a.editInLead
+  THEN [lead EXCEPT ![PosOf(lead, "project")] = Block("project", Scoped(a.w) \o "+edit")]
+  ELSE lead
+
 (* The effort the request itself names. With Notes it is the anchor: the   *)
 (* session's first, "e1", until fx's own summary restarts it; before that  *)
 (* it follows the turn.                                                    *)
@@ -324,7 +338,7 @@ WithEffort(a, lead) ==
 (* The instructions of session a's next request. With Notes they stay as   *)
 (* the session started; otherwise they carry today's mid-session           *)
 (* insertions.                                                             *)
-Lead(a) == WithEffort(a, WithRt(a, LeadBlocks(a)))
+Lead(a) == WithEffort(a, WithEdit(a, WithRt(a, LeadBlocks(a))))
 
 (* The end of prev without the notes after its last message: what the next *)
 (* request must read. A trailing note is cheap, and OpenAI caches it only  *)
@@ -384,12 +398,13 @@ Uncarried(b) ==
 Continue(kind) ==
   LET a == active
       n == a.n + 1
-      isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "effort"}
+      isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "edit", "effort"}
+      editInLead == kind = "edit" /\ (~Notes \/ Mutation = "edit_in_instructions")
       staleInLead == kind = "resume" /\ (~Notes \/ Mutation = "stale_in_instructions")
       \* The change shows up ahead of the history instead of on a message.
       inLead == staleInLead \/ (kind \in {"switch", "outside"} /\ (~Notes \/ Mutation = "overlay_rebuilt"))
-                \/ (kind = "attach" /\ Mutation = "attach_in_instructions")
-      event == kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "effort", "summary"} \/ (kind = "remind" /\ Notes)
+                \/ (kind = "attach" /\ Mutation = "attach_in_instructions") \/ editInLead
+      event == kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "edit", "effort", "summary"} \/ (kind = "remind" /\ Notes)
       \* The turn's message follows an update; the request keeps its effort.
       effortUpdate == kind = "effort" /\ Notes /\ Mutation # "effort_follows_current"
       summarizing == kind = "summary"
@@ -429,6 +444,7 @@ Continue(kind) ==
                 [] kind = "remind" -> Append(withMsg, Block("note", "remind"))
                 [] kind = "resume" /\ ~staleInLead -> Append(withMsg, Block("note", "stale"))
                 [] kind = "outside" /\ ~inLead -> Append(withMsg, Block("note", "outside"))
+                [] kind = "edit" /\ ~inLead -> Append(withMsg, Block("note", "edit"))
                 [] OTHER -> withMsg
       next == [a EXCEPT !.n = n, !.br = br, !.hist = hist,
                         !.switched = a.switched \/ kind = "switch",
@@ -459,7 +475,9 @@ Continue(kind) ==
                         !.own = IF isTurn THEN a.pending ELSE a.own \/ restart,
                         !.pending = IF isTurn THEN FALSE
                                     ELSE a.pending \/ (summarizing /\ ~a.own /\ Mutation = "summary_stale"),
-                        !.summarized = a.summarized \/ summarizing]
+                        !.summarized = a.summarized \/ summarizing,
+                        !.edited = a.edited \/ kind = "edit",
+                        !.editInLead = a.editInLead \/ editInLead]
       req == Lead(next) \o hist
       \* The one miss D106 accepts: fx's own summary restarts the anchor at
       \* the running turn's effort (effort_anchor.zig sessionAnchor), so the
@@ -472,7 +490,7 @@ Continue(kind) ==
               ELSE IF summarizing THEN PosStable ELSE LastKept(a.last)
   IN /\ a.on
      /\ a.n < MaxSteps
-     /\ kind \in {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "effort", "summary"} => kind \in Events
+     /\ kind \in {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "effort", "summary"} => kind \in Events
      /\ kind = "switch" => ~a.switched
      /\ kind = "deliver" => ~a.delivered
      /\ kind = "skill" => ~a.skilled
@@ -480,6 +498,7 @@ Continue(kind) ==
      /\ kind = "resume" => ~a.resumed
      /\ kind = "outside" => ~a.out
      /\ kind = "attach" => ~a.attached
+     /\ kind = "edit" => ~a.edited
      /\ kind = "effort" => ~a.effortChanged
      /\ kind = "summary" => ~a.summarized
      /\ active' = [next EXCEPT !.last = req]
@@ -502,7 +521,7 @@ ExternalSwitch(w) ==
 
 Next ==
   \/ \E w \in Worktrees : Start(w)
-  \/ \E kind \in {"step", "turn", "switch", "deliver", "skill", "remind", "resume", "outside", "attach", "effort", "summary"} : Continue(kind)
+  \/ \E kind \in {"step", "turn", "switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "effort", "summary"} : Continue(kind)
   \/ End
   \/ \E w \in Worktrees : ExternalSwitch(w)
 

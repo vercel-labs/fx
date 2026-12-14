@@ -7,7 +7,8 @@
 \* In the code (`src/ui/transcript/runtime.zig`), the ledger is the stable
 \* commit anchor: `history_visual_offset` is what the terminal holds, the
 \* rows from it to `visual_offset` are owed (`history_catchup_pending`), and
-\* `installed_flow_unwritten` marks a flow none of whose rows is written yet.
+\* `flow_unwritten` marks a flow none of whose rows is written yet, as a new
+\* runtime's flow is (Init: `ledger = 0`).
 \* A slice is `history_bytes_per_frame` of the flow (`historySliceRows`).
 \* The code meets L7 only for frames without a content change: a content
 \* change projects the tool groups again only from the first one it changed
@@ -78,6 +79,12 @@
 \*                                took no byte of keeps the ledger of the
 \*                                receipt that try left, as if no row were in
 \*                                scrollback (FXC-3767).
+\*   "mutant_replay_extra_line"   a replay whose screen is full moves down one
+\*                                row more after the flow's last row than the
+\*                                rows under it, so one more row scrolls into
+\*                                scrollback than fx counts, while the screen
+\*                                still shows the view (FXC-3766: the cursor
+\*                                stays on the transcript area's last row).
 \*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
 \*                                cut replay is owed: one is planned, and its
 \*                                rows queue behind that tail.
@@ -821,7 +828,12 @@ Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ fram
 ReplayKeeping(keepsReceipt) ==
     /\ phase = "run" /\ ~alt /\ owed = 0 /\ resets < MaxResets
     /\ LET n == RelRun(1, Max(0, Len(ViewFlow) - S))
-       IN /\ sb' = SubSeq(ViewFlow, 1, n)
+           \* The replay moves down exactly the rows under the flow's last
+           \* row (`prepareResetReplayDocumentWithSkip` in
+           \* `src/ui/transcript/painter.zig`); mutant_replay_extra_line
+           \* moves down one more when the screen is full.
+           extra == IF Variant = "mutant_replay_extra_line" /\ Len(ViewFlow) >= S /\ n < Len(ViewFlow) THEN 1 ELSE 0
+       IN /\ sb' = SubSeq(ViewFlow, 1, n + extra)
           /\ ledger' = IF keepsReceipt THEN 0 ELSE n
           /\ screen' = [i \in 1..S |-> IF n + i <= Len(ViewFlow) THEN ViewFlow[n + i] ELSE Blank]
     /\ pres' = 0 /\ preLost' = TRUE

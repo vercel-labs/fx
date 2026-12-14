@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -336,15 +337,6 @@ async function waitForReadyAndAdoptedFileIndex(
     await Bun.sleep(25);
   }
   throw new Error(`Timed out waiting for a ready and adopted ${count}-file index\n${last}`);
-}
-
-async function waitForFile(path: string): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < TIMEOUT) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
-  }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 function traceGenerationNumbers(trace: string, fact: string): number[] {
@@ -1028,7 +1020,7 @@ describe("@ file picker", () => {
       const profileGoPath = process.env.FX_FILE_PICKER_PROFILE_GO;
       if (profileReadyPath && profileGoPath) {
         writeFileSync(profileReadyPath, `${targetPid}\n`);
-        await waitForFile(profileGoPath);
+        await waitForPath(profileGoPath, TIMEOUT);
       }
 
       type Snapshot = {

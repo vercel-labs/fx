@@ -5,6 +5,7 @@
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, createMemoryPersistence, FxFencedError, FxJournalVersionError } from "../node.js";
@@ -1142,16 +1143,27 @@ async function steeredTurn(journal) {
 
 const placedBy = (events, id) => events.filter((event) => event.type === "turn_progress" && (event.inputs ?? []).includes(id));
 
+// Settles once `journal` stores an event of `type` for input `id`.
+function storedInput(journal, type, id) {
+  return new Promise((resolveStored) => {
+    const append = journal.append;
+    journal.append = async (batch) => {
+      await append(batch);
+      if (batch.some((event) => event.type === type && event.data?.id === id)) resolveStored();
+    };
+  });
+}
+
 test("a steer is stored before the model request that carries it", async () => {
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
   const steered = turn.steer("answer in one word");
   assert.match(steered.id, /^in_[0-9a-f-]+$/);
-  if (sourceBackend === "native") assert.deepEqual(await steered, { id: steered.id });
+  // The turn takes the steer at the boundary after the tool, on both cores.
   releaseTool();
   await drained;
   assert.equal((await turn.result).stopReason, "end_turn");
-  if (sourceBackend !== "native") assert.deepEqual(await steered, { id: steered.id });
+  assert.deepEqual(await steered, { id: steered.id });
   await agent.close();
 
   const accepted = journal.events.findIndex((event) => event.type === "input_accepted" && event.data.id === steered.id);
@@ -1196,13 +1208,18 @@ test("a steer accepted before a crash reaches the model when the turn resumes", 
   if (sourceBackend !== "native") return; // the web core accepts a steer only when it places it
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
-  const steered = await turn.steer("mention plums");
+  // The native core stores the acceptance while the tool still runs; the turn
+  // takes the steer, and its promise resolves, only after the tool.
+  const accepted = storedInput(journal, "input_accepted", "steer-plums");
+  const steered = turn.steer("mention plums", "steer-plums");
+  await accepted;
   // The crash: everything after the acceptance is lost.
   const cut = journal.events.findIndex((event) => event.type === "input_accepted" && event.data.id === steered.id);
   const survived = journal.events.slice(0, cut + 1);
   releaseTool();
   await drained;
   await turn.result;
+  assert.deepEqual(await steered, { id: "steer-plums" });
   await agent.close();
 
   const crashed = eventJournal(survived);
@@ -1218,6 +1235,39 @@ test("a steer accepted before a crash reaches the model when the turn resumes", 
   assert.ok(body.includes("mention plums"), "the pending steer goes with the resume");
   assert.equal(placedBy(crashed.events, steered.id).length, 1, "the resumed turn places it once");
   assertContiguous(crashed.events);
+});
+
+// A steer still waiting when its turn is cancelled is handed back on both
+// cores: its promise rejects, no progress places it, and no request carries
+// it. The web core never accepted it; the native core stored its acceptance
+// when it queued it, and its withdrawal before the turn's end, so a durable
+// session runs it next (`tests/tla/sdk/DurableSteer.tla` HandBack).
+test("a steer still waiting when its turn is cancelled is handed back, never placed", async () => {
+  const journal = eventJournal();
+  const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
+  const id = "steer-cancelled";
+  const queued = sourceBackend === "native" ? storedInput(journal, "input_accepted", id) : null;
+  const steered = turn.steer("never placed", id);
+  steered.catch(() => {});
+  await queued;
+  turn.cancel();
+  releaseTool();
+  await drained;
+  assert.equal((await turn.result).stopReason, "cancelled");
+  await assert.rejects(steered, /the turn ended before it took the steer/);
+  await agent.close();
+
+  assert.equal(placedBy(journal.events, id).length, 0, "no progress places it");
+  assert.ok(requests.every((prompt) => !JSON.stringify(prompt).includes("never placed")), "no request carries it");
+  const kinds = journal.events.filter((event) => event.data?.id === id).map((event) => event.type);
+  if (sourceBackend === "native") {
+    assert.deepEqual(kinds, ["input_accepted", "input_withdrawn"]);
+    const withdrawnAt = journal.events.findIndex((event) => event.type === "input_withdrawn" && event.data.id === id);
+    assert.ok(withdrawnAt < journal.events.findLastIndex((event) => event.type === "turn_committed"), "it is withdrawn before the turn's end");
+  } else {
+    assert.deepEqual(kinds, [], "the web core never accepted it");
+  }
+  assertContiguous(journal.events);
 });
 
 const followUpAccepted = (events, id) => events.filter((event) => event.type === "input_accepted" && event.data.id === id && event.data.kind === "follow_up");
@@ -1694,21 +1744,29 @@ async function cancelWhileHeld(backend) {
 }
 
 // `tests/tla/sdk/CancelMark.tla` `HearCancel`, `Store` and `SayCancelled`,
-// whose rule `SaidAfterMark` this checks against the engine. The native core
-// takes the cancel on its reader while the turn's request is open, so the
-// mark goes ahead of the end. The web core reads no ACP message while a
-// prompt runs: a cancel that aborts the open request ends the turn in the
-// same step, so there its end is the first record of the cancel.
-test("a turn's result says cancelled only once its cancel is stored, ahead of its end on the native core", async () => {
+// whose rule `SaidAfterMark` this checks against the engine. On the native
+// core, `turn.cancel()` aborts only the host's own fetch and leaves the
+// core's side of the turn's open request to the core: the core takes the
+// cancel on its reader, marks the turn, and only then ends the request, so
+// the mark goes ahead of the end whenever the cancel arrives (`CancelEnd`,
+// and the test of a late cancel below). The web core reads no ACP message
+// while a prompt runs: there the host's cancel closes steering and aborts the
+// open request in one step, and the core takes the failed read with steering
+// closed as the cancel, so it marks the turn before it ends it
+// (`HearAtAbortedRead`).
+test("a turn's result says cancelled only once its cancel is stored, ahead of its end, on both cores", async () => {
   for (const backend of [sourceBackend, targetBackend]) {
     const { result, cancelStoredAtResult, events } = await cancelWhileHeld(backend);
-    const types = `${backend}: ${events.map((event) => event.type).join(",")}`;
+    const committed = events.filter((event) => event.type === "turn_committed").at(-1);
+    const types = `${backend}: ${events.map((event) => event.type).join(",")}; end ${JSON.stringify(committed?.data).slice(0, 200)}`;
     assert.equal(result.stopReason, "cancelled", types);
     assert.equal(cancelStoredAtResult, true, `the result said cancelled before the cancel was stored; ${types}`);
     const mark = events.findIndex((event) => event.type === "turn_cancelling");
     const end = events.findIndex(endsTurn);
-    assert.ok(end >= 0 && (backend !== "native" || (mark >= 0 && end > mark)), `the cancel is stored, and before the turn's end; ${types}`);
-    if (mark >= 0) assert.equal(events[mark].v, 6, types);
+    assert.ok(mark >= 0 && end > mark, `the cancel is stored, and before the turn's end; ${types}`);
+    assert.equal(events[mark].v, 6, types);
+    assert.equal(committed?.data?.kind, "interrupted", types);
+    assert.equal(committed?.data?.terminal_reason, "cancelled", types);
     // The ended turn is not resumed.
     const reopened = await createFxEngine(options(targetBackend, eventJournal(events)));
     assert.equal(reopened.resume(), null, types);
@@ -1740,6 +1798,156 @@ test("a process that dies after a turn's cancel never continues the turn: resume
   assert.equal((await run(resumed, "after the cancel")).result.stopReason, "end_turn");
   await resumed.close();
   assertContiguous(crashed.events);
+});
+
+// `tests/tla/sdk/CancelMark.tla` `HostCancel`, `HearCancel` and `CancelEnd`:
+// planted bug AbortFirst. On the native core, the addon holds the turn's
+// `session/cancel` on its way to the core. When the core's side of the open
+// request is still open after `cancel()`, the cancel goes on at once: the
+// core marks the turn, and only then ends the request, so the turn ends
+// cancelled. A host that ended the core's side as it cancelled lets the
+// failed request end the turn on its own, as a finished turn with no mark;
+// the cancel reaches the core only after that and finds no turn to mark. On
+// the web core, the host's cancel aborts the request, and the core takes the
+// failed read with steering closed as the cancel (`HearAtAbortedRead`,
+// planted bug WebReadEndsFinished).
+async function cancelWithRequestOpen(backend) {
+  const nativeModule = createRequire(import.meta.url)(addon);
+  let holding = true;
+  let heldCancel = null;
+  let open = null;
+  const nativeAddon = {
+    ...nativeModule,
+    takeCoreFetch(core) {
+      const fetchRequest = nativeModule.takeCoreFetch(core);
+      if (fetchRequest) open = { core, handle: JSON.parse(fetchRequest.request.toString("utf8")).handle };
+      return fetchRequest;
+    },
+    writeCore(core, data) {
+      if (holding && data.includes('"method":"session/cancel"')) {
+        heldCancel = () => nativeModule.writeCore(core, data);
+        return undefined;
+      }
+      return nativeModule.writeCore(core, data);
+    },
+  };
+  let sawAnswer;
+  const answered = new Promise((resolveAnswer) => { sawAnswer = resolveAnswer; });
+  // The core's answer to the prompt: a stop reason, or the error of a request
+  // that failed.
+  const onEvent = (event) => {
+    if (event.type !== "acp.receive" || event.message?.id === undefined) return;
+    if (typeof event.message.result?.stopReason === "string" || event.message.error !== undefined) sawAnswer();
+  };
+  const journal = eventJournal();
+  const native = backend === "native";
+  const agent = await createFxEngine(options(backend, journal, { onEvent, ...(native ? { nativeAddon } : {}) }));
+  hold.armed = true;
+  const requestHeld = new Promise((resolveHeld) => { hold.onHeld = resolveHeld; });
+  const turn = agent.prompt("use the tool, then hold");
+  const drained = (async () => { for await (const _ of turn) {} })();
+  // The tool step is done and the next model request is open.
+  await requestHeld;
+  hold.onHeld = null;
+  turn.cancel();
+  holding = false;
+  let coreSideOpen = null;
+  if (native) {
+    assert.equal(typeof heldCancel, "function", "the addon held the cancel");
+    coreSideOpen = nativeModule.coreFetchDisposition(open.core, open.handle) === 1;
+    if (!coreSideOpen) await answered;
+    heldCancel();
+  }
+  const result = await turn.result;
+  await drained;
+  for (const response of hold.responses.splice(0)) response.destroy();
+  await agent.close();
+  const events = journal.events;
+  const committed = events.filter((event) => event.type === "turn_committed").at(-1);
+  const side = native ? `the core's side ${coreSideOpen ? "stayed open" : "ended"} at cancel()` : backend;
+  const types = `${side}: ${events.map((event) => event.type).join(",")}; end ${JSON.stringify(committed?.data).slice(0, 200)}`;
+  assert.equal(result.stopReason, "cancelled", types);
+  const mark = events.findIndex((event) => event.type === "turn_cancelling");
+  const end = events.findIndex(endsTurn);
+  assert.ok(mark >= 0 && end > mark, `the mark is stored ahead of the turn's end; ${types}`);
+  assert.equal(committed?.data?.kind, "interrupted", types);
+  assert.equal(committed?.data?.terminal_reason, "cancelled", types);
+  if (native) assert.equal(coreSideOpen, true, `cancel() left the core's side of the request to the core; ${types}`);
+  // The ended turn is not resumed.
+  const reopened = await createFxEngine(options(targetBackend, eventJournal(events)));
+  assert.equal(reopened.resume(), null, types);
+  await reopened.close();
+  // A process that died before the turn's end was stored never continues it.
+  const crashed = eventJournal(events.slice(0, end));
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  const before = requests.length;
+  const again = resumed.resume();
+  assert.ok(again, `the open turn is there to end; ${types}`);
+  for await (const _ of again) {}
+  assert.equal((await again.result).stopReason, "cancelled", types);
+  assert.equal(requests.length - before, 0, `a cancelled turn sends no model request; ${types}`);
+  await resumed.close();
+}
+
+test("a cancel while the turn's model request is open ends it cancelled, with its mark ahead of its end, on both cores, even one the native core takes late", async () => {
+  for (const backend of [sourceBackend, targetBackend]) await cancelWithRequestOpen(backend);
+});
+
+// `tests/tla/sdk/CancelMark.tla` `HearAtAbortedRead` hears only the host's
+// cancel, which closes the turn's steering. A read that fails while steering
+// stays open is no cancel: here the host's own fetch ends the model's reply
+// with an AbortError, as an app's fetch wrapper can, and a network fault
+// fails a request once, or every time. Each turn ends as it did before the
+// web core heard a cancel at a failed read, and none has a cancel mark.
+async function turnWithFailingFetch(backend, failure) {
+  const prompt = `the host fetch fails: ${failure}`;
+  let posts = 0;
+  const failingFetch = async (input, init = {}) => {
+    const body = typeof init.body === "string" ? init.body : init.body ? new TextDecoder().decode(init.body) : "";
+    if (String(init.method ?? "GET").toUpperCase() !== "POST" || !body.includes(prompt)) return loopbackFetch(input, init);
+    posts += 1;
+    if (failure === "network" || (failure === "network once" && posts === 1)) throw new TypeError("network down for the test");
+    if (failure !== "aborted read") return loopbackFetch(input, init);
+    // One frame of the reply, then the host's AbortError.
+    let pulls = 0;
+    const reply = new ReadableStream({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "text-delta", id: "reply", delta: "PART" })}\n\n`));
+        else controller.error(new DOMException("the host's fetch stopped the read", "AbortError"));
+      },
+    });
+    return new Response(reply, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(backend, journal, { fetch: failingFetch }));
+  const turn = agent.prompt(prompt);
+  const drained = (async () => { try { for await (const _ of turn) {} } catch {} })();
+  const outcome = await turn.result.then((value) => ({ value }), (error) => ({ error }));
+  await drained;
+  await agent.close();
+  const events = journal.events;
+  const committed = events.filter((event) => event.type === "turn_committed").at(-1);
+  const label = `${backend}, ${failure}: ${outcome.error ? `rejected ${outcome.error.message}` : `resolved ${JSON.stringify(outcome.value)}`}; ${posts} requests; ${events.map((event) => event.type).join(",")}; end ${JSON.stringify(committed?.data && { kind: committed.data.kind, terminal_reason: committed.data.terminal_reason })}`;
+  assert.ok(!events.some((event) => event.type === "turn_cancelling"), `no cancel mark; ${label}`);
+  return { outcome, posts, events, committed, label };
+}
+
+test("a model read the host's own fetch aborts while steering is open, or a network fault, ends as before, with no cancel mark", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    const aborted = await turnWithFailingFetch(backend, "aborted read");
+    assert.ok(aborted.outcome.error, `the turn fails, it is not cancelled; ${aborted.label}`);
+    assert.equal(aborted.committed?.data?.kind, "interrupted", aborted.label);
+    assert.equal(aborted.committed?.data?.terminal_reason, "failed", aborted.label);
+
+    const once = await turnWithFailingFetch(backend, "network once");
+    assert.equal(once.outcome.value?.stopReason, "end_turn", `the request is sent again and the turn ends; ${once.label}`);
+    assert.equal(once.posts, 2, once.label);
+
+    const always = await turnWithFailingFetch(backend, "network");
+    assert.match(String(always.outcome.error?.message), /HostStreamFailed/, `the turn fails with the network fault; ${always.label}`);
+    assert.equal(always.events.at(-1)?.type, "turn_progress_cleared", always.label);
+  }
 });
 
 // A new prompt after the crash, instead of a resume, ends the marked turn as
