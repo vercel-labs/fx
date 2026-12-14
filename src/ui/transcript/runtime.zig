@@ -12783,10 +12783,10 @@ pub const TranscriptRuntime = struct {
             .stable => |value| value,
             .invalid, .recovering => return null,
         };
-        // Only the append's own states seed the paint, as before the proof
-        // kept one. The proof's state is at any visual row, also inside a
-        // wrapped line, and a paint resumed from there carries that row's
-        // style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
+        // Only the append's own states seed the projection resume, as before
+        // the proof kept one. The proof's state is at any visual row, also
+        // inside a wrapped line, and a paint resumed from there carries that
+        // row's style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
         // "TTY tables on a four-column pane keep their styles and links out
         // of the text after them").
         var append_states = anchor.flow_boundaries;
@@ -13470,10 +13470,10 @@ pub const TranscriptRuntime = struct {
         replay_displaced_footer_history: bool,
     ) !TranscriptScrollFacts {
         switch (self.transcript_commit_state) {
-            // The projection resumes at the top of the visible rows, at or
-            // after where the last append started: seed that kept state so
-            // it advances from there instead of feeding the flow from 0.
-            .stable => if (prepared.projection_resume_flow_offset == null) {
+            // Seed the kept state where the last append started, so a
+            // projection resume at or after it advances from there instead
+            // of feeding the flow from 0.
+            .stable => if (prepared.projection_seed == null) {
                 if (self.keptProjectionSeed(prepared.bytes)) |kept| {
                     try transcript_painter.seedPreparedPresentationBoundary(alloc, prepared, kept.offset, kept.presentation());
                 }
@@ -16810,7 +16810,7 @@ fn resolveRecoveryMaterializedEndpoint(
         planned.flow_len = null;
         return planned;
     }
-    if (band_replay) if (result.cut) |cut| if (cut == .document_clear) {
+    if (band_replay and result.cut == .document_clear) {
         // The bytes stopped in the band clear before the replay's rows: no
         // row of the frame reached the terminal, and the clear may have
         // erased rows of the frame before, so the end the frame started from
@@ -16819,7 +16819,7 @@ fn resolveRecoveryMaterializedEndpoint(
         var before = transition.materialized_without_append;
         before.flow_len = null;
         return before;
-    };
+    }
     if (commit.complete or !endpointResumable(transition)) return planned;
     return if (result.document_append_applied()) planned else transition.materialized_without_append;
 }
@@ -17385,6 +17385,22 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     try std.testing.expectEqual(@as(u32, 1), absent.materialized_visual_offset);
     try std.testing.expectEqual(@as(u16, 1), absent.materialized_visual_rows);
     try std.testing.expectEqual(@as(?usize, 6), absent.materialized_flow_len);
+
+    // A history replay cut in its band clear wrote none of its rows and may
+    // have erased rows of the frame before, so it resumes from before its
+    // append with no end known. One cut inside its document resumes from
+    // before its append with the end it started from (FXC-3246).
+    transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3, .clear = .{ .rows = 4 } };
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    try std.testing.expect(transition.materialized_without_append.flow_len != null);
+    var clear_cut = result;
+    clear_cut.cut = .document_clear;
+    var unknown_end = transition.materialized_without_append;
+    unknown_end.flow_len = null;
+    try std.testing.expectEqualDeep(unknown_end, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
+    var document_cut = result;
+    document_cut.cut = .document_append;
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, document_cut, commit));
 }
 
 test "a partial publication keeps its flow and debt and requests the next frame" {
@@ -20502,7 +20518,7 @@ fn testCommandOutputState(runtime: *const TranscriptRuntime, alloc: Allocator) !
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    try writer.print("next={d} open={?d}\n", .{ runtime.notebook.next_entry_id, runtime.notebook.command_output_display.open_command_block });
+    try writer.print("next={d} open={?d} floor={d}\n", .{ runtime.notebook.next_entry_id, runtime.notebook.command_output_display.open_command_block, runtime.notebook.derived.floor() });
     for (runtime.notebook.entries.items) |entry| {
         try writer.print("entry {d}", .{entry.id()});
         if (entry == .raw_bytes) try writer.print(" {t} {s}", .{ entry.raw_bytes.class, entry.raw_bytes.bytes });
@@ -20586,4 +20602,21 @@ test "a decoded command output write that fails an allocation leaves the noteboo
     try decodedWriteKeepsNotebookOnFailure("", "one\ntw");
     try decodedWriteKeepsNotebookOnFailure("one\ntw", "o\nthree\rTHREE\nfo");
     try decodedWriteKeepsNotebookOnFailure("a\rb", "c\x1b[31md\n\xc3");
+}
+
+test "a decoded command output write updates the anchor of a pruned range before the block's lines" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "one\ntwo\nthree\n", true);
+    for (0..3) |_| try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].pruned_ranges.items.len > 0);
+
+    // An escape sequence takes the decoder, not the count of plain rows.
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "\x1b[1mfour\nfive\nsix\nseven\neight\nnine\n", true);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].lines.items.len > 0);
+    // The write left every entry as a full sync of every block would.
+    try std.testing.expect(!try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc));
 }

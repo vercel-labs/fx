@@ -6848,6 +6848,65 @@ test "a cancel while a resumed turn checks its earlier run's images keeps that r
     }
 }
 
+/// A one-thread host's pulse, such as the browser terminal's, that reads a
+/// cancel which came during the host wait `after` names, a wait that pulses
+/// nothing.
+const CancelInPulseAfter = struct {
+    const Wait = enum { image_check, prompt_image_save, runtime_context };
+
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    after: Wait,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelInPulseAfter = @ptrCast(@alignCast(raw));
+        const waited = switch (self.after) {
+            // A resumed turn checks its images before it first pulses.
+            .image_check => true,
+            .prompt_image_save => self.hooks.prompt_image_saves > 0,
+            .runtime_context => self.hooks.runtime_context_index > 0,
+        };
+        if (waited) self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-4467: a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" }};
+    for ([_]CancelInPulseAfter.Wait{ .image_check, .prompt_image_save, .runtime_context }) |after| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(after)});
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_prompt_image_save = true;
+        hooks.runtime_context_texts = &.{"RUNTIME_CONTEXT_READ"};
+        var fixture = PromptFixture{};
+        var pulse: CancelInPulseAfter = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = after };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = CancelInPulseAfter.run };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var digest: [64]u8 = undefined;
+        var images = [_]types.ImageAttachment{earlierRunImage(&digest)};
+        // The turn sends it too, so the step checks its id.
+        images[0].id = 1;
+        var job = fixture.job();
+        job.images = &images;
+        // A reply saved whole, which the turn delivers with no request.
+        var checkpoint = earlierRunCheckpoint(job, .delivering_response, .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
+        // The check after each wait ends the turn before the next wait runs.
+        switch (after) {
+            .image_check => try std.testing.expectEqual(@as(usize, 0), hooks.prompt_image_saves),
+            .prompt_image_save => try std.testing.expectEqual(@as(usize, 0), hooks.runtime_context_index),
+            .runtime_context => {},
+        }
+    }
+}
+
 test "a cancel as a resumed turn's first step starts keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);

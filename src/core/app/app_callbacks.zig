@@ -520,6 +520,10 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) SessionCallbacks.requestRecord else null
                 else
                     null,
+                .sync_session_log = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.syncWritten else null
+                else
+                    null,
                 .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
                     agent.session_persistence.v2 != null
                 else

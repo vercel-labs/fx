@@ -1953,6 +1953,7 @@ pub fn Runtime(comptime App: type) type {
         fn lendApproval(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
             if (parentRoutedApproval(app, child)) return;
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
+            forgetShownApproval(app);
             app.approval_lender = child;
             debug_trace.eventf("host", "approval_lent", .{}, "agent={s}", .{child.id});
         }
@@ -1963,9 +1964,18 @@ pub fn Runtime(comptime App: type) type {
             const child = app.approval_lender orelse return null;
             const borrower = rootInstance(app, child);
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
+            forgetShownApproval(app);
             app.approval_lender = null;
             app.shell.render_requests.request(.modal);
             return child;
+        }
+
+        /// The screen's approval changed owner: what a frame showed of the
+        /// last one says nothing about this one, whose request id can be the
+        /// same number from another agent's worker. A yes waits for a frame
+        /// that shows it (`approval_readiness.screenCommitSupportsAffirmative`).
+        fn forgetShownApproval(app: *App) void {
+            if (comptime @hasField(App, "approval_screen")) app.approval_screen.clear();
         }
 
         /// Whether the agent in context keeps its approval prompt as it is
@@ -2653,19 +2663,34 @@ pub fn Runtime(comptime App: type) type {
                 (turnInFlight(&child.agent) or resultPending(app, child));
         }
 
-        /// Whether work started from the agent on screen still goes: a
-        /// subagent below it, its own or one of theirs at any depth, works or
-        /// holds an unapplied result, or a host in that tree stays busy until
-        /// its report is posted or handed over. The terminal's program status
-        /// and the turn-end sound wait for all of it. Main loop only.
-        pub fn screenSubagentsWorking(app: *App) bool {
+        /// The instance whose run the screen shows: the agent on screen, or,
+        /// for a subagent on screen, the instance at the top of its tree.
+        fn screenRunRoot(app: *App) *AppAgent {
             const screen = agents.screenAgentOf(app);
-            if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(screen))) return true;
+            for (app.child_agents.items) |child| {
+                if (&child.agent == screen and child.agent.role == .subagent) return rootInstance(app, child);
+            }
+            return screen;
+        }
+
+        /// Whether the run on screen has work going besides the screen
+        /// agent's own turn: the instance at the top of its tree runs, waits,
+        /// or has events the loop has not applied, when another agent of the
+        /// run is on screen; a subagent anywhere in that tree works or holds
+        /// an unapplied result; or a host in the tree stays busy until its
+        /// report is posted or handed over. The terminal's program status
+        /// and the turn-end sound wait for all of it, whichever agent of the
+        /// run is on screen. Main loop only.
+        pub fn runWorkBesidesScreen(app: *App) bool {
+            const screen = agents.screenAgentOf(app);
+            const root = screenRunRoot(app);
+            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents())) return true;
+            if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(root))) return true;
             for (app.child_agents.items) |child| {
                 // The cheap checks go first: the tree walk runs only for busy ones.
-                const busy = turnInFlight(&child.agent) or resultPending(app, child) or
-                    hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent));
-                if (busy and subagentBelow(app, screen, child)) return true;
+                const own_work = &child.agent != screen and (turnInFlight(&child.agent) or resultPending(app, child));
+                const busy = own_work or hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent));
+                if (busy and subagentBelow(app, root, child)) return true;
             }
             return false;
         }
@@ -2714,6 +2739,12 @@ pub fn Runtime(comptime App: type) type {
         /// subagent's record is reported again.
         pub fn invalidateSubagentStatus(app: *App) void {
             for (app.child_agents.items) |child| child.status_record.invalidate();
+        }
+
+        /// fx painted the screen again, so each record the terminal holds is
+        /// reported again, and still cleared when its subagent's work ends.
+        pub fn resendSubagentStatus(app: *App) void {
+            for (app.child_agents.items) |child| child.status_record.resend();
         }
 
         fn subagentActivity(app: *App, child: *ChildAgent, message: *program_status.MessageBuilder) program_status.Activity {
@@ -2772,9 +2803,12 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        /// Main loop only.
-        pub fn screenWorkGoing(app: *App) bool {
-            return turnInFlight(agents.screenAgentOf(app)) or screenSubagentsWorking(app);
+        /// Whether the turn-end sound still waits: the run on screen works,
+        /// or the agent on screen has events the loop has not applied, such
+        /// as the end of a turn whose cue is still on its way. Main loop only.
+        pub fn runWorkGoing(app: *App) bool {
+            const screen = agents.screenAgentOf(app);
+            return turnInFlight(screen) or screen.worker.hasPendingEvents() or runWorkBesidesScreen(app);
         }
 
         /// The activity row for an agent on screen whose turn ended while its
@@ -3638,6 +3672,7 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
+            forgetShownApproval(app);
             // A choice started on the agent that leaves, such as a key save that
             // would switch its provider, must not act on the one that comes.
             if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
