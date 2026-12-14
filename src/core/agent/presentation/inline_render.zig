@@ -1044,8 +1044,18 @@ fn emitTokens(
         .line_break => try emitLineBreak(alloc, out, depth, options),
         .delimiter => |delimiter| {
             var close = delimiter.close_head;
+            var closed_any = false;
             while (close) |index| : (close = matched.matches[index].next_close) {
                 try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+                closed_any = true;
+            }
+            // A close also ends the bold, italic, or color of the link or
+            // heading the run sits in, so that style is drawn again once no
+            // inner span is open. It is a theme token, so a live theme switch
+            // rewrites it and closes it with its span (`block_render.zig`
+            // "a live switch retints a heading or a link drawn with inline styles as a render in the new theme draws it").
+            if (closed_any and std.mem.eql(usize, &depth, &depth_start)) {
+                try out.appendSlice(alloc, options.restore_after_close);
             }
             if (!hidesFinalRun(delimiter, matched.end, options.mode)) {
                 try out.appendSlice(alloc, text[delimiter.start .. delimiter.start + delimiter.remaining]);
@@ -1209,7 +1219,7 @@ fn emitInlineLink(
             .suppress_bold = options.suppress_bold,
             .restore_after_close = link_style,
             .nesting = if (visible_prefix == null) .link_label else .image_description,
-        }, withStylesOf(link_style, outer_depth), link_id),
+        }, outer_depth, link_id),
         .escaped => try tu.appendEscapedPunctuation(alloc, out, visible_text),
         .literal => try out.appendSlice(alloc, visible_text),
     }
@@ -1217,15 +1227,6 @@ fn emitInlineLink(
     try out.appendSlice(alloc, ansi.underline_close);
     try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
     if (options.restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
-}
-
-/// `depth` with the bold and italic that `open` sets counted as open, so a
-/// span of that style closing inside a label keeps the style on.
-fn withStylesOf(open: []const u8, depth: [3]usize) [3]usize {
-    var styled = depth;
-    if (shared_theme.sgrHasParam(open, "1")) styled[@backingInt(Style.bold)] += 1;
-    if (shared_theme.sgrHasParam(open, "3")) styled[@backingInt(Style.italic)] += 1;
-    return styled;
 }
 
 /// Rejects control bytes so a URL cannot terminate its OSC 8 wrapper.
@@ -1767,7 +1768,7 @@ test "a link label shows the emphasis and code inside it as styles, inside one l
         .{ .input = "[__PR #536__](https://example.com/536)", .shown = "PR #536", .styled = ansi.bold_open ++ "PR #536" ++ ansi.bold_close },
         .{ .input = "[*PR #536*](https://example.com/536)", .shown = "PR #536", .styled = ansi.italic_open ++ "PR #536" ++ ansi.italic_close },
         .{ .input = "[~~old~~](https://example.com/536)", .shown = "old", .styled = ansi.strike_open ++ "old" ++ ansi.strike_close },
-        .{ .input = "[PR **#536** here](https://example.com/536)", .shown = "PR #536 here", .styled = "PR " ++ ansi.bold_open ++ "#536" ++ ansi.bold_close ++ " here" },
+        .{ .input = "[PR **#536** here](https://example.com/536)", .shown = "PR #536 here", .styled = "PR " ++ ansi.bold_open ++ "#536" ++ ansi.bold_close },
         .{ .input = "[a \\* b &amp; c](https://example.com/536)", .shown = "a * b & c", .styled = "a * b & c" },
     };
     for (cases) |case| {
@@ -1866,20 +1867,24 @@ test "a bare URL keeps its underscores and stars as text" {
     try std.testing.expect(std.mem.find(u8, out, ansi.italic_open) == null);
 }
 
-test "a bold or italic link style stays on after a span of its own style closes inside the label" {
+test "a span that closes inside a link label draws the link style again, whatever style the theme gives links" {
     const alloc = std.testing.allocator;
     defer shared_theme.activate(shared_theme.fx_dark);
-    const Case = struct { link_style: []const u8, input: []const u8, label: []const u8 };
-    for ([_]Case{
-        .{ .link_style = "\x1b[1;38;5;75m", .input = "[**PR** #536](https://example.com/536)", .label = "PR" ++ ansi.bold_close ++ ansi.bold_open ++ " #536" },
-        .{ .link_style = "\x1b[3;38;5;75m", .input = "[*PR* #536](https://example.com/536)", .label = "PR" ++ ansi.italic_close ++ ansi.italic_open ++ " #536" },
-    }) |case| {
-        var theme = shared_theme.fx_dark;
-        theme.link_style = case.link_style;
-        shared_theme.activate(theme);
-        const out = try renderMode(alloc, case.input, false);
-        defer alloc.free(out);
-        try std.testing.expect(std.mem.find(u8, out, case.label) != null);
+    const Case = struct { input: []const u8, close: []const u8 };
+    for ([_][]const u8{ shared_theme.fx_dark.link_style, "\x1b[1;38;5;75m", "\x1b[3;38;5;75m" }) |link_style| {
+        for ([_]Case{
+            .{ .input = "[**PR** #536](https://example.com/536)", .close = ansi.bold_close },
+            .{ .input = "[*PR* #536](https://example.com/536)", .close = ansi.italic_close },
+        }) |case| {
+            var theme = shared_theme.fx_dark;
+            theme.link_style = link_style;
+            shared_theme.activate(theme);
+            const out = try renderMode(alloc, case.input, false);
+            defer alloc.free(out);
+            const label = try std.mem.concat(alloc, u8, &.{ "PR", case.close, link_style, " #536" });
+            defer alloc.free(label);
+            try std.testing.expect(std.mem.find(u8, out, label) != null);
+        }
     }
 }
 
