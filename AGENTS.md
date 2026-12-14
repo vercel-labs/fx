@@ -401,6 +401,8 @@ The `TLA+ shell quiet notice model` job takes a few minutes, so a pull request r
 
 The `TLA+ ACP models and drivers` job takes about 5 minutes, so a pull request runs it only when the same detector finds a change to `src/acp/`, the models in `tests/tla/acp/`, their drivers in `tests/tla/drivers/acp/`, the code they share (`tests/tla/drivers/lib/` and `tests/tla/lib/`), the helpers they load (the fake Gateway in `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and the saved-session helpers in `tests/e2e/saved-sessions.ts`), `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`. It runs `tests/tla/acp/check.sh --ci`, which checks every ACP config and runs every driver in `tests/tla/drivers/acp/` against the built fx; run each driver's `check-spec.ts`, the planted bugs, by hand when you change its model.
 
+The Session compatibility check, `.github/workflows/session-compat.yml`, downloads the last stable release's Linux x86_64 binary and runs `tests/e2e/session-compat/run.sh`: every session this build writes in its scenarios, such as a long turn with a compaction inside it, a turn killed mid-way, a fork, and a subagent, must open and resume in that release, and every session the release writes must open and resume in this build (R3.5). Every push to `main` runs it, and a pull request or merge queue run runs it only when `scripts/detect-session-compat-need.sh` finds a change to `src/core/session/`, `src/core/session_manager/`, `src/core/compactor/`, the corpus or the helpers it loads, the build files, or the check itself. Its `Session compatibility` job always reports, so it can be a required check. Run it locally with `tests/e2e/session-compat/run.sh` after `zig build`.
+
 The `fx mcp call` model check, `.github/workflows/tla-mcp-call.yml`, runs `tests/tla/mcp_call/check.sh`: TLC on the bridge model, the core's tests, both drivers against the real core, and every planted bug. Every push to `main` runs it. A pull request runs it only with the `ci:tla-mcp-call` label, and `gh workflow run tla-mcp-call.yml --ref <branch>` runs it on any branch. Like `ci:macos`, the label needs triage access.
 
 The custom model connection model check, `.github/workflows/tla-configured-provider.yml`, runs `tests/tla/configured_provider/check.sh` and `bun tests/tla/drivers/configured_provider/driver.ts --self-check`: TLC on every config and planted mutation, the built fx against local fake servers along the models, and the deadline module through its lab. It runs only on request, never on a push: on a pull request with the `ci:tla-configured-provider` label, or with `gh workflow run tla-configured-provider.yml --ref <branch>`. Run it when you change `src/core/config/configured_provider.zig` or the custom connection adapters in `src/gateway/`.
@@ -505,13 +507,19 @@ main's entries of that cache that no job read for 12 hours
 builds its base instead. When the base commit does not build, such
 as on a broken `main`, the check warns and reports no delta instead of failing.
 
-Each platform check is informational. An increase of at least 52,429 bytes
-(0.050000 MiB) emits a warning and retains that platform's binaries for
-investigation, but does not reject the pull request. Investigate notable
-unexplained growth before changing the threshold. The full macOS arm64, Linux
-arm64, and Linux x86_64 PGSO release qualifications remain authoritative for the
-production ceilings (8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and
-11.500 MiB for Linux x86_64) and performance gates.
+Each platform check compares the ReleaseSafe binary against its base commit and
+the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
+warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
+(`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
+total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
+and fails over the ceiling, and a ceiling edit must land in a pull request of
+its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
+in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the
+workflow retains both binaries and appends symbol-level attribution (top 10
+growing namespaces and top 15 growing functions) to the step summary. The full
+macOS arm64, Linux arm64, and Linux x86_64 PGSO release qualifications remain
+authoritative for the production ceilings (8.750 MiB for macOS arm64, 9.000 MiB
+for Linux arm64, and 11.500 MiB for Linux x86_64) and performance gates.
 
 On a pull request, Binary Size also estimates each PGSO target's size, as an
 early and informational warning (`scripts/pgso_size_estimate.py`). The newest

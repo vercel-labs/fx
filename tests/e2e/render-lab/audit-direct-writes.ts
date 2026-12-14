@@ -690,7 +690,7 @@ const primitiveText = {
   fdWrite: /\bwriteFdAll\(/,
   debugPrint: /std\.debug\.print\(/,
   bufferedWrite: /\bflush_writer\(/,
-  bufferedAcquisition: /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_.?]*)/,
+  bufferedAcquisition: /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_.?*]*)/,
   writerDelegation: /\.(?:stdout|stderr)\s*=\s*&[A-Za-z_][A-Za-z0-9_.]*\.interface/,
 };
 
@@ -704,16 +704,18 @@ for (const [name, pattern] of Object.entries(primitiveText)) {
 }
 
 const anyPrimitiveText = new RegExp(Object.values(primitiveText).map((pattern) => pattern.source).join("|"));
-const streamingWrites = new RegExp(String.raw`([A-Za-z_][A-Za-z0-9_.?]*)${primitiveText.streamingWrite.source}`, "g");
+const streamingWrites = new RegExp(String.raw`([A-Za-z_][A-Za-z0-9_.?*]*)${primitiveText.streamingWrite.source}`, "g");
 const bufferedAcquisitions = new RegExp(primitiveText.bufferedAcquisition.source, "g");
 
 /**
  * Whether `path`, a name or a path such as `self.stdout_file` that a write or
  * a buffered writer takes, is a stdio handle: by its last name, a handle
- * the part can see or a name that only a stdio handle has.
+ * the part can see or a name that only a stdio handle has. An optional's
+ * unwrap or a pointer's dereference, such as `out.?` or `out.*`, reads the
+ * handle that its name holds.
  */
 function namesStdioHandle(path: string, visible: VisibleStdio): boolean {
-  const name = path.split(".").at(-1);
+  const name = path.replace(/(?:\.[?*])+$/, "").split(".").at(-1);
   return name !== undefined && (visible.isHandle(name) || /^(?:stdout|stderr|stdout_file|stderr_file)$/.test(name));
 }
 

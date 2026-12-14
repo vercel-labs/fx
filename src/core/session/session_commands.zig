@@ -1843,7 +1843,7 @@ pub fn Commands(comptime App: type) type {
                 const waits_for_user = if (comptime @hasDecl(App, "requestWaitsForUser")) app.requestWaitsForUser(agent) else false;
                 if (waits_for_user) {
                     agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
+                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryModelPick")) agent.worker.requestRecoveryModelPick();
                 }
             }
         }

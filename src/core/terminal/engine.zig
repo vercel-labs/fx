@@ -2043,6 +2043,12 @@ pub const Grid = struct {
                     continue;
                 },
                 49 => self.current_style.bg = .default,
+                // The underline color: no cell keeps one, but its operands
+                // are its own, not attributes.
+                58 => if (self.extendedColorAt(i)) |ext| {
+                    i += ext.consumed;
+                    continue;
+                },
                 90...97 => self.current_style.fg = .{ .indexed = @intCast(p - 90 + 8) },
                 100...107 => self.current_style.bg = .{ .indexed = @intCast(p - 100 + 8) },
                 else => {},
@@ -2062,7 +2068,7 @@ pub const Grid = struct {
 
     const ExtendedColor = struct { color: Color, consumed: usize };
 
-    /// Parse the extended-color params following SGR 38/48: `;5;N`
+    /// Parse the extended-color params following SGR 38/48/58: `;5;N`
     /// (indexed) or `;2;R;G;B` (truecolor), starting at param `i`.
     /// Returns null on a malformed spec so the caller consumes only
     /// the introducer.
@@ -3858,24 +3864,17 @@ const RawStyleSequence = struct {
 };
 
 /// The SGR or OSC 8 sequence that starts at `start`, or null when the bytes
-/// there are neither or the sequence does not end in `bytes`. An OSC 8 that
-/// the terminal reads as no link, with no second `;`, is no hyperlink here
-/// either, so it passes as any other sequence does (`link_rows.linkAddress`,
-/// R1.8).
+/// there are neither or the sequence does not end in `bytes`. An OSC 8 ends
+/// where the terminal ends it, at its BEL or ST, past an ESC that no `\`
+/// follows (`display_width.ansiSequenceEnd`). One that the terminal reads as
+/// no link, with no second `;`, is no hyperlink here either, so it passes as
+/// any other sequence does (`link_rows.linkAddress`, R1.8).
 fn rawStyleSequence(bytes: []const u8, start: usize) ?RawStyleSequence {
     if (sgrParamsEnd(bytes, start)) |params_end| return .{ .kind = .sgr, .end = params_end + 1 };
     if (!std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
-    var index = start + link_rows.osc8_prefix.len;
-    while (index < bytes.len) : (index += 1) {
-        const end = switch (bytes[index]) {
-            0x07 => index + 1,
-            0x1b => if (index + 1 < bytes.len and bytes[index + 1] == '\\') index + 2 else return null,
-            else => continue,
-        };
-        if (link_rows.linkAddress(bytes[start..end]) == null) return null;
-        return .{ .kind = .hyperlink, .end = end };
-    }
-    return null;
+    const end = display_width.ansiSequenceEnd(bytes, start);
+    if (link_rows.linkAddress(bytes[start..end]) == null) return null;
+    return .{ .kind = .hyperlink, .end = end };
 }
 
 /// Where the `m` of an SGR sequence starting at `start` is, or null when the
@@ -3970,6 +3969,28 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+    };
+    for (cases) |case| {
+        for ([_]RawStyles{ .none, .no_colors }) |styles| {
+            errdefer std.debug.print("{t} {f}\n", .{ styles, std.zig.fmtString(case.in) });
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            const written = try writeRawStyles(&out.writer, styles, case.in, case.in.len);
+            const want = if (styles == .none) case.none else case.in;
+            try testing.expectEqualStrings(want, out.written());
+            try testing.expectEqual(want.len, written);
+        }
+    }
+}
+
+// From #6088's review (FXC-4340): the neutral writer ended an OSC 8 at an ESC
+// that no `\` follows, where the terminal reads on to its BEL or ST, so it
+// kept the link's opener and left the link open.
+test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
+    const cases = [_]struct { in: []const u8, none: []const u8 }{
+        .{ .in = "\x1b]8;;https://a.example\x1b[31m\x07x\x1b]8;;\x07", .none = "x" },
+        .{ .in = "a\x1b]8;;https://a.example\x1b[31m\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+        .{ .in = "a\x1b]8;;https://a.example\x1b\x1b\\b\x1b]8;;\x07c", .none = "abc" },
     };
     for (cases) |case| {
         for ([_]RawStyles{ .none, .no_colors }) |styles| {
@@ -5275,6 +5296,30 @@ test "SGR truecolor 38;2;R;G;B" {
     try g.feed("\x1b[38;2;10;20;30mx");
     const c = g.cellAt(1, 1).?;
     try testing.expect(c.style.fg.eql(.{ .rgb = .{ .r = 10, .g = 20, .b = 30 } }));
+}
+
+// From #6135's gate (FXC-4359): SGR 58, the underline color, took none of its
+// color's operands, so the 3 of `58;5;3` turned italic on, and the 1;2;3 of
+// `58;2;1;2;3` bold, dim, and italic. The grid draws no underline color, so 58
+// takes its operands as 38 and 48 do and changes nothing.
+test "SGR 58 takes its color's operands and sets no attribute" {
+    const cases = [_]struct { in: []const u8, want: Style }{
+        .{ .in = "\x1b[58;5;3mx", .want = .{} },
+        .{ .in = "\x1b[58;2;1;2;3mx", .want = .{} },
+        .{ .in = "\x1b[58:5:3mx", .want = .{} },
+        .{ .in = "\x1b[58:2:1:2:3mx", .want = .{} },
+        .{ .in = "\x1b[4;58;5;3mx", .want = .{ .flags = .{ .underline = true } } },
+        .{ .in = "\x1b[58;5;3;1mx", .want = .{ .flags = .{ .bold = true } } },
+        .{ .in = "\x1b[58;2;1;2;3;31mx", .want = .{ .fg = .{ .indexed = 1 } } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.in)});
+        var g = try Grid.init(testing.allocator, 2, 1);
+        defer g.deinit();
+        try g.feed(case.in);
+        const c = g.cellAt(1, 1).?;
+        try testing.expect(c.codepoint == 'x' and c.style.eql(case.want));
+    }
 }
 
 test "empty SGR \\x1b[m resets like \\x1b[0m" {

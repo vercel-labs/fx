@@ -7537,7 +7537,7 @@ pub fn Runtime(comptime App: type) type {
                 descriptor,
             ) catch return false;
             defer reader.deinit();
-            while (reader.nextByte() catch return false) |_| {}
+            reader.validateToEnd() catch return false;
             return true;
         }
 

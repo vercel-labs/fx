@@ -978,23 +978,35 @@ test "recentMessagesExcerpt has nothing to name in a chat with no message" {
     try std.testing.expect(try recentMessagesExcerpt(alloc, &only_summary) == null);
 }
 
+fn testInterruptedTurn(user: []const u8, reply: ?[]const u8) types.HistoryTurn {
+    return .{ .interrupted = .{ .user = .{ .text = @constCast(user) }, .assistant = if (reply) |text| @constCast(text) else null } };
+}
+
 test "hasRecentMessages answers as recentMessagesExcerpt does" {
     const alloc = std.testing.allocator;
     const summary: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("older work"), .removed_turn_count = 3, .compaction_count = 1 } };
-    const cases = [_][]const types.HistoryTurn{
-        &.{},
-        &.{testAssistantTurn("/status", "  ")},
-        &.{summary},
-        &.{ testAssistantTurn("before the summary", "gone"), summary },
-        &.{ summary, testAssistantTurn("/status", "") },
-        &.{testAssistantTurn("fix the resize test", "")},
-        &.{ summary, testAssistantTurn("/status", "a reply") },
+    const Case = struct { history: []const types.HistoryTurn, has: bool };
+    const cases = [_]Case{
+        .{ .history = &.{}, .has = false },
+        .{ .history = &.{testAssistantTurn("/status", "  ")}, .has = false },
+        .{ .history = &.{summary}, .has = false },
+        .{ .history = &.{ testAssistantTurn("before the summary", "gone"), summary }, .has = false },
+        .{ .history = &.{ summary, testAssistantTurn("/status", "") }, .has = false },
+        .{ .history = &.{testAssistantTurn("fix the resize test", "")}, .has = true },
+        .{ .history = &.{ summary, testAssistantTurn("/status", "a reply") }, .has = true },
+        // A turn the person stopped counts as any other: by its message, or
+        // by the reply it got before the stop.
+        .{ .history = &.{testInterruptedTurn("/status", null)}, .has = false },
+        .{ .history = &.{testInterruptedTurn("  ", "  ")}, .has = false },
+        .{ .history = &.{testInterruptedTurn("fix the resize test", null)}, .has = true },
+        .{ .history = &.{testInterruptedTurn("/status", "a partial reply")}, .has = true },
+        .{ .history = &.{ testInterruptedTurn("before the summary", "gone"), summary }, .has = false },
     };
-    for (cases, 0..) |history, index| {
-        const excerpt = try recentMessagesExcerpt(alloc, history);
+    for (cases) |case| {
+        const excerpt = try recentMessagesExcerpt(alloc, case.history);
         defer if (excerpt) |text| alloc.free(text);
-        try std.testing.expectEqual(excerpt != null, hasRecentMessages(history));
-        try std.testing.expectEqual(index >= 5, hasRecentMessages(history));
+        try std.testing.expectEqual(excerpt != null, hasRecentMessages(case.history));
+        try std.testing.expectEqual(case.has, hasRecentMessages(case.history));
     }
 }
 

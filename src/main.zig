@@ -197,6 +197,7 @@ const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const url_opener = @import("core/hosts/url_opener.zig");
 const event_loop = @import("ui/event_loop.zig");
 const loop_timeout = @import("ui/loop_timeout.zig");
+const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
 const input_action = @import("core/input/input_action.zig");
@@ -2007,6 +2008,9 @@ const App = struct {
         agents.setMcpCallWake(shell_runtime.wakeLoop);
         // An MCP config reload that ends off the loop wakes it the same way.
         self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
+        // An event a worker queues wakes the loop while it sleeps armed
+        // (`loopPollTimeoutMs`); none is armed once the loop is gone.
+        defer loop_wake.disarm();
         while (true) {
             const exit_cause = try event_loop.run(
                 &self.terminal,
@@ -2029,7 +2033,7 @@ const App = struct {
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (comptime !host_target.is_wasm) {
-            return loop_timeout.timeoutMs(self.loopTimeoutFacts());
+            return self.armedPollTimeout(loop_timeout.timeoutMs(self.loopTimeoutFacts()));
         }
         return if (self.pacer.hasPending()) default_timeout_ms else loop_timeout.idle_wasm_ms;
     }
@@ -2070,6 +2074,31 @@ const App = struct {
         return false;
     }
 
+    /// The poll's timeout. For a sleep longer than the active rate, arms the
+    /// workers' wake, then reads their queues once more, so an event queued
+    /// before the arm is drawn at once and one queued after it wakes the poll
+    /// (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn). A shorter poll
+    /// arms nothing: its next pass reads the queues anyway. An arm left from
+    /// a sleep that a key or the timeout ended gives the next event one byte,
+    /// and no more (OneWakePerArm).
+    fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
+        if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
+        loop_wake.arm(shell_runtime.wakeLoop);
+        if (self.anyAgentHasPendingEvents()) {
+            loop_wake.disarm();
+            return 0;
+        }
+        return timeout_ms;
+    }
+
+    fn anyAgentHasPendingEvents(self: *App) bool {
+        if (self.main_agent.worker.hasPendingEvents()) return true;
+        for (self.child_agents.items) |child| {
+            if (child.agent.worker.hasPendingEvents()) return true;
+        }
+        return false;
+    }
+
     fn anyAgentLoopActive(self: *App) bool {
         if (AgentsAppRuntime.firstOpen(self) and agentLoopActive(&self.main_agent)) return true;
         for (self.child_agents.items) |child| {
@@ -2078,8 +2107,15 @@ const App = struct {
         return false;
     }
 
+    /// Whether `agent` may have events for the loop soon. A turn that waits
+    /// for the person's answer has none until the person acts, which wakes
+    /// the loop itself, and an event its worker queues wakes the loop while
+    /// it sleeps armed (`loop_wake.zig`), so the loop sleeps then as it does
+    /// at an idle prompt.
     fn agentLoopActive(agent: *agents.Agent) bool {
-        return agent.stream.active or agent.worker.isProcessing() or agent.worker.hasPendingEvents();
+        if (agent.worker.hasPendingEvents()) return true;
+        if (agent.worker.userWait() != null) return false;
+        return agent.stream.active or agent.worker.isProcessing();
     }
 
     fn anyInputGestureArmed(self: *const App) bool {
@@ -3483,6 +3519,13 @@ const App = struct {
     /// `collectHeldModelQueryFacts` drops it and says so.
     pub fn markHeldModelQueryStale(self: *App) void {
         self.model_cache.markHeldModelQueryStale();
+    }
+
+    /// Cancels a provider switch still preparing when the screen moves from
+    /// `leaving` to another agent, as the held `/model <name>` below is
+    /// dropped. Never fails.
+    pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
+        AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
     }
 
     /// Drops a typed `/model <name>` still waiting for the catalog when the
@@ -6105,6 +6148,89 @@ test "inside tmux, a report read right after a frame set fx's background is drop
     for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
     try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "poll timeout stays idle 250 ms while the turn waits for the person's answer to a question" {
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    // The worker runs the turn, blocked on the question, and the open
+    // question keeps the stream active.
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.stream.active = true;
+    _ = app.main_agent.worker.question_waits.fetchAdd(1, .release);
+    defer loop_wake.disarm();
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+    // The sleep is armed: an event the worker queues wakes the loop.
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+    // Once the answer is in, the turn goes on at the active rate.
+    _ = app.main_agent.worker.question_waits.fetchSub(1, .release);
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "poll timeout stays idle 250 ms while the turn waits for the person's approval" {
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.stream.active = true;
+    _ = app.main_agent.worker.permission_waits.fetchAdd(1, .release);
+    defer loop_wake.disarm();
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+    _ = app.main_agent.worker.permission_waits.fetchSub(1, .release);
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "a running turn polls at the active rate and arms no wake, so its events write no wake byte" {
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.stream.active = true;
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+}
+
+test "a child agent's event queued before the loop arms its sleep is drawn at once" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    const child = try addTestChildAgent(&app, "child");
+    defer child.agent.worker.deinit(alloc);
+    try child.agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+}
+
+test "an event queued before the loop arms its sleep is drawn at once, not slept on" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer app.main_agent.worker.deinit(alloc);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    try app.main_agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+    // With no event waiting, the same sleep stays long and armed.
+    var empty = App{ .alloc = alloc };
+    defer empty.lifecycle_runtime.deinit();
+    try std.testing.expectEqual(@as(i32, 250), empty.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+}
+
+test "poll timeout stays active 8 ms while a waiting turn has events to draw" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer app.main_agent.worker.deinit(alloc);
+    app.main_agent.worker.worker_processing = true;
+    _ = app.main_agent.worker.question_waits.fetchAdd(1, .release);
+    try app.main_agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 }
 
 test "a switch held by a paste or the probe reads the terminal's background before a frame gives it the theme's" {
@@ -10754,6 +10880,54 @@ fn testQueuedEvents(agent: *agents.Agent) usize {
     return agent.worker.worker_events.pending().len;
 }
 
+/// Frees the events a test left in `agent`'s queue, which it pushed with the
+/// C allocator.
+fn freeTestQueuedEvents(agent: *agents.Agent) void {
+    var left = agent.worker.takeEvents();
+    for (left.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    left.deinit(std.heap.c_allocator);
+}
+
+test "the guaranteed hidden drain counts main while a subagent is on screen, and never the agent on screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const shown = try addTestChildAgent(&app, "shown");
+    const hidden = try addTestChildAgent(&app, "hidden");
+    app.agent_on_screen = shown;
+    for ([_]*agents.Agent{ &app.main_agent, &shown.agent, &hidden.agent }) |agent| try queueTestPhaseUpdates(agent, 1);
+    defer for ([_]*agents.Agent{ &app.main_agent, &shown.agent, &hidden.agent }) |agent| freeTestQueuedEvents(agent);
+
+    var keys: [2]?usize = undefined;
+    for (&keys, 0..) |*key, pass| key.* = App.AgentsAppRuntime.guaranteedDrainKey(&app, pass);
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&app.main_agent)), keys[0]);
+    try std.testing.expectEqual(@as(?usize, @intFromPtr(&hidden.agent)), keys[1]);
+}
+
+test "the guaranteed hidden drain leaves out a closed first instance" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    // Added after the close, which closes the first instance's own subagents.
+    const helper = try addTestChildAgent(&app, "helper");
+    for ([_]*agents.Agent{ &app.main_agent, &second.agent, &helper.agent }) |agent| try queueTestPhaseUpdates(agent, 1);
+    defer for ([_]*agents.Agent{ &app.main_agent, &second.agent, &helper.agent }) |agent| freeTestQueuedEvents(agent);
+
+    for (0..3) |pass| try std.testing.expectEqual(@as(?usize, @intFromPtr(&helper.agent)), App.AgentsAppRuntime.guaranteedDrainKey(&app, pass));
+}
+
 test "one loop pass shares its drain budget among every agent, and each hidden agent drains in turn" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -10768,6 +10942,10 @@ test "one loop pass shares its drain budget among every agent, and each hidden a
         try queueTestPhaseUpdates(&child.*.agent, 3);
     }
     try queueTestPhaseUpdates(&app.main_agent, 3);
+    defer {
+        freeTestQueuedEvents(&app.main_agent);
+        for (children) |child| freeTestQueuedEvents(&child.agent);
+    }
 
     // A spent budget: the agent on screen and one hidden agent apply one
     // event each, and the other hidden agents keep their queues.
@@ -22714,23 +22892,32 @@ test "an instance's wait is its own: a model pick for a later instance continues
 }
 
 test "a subagent's wait still continues with the model a pick chose for it" {
-    const alloc = std.testing.allocator;
-    var fixture: WorkerPickFixture = undefined;
-    try fixture.init(alloc);
-    defer fixture.deinit();
-    const app = &fixture.app;
-    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
-    const helper = try addTestChildAgent(app, "helper");
-    try giveTestPreferences(alloc, helper, "openai/gpt-5");
-    testLiveWait(app, helper, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-    try std.testing.expect(app.requestWaitsForUser(&helper.agent));
+    // A daily limit takes no plain continue, but it takes a pick: the limit
+    // was the old model's (`recovery.Event.model_picked`).
+    const waits = [_]types.RouteRecoveryStatus{
+        testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"),
+        testWaitStatus(.daily_limit, "Usage limit reached \u{b7} resets in 1 d"),
+    };
+    for (waits) |live_wait| {
+        const alloc = std.testing.allocator;
+        var fixture: WorkerPickFixture = undefined;
+        try fixture.init(alloc);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        const helper = try addTestChildAgent(app, "helper");
+        try giveTestPreferences(alloc, helper, "openai/gpt-5");
+        testLiveWait(app, helper, live_wait);
+        try std.testing.expect(app.requestWaitsForUser(&helper.agent));
 
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
+        try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
 
-    try std.testing.expectEqualStrings("openai/gpt-5-mini", helper.agent.session_persistence.session_preferences.?.model);
-    try std.testing.expect(helper.agent.worker.recoveryContinueRequested());
-    const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
+        try std.testing.expectEqualStrings("openai/gpt-5-mini", helper.agent.session_persistence.session_preferences.?.model);
+        try std.testing.expect(helper.agent.worker.recovery_model_picked.load(.seq_cst));
+        try std.testing.expect(!helper.agent.worker.recoveryContinueRequested());
+        const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
+    }
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {

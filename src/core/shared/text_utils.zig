@@ -3281,8 +3281,9 @@ pub fn hasSecretToken(text: []const u8) bool {
 }
 
 /// The starts of the keys and tokens `matchesInlineKey` finds, without
-/// `Bearer `, which holds a space.
-const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-" };
+/// `Bearer `, which holds a space. `vck_`, `AIza`, and `xai-` start the keys
+/// of fx's own providers: AI Gateway, Google, and xAI.
+const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "vck_", "AIza", "xai-" };
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
@@ -4891,6 +4892,23 @@ test "maskSecrets masks inline tokens" {
     defer if (masked.ptr != input.ptr) alloc.free(masked);
 
     try std.testing.expectEqualStrings("token [redacted] now", masked);
+}
+
+test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // An AI Gateway key, a Google API key, and an xAI key.
+    for ([_][]const u8{ "vck_AbCdEf1234567890abcdef", "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ", "xai-AbCdEf1234567890abcdef" }) |key| {
+        const whole = try arena.print("Invalid key {s} for this team.", .{key});
+        try std.testing.expectEqualStrings("Invalid key [redacted] for this team.", try maskSecrets(arena, whole));
+        const cut = try arena.print("Invalid key {s}... for this team.", .{key[0..12]});
+        try std.testing.expectEqualStrings("Invalid key [redacted]... for this team.", try maskSecretsCutShort(arena, cut));
+    }
+    // A prefix inside a word starts no key, and a short word is no key.
+    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord." }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
 }
 
 test "maskSecrets preserves inline-key substrings inside ordinary tokens" {

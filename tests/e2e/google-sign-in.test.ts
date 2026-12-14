@@ -21,7 +21,6 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import {
-  composerContains,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   isComposerLine,
@@ -30,6 +29,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   shellQuote,
+  type FakeGatewayOptions,
 } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
@@ -44,21 +44,30 @@ const tmuxTest = test.skipIf(!HAS_TMUX);
 /** The composer's row: the last row that starts like one, below the sent prompts'. */
 const composerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
-/** Resolves once `path`, which grows as fx writes, holds `text`. The test's own timeout bounds the wait. */
-function fileHolds(path: string, text: string): Promise<void> {
-  const holds = () => readFileSync(path, "latin1").includes(text);
+/** Resolves once `path`, which grows as fx writes, holds `text` at or after `fromByte`. The test's own timeout bounds the wait. */
+function fileHolds(path: string, text: string, fromByte = 0): Promise<void> {
+  const holds = () => readFileSync(path, "latin1").slice(fromByte).includes(text);
   return new Promise((resolve) => {
     let open = true;
-    const watcher = watch(path, () => {
-      if (open && holds()) stop();
-    });
     const stop = () => {
+      if (!open) return;
       open = false;
+      clearInterval(poll);
       watcher.close();
       resolve();
     };
+    const watcher = watch(path, () => {
+      if (open && holds()) stop();
+    });
+    const poll = setInterval(() => {
+      if (open && holds()) stop();
+    }, 25);
     cleanups.push(() => {
-      if (open) watcher.close();
+      if (open) {
+        open = false;
+        clearInterval(poll);
+        watcher.close();
+      }
     });
     if (holds()) stop();
   });
@@ -1369,18 +1378,20 @@ const ALLOWANCE_PROMPT = "Answer after the allowance runs out";
 
 /// Starts fx on the Google plan, sends a prompt that gets the monthly
 /// allowance 429, and waits for the allowance question. `env` adds to fx's
-/// environment, such as a second instance, and `beforePrompt` runs on the
-/// session before the prompt goes.
+/// environment, such as a second instance, `beforePrompt` runs on the
+/// session before the prompt goes, and `gatewayOptions` shape the fake AI
+/// Gateway, such as its model list.
 async function startAtMonthlyAllowance(
   retryAfter: string,
   env: Record<string, string> = {},
   beforePrompt?: (session: TmuxSession) => Promise<void>,
+  gatewayOptions: FakeGatewayOptions = {},
 ) {
   const home = createIsolatedTestHome("fx-google-allowance-switch-");
   cleanups.push(() => cleanupIsolatedTestHome(home));
   const stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
-  const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")]);
+  const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")], gatewayOptions);
   cleanups.push(() => gateway.stop());
   const google = startFakeGoogleOAuth({ email: "allowance-switch@example.com", sub: "sub-allowance-switch-1" });
   cleanups.push(() => google.stop());
@@ -1438,7 +1449,7 @@ async function switchToGatewayAndSendAgain(run: Awaited<ReturnType<typeof startA
   await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
   await session.sendKeys("Enter");
   await session.waitForText("Switched to", TIMEOUT);
-  await session.waitForPane((value) => composerContains(value, ALLOWANCE_PROMPT), TIMEOUT);
+  await session.waitForPane((value) => composerRow(value).includes(ALLOWANCE_PROMPT), TIMEOUT);
   await session.sendKeys("Enter");
   await session.waitForText("GATEWAY_AFTER_ALLOWANCE", TIMEOUT);
 
@@ -1557,6 +1568,78 @@ tmuxTest(
     });
     await run.session.sendKeys("2");
     await switchToGatewayAndSendAgain(run);
+  },
+  90_000,
+);
+
+// A switch is for the instance that asked for it. One still preparing when
+// the person moves to another instance is cancelled, with a notice on the
+// screen that asked, and its wait stays open for another /provider; it never
+// lands on the instance shown next.
+tmuxTest(
+  "TUI on the Google plan: a provider switch still preparing when the person leaves its instance is cancelled there, and the next /provider switches",
+  async () => {
+    const enterSecond = async (session: TmuxSession) => {
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 2/2", TIMEOUT);
+    };
+    // AI Gateway's model list, held once armed: the switch prepares until the
+    // test lets it go.
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    const run = await startAtMonthlyAllowance(
+      "86400",
+      { FX_TEST_INSTANCES: "2" },
+      async (session) => {
+        await session.waitForText("fx 1/2", TIMEOUT);
+        await enterSecond(session);
+      },
+      {
+        models: async () => {
+          if (armed) {
+            armed = false;
+            listAsked();
+            await released;
+          }
+          return [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }];
+        },
+      },
+    );
+    const { session } = run;
+    try {
+      await session.sendKeys("2");
+      await session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+      await session.sendLiteral("vercel api-key");
+      await session.waitForText("/provider vercel api-key", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      // To the first instance while the second's switch still prepares.
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Up");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 1/2", TIMEOUT);
+      releaseList();
+      await session.waitForComposer(TIMEOUT);
+      await enterSecond(session);
+      await session.waitForText("Provider not changed: you left this chat before the switch finished.", TIMEOUT);
+      const firstLeft = await session.captureFullScrollback();
+      expect(firstLeft).not.toContain("Switched to");
+      // The second instance's request still waits, so /provider switches it.
+      await session.sendText("/provider");
+      await switchToGatewayAndSendAgain(run);
+    } finally {
+      releaseList();
+    }
   },
   90_000,
 );
@@ -2323,6 +2406,7 @@ tmuxTest(
       height: 34,
     });
     cleanups.push(() => session.kill());
+    session.startPaneOutputCapture(outputPath);
 
     await session.waitForComposer(TIMEOUT);
     await session.sendText("TRANSCRIPT_CODE_TASK start worker");
@@ -2352,10 +2436,13 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes(FULL_TRANSCRIPT_FOOTER), TIMEOUT);
 
     // The turn ends while the transcript shows. fx reports the settled
-    // state (OSC 7501) in the step that ends the turn on screen.
-    session.startPaneOutputCapture(outputPath);
+    // state (OSC 7501) in the step that ends the turn on screen. Wait until
+    // the pipe-pane capture reflects the alternate-screen enter so earlier
+    // turns' OSC 7501 bytes stay strictly before `beforeReportDone`.
+    await fileHolds(outputPath, "\x1b[?1049h");
+    const beforeReportDone = readFileSync(outputPath, "latin1").length;
     releaseReportTurn();
-    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\");
+    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\", beforeReportDone);
     await session.waitForText("TRANSCRIPT_CODE_REPORT_DONE", TIMEOUT);
     expect(await session.capturePane()).toContain(FULL_TRANSCRIPT_FOOTER);
 

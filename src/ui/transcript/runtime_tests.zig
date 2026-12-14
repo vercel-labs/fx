@@ -5,6 +5,8 @@ const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
+const session_child_store = @import("../../core/session/session_child_store.zig");
+const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -15215,4 +15217,95 @@ test "rewrite publication keeps the frozen prefix when a finished turn holds a h
     var resumed = try source_preparation.prepareTranscriptSource(&runtime, alloc, null);
     resumed.deinit(alloc);
     try std.testing.expectEqual(misses, runtime.frozen_prefix.misses);
+}
+
+fn isTrimmedPlaceholder(entry: transcript_blocks.TranscriptEntry) bool {
+    return entry == .raw_bytes and entry.raw_bytes.class == .command_output and
+        entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0;
+}
+
+fn holdsEntry(runtime: *const TranscriptRuntime, entry_id: u32) bool {
+    for (runtime.notebook.entries.items) |entry| if (entry.id() == entry_id) return true;
+    return false;
+}
+
+test "compacting trimmed command output past a page keeps the Ctrl+O anchor and a pinned row" {
+    // From #6159's deep review: no test reached either guard past a page.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
+    defer capability.deinit();
+
+    const line_count = 700;
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(alloc);
+    for (1..line_count + 1) |line| {
+        var buffer: [32]u8 = undefined;
+        try output.appendSlice(alloc, try std.mem.print(&buffer, "ROW_{d:03}\n", .{line}));
+    }
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    var capture = try command_replay_store.Capture.create(capture_arena.allocator(), 8, &capability);
+    capture.appendAccepted(capture_arena.allocator(), .stdout, output.items);
+    const replay = capture.retain(capture_arena.allocator()) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+
+    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(80, 24, 20) };
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+    const styles: Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "cmd-700" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, output.items, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf" },
+        .result_memory = .{ .command_output_replay = replay },
+    } });
+
+    // Two trimmed rows, each more than a page into its own run.
+    var run_position: usize = 0;
+    var anchor_id: ?u32 = null;
+    var pinned_id: ?u32 = null;
+    var placeholders_before: usize = 0;
+    for (runtime.notebook.entries.items) |*entry| {
+        if (!isTrimmedPlaceholder(entry.*)) continue;
+        placeholders_before += 1;
+        run_position += 1;
+        if (run_position == 300) anchor_id = entry.id();
+        if (run_position == 600) {
+            entry.raw_bytes.lifecycle_pinned = true;
+            pinned_id = entry.id();
+        }
+    }
+    try std.testing.expect(placeholders_before > 600);
+    runtime.full_transcript.anchor_entry_id = anchor_id.?;
+
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+
+    var placeholders_after: usize = 0;
+    for (runtime.notebook.entries.items) |entry| {
+        if (isTrimmedPlaceholder(entry)) placeholders_after += 1;
+    }
+    try std.testing.expect(placeholders_after < placeholders_before);
+    try std.testing.expect(holdsEntry(&runtime, anchor_id.?));
+    try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
+    try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());
 }

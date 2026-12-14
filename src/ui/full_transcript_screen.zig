@@ -4047,6 +4047,77 @@ test "missing command artifact uses the retained tool result sidecar" {
     try std.testing.expect(std.mem.find(u8, source, "Full saved result unavailable.") == null);
 }
 
+/// A command result's reader over a copy of `content`, read from memory. The
+/// reader owns the copy.
+fn testCommandResultReader(alloc: Allocator, content: []const u8) !StoredResultReader {
+    return .{ .command_result = .{
+        .size = content.len,
+        .source = .{ .bytes = .{ .alloc = alloc, .data = try alloc.dupe(u8, content) } },
+    } };
+}
+
+// From #6100's review (FXC-4361): the scan of a command result's envelope
+// read it one byte at a time. It reads a window at a time now, so a tag can
+// start in one window, or page, and end in the next.
+test "a Ctrl+O cursor finds a tag that crosses a window's or a page's end, as a search of the whole text does" {
+    const alloc = std.testing.allocator;
+    const tag = "\n</stdout>\n";
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    // Starts around the first window's end, the first page's end, and the
+    // second page's end, which a step that crosses the first one moves back
+    // by the tag's length, less one.
+    const work = build_checkpoint.work_quota;
+    const page = result_store.full_read_chunk_bytes;
+    const second_page_end = 2 * page - (tag.len - 1);
+    for ([_]usize{ work, page, second_page_end }) |edge| for (edge - tag.len - 2..edge + 3) |start| {
+        errdefer std.debug.print("tag at {d}\n", .{start});
+        content.clearRetainingCapacity();
+        try content.appendNTimes(alloc, 'a', start);
+        // A start of the tag that does not finish it, just before the edge.
+        content.items[start - 4] = '\n';
+        content.items[start - 3] = '<';
+        try content.appendSlice(alloc, tag);
+        try content.appendNTimes(alloc, 'b', 100);
+        var reader = try testCommandResultReader(alloc, content.items);
+        defer reader.deinit();
+        var cursor = PagedReaderCursor{ .reader = &reader, .checkpoint = null };
+        defer cursor.deinit(alloc);
+        const expected = std.mem.find(u8, content.items, tag);
+        try std.testing.expectEqual(expected, try cursor.findFrom(alloc, 0, tag));
+        try std.testing.expectEqual(@as(?usize, null), try cursor.findFrom(alloc, start + 1, tag));
+    };
+}
+
+// FXC-4361: a byte at a time, the scan of a command result took a step and
+// a page check for each byte of its bodies.
+test "a Ctrl+O scan of a command result's envelope steps over it a window at a time" {
+    const alloc = std.testing.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    try content.appendSlice(alloc, "exit_code=0\n<stdout>\n");
+    try content.appendNTimes(alloc, 'o', 512 * 1024);
+    try content.appendSlice(alloc, "\n</stdout>\n<stderr>\n");
+    try content.appendNTimes(alloc, 'e', 512 * 1024);
+    try content.appendSlice(alloc, "\n</stderr>\n");
+    var reader = try testCommandResultReader(alloc, content.items);
+    defer reader.deinit();
+
+    const before = test_cursor_find_steps;
+    const ranges = try commandResultBodyRanges(alloc, &reader, null);
+    const steps = test_cursor_find_steps - before;
+    errdefer std.debug.print("{d} steps for {d} bytes\n", .{ steps, content.items.len });
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    const stdout_start = "exit_code=0\n<stdout>\n".len;
+    const stdout_end = stdout_start + 512 * 1024;
+    const stderr_start = stdout_end + "\n</stdout>\n<stderr>\n".len;
+    try std.testing.expectEqual(CommandBodyRange{ .stream = .stdout, .start = stdout_start, .end = stdout_end }, ranges.items[0]);
+    try std.testing.expectEqual(CommandBodyRange{ .stream = .stderr, .start = stderr_start, .end = stderr_start + 512 * 1024 }, ranges.items[1]);
+    // A step reads a window of `build_checkpoint.work_quota` bytes, less a
+    // tag's length where it moves on.
+    try std.testing.expect(steps <= content.items.len / (build_checkpoint.work_quota / 2) + 8);
+}
+
 test "paged command result removes an envelope split across source pages" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5117,6 +5188,11 @@ const CommandBodyRange = struct {
     end: usize,
 };
 
+/// How many steps `PagedReaderCursor.findFrom` took in tests, so a test can
+/// pin that it reads a window at a time, not a byte, without reading a clock
+/// (`RULES.md` R7.3).
+threadlocal var test_cursor_find_steps: usize = 0;
+
 const PagedReaderCursor = struct {
     reader: *StoredResultReader,
     checkpoint: ?*BuildCheckpoint,
@@ -5148,6 +5224,12 @@ const PagedReaderCursor = struct {
         return true;
     }
 
+    /// The offset of the first `needle` at or after `start`, or null. Each
+    /// step looks through a window of at most `build_checkpoint.work_quota`
+    /// bytes of the page, and the bytes it steps over count as work, so a
+    /// pending key stops it (R2.1). A needle can start in a window's last
+    /// bytes and end past it, so the next step starts there, in a page that
+    /// holds the whole needle.
     fn findFrom(
         self: *PagedReaderCursor,
         alloc: Allocator,
@@ -5155,10 +5237,30 @@ const PagedReaderCursor = struct {
         needle: []const u8,
     ) !?usize {
         if (needle.len == 0) return start;
+        const size = self.reader.size();
+        const window_bytes = @max(build_checkpoint.work_quota, needle.len);
         var offset = start;
-        while (offset < self.reader.size()) : (offset += 1) {
-            try build_checkpoint.tick(self.checkpoint);
-            if (try self.startsWithAt(alloc, offset, needle)) return offset;
+        while (offset < size) {
+            if (builtin.is_test) test_cursor_find_steps += 1;
+            try self.ensurePage(alloc, offset);
+            const page_end = self.page_start + self.page.?.len;
+            if (page_end - offset < needle.len and page_end < size) try self.loadPage(alloc, offset);
+            const page = self.page.?;
+            const local = offset - self.page_start;
+            const window = page[local..@min(page.len, local + window_bytes)];
+            if (std.mem.find(u8, window, needle)) |found| {
+                try build_checkpoint.consume(self.checkpoint, found + 1);
+                return offset + found;
+            }
+            if (offset + window.len == size) {
+                try build_checkpoint.consume(self.checkpoint, window.len);
+                return null;
+            }
+            // Only a page cut short by the reader ends before the needle fits.
+            if (window.len < needle.len) return error.UnexpectedEndOfResult;
+            const next = offset + window.len - (needle.len - 1);
+            try build_checkpoint.consume(self.checkpoint, next - offset);
+            offset = next;
         }
         return null;
     }
@@ -5166,6 +5268,13 @@ const PagedReaderCursor = struct {
     fn ensurePage(self: *PagedReaderCursor, alloc: Allocator, offset: usize) !void {
         if (self.page) |page| {
             if (offset >= self.page_start and offset < self.page_start + page.len) return;
+        }
+        try self.loadPage(alloc, offset);
+    }
+
+    /// Reads the page that starts at `offset`, in place of the one it holds.
+    fn loadPage(self: *PagedReaderCursor, alloc: Allocator, offset: usize) !void {
+        if (self.page) |page| {
             alloc.free(page);
             self.page = null;
         }
@@ -5194,11 +5303,16 @@ const CommandBodyRanges = struct {
     }
 };
 
+/// How many times `commandResultBodyRanges` scanned a stored result in tests,
+/// so a test can pin that one Ctrl+O pass scans it once (FXC-4326).
+threadlocal var test_command_body_scans: usize = 0;
+
 fn commandResultBodyRanges(
     alloc: Allocator,
     reader: *StoredResultReader,
     checkpoint: ?*BuildCheckpoint,
 ) !CommandBodyRanges {
+    if (builtin.is_test) test_command_body_scans += 1;
     var cursor = PagedReaderCursor{ .reader = reader, .checkpoint = checkpoint };
     defer cursor.deinit(alloc);
 
@@ -5298,15 +5412,29 @@ const CommandFrameReader = union(enum) {
     replay: command_replay_store.Reader,
     ranged: RangedCommandFrameReader,
 
+    /// Opens `stored`. A command result's bodies come from `known_ranges`
+    /// when a reader of the same result found them already (`bodyRanges`),
+    /// since the scan reads the whole result (FXC-4326), and from a scan of
+    /// its own otherwise.
     fn init(
         alloc: Allocator,
         capability: ?*session_child_store.SessionChildCapability,
         stored: StoredResult,
+        known_ranges: ?CommandBodyRanges,
         checkpoint: ?*BuildCheckpoint,
     ) !CommandFrameReader {
         var source: CommandFrameReader = undefined;
-        try initInto(&source, alloc, capability, stored, checkpoint);
+        try initInto(&source, alloc, capability, stored, known_ranges, checkpoint);
         return source;
+    }
+
+    /// The bodies the open found in a command result or an artifact, for the
+    /// next reader of the same stored result. Null for a replay.
+    fn bodyRanges(self: *const CommandFrameReader) ?CommandBodyRanges {
+        return switch (self.*) {
+            .replay => null,
+            .ranged => |reader| reader.ranges,
+        };
     }
 
     // noinline keeps the comptime-known error returns behind a call
@@ -5317,6 +5445,7 @@ const CommandFrameReader = union(enum) {
         alloc: Allocator,
         capability: ?*session_child_store.SessionChildCapability,
         stored: StoredResult,
+        known_ranges: ?CommandBodyRanges,
         checkpoint: ?*BuildCheckpoint,
     ) !void {
         const managed = capability orelse return error.ResultHandleUnavailable;
@@ -5330,7 +5459,9 @@ const CommandFrameReader = union(enum) {
                 var reader = try openStoredResultReader(alloc, capability, stored);
                 errdefer reader.deinit();
                 var ranges = CommandBodyRanges{};
-                if (stored.kind == .command_result) {
+                if (known_ranges) |known| {
+                    ranges = known;
+                } else if (stored.kind == .command_result) {
                     ranges = try commandResultBodyRanges(alloc, &reader, checkpoint);
                 } else {
                     ranges.append(.{
@@ -5402,7 +5533,7 @@ fn appendBoundedCommandSource(
     defer alloc.free(scratch);
     var scratch_alloc = std.heap.FixedBufferAllocator.init(scratch);
 
-    var source = try CommandFrameReader.init(alloc, capability, stored, walker.build_checkpoint);
+    var source = try CommandFrameReader.init(alloc, capability, stored, null, walker.build_checkpoint);
     defer source.deinit();
     var output: command_output_content.CanonicalOutput = .{};
     defer output.deinit(scratch_alloc.allocator());
@@ -6697,6 +6828,44 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
     }
 }
 
+// FXC-4328: the Ctrl+O build reflowed a diff and wrapped a notice's gray rows
+// with no checkpoint, so a pending key waited for a large one (R2.1).
+test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a notice's rows" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More diff lines, and more bytes of notice, than the checkpoint's work
+    // between two polls.
+    var diff: std.ArrayList(u8) = .empty;
+    defer diff.deinit(alloc);
+    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (0..4096) |index| try body.print(alloc, "word {d} ", .{index});
+    const Case = enum { diff, notice };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        const entries = [_]transcript_blocks.TranscriptEntry{switch (case) {
+            .diff => .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = diff.items, .class = .diff_block } },
+            .notice => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = body.items, .visibility = .compact_and_full } },
+        }};
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const result = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint);
+        if (result) |projection| {
+            var owned = projection;
+            owned.deinit(alloc);
+        } else |_| {}
+        try std.testing.expectError(error.InputPending, result);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
 // FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
 // visible unit starts a new one, so the two rows a paged record holds can each
 // be nearly 20 KiB at 80 columns, and their render went on with no checkpoint.
@@ -7083,7 +7252,7 @@ const TaggedCommandRun = struct {
 
 /// The most bytes a reader decodes between two takes, so the bytes it takes
 /// count as work at least once for each checkpoint quota (R2.1).
-const command_record_piece_bytes: usize = 4096;
+const command_record_piece_bytes: usize = build_checkpoint.work_quota;
 
 /// The first bytes of `run` that one decode takes: through its first line
 /// end, since a record ends only there, and at most
@@ -7104,10 +7273,11 @@ const CommandByteReader = struct {
         alloc: Allocator,
         capability: ?*session_child_store.SessionChildCapability,
         stored: StoredResult,
+        known_ranges: ?CommandBodyRanges,
         checkpoint: ?*BuildCheckpoint,
     ) !CommandByteReader {
         return .{
-            .source = try CommandFrameReader.init(alloc, capability, stored, checkpoint),
+            .source = try CommandFrameReader.init(alloc, capability, stored, known_ranges, checkpoint),
             .checkpoint = checkpoint,
         };
     }
@@ -7179,7 +7349,7 @@ const RecordOrderReader = struct {
         stored: StoredResult,
         checkpoint: ?*BuildCheckpoint,
     ) !RecordOrderReader {
-        return .{ .bytes = try CommandByteReader.init(alloc, capability, stored, checkpoint) };
+        return .{ .bytes = try CommandByteReader.init(alloc, capability, stored, null, checkpoint) };
     }
 
     fn deinit(self: *RecordOrderReader, alloc: Allocator) void {
@@ -7264,12 +7434,13 @@ const StreamGenerationReader = struct {
         alloc: Allocator,
         capability: ?*session_child_store.SessionChildCapability,
         stored: StoredResult,
+        known_ranges: ?CommandBodyRanges,
         stream: command_output_content.Stream,
         checkpoint: ?*BuildCheckpoint,
     ) !StreamGenerationReader {
         return .{
             .stream = stream,
-            .bytes = try CommandByteReader.init(alloc, capability, stored, checkpoint),
+            .bytes = try CommandByteReader.init(alloc, capability, stored, known_ranges, checkpoint),
         };
     }
 
@@ -7356,13 +7527,14 @@ const StreamProjectionReader = struct {
         alloc: Allocator,
         capability: ?*session_child_store.SessionChildCapability,
         stored: StoredResult,
+        known_ranges: ?CommandBodyRanges,
         stream: command_output_content.Stream,
         walker: *ProjectionRowWalker,
         styles: transcript_blocks.Styles,
     ) !StreamProjectionReader {
         return .{
             .stream = stream,
-            .bytes = try CommandByteReader.init(alloc, capability, stored, walker.build_checkpoint),
+            .bytes = try CommandByteReader.init(alloc, capability, stored, known_ranges, walker.build_checkpoint),
             .projector = .{ .walker = walker, .styles = styles },
         };
     }
@@ -7612,13 +7784,111 @@ test "the Ctrl+O command readers poll for input once for each 4 KiB that they re
         const capability, const stored = fixture.source(which);
         var probe = PendingAtPollProbe{ .at = std.math.maxInt(usize) };
         var checkpoint = BuildCheckpoint.init(&probe, PendingAtPollProbe.pending);
-        var reader = try StreamGenerationReader.init(alloc, capability, stored, .stdout, &checkpoint);
+        var reader = try StreamGenerationReader.init(alloc, capability, stored, null, .stdout, &checkpoint);
         defer reader.deinit(alloc);
         const opened = probe.polls;
         while (try reader.nextRecord(alloc)) |_| {}
         const polls = probe.polls - opened;
         errdefer std.debug.print("{d} polls for {d} bytes\n", .{ polls, text.items.len });
         try std.testing.expect(polls + 1 >= text.items.len / 4096);
+    }
+}
+
+// From #6100's gate (FXC-4326): the poll test read only stdout, so a reader
+// that skipped the other stream's runs without counting them as work passed
+// every test. A reader of one stream reads the other's bytes too, and skips
+// them, so a pending key must stop it there (R2.1).
+test "a pending key stops a Ctrl+O command reader while it skips the other stream's runs" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More of the other stream than the work between two polls, written in
+    // chunks of 4 KiB, and a short record of the reader's own stream.
+    const long = try alloc.alloc(u8, 256 * 1024);
+    defer alloc.free(long);
+    @memset(long, 'x');
+    long[long.len - 1] = '\n';
+    for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
+        const other: command_output_content.Stream = if (stream == .stdout) .stderr else .stdout;
+        var chunks: std.ArrayList(CommandReaderFixture.Chunk) = .empty;
+        defer chunks.deinit(alloc);
+        var at: usize = 0;
+        while (at < long.len) : (at += 4096) try chunks.append(alloc, .{ .stream = other, .bytes = long[at..@min(at + 4096, long.len)] });
+        try chunks.append(alloc, .{ .stream = stream, .bytes = "short\n" });
+        const fixture = try CommandReaderFixture.init(alloc, chunks.items);
+        defer fixture.deinit(alloc);
+        for (std.enums.values(CommandReaderFixture.Source)) |which| {
+            errdefer std.debug.print("source {t}, {t} reader\n", .{ which, stream });
+            const capability, const stored = fixture.source(which);
+            // The readers under test take the bodies that a first reader
+            // found, as in a Ctrl+O pass, so no scan of their own polls.
+            var first = try CommandByteReader.init(alloc, capability, stored, null, null);
+            defer first.deinit(alloc);
+            const known = first.source.bodyRanges();
+            {
+                var probe = PendingInputProbe{};
+                var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+                var reader = try StreamGenerationReader.init(alloc, capability, stored, known, stream, &checkpoint);
+                defer reader.deinit(alloc);
+                // Its own record is 6 bytes, so only the skip can poll.
+                const stopped: anyerror!void = while (true) {
+                    const record = reader.nextRecord(alloc) catch |err| break err;
+                    if (record == null) break {};
+                };
+                try std.testing.expectError(error.InputPending, stopped);
+            }
+            {
+                var probe = PendingInputProbe{};
+                var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+                // Nothing draws, so the walker counts no rows as work.
+                var walker = ProjectionRowWalker.initMeasure(80, &checkpoint);
+                var reader = try StreamProjectionReader.init(alloc, capability, stored, known, stream, &walker, plain);
+                defer reader.deinit(alloc);
+                const stopped: anyerror!void = while (true) {
+                    reader.projectNext(alloc, .{ .final_generation = 0, .valid = true }, false) catch |err| break err;
+                };
+                try std.testing.expectError(error.InputPending, stopped);
+            }
+        }
+    }
+}
+
+// FXC-4326: each of the five readers of a Ctrl+O pass scanned a command
+// result's envelope for its bodies when it opened, about 6 ms for each MiB in
+// a release build, so one pass read the whole result five times more.
+test "a Ctrl+O pass scans a command result for its bodies once, and draws the rows it drew" {
+    const alloc = std.testing.allocator;
+    const chunks = [_]CommandReaderFixture.Chunk{
+        .{ .stream = .stdout, .bytes = "out 1\n" },
+        .{ .stream = .stderr, .bytes = "err 1\n" },
+        .{ .stream = .stdout, .bytes = "out 2 with\ta tab and words that wrap\n" },
+        .{ .stream = .stderr, .bytes = "err 2 \u{65e5}\u{301}\r progress\n" },
+        .{ .stream = .stdout, .bytes = "out 3 with no line break" },
+    };
+    const fixture = try CommandReaderFixture.init(alloc, &chunks);
+    defer fixture.deinit(alloc);
+    const capability, const stored = fixture.source(.result);
+    for ([_]u16{ 7, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        var merged = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer merged.deinit();
+        const before = test_command_body_scans;
+        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored);
+        try std.testing.expectEqual(@as(usize, 1), test_command_body_scans - before);
+        // The bounded source reads the same envelope whole, with one scan.
+        var bounded = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer bounded.deinit();
+        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != null);
+        const merged_rows = try merged.toOwnedSlice();
+        defer alloc.free(merged_rows);
+        const bounded_rows = try bounded.toOwnedSlice();
+        defer alloc.free(bounded_rows);
+        try std.testing.expectEqualStrings(bounded_rows, merged_rows);
     }
 }
 
@@ -7642,6 +7912,44 @@ test "the Ctrl+O command readers draw a cut escape at a record's end" {
 // FXC-4309: the readers take runs now, and a record still ends where it ended
 // when they took one byte at a time: at a line end, in the stream it is in,
 // whether a replay page, a stored result's page, or a frame cuts it.
+// From #6100's review (FXC-4361): a piece of control bytes decodes to text
+// four to eight times its size, more than the projection sink holds, which it
+// hands on in parts. Nothing tested that it loses none of it.
+test "a Ctrl+O command reader hands on all of a piece that decodes to more text than its sink holds" {
+    const alloc = std.testing.allocator;
+    // A NUL draws as `\x00`, a C1 control as `\u{0085}`, and a byte that is
+    // no UTF-8 as `\xff`: 2,000 bytes in one piece draw about 8,000.
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    for (0..1500) |index| try line.appendSlice(alloc, switch (index % 3) {
+        0 => "\x00",
+        1 => "\xc2\x85",
+        else => "\xff",
+    });
+    try line.appendSlice(alloc, "\nnext line\n");
+    try std.testing.expect(line.items.len <= command_record_piece_bytes);
+    const chunks = [_]CommandReaderFixture.Chunk{.{ .stream = .stdout, .bytes = line.items }};
+    const fixture = try CommandReaderFixture.init(alloc, &chunks);
+    defer fixture.deinit(alloc);
+    for (std.enums.values(CommandReaderFixture.Source)) |which| for ([_]u16{ 7, 80 }) |cols| {
+        errdefer std.debug.print("source {t}, {d} columns\n", .{ which, cols });
+        const capability, const stored = fixture.source(which);
+        var merged = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer merged.deinit();
+        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored);
+        // The bounded source decodes the record whole, past any sink.
+        var bounded = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer bounded.deinit();
+        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != null);
+        const merged_rows = try merged.toOwnedSlice();
+        defer alloc.free(merged_rows);
+        const bounded_rows = try bounded.toOwnedSlice();
+        defer alloc.free(bounded_rows);
+        try std.testing.expect(bounded_rows.len > command_record_piece_bytes);
+        try std.testing.expectEqualStrings(bounded_rows, merged_rows);
+    };
+}
+
 test "the Ctrl+O command readers draw the same rows from runs as from one byte at a time" {
     const alloc = std.testing.allocator;
     defer test_command_reader_one_byte = false;
@@ -7698,16 +8006,19 @@ fn appendMergedCommandSource(
 ) !bool {
     var order = try RecordOrderReader.init(alloc, capability, stored, walker.build_checkpoint);
     defer order.deinit(alloc);
+    // The first open found where a command result's bodies are, and the other
+    // readers take them from it rather than scan the whole result again.
+    const body_ranges = order.bytes.source.bodyRanges();
     // Each reader holds an open file, and the next one's open can fail, so
     // each takes its own defer as soon as it opens (FXC-4151).
-    var stdout_generation = try StreamGenerationReader.init(alloc, capability, stored, .stdout, walker.build_checkpoint);
+    var stdout_generation = try StreamGenerationReader.init(alloc, capability, stored, body_ranges, .stdout, walker.build_checkpoint);
     defer stdout_generation.deinit(alloc);
-    var stderr_generation = try StreamGenerationReader.init(alloc, capability, stored, .stderr, walker.build_checkpoint);
+    var stderr_generation = try StreamGenerationReader.init(alloc, capability, stored, body_ranges, .stderr, walker.build_checkpoint);
     defer stderr_generation.deinit(alloc);
     const generations = [2]*StreamGenerationReader{ &stdout_generation, &stderr_generation };
-    var stdout_projection = try StreamProjectionReader.init(alloc, capability, stored, .stdout, walker, styles);
+    var stdout_projection = try StreamProjectionReader.init(alloc, capability, stored, body_ranges, .stdout, walker, styles);
     defer stdout_projection.deinit(alloc);
-    var stderr_projection = try StreamProjectionReader.init(alloc, capability, stored, .stderr, walker, styles);
+    var stderr_projection = try StreamProjectionReader.init(alloc, capability, stored, body_ranges, .stderr, walker, styles);
     defer stderr_projection.deinit(alloc);
     const projections = [2]*StreamProjectionReader{ &stdout_projection, &stderr_projection };
 
@@ -8705,7 +9016,7 @@ const ProjectionComposeContext = struct {
     ) !bool {
         const self = fromOpaque(context);
         if (self.diffForEntry(entry)) |diff| {
-            const reflowed = try transcript_blocks.reflowDiffBlock(self.alloc, diff, self.cols);
+            const reflowed = try transcript_blocks.reflowDiffBlockInterruptible(self.alloc, diff, self.cols, self.checkpoint);
             defer self.alloc.free(reflowed);
             try out.writer.writeAll(reflowed);
             return std.mem.endsWith(u8, reflowed, "\n");
@@ -8821,7 +9132,7 @@ const ProjectionComposeContext = struct {
     /// Word-wraps `text` to the screen, later rows under the detail indent,
     /// each row gray on its own.
     fn appendGrayRows(self: *ProjectionComposeContext, out: *std.Io.Writer.Allocating, text: []const u8) !void {
-        const wrapped = try transcript_blocks.wrapFullToolStatus(self.alloc, text, self.cols, detail_indent);
+        const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(self.alloc, text, self.cols, detail_indent, self.checkpoint);
         defer self.alloc.free(wrapped);
         const styles = self.builder.styles();
         var rows = std.mem.splitScalar(u8, wrapped, '\n');
