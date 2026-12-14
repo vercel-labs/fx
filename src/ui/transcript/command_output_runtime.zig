@@ -1376,6 +1376,7 @@ pub fn trimRetainedCommandOutputLine(
             var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
             alloc.free(raw.bytes);
             raw.bytes = bytes;
+            if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
             raw.class = .command_output;
             empty_anchor_bytes = null;
             block.pruned_ranges.appendAssumeCapacity(.{
