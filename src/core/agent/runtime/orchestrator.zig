@@ -51,6 +51,7 @@ const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
+const pathing = @import("../../workspace/pathing.zig");
 const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -947,6 +948,9 @@ const StepCancel = struct {
         partial_assistant: *[]const u8,
         checkpoint: SteeredWaitCheckpoint,
     ) !ResendWait {
+        // No tool call of the failed attempt runs, so the person's message
+        // ends the wait at once, also after the attempt streamed one.
+        runtime_assistant_stream.endToolsPhase(stream_ctx);
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
@@ -4991,6 +4995,57 @@ test "a file the gather took that a stale saved note covers is checked against t
     try std.testing.expectEqual(@as(u64, 7), heldForCheck(local_seed, true, null).stamp);
 }
 
+/// A host whose reads count, and fail for `broken`.
+const SeedHost = struct {
+    var reads: usize = 0;
+    const broken = "/workspace/broken/AGENTS.md";
+
+    fn read(alloc: Allocator, path: []const u8, max_bytes: usize) context_contract.InstructionFileError!?context_contract.InstructionFile {
+        _ = max_bytes;
+        reads += 1;
+        if (std.mem.eql(u8, path, broken)) return error.Unreadable;
+        return .{ .bytes = try alloc.dupe(u8, "rules"), .total_bytes = 5 };
+    }
+
+    const files = context_contract.InstructionFiles{ .host = .{
+        .home = "/home/visitor",
+        .reader = .{ .read_fn = read, .max_read_bytes = 1024 },
+    } };
+};
+
+/// Refuses every read.
+fn refuseEveryRead(_: *anyopaque, _: []const u8) bool {
+    return false;
+}
+
+test "a saved note's file that the read policy refuses is not read, and one that cannot be read stays delivered" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    SeedHost.reads = 0;
+    var context: u8 = 0;
+    const guard: NoteSourceGuard = .{
+        .workspace_root = "/workspace",
+        .read_policy = .{ .context = &context, .allows = refuseEveryRead },
+    };
+    var sources = [_]types.ContextNoteSource{
+        .{ .path = "/other/AGENTS.md", .stamp = 7 },
+        .{ .path = SeedHost.broken, .stamp = 9 },
+    };
+    var notes = [_]types.PersistedContextNote{.{ .text = @constCast("note"), .after_tool_step_count = 0, .sources = &sources }};
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteSources(arena, &state, &replaced, null, &note_stamps, SeedHost.files, guard, &notes);
+
+    // Only the file inside the workspace was read, and its failed read did
+    // not make it look gone.
+    try std.testing.expectEqual(@as(usize, 1), SeedHost.reads);
+    try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings(SeedHost.broken, state.delivered_sources.items[0]);
+}
+
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
     for (note_stamps) |entry| {
         if (std.mem.eql(u8, entry.path, path)) return entry.stamp;
@@ -5019,6 +5074,7 @@ fn seedNoteDeliveredSources(
     remindable: *std.ArrayList([]const u8),
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
     history: []const types.HistoryTurn,
     recovery: ?types.ExecutionMemory,
 ) Allocator.Error!void {
@@ -5028,10 +5084,32 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, guard, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, guard, execution.context_notes);
 }
+
+/// What a turn may learn about a file that a saved note names (D93).
+const NoteSourceGuard = struct {
+    workspace_root: []const u8,
+    read_policy: ?context_contract.InstructionReadPolicy = null,
+    /// The files the instructions carry; a note on one is checked like the
+    /// instructions are, whatever the read policy says.
+    session_start: []const context_contract.RuleStamp = &.{},
+
+    /// Whether fx may stamp `path`, as a rule update would: not when a
+    /// symlink replaced a folder on its path, nor outside the workspace
+    /// where the read policy refuses it, which judges a gone file by its path.
+    fn mayStamp(self: NoteSourceGuard, arena: Allocator, files: context_contract.InstructionFiles, path: []const u8) Allocator.Error!bool {
+        if (files == .filesystem and !try context_contract.folderStillCanonical(arena, path)) return false;
+        if (pathing.pathInside(self.workspace_root, path)) return true;
+        for (self.session_start) |entry| {
+            if (std.mem.eql(u8, entry.path, path)) return true;
+        }
+        const policy = self.read_policy orelse return false;
+        return policy.allows(policy.context, path);
+    }
+};
 
 fn seedNoteSources(
     arena: Allocator,
@@ -5040,11 +5118,20 @@ fn seedNoteSources(
     remindable: ?*std.ArrayList([]const u8),
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
     for (notes) |note| for (note.sources) |source| {
         try putNoteStamp(arena, note_stamps, source);
-        const current = instruction_files.sourceStamp(arena, source.path);
+        if (!try guard.mayStamp(arena, instruction_files, source.path)) {
+            debug_trace.logf("context", "context note source not checked: fx may not read it path={s}", .{source.path});
+            continue;
+        }
+        // A file fx cannot stamp keeps what the note says of it.
+        const current = instruction_files.sourceStampChecked(arena, source.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => source.stamp,
+        };
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
                 if (current == 0) "missing" else "changed",
@@ -6227,7 +6314,9 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
         });
         return;
     };
-    record(deps.ctx, usage) catch |err| {
+    // A ping is not yet tied to a request, so it counts in the session's
+    // totals only.
+    record(deps.ctx, .{ .usage = usage }) catch |err| {
         debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
     };
 }
@@ -11750,22 +11839,6 @@ fn processQueuedPromptLoop(
     var remind_sources: std.ArrayList([]const u8) = .empty;
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    // Without a registry the gate never runs, so nothing is seeded.
-    if (deps.context_enabled) if (deps.context_registry) |registry| try seedNoteDeliveredSources(
-        arena,
-        &context_delivery_state,
-        &replaced_note_sources,
-        &remind_sources,
-        &note_stamps,
-        registry.instruction_files,
-        job.history,
-        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
-    );
-    // Notes the gate queued during a step; they join the turn at the next
-    // step boundary.
-    var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
-    // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
-    var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -11774,6 +11847,27 @@ fn processQueuedPromptLoop(
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
     };
+    // Without a registry the gate never runs, so nothing is seeded.
+    if (deps.context_enabled) if (deps.context_registry) |registry| try seedNoteDeliveredSources(
+        arena,
+        &context_delivery_state,
+        &replaced_note_sources,
+        &remind_sources,
+        &note_stamps,
+        registry.instruction_files,
+        .{
+            .workspace_root = config.workspace_root,
+            .read_policy = instruction_read_check.policy(),
+            .session_start = job.context_snapshot.rule_stamps,
+        },
+        job.history,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
+    );
+    // Notes the gate queued during a step; they join the turn at the next
+    // step boundary.
+    var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
+    // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
+    var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -13451,7 +13545,11 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                if (deps.record_usage) |record| record(deps.ctx, completion.usage) catch |err| {
+                if (deps.record_usage) |record| record(deps.ctx, .{ .usage = completion.usage, .source = .{
+                    .provider = job.provider.label(),
+                    .billing = types.billingOf(job.credential_source),
+                    .request_id = completion.generation_id,
+                } }) catch |err| {
                     debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
                 };
                 armCacheWarming(deps, .{
@@ -15016,6 +15114,10 @@ fn processQueuedPromptLoop(
         }
 
         if (completion.tool_calls.len == 0) {
+            // No tool runs here, also when the provider ran one, so a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             // This reply finishes an answer that cut replies began, so the
             // turn's text is every part of it.
             const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix);
@@ -18126,6 +18228,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_reply) |raw_final| {
+            // The provider ran every tool call, so none runs here: a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 
