@@ -683,7 +683,13 @@ pub fn Bindings(comptime App: type) type {
                 mode,
                 expected_account_id,
                 rejected_token,
-            )) orelse return null;
+            )) orelse {
+                // The chat's own key holds no login, or still the one the
+                // provider refused; another key's login, such as one saved
+                // before its team is chosen, stays that key's.
+                if (mode == .stored) debug_trace.logf("auth", "stored login not taken source={t} reason=nothing_new_for_chat_key key_bytes={d}", .{ source, if (chat_key.slice()) |key| key.len else 0 });
+                return null;
+            };
             var owns_refreshed = true;
             defer if (owns_refreshed) refreshed.deinit(std.heap.c_allocator);
             // This session's own sign-in saved this login before its team is

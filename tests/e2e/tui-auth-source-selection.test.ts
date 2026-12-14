@@ -6211,32 +6211,33 @@ tmuxTest(
 // a Vercel sign-in. The fork on screen signs out of its fx login, which leaves
 // no selection, and another fx session then saves another Vercel account's
 // login before its team is chosen. That login names no team, and nothing ties
-// it to the hidden turn, so the turn never sends it with its own team.
-tmuxTest(
-  "a hidden turn waiting for a Vercel sign-in never sends another account's login that names no team, after the fork on screen signed out",
-  async () => {
-    const tracePath = await openForkQuestionOverSignInWait("fx-tui-fork-teamless-login-", {
-      env: { FX_TRACE_SCOPES: "input,auth,host,recovery,gateway" },
-    });
-    await session.sendKeys("n");
-    await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"), TIMEOUT);
-    await waitForTrace(tracePath, "instance_launched");
-    await session.sendKeys("Escape");
-    await session.waitForPane((pane) => !pane.includes("Vercel team · Search:") && pane.includes("fx 2/2"), TIMEOUT);
-    await session.sendKeys("C-u");
-    await session.sendText("/logout vercel");
-    await session.waitForText("Signed out of fx.", TIMEOUT);
-    await session.waitForComposer(TIMEOUT);
+// it to the hidden turn, so the turn never sends it with its own team. A new
+// fx files it in the login store under the key of no team, which the hidden
+// turn's key is not; an old fx saves its one-login record, which the hidden
+// turn's next read moves into the store the same way.
+for (const saver of ["new", "old"] as const) {
+  tmuxTest(
+    saver === "new"
+      ? "a hidden turn waiting for a Vercel sign-in never sends another account's login that names no team, after the fork on screen signed out"
+      : "a hidden turn waiting for a Vercel sign-in never sends another account's login that names no team that an old fx saved, after the fork on screen signed out",
+    async () => {
+      const tracePath = await openForkQuestionOverSignInWait("fx-tui-fork-teamless-login-", {
+        env: { FX_TRACE_SCOPES: "input,auth,host,recovery,gateway" },
+      });
+      await session.sendKeys("n");
+      await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"), TIMEOUT);
+      await waitForTrace(tracePath, "instance_launched");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Vercel team · Search:") && pane.includes("fx 2/2"), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.sendText("/logout vercel");
+      await session.waitForText("Signed out of fx.", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
 
-    // Another fx session signs in to another Vercel account and saves the
-    // login before the person chooses a team there.
-    const otherToken = "other-account-teamless-token";
-    const authPath = join(home!, ".fx", "auth.json");
-    const traceBeforeSave = readFileSync(tracePath, "utf8").length;
-    writeFileSync(
-      authPath,
-      JSON.stringify({
-        version: 1,
+      // Another fx session signs in to another Vercel account and saves the
+      // login before the person chooses a team there.
+      const otherToken = "other-account-teamless-token";
+      const otherLogin = {
         issuer: oauth!.issuerUrl,
         client_id: "test-client",
         access_token: otherToken,
@@ -6244,29 +6245,40 @@ tmuxTest(
         expires_at_ms: Date.now() + 60 * 60 * 1000,
         scope: "openid",
         token_type: "Bearer",
-      }) + "\n",
-      { mode: 0o600 },
-    );
-    chmodSync(authPath, 0o600);
+      };
+      const traceBeforeSave = readFileSync(tracePath, "utf8").length;
+      if (saver === "new") {
+        expect(signInKeyedFxLogin(home!, otherLogin)).toBe("_");
+      } else {
+        const authPath = join(home!, ".fx", "auth.json");
+        writeFileSync(authPath, JSON.stringify({ version: 1, ...otherLogin }) + "\n", { mode: 0o600 });
+        chmodSync(authPath, 0o600);
+      }
 
-    // The hidden turn's watch reads the saved login about once a second.
-    // It either refuses it or sends it; both end the wait.
-    const traceSinceSave = () => readFileSync(tracePath, "utf8").slice(traceBeforeSave);
-    const sentOtherToken = () =>
-      gateway!.requests
-        .filter((request) => request.headers.get("authorization") === `Bearer ${otherToken}`)
-        .map((request) => ({ team: request.headers.get("x-vercel-ai-gateway-team"), waitedTurn: request.body.includes("FORK_SIGN_IN_CHILD_DONE") }));
-    const refused = /event=credential_refresh_failed .*source=fx_login mode=stored err=CredentialAuthorityChanged/;
-    await waitUntil(() => refused.test(traceSinceSave()) || sentOtherToken().length > 0, "the hidden turn's check of the saved login");
-    expect(sentOtherToken()).toEqual([]);
-    expect(traceSinceSave()).toMatch(refused);
-    expect(traceSinceSave()).not.toContain("signed in; continuing the waiting request");
-    expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
-    expect(session.isAlive()).toBe(true);
-    expect(readFileSync(stderrPath, "utf8")).toBe("");
-  },
-  60_000,
-);
+      // The hidden turn's watch reads its own key's login about once a
+      // second. It finds nothing new there, refuses the other login, or sends
+      // it; two reads that find nothing new, after the save, end the wait too.
+      const traceSinceSave = () => readFileSync(tracePath, "utf8").slice(traceBeforeSave);
+      const sentOtherToken = () =>
+        gateway!.requests
+          .filter((request) => request.headers.get("authorization") === `Bearer ${otherToken}`)
+          .map((request) => ({ team: request.headers.get("x-vercel-ai-gateway-team"), waitedTurn: request.body.includes("FORK_SIGN_IN_CHILD_DONE") }));
+      const refused = /event=credential_refresh_failed .*source=fx_login mode=stored err=CredentialAuthorityChanged/;
+      const notTaken = /stored login not taken source=fx_login reason=nothing_new_for_chat_key key_bytes=[1-9]/g;
+      const checked = () => refused.test(traceSinceSave()) || (traceSinceSave().match(notTaken)?.length ?? 0) >= 2;
+      await waitUntil(() => checked() || sentOtherToken().length > 0, "the hidden turn's check of the saved login");
+      expect(sentOtherToken()).toEqual([]);
+      expect(checked()).toBe(true);
+      if (saver === "old") expect(traceSinceSave()).toContain("old login moved to the login store");
+      expect(storedKeyedFxLogin(home!)?.access_token).toBe(otherToken);
+      expect(traceSinceSave()).not.toContain("signed in; continuing the waiting request");
+      expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+}
 
 /** Opens the agent list, checks that it shows both instances, and closes it. */
 async function expectBothInstancesListed(): Promise<void> {
