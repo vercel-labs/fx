@@ -63,10 +63,18 @@ export const AUTO_EXA_SERIALIZED_TOOL_NAMES = DEFAULT_SERIALIZED_BUILTIN_NAMES.m
   (name) => (name === "web_search" ? "exa_search" : name),
 );
 
-// Durable-only tools are capability-gated on a writable session. Process-local
-// shell actions remain available without a session store.
-export const AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES =
+// An agent whose questions no one can answer, such as an ACP client that
+// shows no forms, is not offered ask_user_question.
+export const AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES =
   AUTO_EXA_SERIALIZED_TOOL_NAMES.filter((name) =>
+    name !== "ask_user_question"
+  );
+
+// Durable-only tools are capability-gated on a writable session. Process-local
+// shell actions remain available without a session store. fx ask has no one
+// to answer a question.
+export const AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES =
+  AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES.filter((name) =>
     name !== "subagent"
   );
 

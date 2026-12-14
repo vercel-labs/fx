@@ -400,11 +400,20 @@ pub const DispatchContext = struct {
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
+/// It returns one answer for each question, owned by the allocator it is
+/// given, or null when the user dismissed the questions.
 pub const AskQuestionBatchFn = *const fn (
     ?*anyopaque,
     Allocator,
     []const core_types.QuestionBatchEntry,
 ) anyerror!?[][]u8;
+
+/// A host's own way to put ask_user_question's questions to the user, such
+/// as an ACP client's form.
+pub const QuestionAsker = struct {
+    ctx: *anyopaque,
+    ask: AskQuestionBatchFn,
+};
 
 /// Function pointer used to override permission decisions in tests and callers.
 pub const PermissionDecider = *const fn (*const Tool, ToolInput, DispatchContext) permission_gate.Decision;

@@ -712,7 +712,9 @@ async function compactedRuleAfterAnswers(answers: string, quoted: string): Promi
   try {
     // The prompt holds none of the quoted words.
     const id: string = (await ask([], "seed", "Handle the release question.")).session_id;
-    // The question's saved result, as a blob the log names by its digest.
+    // The question's saved result, as a blob the log names by its digest. fx
+    // ask has no one to answer it, so the result becomes the success that a
+    // person's answer leaves.
     const bytes = Buffer.from(answers, "utf8");
     const digest = createHash("sha256").update(bytes).digest("hex");
     writeFileSync(join(sessionDir(home, id), "blobs", digest), bytes);
@@ -720,7 +722,8 @@ async function compactedRuleAfterAnswers(answers: string, quoted: string): Promi
     rebuildLog(home, id, (line) => {
       if (line.kind !== "item" || line.type !== "tool_result" || line.data?.tool_name !== "ask_user_question") return line;
       rewritten += 1;
-      const data = { ...line.data, artifact_ref: line.data.artifact_ref.replace(/[0-9a-f]{64}/, digest), stored_bytes: bytes.length, preview: answers };
+      expect(line.data.status).toBe("failure");
+      const data = { ...line.data, status: "success", artifact_ref: line.data.artifact_ref.replace(/[0-9a-f]{64}/, digest), stored_bytes: bytes.length, preview: answers };
       if (data.output_bytes !== undefined) data.output_bytes = bytes.length;
       return { ...line, data };
     });
