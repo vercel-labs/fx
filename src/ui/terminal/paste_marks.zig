@@ -97,19 +97,43 @@ pub var fx_ask_paste_open = std.atomic.Value(bool).init(false);
 /// ends it.
 pub var fx_ask_read_cut = std.atomic.Value(bool).init(false);
 
+/// A decision read of fx ask's stdin took part of a line whose rest no read
+/// took yet, such as a paste's line behind a forged end marker
+/// (vercel-labs/fx/228). fx ask's end reads it to its end.
+pub var fx_ask_line_open = std.atomic.Value(bool).init(false);
+
 /// Starts fx ask's paste state afresh for a run, so nothing an earlier run
 /// in the same process read carries over (vercel-labs/fx#6281 review F5).
 pub fn resetForRun() void {
     fx_ask_stdin = .{ .published = &fx_ask_paste_open };
     fx_ask_paste_open.store(false, .release);
     fx_ask_read_cut.store(false, .release);
+    fx_ask_line_open.store(false, .release);
 }
 
 /// Whether fx ask must not give its terminal back yet: a paste it read part
-/// of is still open, or a read left input that may belong to one. Then the
-/// shell would run the paste's lines (vercel-labs/fx/188). Async-signal-safe.
+/// of is still open, a read left input that may belong to one, or a decision
+/// read took part of a line. Then the shell would run the rest
+/// (vercel-labs/fx/188). Async-signal-safe.
 pub fn holdsTerminalAtExit() bool {
-    return fx_ask_paste_open.load(.acquire) or fx_ask_read_cut.load(.acquire);
+    return fx_ask_paste_open.load(.acquire) or fx_ask_read_cut.load(.acquire) or fx_ask_line_open.load(.acquire);
+}
+
+/// Feeds `bytes` to `tracker` and returns whether they leave a line open,
+/// starting from `open`: the last byte that is no marker is no line end.
+pub fn feedLine(tracker: *Tracker, bytes: []const u8, open: bool) bool {
+    var line_open = open;
+    for (bytes) |byte| {
+        if (tracker.feed(byte) != .marker) line_open = byte != '\n' and byte != '\r';
+    }
+    return line_open;
+}
+
+/// Whether bytes read through `tracker`, with `line_open` from `feedLine`,
+/// left something whose rest may still come: a paste, a line, or a marker
+/// half read.
+pub fn leftUnfinished(tracker: *const Tracker, line_open: bool) bool {
+    return tracker.inside or line_open or tracker.matched > 0;
 }
 
 /// Removes the paste markers from `line` in place and returns what is left,

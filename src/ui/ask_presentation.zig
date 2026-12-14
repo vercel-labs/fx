@@ -189,9 +189,13 @@ pub fn giveBackTerminal() void {
 /// a hang-up, or the end of the input ends it at once; after a Ctrl+C, what
 /// is queued is dropped. Never its bytes in the trace: they may be a secret.
 pub fn settleOpenPasteAtExit() void {
+    settleOpenPasteAtExitOn(std.posix.STDIN_FILENO);
+}
+
+/// `settleOpenPasteAtExit` for fx ask's input `fd`.
+pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
     if (comptime builtin.target.os.tag == .wasi) return;
     if (!paste_marks.holdsTerminalAtExit()) return;
-    const fd = std.posix.STDIN_FILENO;
     if (giveback.stop_waiting.load(.acquire)) return dropQueuedInputTraced(fd, "cancel");
     if (terminal_hangup.terminalHungUp(fd)) return;
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
@@ -209,20 +213,22 @@ pub fn settleOpenPasteAtExit() void {
     // is one, else stdout (`beginRunPasteMode`).
     const paste_fd = giveback.paste_mode_fd.load(.acquire);
     const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
-    const outcome = readOpenPasteToEnd(fd, &paste_marks.fx_ask_stdin, wake[0], &giveback.stop_waiting, notice_fd);
+    const outcome = readOpenPasteToEnd(fd, &paste_marks.fx_ask_stdin, paste_marks.fx_ask_line_open.load(.acquire), wake[0], &giveback.stop_waiting, notice_fd);
     debug_trace.logf("ask", "open paste at exit read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
-    if (outcome.end == .stopped) dropQueuedInputTraced(fd, "cancel");
+    if (outcome.end == .stopped) return dropQueuedInputTraced(fd, "cancel");
+    paste_marks.fx_ask_line_open.store(false, .release);
 }
 
 /// How a `[y/N]` prompt's read of an open paste ended.
 pub const PromptPasteEnd = enum { ended, input_gone };
 
-/// A `[y/N]` prompt outside fx ask found a paste still open: reads and drops
-/// the input through `marks` until the paste's end marker came and nothing
-/// waits, with no timer and the exit notice (vercel-labs/fx/206). The
+/// A `[y/N]` prompt outside fx ask read part of a paste or, with
+/// `line_open`, of a line: reads and drops the input through `marks` until
+/// the paste's end marker and the line's end came and nothing waits, with no
+/// timer and the exit notice (vercel-labs/fx/206, vercel-labs/fx/228). The
 /// prompt's close signals end it: their handler puts back the terminal mode
 /// saved here (`giveBackTerminal`) and ends fx. Never its bytes in the trace.
-pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker) PromptPasteEnd {
+pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, line_open: bool) PromptPasteEnd {
     if (comptime builtin.target.os.tag == .wasi) return .ended;
     const saved = io_mod.tcgetattr(fd) catch null;
     const takes_mode = saved != null and !giveback.own_mode_saved.load(.acquire);
@@ -236,7 +242,7 @@ pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker) Pro
     // Nothing sets it: a close signal ends fx through its handler instead,
     // and poll(2) skips the wake fd -1.
     const never_stops: std.atomic.Value(bool) = .init(false);
-    const outcome = readOpenPasteToEnd(fd, marks, -1, &never_stops, notice_fd);
+    const outcome = readOpenPasteToEnd(fd, marks, line_open, -1, &never_stops, notice_fd);
     debug_trace.logf("decision", "open paste at a [y/N] prompt read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
     return if (outcome.end == .input_gone) .input_gone else .ended;
 }
@@ -263,6 +269,9 @@ fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
 
 const open_paste_notice = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.\n";
 
+/// `open_paste_notice` when no paste is open but a line is.
+const open_line_notice = "Waiting for the end of a line before fx exits. Press Enter to go on.\n";
+
 const OpenPasteRead = struct {
     end: enum { ended, input_gone, stopped },
     dropped: usize = 0,
@@ -270,17 +279,21 @@ const OpenPasteRead = struct {
     waited: bool = false,
 };
 
-/// Reads `fd` through the paste tracker `marks` until no paste is open and
-/// nothing waits, waiting with no timer while a paste is open. Ends at a
-/// stop request, which `wake_fd` wakes, or when the input ends.
+/// Reads `fd` through the paste tracker `marks` until no paste, no line and
+/// no marker is left unfinished and nothing waits, waiting with no timer
+/// while one is (`paste_marks.leftUnfinished`). `line_open` says whether the
+/// bytes read before left a line open. Ends at a stop request, which
+/// `wake_fd` wakes, or when the input ends.
 fn readOpenPasteToEnd(
     fd: std.posix.fd_t,
     marks: *paste_marks.Tracker,
+    line_open_before: bool,
     wake_fd: std.posix.fd_t,
     stop: *const std.atomic.Value(bool),
     notice_fd: std.posix.fd_t,
 ) OpenPasteRead {
     var result: OpenPasteRead = .{ .end = .ended };
+    var line_open = line_open_before;
     if (terminal_hangup.terminalHungUp(fd)) return .{ .end = .input_gone };
     const own = io_mod.tcgetattr(fd) catch null;
     if (own) |mode| {
@@ -298,6 +311,9 @@ fn readOpenPasteToEnd(
     defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
         debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
     };
+    // It says once what it waits for: a paste, then a line that the paste's
+    // text left open.
+    var said: enum { nothing, paste, line } = .nothing;
     while (true) {
         if (stop.load(.acquire)) {
             result.end = .stopped;
@@ -307,10 +323,13 @@ fn readOpenPasteToEnd(
             .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
         };
-        const waiting = marks.inside;
-        if (waiting and !result.waited and !inputWaits(fd)) {
+        const waiting = paste_marks.leftUnfinished(marks, line_open);
+        const waits_for: @TypeOf(said) = if (marks.inside) .paste else .line;
+        if (waiting and said != waits_for and !inputWaits(fd)) {
             result.waited = true;
-            _ = std.c.write(notice_fd, open_paste_notice.ptr, open_paste_notice.len);
+            said = waits_for;
+            const notice = if (waits_for == .paste) open_paste_notice else open_line_notice;
+            _ = std.c.write(notice_fd, notice.ptr, notice.len);
         }
         const ready = std.c.poll(&fds, fds.len, if (waiting) -1 else 0);
         if (ready < 0) {
@@ -337,7 +356,7 @@ fn readOpenPasteToEnd(
                 break;
             },
         };
-        _ = marks.feedAll(bytes[0..n]);
+        line_open = paste_marks.feedLine(marks, bytes[0..n], line_open);
         result.dropped += n;
     }
     if (result.end != .stopped) paste_marks.fx_ask_read_cut.store(false, .release);
@@ -3184,7 +3203,7 @@ test "an open paste at exit is read to its end marker however late its rest come
     var writer = try std.Io.concurrent(io_mod.getIo(), Rest.write, .{ input[1], notice[0] });
     defer writer.await(io_mod.getIo());
     var stop = std.atomic.Value(bool).init(false);
-    const result = readOpenPasteToEnd(input[0], &marks, wake[0], &stop, notice[1]);
+    const result = readOpenPasteToEnd(input[0], &marks, false, wake[0], &stop, notice[1]);
     try std.testing.expectEqual(.ended, result.end);
     try std.testing.expect(result.waited);
     try std.testing.expect(!marks.inside);
@@ -3198,7 +3217,7 @@ test "no open paste at exit reads nothing and says nothing" {
     defer closeOpenPastePipes(pipes);
     var marks: paste_marks.Tracker = .{};
     var stop = std.atomic.Value(bool).init(false);
-    const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.ended, result.end);
     try std.testing.expect(!result.waited);
     try std.testing.expectEqual(@as(usize, 0), result.dropped);
@@ -3214,7 +3233,7 @@ test "the end of the input ends the wait for an open paste at exit" {
     _ = std.c.close(pipes[0][1]);
     pipes[0][1] = -1;
     var stop = std.atomic.Value(bool).init(false);
-    const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.input_gone, result.end);
 }
 
@@ -3229,7 +3248,7 @@ test "a terminal that hangs up ends the wait for an open paste at exit" {
     // The terminal emulator goes away: its side of the terminal closes.
     test_pty.closeTestFd(pty.master);
     var stop = std.atomic.Value(bool).init(false);
-    const result = readOpenPasteToEnd(pty.slave, &marks, pipes[2][0], &stop, pipes[1][1]);
+    const result = readOpenPasteToEnd(pty.slave, &marks, false, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.input_gone, result.end);
 }
 
@@ -3251,7 +3270,7 @@ test "a stop request wakes the wait for an open paste at exit at once" {
     };
     var stopper = try std.Io.concurrent(io_mod.getIo(), Stop.send, .{ &stop, pipes[2][1], pipes[1][0] });
     defer stopper.await(io_mod.getIo());
-    const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.stopped, result.end);
     try std.testing.expect(marks.inside);
 }

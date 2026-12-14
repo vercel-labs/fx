@@ -24,6 +24,7 @@
   "src/core/auth/oauth_session.zig": 1,
   "src/core/auth/pending_revocation.zig": 1,
   "src/core/cli/cli_ask.zig": 1,
+  "src/core/cli/decision_exit_fuzz.zig": 4,
   "src/core/cli/doctor_probes.zig": 9,
   "src/core/execution/command_runner.zig": 14,
   "src/core/execution/process_tree.zig": 2,

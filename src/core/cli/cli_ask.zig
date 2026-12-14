@@ -5627,7 +5627,7 @@ fn readAskMcpAnswers(
             return false;
         };
         defer alloc.free(line);
-        const pasted = ask_presentation.paste_marks.fx_ask_stdin.feedAll(line);
+        const pasted = decision_line.feedTakenLine(&ask_presentation.paste_marks.fx_ask_stdin, line);
         // The rest of a paste, such as its end marker after the line's end,
         // is read now, so the tracker sees it before anything else reads
         // the terminal, and no later prompt takes it.
@@ -6520,14 +6520,20 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
-    var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
-    const line = try takeLineThroughTracker(&reader, std.posix.STDIN_FILENO);
-    if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-    if (line) |answer| if (ask_presentation.paste_marks.fx_ask_stdin.feedAll(answer)) {
+    return readApprovalLineFrom(std.posix.STDIN_FILENO, buffer);
+}
+
+/// `readApprovalLine` from fx ask's input `fd`.
+pub fn readApprovalLineFrom(fd: std.posix.fd_t, buffer: []u8) anyerror!?[]const u8 {
+    const input: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    var reader = input.reader(io_mod.getIo(), buffer);
+    const line = try takeLineThroughTracker(&reader, fd);
+    if (line == null and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+    if (line) |answer| if (decision_line.feedTakenLine(&ask_presentation.paste_marks.fx_ask_stdin, answer)) {
         // A paste never approves by itself: the line counts as the default
         // "N". Never its bytes: they may be a secret someone pasted.
         debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
-        _ = dropWaitingDecisionInput("rest of a paste");
+        _ = dropWaitingDecisionInputFrom(fd, "rest of a paste");
         return "";
     };
     return line;
@@ -6535,8 +6541,12 @@ fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
 
 /// One line from `reader`, through fx ask's paste tracker
 /// (`decision_line.takeLine`).
+/// Whether it left a line open goes to `fx_ask_line_open`, for fx ask's end.
 fn takeLineThroughTracker(reader: *std.Io.File.Reader, fd: std.posix.fd_t) anyerror!?[]const u8 {
-    return decision_line.takeLine(reader, fd, &ask_presentation.paste_marks.fx_ask_stdin, &ask_presentation.paste_marks.fx_ask_read_cut);
+    const marks = ask_presentation.paste_marks;
+    var line_open = marks.fx_ask_line_open.load(.acquire);
+    defer marks.fx_ask_line_open.store(line_open, .release);
+    return decision_line.takeLine(reader, fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, &line_open);
 }
 
 /// fx ask's Ctrl+C flag (`headless_interrupt`), or null where it has none.
@@ -6549,7 +6559,17 @@ fn ctrlCFlag() ?*const std.atomic.Value(bool) {
 /// shows, or after a line from a paste, through fx ask's paste tracker
 /// (`decision_line.dropWaiting`).
 fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
-    return decision_line.dropWaiting(std.posix.STDIN_FILENO, &ask_presentation.paste_marks.fx_ask_stdin, &ask_presentation.paste_marks.fx_ask_read_cut, reason);
+    return dropWaitingDecisionInputFrom(std.posix.STDIN_FILENO, reason);
+}
+
+/// `dropWaitingDecisionInput` from fx ask's input `fd`.
+/// Whether the drop left a line open goes to `fx_ask_line_open`, so fx ask's
+/// end reads its rest (vercel-labs/fx/228).
+pub fn dropWaitingDecisionInputFrom(fd: std.posix.fd_t, reason: []const u8) decision_line.Drop {
+    const marks = ask_presentation.paste_marks;
+    const drop = decision_line.dropWaiting(fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, reason);
+    if (drop.text_bytes > 0 or drop.ends_open_line) marks.fx_ask_line_open.store(drop.ends_open_line, .release);
+    return drop;
 }
 
 const tainted_decision_notice = decision_line.tainted_notice;
