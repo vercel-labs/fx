@@ -1220,6 +1220,27 @@ pub fn Runtime(comptime App: type) type {
             try body(context, app, agent);
         }
 
+        /// Whether main's own transcript can be on the screen now: it is, or
+        /// a visit can put it there. A visit waits while a scrollback handoff
+        /// is pending, as `tickChildren` does, since the handoff's rows still
+        /// own the transcript on the screen.
+        pub fn mainReachable(app: *App) bool {
+            return agents.screenAgentOf(app) == &app.main_agent or !app.shell.sessionScrollbackHandoffPending();
+        }
+
+        /// Runs `body` with main in context and main's own transcript and
+        /// pacer on the screen: at once while main is on screen, and in a
+        /// visit while another agent is. Call it only while `mainReachable`.
+        pub fn onMainScreen(
+            app: *App,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
+        ) !void {
+            if (agents.screenAgentOf(app) == &app.main_agent) return body(context, app, &app.main_agent);
+            std.debug.assert(mainReachable(app));
+            try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+        }
+
         /// Runs `body` with `agent` in context and where its draft lives:
         /// null for the composer while `agent` is on screen, or its stashed
         /// draft while it is hidden, with its transcript on the screen as
@@ -2933,7 +2954,10 @@ pub fn Runtime(comptime App: type) type {
             menu.edit_run = null;
             putDraftBack(app);
             if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
-            app.shell.render_requests.request(.footer);
+            // The list covered the screen's approval, so a yes waits for the
+            // frame that shows it again (`render_request.reasonsAffectApproval`).
+            const approval_waits = agents.screenAgentOf(app).approval_prompt.isActive();
+            app.shell.render_requests.request(if (approval_waits) .modal else .footer);
         }
 
         /// Sets the on-screen agent's draft aside, so the composer is the
