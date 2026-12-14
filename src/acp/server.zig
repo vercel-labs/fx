@@ -383,6 +383,9 @@ const ActivePrompt = struct {
     accepts_steering: bool = true,
     /// The fx command the prompt runs instead of a turn, if any.
     command: ?prompt_handler.PromptCommand = null,
+    /// Why the launch credential gave a bare `/rename` no sign-in
+    /// (`preparePrompt`).
+    launch_sign_in_failure: ?anyerror = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -3338,15 +3341,29 @@ fn prepareTurn(state: *ServerState, alloc: Allocator) !void {
 /// launch credential nor the catalog. A bare `/rename` takes only the launch
 /// credential, for its title request; a read that gives no sign-in keeps the
 /// title, and `prompt_handler.titleFromRecentMessages` says why.
-fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler.PromptCommand) !void {
-    switch (command orelse return prepareTurn(state, alloc)) {
-        .compact => return prepareTurn(state, alloc),
+/// Returns why the launch credential gave a bare `/rename` no sign-in, which
+/// the prompt reports without reading the sign-in again. A bare `/rename`
+/// with nothing to name, or no title model, reads none at all.
+fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler.PromptCommand, session: *const ActiveSessionState) !?anyerror {
+    switch (command orelse {
+        try prepareTurn(state, alloc);
+        return null;
+    }) {
+        .compact => try prepareTurn(state, alloc),
         .rename => {},
-        .rename_from_messages => settleStartupCredential(state) catch |err| switch (err) {
-            error.Cancelled, error.OutOfMemory => return err,
-            else => debug_trace.logf("acp", "event=rename_without_sign_in err={s}", .{@errorName(err)}),
+        .rename_from_messages => {
+            if (!prompt_handler.renameAsksModel(state, session)) return null;
+            settleStartupCredential(state) catch |err| switch (err) {
+                error.Cancelled, error.OutOfMemory => return err,
+                else => {
+                    debug_trace.logf("acp", "event=rename_without_sign_in err={s}", .{@errorName(err)});
+                    const failure: ?anyerror = err;
+                    return failure;
+                },
+            };
         },
     }
+    return null;
 }
 
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
@@ -3366,7 +3383,7 @@ fn startPromptWithInputId(
     const session = if (state.active_session) |*active| active else unreachable;
     // fx's own commands run no turn a steer could join.
     const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
-    preparePrompt(state, alloc, command) catch |err| switch (err) {
+    const launch_sign_in_failure = preparePrompt(state, alloc, command, session) catch |err| switch (err) {
         // EOF, a `session/cancel` of the session or a `$/cancel_request` of
         // the prompt ended the wait (`input_watch`). The turn never starts,
         // so no model request goes out after the cancel, and EOF finds no
@@ -3394,6 +3411,7 @@ fn startPromptWithInputId(
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
         .command = command,
+        .launch_sign_in_failure = launch_sign_in_failure,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3498,7 +3516,10 @@ fn notificationTargetsActiveSession(
 }
 
 fn promptWorkerMain(active: *ActivePrompt) void {
-    if (active.state.active_session) |*session| awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+    // A typed `/rename` asks no model, so it waits for no Token Pass answer.
+    if (active.command != .rename) {
+        if (active.state.active_session) |*session| awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+    }
     const outcome: prompt_handler.TerminalOutcome = prompt_handler.handlePromptWithInputId(
         active.state,
         active.alloc,
@@ -3508,6 +3529,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         &active.usage,
         active.v2_input_id,
         if (active.command) |command| .{ .command = command } else .turn,
+        active.launch_sign_in_failure,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -7643,8 +7665,30 @@ test "a bare ACP /rename keeps the title when the launch Keychain read gives no 
     reapActivePrompt(&fixture.state, true);
     // Not the sign-in error a turn gets: the title stays, and a note says why.
     try fixture.expectStopReason(3, "end_turn");
-    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "Kept \\\"hold me\\\": the title model needs a sign-in") != null);
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "Kept \\\"hold me\\\": the title model needs a sign-in that this provider takes (CredentialStorageUnavailable).") != null);
     try fixture.expectNoHeldReadWaitedOut();
+    // The launch read's failure answers the prompt: no second read.
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "a bare ACP /rename with nothing to name answers while the launch Keychain read still runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.model_override = "test-model";
+
+    try fixture.request(app_initialize_line);
+    try fixture.request(new_session_line_2);
+    try fixture.expectResultReply(2);
+    const session_id = try fixture.sessionIdOf(2);
+    defer std.testing.allocator.free(session_id);
+    try fixture.sessionRequest(3, "session/prompt", session_id, bare_rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "nothing to name yet") != null);
+    try std.testing.expect(startupReadRunning(&fixture.state));
 }
 
 test "ACP session/new with a chosen model answers before a slow Keychain read ends" {
