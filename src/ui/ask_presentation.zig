@@ -1170,8 +1170,7 @@ pub const Runtime = struct {
     /// fx ask's own terminal resizes; a size fx cannot read leaves the area
     /// as it is.
     fn resizedLayout(self: *const Runtime) ?types.Layout {
-        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return null;
-        const raw = ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0) catch return null;
+        const raw = ui_terminal.queryLayout(self.shell.stdout_file.handle, 0) catch return null;
         const layout = zeroFooterLayout(raw);
         if (layout.rows == self.shell.layout.rows and layout.cols == self.shell.layout.cols) return null;
         return layout;
@@ -1211,7 +1210,7 @@ pub const Runtime = struct {
         self.metrics = next.metrics;
         self.split = .{};
         self.end = null;
-        giveback.end_cell.store(0, .release);
+        self.publishEnd();
         self.shell.render_requests.request(.transcript);
     }
 
@@ -1299,8 +1298,14 @@ pub const Runtime = struct {
     fn noteEnd(self: *Runtime, end: Cell, at: Cell) void {
         const elsewhere = end.row != at.row or end.col != at.col;
         self.end = if (elsewhere) end else null;
+        self.publishEnd();
+    }
+
+    /// Publishes `end` for the signal give-back, as `publishColors` does
+    /// the colors: only for fx ask's own terminal.
+    fn publishEnd(self: *const Runtime) void {
         if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
-        giveback.end_cell.store(if (elsewhere) @as(u32, end.row) << 16 | end.col else 0, .release);
+        giveback.end_cell.store(if (self.end) |cell| @as(u32, cell.row) << 16 | cell.col else 0, .release);
     }
 
     /// Moves the cursor where the last frame ends, before something else
@@ -1308,7 +1313,7 @@ pub const Runtime = struct {
     fn moveCursorToEnd(self: *Runtime) !void {
         const end = self.end orelse return;
         self.end = null;
-        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) giveback.end_cell.store(0, .release);
+        self.publishEnd();
         var move: [cursor_move_max_bytes]u8 = undefined;
         try self.writeTerminalBytes(cursorMove(&move, end));
     }
@@ -1479,7 +1484,7 @@ pub const Runtime = struct {
         self.restarted_below_prompt = true;
         self.split = .{};
         self.end = null;
-        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) giveback.end_cell.store(0, .release);
+        self.publishEnd();
     }
 };
 
