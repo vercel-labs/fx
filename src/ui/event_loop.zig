@@ -303,20 +303,36 @@ fn useLongerPollTimeout(_: *anyopaque, default_timeout_ms: i32) i32 {
     return default_timeout_ms * 2;
 }
 
-test "the event loop settles a delivery at the type-ahead's paste end, so a key typed after raw mode is a delivery of its own" {
-    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
-    const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    defer for (pipe) |fd| {
-        _ = std.c.close(fd);
-    };
-    // "ab" waited in the cooked tty when raw mode turned on; "e" came right after.
-    const bytes = "ab\ne";
-    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = pipe[0] };
-    terminal.typeahead = .start(.{ .canonical = true, .cr_to_nl = true }, 3);
+/// The delivery trace of `pump_ready_input` over a terminal that hands on a
+/// type-ahead paste, then has "e" ready at once: a byte per handled byte, and
+/// `|` per settled delivery.
+fn typeaheadEndTrace(end_is_boundary: bool, out: []u8) ![]const u8 {
+    const Terminal = struct {
+        step: usize = 0,
+        end_is_boundary: bool,
+        ended: bool = false,
 
+        pub fn pollInput(self: *@This(), _: i32) !shell_runtime.PollResult {
+            return .{ .readable = self.step < 2 };
+        }
+        pub fn read(self: *@This(), out_buf: []u8) !usize {
+            defer self.step += 1;
+            const chunk: []const u8 = switch (self.step) {
+                0 => "\x1b[200~ab\x1b[201~",
+                1 => "e",
+                else => return error.WouldBlock,
+            };
+            if (self.step == 0) self.ended = self.end_is_boundary;
+            @memcpy(out_buf[0..chunk.len], chunk);
+            return chunk.len;
+        }
+        pub fn takeTypeaheadEnd(self: *@This()) bool {
+            defer self.ended = false;
+            return self.ended;
+        }
+    };
     const Trace = struct {
-        events: [32]u8 = undefined,
+        events: []u8,
         len: usize = 0,
 
         fn append(ctx: *anyopaque, byte: u8) void {
@@ -332,7 +348,8 @@ test "the event loop settles a delivery at the type-ahead's paste end, so a key 
         }
         fn commit(_: *anyopaque) !void {}
     };
-    var trace: Trace = .{};
+    var terminal: Terminal = .{ .end_is_boundary = end_is_boundary };
+    var trace: Trace = .{ .events = out };
     var should_exit = false;
     _ = try pump_ready_input(&terminal, &should_exit, .{
         .ctx = &trace,
@@ -342,7 +359,17 @@ test "the event loop settles a delivery at the type-ahead's paste end, so a key 
         .settle_delivery_epoch = Trace.settle,
         .commit_frame = Trace.commit,
     });
-    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~|e|", trace.events[0..trace.len]);
+    return out[0..trace.len];
+}
+
+test "the event loop settles a delivery at a type-ahead paste end that nothing waited after, so a later key is a delivery of its own" {
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~|e|", try typeaheadEndTrace(true, &out));
+}
+
+test "a type-ahead paste end that bytes waited after settles no delivery, so they stay its suffix" {
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e|", try typeaheadEndTrace(false, &out));
 }
 
 test "event loop commits once after every byte from the current read" {

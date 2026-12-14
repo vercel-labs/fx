@@ -291,7 +291,7 @@ test "the background probe finds its reply after the launch cursor answer, and h
     try std.testing.expect(std.c.read(stdin_pipe[0], &rest, rest.len) <= 0);
 }
 
-test "a background probe ends a delivery at the type-ahead's paste end, so a key typed after raw mode is a delivery of its own" {
+test "a background probe takes a key that waited as the type-ahead's paste ended into the paste, and its reply and fence out" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (stdin_pipe) |fd| {
@@ -306,7 +306,8 @@ test "a background probe ends a delivery at the type-ahead's paste end, so a key
     launch.noteAsked(io_mod.milliTimestamp());
 
     _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e", launch.heldBytes());
+    // "e" joined the paste as text; the reply is the probe's own.
+    try std.testing.expectEqualStrings("\x1b[200~ab\ne\x1b[201~", launch.heldBytes());
     var ends: [4]u8 = undefined;
     var ends_len: usize = 0;
     while (launch.takeHeldByte()) |byte| {
@@ -315,7 +316,7 @@ test "a background probe ends a delivery at the type-ahead's paste end, so a key
             ends_len += 1;
         }
     }
-    try std.testing.expectEqualStrings("~e", ends[0..ends_len]);
+    try std.testing.expectEqualStrings("~", ends[0..ends_len]);
 }
 
 test "a background probe that runs out of time hands on every byte it read that is not its reply" {
