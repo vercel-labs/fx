@@ -1402,6 +1402,10 @@ const App = struct {
         return AgentsAppRuntime.approvalWaitsOnPerson(self, agent);
     }
 
+    pub fn monitorsRunning(self: *App) bool {
+        return MonitorAppRuntime.anyRunning(self);
+    }
+
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
     pub fn logHeldWorkForRestart(self: *App) void {
         AgentsAppRuntime.logHeldWork(self);
