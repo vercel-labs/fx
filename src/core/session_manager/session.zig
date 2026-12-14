@@ -2911,6 +2911,9 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
     var turn_open = false;
     var last_end: ?ForkPointFound = null;
     var last_idle = before_first_turn;
+    // Line 1 opens no turn and is no close line, so it is a line `.now` can
+    // name, as it does while the first turn runs.
+    if (at == .line and at.line == before_first_turn.seq) return before_first_turn;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     while (true) {
@@ -5810,6 +5813,31 @@ const session_tests = struct {
         defer gpa.free(fork_id);
         try closeAndDestroy(f);
         return t.kinds(fork_id);
+    }
+
+    test "a fork at line 1, which .now names while the first turn runs, holds no turn, also once the source grows, and line 0 is no end (D119)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+        try testing.expectEqual(@as(u64, 1), try session_mod.forkPointLine(&t.env, id, .now));
+
+        var state = try session_mod.stateAt(&t.env, id, .{ .line = 1 });
+        try testing.expectEqual(@as(u64, 0), state.committed);
+        state.deinit(gpa);
+        // The first turn ends and a second one runs: line 1 is still the end.
+        _ = try s.append(&.{ .turn_committed, .turn_started });
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 1 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        try expectKinds(&t, fork_id, &.{ .session_created, .closed });
+
+        try testing.expectError(error.InvalidForkPoint, session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 0 }, .workspace = "/w", .host = .app }));
+        try closeAndDestroy(s);
     }
 
     test "a fork at the line .now named keeps that end while its source grows, and a line in a turn or a close line is no end (D119)" {
