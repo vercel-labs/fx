@@ -253,7 +253,12 @@ shipped `fx` build and log a warning while continuing on non-`fx` artifacts. For
 the `fx` candidate and transformed `unit_tests`, `cold-memops` then rewrites
 non-volatile, constant-length (`> 16` bytes) `llvm.memcpy`, `llvm.memmove`, and
 `llvm.memset` intrinsics inside `minsize` functions into `nobuiltin` libc calls,
-leaving hot functions inline. `globaldce,verify` then drops the dead constants.
+leaving hot functions inline. On `x86_64-linux`, both run it with
+`--fixed-helpers`: a `memcpy` of one length, or a `memset` of one length and
+constant byte, of at most 128 bytes that appears at least 24 times instead
+calls one internal `preserve_allcc` helper made of fixed moves, so the caller
+passes no length and keeps its registers live across the call.
+`globaldce,verify` then drops the dead constants.
 Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:
