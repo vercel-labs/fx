@@ -1765,7 +1765,7 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
 test "a pending key stops the rows while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     // More marks than the checkpoint's work between two polls.
-    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    const marks = try alloc.alloc(u8, 2 * build_checkpoint.work_quota * "\u{301}".len);
     defer alloc.free(marks);
     for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
     for ([_]bool{ true, false }) |one_piece| {
@@ -3267,7 +3267,7 @@ test "a pending key stops a bounded command source while it renders a record's m
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
     try content.appendSlice(alloc, "\u{65e5}");
-    for (0..2 * 4096) |_| try content.appendSlice(alloc, "\u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try content.appendSlice(alloc, "\u{301}");
     try content.appendSlice(alloc, "x\n");
     const handle = "fx-command-artifact-marks-after-wide.bin";
     var artifact = try capability.createExclusiveFile(alloc, .command_artifacts, handle);
@@ -6880,7 +6880,7 @@ test "a pending key stops a paged command record while it drops the marks after 
         .red_style = "",
     };
     // More marks than the checkpoint's work between two polls.
-    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    const marks = try alloc.alloc(u8, 2 * build_checkpoint.work_quota * "\u{301}".len);
     defer alloc.free(marks);
     for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
     const Case = enum { one_piece, next_piece, exact_record };
@@ -6993,10 +6993,10 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
     // between two polls.
     var diff: std.ArrayList(u8) = .empty;
     defer diff.deinit(alloc);
-    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    for (0..build_checkpoint.work_quota) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(alloc);
-    for (0..4096) |index| try body.print(alloc, "word {d} ", .{index});
+    for (0..build_checkpoint.work_quota) |index| try body.print(alloc, "word {d} ", .{index});
     const Case = enum { diff, notice };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
@@ -7267,7 +7267,7 @@ test "a pending key stops each Ctrl+O command record in memory in a run of empty
         .red_style = "",
     };
     // More lines than the checkpoint's work between two polls.
-    const line_count = 2 * 4096;
+    const line_count = 2 * build_checkpoint.work_quota;
     var blocks = [_]command_output_runtime.CommandOutputBlock{.{ .entry_id = 1 }};
     defer blocks[0].deinit(alloc);
     for (0..line_count) |_| try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, ""), .terminated = true });
@@ -7321,7 +7321,7 @@ test "a pending key stops a command fallback while it copies a block's entries o
         .red_style = "",
     };
     // More units than the checkpoint's work between two polls.
-    const big = try alloc.alloc(u8, 4 * 4096);
+    const big = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(big);
     @memset(big, 'x');
     // The block lists an entry that it holds no line for, so its output
@@ -7341,7 +7341,7 @@ test "a pending key stops a command fallback while it copies a block's entries o
             .many_entries, .large_entry => blk: {
                 // Entries of other blocks come first, more than the work
                 // between two polls.
-                if (case == .many_entries) for (0..2 * 4096) |index| try entries.append(alloc, .{ .raw_bytes = .{
+                if (case == .many_entries) for (0..2 * build_checkpoint.work_quota) |index| try entries.append(alloc, .{ .raw_bytes = .{
                     .id = @intCast(100 + index),
                     .created_at_ms = 0,
                     .bytes = @constCast("│ other\n"),
