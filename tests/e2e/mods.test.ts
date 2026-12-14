@@ -700,6 +700,41 @@ describe("fx mod add on a live terminal", () => {
     }
   }, 60_000);
 
+  // An unmarked paste's start waits before the question, and its next line
+  // comes after it shows: the question answers no, reads the rest of that
+  // line first, and leaves nothing for the shell to run (vercel-labs/fx/206).
+  test("an unmarked paste's next line after the question is read with it, so nothing of it reaches the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const go = join(dir, "go");
+      // After fx ends, the shell reads what fx left in the terminal's input,
+      // as its next command would, and prints it as hex.
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      const script = `PATH=/usr/bin:/bin; while [ ! -e "$0" ]; do sleep 0.01; done; "$1" mod add "$2"; status=$?; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, go, FX_BIN, folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        session.write("nope");
+        expect(await session.waitForOutput((output) => output.includes("nope"), 10_000)).toBe(true);
+        writeFileSync(go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write("; echo PWNED\r");
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
+        const output = session.output();
+        expect(output.match(/__STATUS_\[(\d+)\]__/)?.[1]).toBe("1");
+        expect(output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1]).toBe("");
+        expect(output).not.toMatch(/^PWNED/m);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
   test("the install question marks a paste, a pasted y installs nothing, and the mode goes off at the end", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {

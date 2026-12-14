@@ -30,6 +30,10 @@ const drop_max_bytes = 64 * 1024;
 /// The line a `OneShot` prompt writes when input came before it.
 const one_shot_tainted_notice = "Input came before the question showed, so this counts as no.\n";
 
+/// `one_shot_tainted_notice` when that input left a line open: fx reads the
+/// rest of the line before it goes on.
+const one_shot_open_line_notice = "Input came before the question showed, so this counts as no. Press Enter to go on.\n";
+
 /// The line a decision prompt writes when its drop was tainted.
 pub const tainted_notice = "Input from a paste was still arriving, so this counts as no.\n";
 
@@ -42,6 +46,9 @@ pub const Drop = struct {
     /// line from the terminal: it counts as the default, and the next prompt
     /// drops again.
     tainted: bool = false,
+    /// The last dropped byte that was no marker left a line open: its rest
+    /// may still come, such as an unmarked paste's (vercel-labs/fx/206).
+    ends_open_line: bool = false,
 };
 
 /// Drops the input that waits on terminal `fd` when a decision prompt shows,
@@ -95,7 +102,9 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
         const n = std.posix.read(fd, &bytes) catch break;
         if (n == 0) break;
         for (bytes[0..n]) |byte| {
-            if (marks.feed(byte) != .marker) result.text_bytes += 1;
+            if (marks.feed(byte) == .marker) continue;
+            result.text_bytes += 1;
+            result.ends_open_line = byte != '\n' and byte != '\r';
         }
         dropped += n;
     }
@@ -177,6 +186,8 @@ pub const OneShot = struct {
     /// so a paste came with no markers, and any byte may be its start: the
     /// decision counts as no (vercel-labs/fx/201).
     tainted: bool = false,
+    /// Whether that input left a line open, whose rest may still come.
+    open_line: bool = false,
     /// Whether this prompt turned paste mode on, and so turns it off.
     owns_paste_mode: bool = false,
     on_terminal: bool = false,
@@ -188,6 +199,7 @@ pub const OneShot = struct {
         self.on_terminal = true;
         const drop = dropWaiting(fd, &self.marks, null, "before a [y/N] prompt");
         self.tainted = drop.tainted or drop.text_bytes > 0;
+        self.open_line = drop.ends_open_line;
         if (ask_presentation.pasteModeHeld()) return;
         const terminal = pasteModeTerminal() orelse return;
         close_signals.install();
@@ -198,7 +210,8 @@ pub const OneShot = struct {
     /// The line to write after the prompt when the decision already counts
     /// as no, or null.
     pub fn notice(self: *const OneShot) ?[]const u8 {
-        return if (self.tainted) one_shot_tainted_notice else null;
+        if (!self.tainted) return null;
+        return if (self.open_line) one_shot_open_line_notice else one_shot_tainted_notice;
     }
 
     /// Whether the person typed one of `yes_words`, any case, as the whole
@@ -207,7 +220,25 @@ pub const OneShot = struct {
     /// `error.TerminalHungUp`.
     pub fn readYes(self: *OneShot, file: std.Io.File, yes_words: []const []const u8) anyerror!bool {
         if (self.tainted) {
-            debug_trace.logf("decision", "[y/N] counts as no: input came before the prompt", .{});
+            debug_trace.logf("decision", "[y/N] counts as no: input came before the prompt open_line={}", .{self.open_line});
+            // The answer stays no, but a line the input left open is read
+            // and dropped first, with no timer: its rest, such as an
+            // unmarked paste's next line, never reaches the shell after fx
+            // (vercel-labs/fx/206). A Ctrl+C or a hang-up ends the wait.
+            if (self.open_line and self.on_terminal) {
+                var rest_buf: [256]u8 = undefined;
+                var rest = file.reader(io_mod.getIo(), &rest_buf);
+                const line = takeLine(&rest, file.handle, &self.marks, null) catch |err| switch (err) {
+                    error.TerminalHungUp => return err,
+                    else => blk: {
+                        debug_trace.logf("decision", "rest of the open line not read: {s}; still counts as no", .{@errorName(err)});
+                        break :blk null;
+                    },
+                };
+                // Never its bytes: they may be a secret someone pasted.
+                if (line) |text| debug_trace.logf("decision", "dropped the rest of the open line: bytes={d}", .{text.len});
+                _ = dropWaiting(file.handle, &self.marks, null, "after the open line before a [y/N] prompt");
+            }
             return false;
         }
         var read_buf: [256]u8 = undefined;
