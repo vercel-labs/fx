@@ -591,8 +591,9 @@ pub const Catalog = struct {
 
     /// The tool names the toolbox menu shows for each of `servers`: the tools
     /// of a list the catalog or the runtime already holds, but none a rule
-    /// hides (`tool_search.rulesHide`). It never starts a server or waits on
-    /// one, so a server with no list held yet is left out and the menu names
+    /// hides, as toolbox search hides it. It only reads: it never starts a
+    /// server, waits on one, or changes the lists the catalog keeps for
+    /// calls. A server with no list held yet is left out, so the menu names
     /// it alone, as it names every server when the lists can't be read. The
     /// result lives in `arena`.
     pub fn menuTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) []const toolbox.ServerTools {
@@ -602,31 +603,31 @@ pub const Catalog = struct {
         };
     }
 
-    fn heldTools(
-        c: *Catalog,
-        arena: Allocator,
-        servers: []const []const u8,
-        permission_rules: types.PermissionRuleSet,
-    ) ![]const toolbox.ServerTools {
+    fn heldTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) ![]const toolbox.ServerTools {
         var out: collections.List(toolbox.ServerTools) = .empty;
         for (servers) |name| {
-            try c.adoptKnown(name);
-            var tools: collections.List([]const u8) = .empty;
-            {
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                const i = c.indexLocked(name) orelse continue;
-                const l = c.lists[i];
-                if (l.state != .loaded) continue;
-                for (l.tools) |*tool| {
-                    if (try tool_search.rulesHide(arena, permission_rules, name, tool)) continue;
-                    try tools.append(arena, try arena.dupe(u8, tool.original_name));
-                }
-            }
-            if (tools.items.len == 0) continue;
-            try out.append(arena, .{ .server = try arena.dupe(u8, name), .tools = try tools.toOwnedSlice(arena) });
+            const tools = (try c.catalogToolNames(arena, name, permission_rules)) orelse
+                try runtimeToolNames(c.runtime, arena, name, permission_rules);
+            if (tools.len == 0) continue;
+            try out.append(arena, .{ .server = try arena.dupe(u8, name), .tools = tools });
         }
         return out.toOwnedSlice(arena);
+    }
+
+    /// The names in server `name`'s catalog list, when the catalog has loaded
+    /// one; null otherwise.
+    fn catalogToolNames(c: *Catalog, arena: Allocator, name: []const u8, permission_rules: types.PermissionRuleSet) !?[]const []const u8 {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const i = c.indexLocked(name) orelse return null;
+        const l = c.lists[i];
+        if (l.state != .loaded) return null;
+        var names: collections.List([]const u8) = .empty;
+        for (l.tools) |*tool| {
+            if (try tool_search.rulesHide(arena, permission_rules, name, tool)) continue;
+            try names.append(arena, try arena.dupe(u8, tool.original_name));
+        }
+        return try names.toOwnedSlice(arena);
     }
 
     // ---- lists ----
@@ -899,7 +900,25 @@ pub const Catalog = struct {
         const epoch = c.runtime.toolsEpoch(server.name);
         const result = try c.runtime.tools(scratch.allocator(), server.name, cancel);
         switch (result) {
-            .tools => |listed| try c.adoptListed(server.name, token, epoch, listed),
+            .tools => |listed| {
+                var arena: std.heap.ArenaAllocator = .init(c.gpa);
+                errdefer arena.deinit();
+                const tools = try c.build(arena.allocator(), server.name, listed);
+                const digest = catalog_state.digestTools(tools);
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                const l = c.listLocked(server.name, token) orelse {
+                    arena.deinit();
+                    return;
+                };
+                if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
+                if (l.arena) |*old| old.deinit();
+                l.arena = arena;
+                l.tools = tools;
+                l.digest = digest;
+                l.epoch = epoch;
+                c.setStateLocked(l, .loaded, null);
+            },
             .needs_login => {
                 c.mutex.lockUncancelable(c.io);
                 defer c.mutex.unlock(c.io);
@@ -912,47 +931,6 @@ pub const Catalog = struct {
             },
             .unknown_server => {},
         }
-    }
-
-    /// Makes `listed` the list of server `name`, unless a reload replaced
-    /// the list `token` names meanwhile.
-    fn adoptListed(c: *Catalog, name: []const u8, token: u64, epoch: u64, listed: []const runtime_mod.Tool) !void {
-        var arena: std.heap.ArenaAllocator = .init(c.gpa);
-        errdefer arena.deinit();
-        const tools = try c.build(arena.allocator(), name, listed);
-        const digest = catalog_state.digestTools(tools);
-        c.mutex.lockUncancelable(c.io);
-        defer c.mutex.unlock(c.io);
-        const l = c.listLocked(name, token) orelse {
-            arena.deinit();
-            return;
-        };
-        if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
-        if (l.arena) |*old| old.deinit();
-        l.arena = arena;
-        l.tools = tools;
-        l.digest = digest;
-        l.epoch = epoch;
-        c.setStateLocked(l, .loaded, null);
-    }
-
-    /// Takes server `name`'s list from the runtime when the runtime already
-    /// holds one (`Runtime.knownTools`), without starting the server or
-    /// waiting on it.
-    fn adoptKnown(c: *Catalog, name: []const u8) !void {
-        const server, const token = found: {
-            c.mutex.lockUncancelable(c.io);
-            defer c.mutex.unlock(c.io);
-            const i = c.indexLocked(name) orelse return;
-            if (c.lists[i].state == .loaded) return;
-            break :found .{ c.servers[i], c.lists[i].token };
-        };
-        if (server.held != null) return;
-        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
-        defer scratch.deinit();
-        const epoch = c.runtime.toolsEpoch(server.name);
-        const listed = (try c.runtime.knownTools(scratch.allocator(), server.name)) orelse return;
-        try c.adoptListed(server.name, token, epoch, listed);
     }
 
     fn setStateLocked(c: *Catalog, l: *List, state: @FieldType(List, "state"), failure: ?[]const u8) void {
@@ -1078,6 +1056,21 @@ fn trustedServerNames(out: [][]const u8, servers: []const config.Server) []const
         count += 1;
     }
     return out[0..count];
+}
+
+/// The names in the list the runtime already holds for server `name`
+/// (`Runtime.knownTools`), none when it holds none. A tool the catalog has
+/// not named yet has no alias of its own, so a rule hides it by its
+/// permission name alone.
+fn runtimeToolNames(runtime: *Runtime, arena: Allocator, name: []const u8, permission_rules: types.PermissionRuleSet) ![]const []const u8 {
+    const listed = (try runtime.knownTools(arena, name)) orelse return &.{};
+    var names: collections.List([]const u8) = .empty;
+    for (listed) |tool| {
+        const permission_name = try tool_names.permissionNameOf(arena, name, tool.name);
+        if (permissions.mcpRulesHide(permission_rules, .{ .alias = permission_name, .permission = permission_name })) continue;
+        try names.append(arena, tool.name);
+    }
+    return names.toOwnedSlice(arena);
 }
 
 test "a workspace server nobody approved, or one rejected, never shapes a trusted tool's alias" {
@@ -1524,6 +1517,10 @@ test "the menu names the tools of lists fx already holds, starts no server, and 
     var echo_listed = false;
     for (shown[0].tools) |tool| echo_listed = echo_listed or std.mem.eql(u8, tool, "echo");
     try testing.expect(echo_listed);
+    // It only read the runtime's list: a toolbox open still asks the runtime,
+    // and waits for a server that restarts (mcp-stdio.test.ts "the TUI
+    // cancels stalled recovery without waiting for its operation deadline").
+    try testing.expectEqual(@as(usize, 0), (try c.snapshotToolNames(a)).len);
 
     var deny = [_]types.PermissionRule{.{ .permission = @constCast("mcp_fake_echo"), .pattern = @constCast("*"), .action = .deny }};
     for (c.menuTools(a, &servers, .{ .rules = &deny })) |server| {
