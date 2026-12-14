@@ -1046,6 +1046,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             picks_allowed_in=(("src/acp/server.zig", "dispatch"),),
         ),
     ),
+    "task-snapshot": (
+        FrontDoor("src/core/task_snapshot", "task_snapshot.zig", "Only src/core/task_snapshot/task_snapshot.zig may be imported from outside the task snapshot module:"),
+        OwnImports("src/core/task_snapshot", "The task snapshot module may import only std and its own files:"),
+        Scan(
+            "src/core/task_snapshot",
+            ACTS,
+            "The task snapshot board only keeps facts, so a report never waits: no I/O, clocks, threads, allocation, or mutable globals outside its tests:",
+            globals=True,
+        ),
+    ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
