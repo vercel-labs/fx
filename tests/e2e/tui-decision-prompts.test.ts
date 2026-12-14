@@ -5689,6 +5689,26 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
   }, 60_000);
 
+  // From #6337's deep review (FXC-4655): an amended yes paints "1. Yes, " and
+  // the person's draft, scrolled to fit, so a narrow pane that shows that
+  // prefix whole takes its Enter.
+  test("an amended yes in a 36-column pane answers Enter", async () => {
+    const ctx = await openApprovalPrompt("narrow amended approval", { FX_TRACE_SCOPES: "input,permission,resize" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    await resizeAndSettle(ctx, 36, 24);
+    await ctx.session.waitForPane((pane) => pane.includes("touch") && pane.includes("❯ 1. Yes"), TIMEOUT);
+    await ctx.session.sendKeys("Tab");
+    await ctx.session.sendLiteralText("ok");
+    await ctx.session.waitForText("❯ 1. Yes, ok", TIMEOUT);
+    await ctx.session.sendKeys("Enter");
+    await waitForTraceLine(ctx.tracePath, "event=permission_decision", "the amended yes");
+    expect(await waitForCondition(() => existsSync(marker), TIMEOUT)).toBe(true);
+    expect(traceLinesWith(ctx.tracePath, "approval_answer_blocked")).toEqual([]);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=once");
+  }, 60_000);
+
   test("a command approval at a normal size answers an Enter at once", async () => {
     const ctx = await openApprovalPrompt("seen approval", { FX_TRACE_SCOPES: "input,permission" });
     await ctx.session.sendKeys("Enter");
