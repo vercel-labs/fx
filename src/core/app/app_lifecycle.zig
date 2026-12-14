@@ -3316,6 +3316,29 @@ test "past the entry limit, each screen's left-out notices are counted on their 
     try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
 }
 
+test "past the screen limit, left-out notices are counted until the exit, and a closed screen frees its count's slot" {
+    const filler = 1000;
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    // One screen more than the slots for left-out counts: no paint can clear the last screen's notice.
+    for (1..OwedNotices.max_entries + 2) |screen| owed.note(screen, "left out");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+
+    // Every slot taken, then a screen closes: its count goes to the exit, and its slot takes the next screen's
+    // count, which that screen's paint clears.
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    for (1..OwedNotices.max_entries + 1) |screen| owed.note(screen, "left out");
+    owed.closed(3);
+    const next_screen = OwedNotices.max_entries + 1;
+    owed.note(next_screen, "left out after the close");
+    owed.note(next_screen, "more left out after the close");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+}
+
 test "a notice after a left-out one is counted, never written ahead of it, also once another screen painted" {
     // The review's sequence: past the entry limit main's notice is left out, and a paint of the agent that filled
     // the list empties it, but main's later notice must not be written ahead of its earlier one.

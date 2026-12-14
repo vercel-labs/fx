@@ -327,7 +327,7 @@ jobs:
           python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -870,6 +870,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
           node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
           node --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stream-cancel.mjs
 
       - name: Test durable sessions on Wasm
         run: |

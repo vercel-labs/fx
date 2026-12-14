@@ -60,6 +60,7 @@ const session_commands = @import("../session/session_commands.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_runtime = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -98,7 +99,7 @@ const input_submit_runtime = @import("input_submit_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_full_transcript_runtime = @import("input_full_transcript_runtime.zig");
-const input_selection_runtime = @import("input_selection_runtime.zig");
+const composer_clipboard = @import("composer_clipboard.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 const status_note = @import("../output/status_note.zig");
@@ -588,47 +589,8 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     }
                 },
-                .copy_selection => {
-                    if (comptime @hasDecl(App, "clipboard")) {
-                        if (input_selection_runtime.copySelection(
-                            &app.input_runtime.edit_state,
-                            app.clipboard(),
-                        ) == .copy_failed) {
-                            debug_trace.logf(
-                                "input",
-                                "composer selection copy preserved reason=clipboard_copy_failed",
-                                .{},
-                            );
-                        }
-                    }
-                },
-                .cut_selection => {
-                    if (comptime @hasDecl(App, "clipboard")) {
-                        switch (input_selection_runtime.cutSelection(
-                            app.alloc,
-                            app.input_runtime.selectionState(),
-                            &agent.pending_images,
-                            app.clipboard(),
-                        )) {
-                            .cut => {
-                                dismissActiveMenusThenRedraw(app, agent);
-                                syncCatalogMenus(app, agent);
-                                app.shell.render_requests.request(.footer);
-                            },
-                            .copy_failed => debug_trace.logf(
-                                "input",
-                                "composer selection cut preserved reason=clipboard_copy_failed",
-                                .{},
-                            ),
-                            .delete_failed => debug_trace.logf(
-                                "input",
-                                "composer selection cut delete skipped reason=delete_failed",
-                                .{},
-                            ),
-                            .inactive, .copied => {},
-                        }
-                    }
-                },
+                .copy_selection => try startComposerCopy(app, agent, .copy),
+                .cut_selection => try startComposerCopy(app, agent, .cut),
                 .undo => {
                     dismissActiveMenusThenRedraw(app, agent);
                     if (try app.input_runtime.undoState().undo(app.alloc)) {
@@ -1378,6 +1340,97 @@ pub fn Runtime(comptime App: type) type {
                     syncCatalogMenusIfTextChanged(app, agent, revision);
                     settleModelPickerDraft(app);
                 }
+            }
+        }
+
+        /// Cmd+C and Cmd+X start the copy of the composer's selection off the
+        /// input loop and return at once (`composer_clipboard.zig`); the tick
+        /// applies it (`collectComposerClipboardFacts`). The key keeps what it
+        /// saw, so a cut deletes only the selection it copied. A cut closes
+        /// the menus a composer edit closes here, at the key, as typing
+        /// does, and keeps what still covers the composer then: its landing
+        /// closes nothing, and deletes nothing under a picker, prompt, or
+        /// menu that opened since.
+        fn startComposerCopy(app: *App, agent: *AppAgent, kind: composer_clipboard.Kind) !void {
+            if (comptime !@hasDecl(App, "clipboard") or !@hasField(App, "composer_clipboard")) return;
+            const edit = &app.input_runtime.edit_state;
+            const selection = edit.selectionRange() orelse return;
+            if (app.composer_clipboard.running()) return showComposerCopyNotStarted(app, kind, error.JobBusy);
+            var copy = try composer_clipboard.Copy.init(app.alloc, app.clipboard(), edit.input.items[selection.start..selection.end], .{
+                .kind = kind,
+                .requester = agent,
+                .text_revision = edit.text_revision,
+                .selection = .{ .start = selection.start, .end = selection.end },
+            });
+            if (kind == .cut) dismissActiveMenusThenRedraw(app, agent);
+            copy.press.covers = composerCovers(app, agent);
+            app.composer_clipboard.job.begin(app.alloc, copy) catch |err| {
+                copy.deinit();
+                return showComposerCopyNotStarted(app, kind, err);
+            };
+        }
+
+        fn showComposerCopyNotStarted(app: *App, kind: composer_clipboard.Kind, err: anyerror) !void {
+            debug_trace.logf("input", "composer selection {t} not started err={s}", .{ kind, @errorName(err) });
+            try status_note.showOn(app, .{
+                .topic = "clipboard",
+                .tone = if (err == error.JobBusy) .neutral else .@"error",
+                .body = if (err == error.JobBusy) "already copying to clipboard" else composer_clipboard.failedNote(kind),
+            });
+        }
+
+        /// What covers `agent`'s composer or takes it from the person now
+        /// (`composer_clipboard.Covers`).
+        fn composerCovers(app: *App, agent: *AppAgent) composer_clipboard.Covers {
+            const key_rules = provider_picker_runtime.Runtime(App);
+            return .{
+                .surfaces = composer_menus.openSurfaces(app, agent),
+                .model_picker_holds_draft = app.input_runtime.modelPickerHoldingDraft() != null,
+                .key_entry_holds = key_rules.keyEntryHoldsComposer(app),
+                .key_entries_opened = key_rules.keyEntriesOpened(app),
+            };
+        }
+
+        /// Takes the finished copy of the composer's selection. A failed
+        /// copy says so on the status line, and a cut keeps its text. A cut
+        /// whose copy worked deletes the selection only when the composer
+        /// still shows the same agent, text, and selection as at the key,
+        /// and nothing opened over it since (`composer_clipboard.cutLanding`);
+        /// otherwise the text stays, and the status line says the clipboard
+        /// has the copy. The landing closes no menu: the key closed them.
+        pub fn collectComposerClipboardFacts(app: *App) !void {
+            if (comptime !@hasField(App, "composer_clipboard")) return;
+            var copy = app.composer_clipboard.job.take() orelse return;
+            defer copy.deinit();
+            const agent = agents.screenAgentOf(app);
+            const edit = &app.input_runtime.edit_state;
+            const now: composer_clipboard.Now = .{
+                .screen_agent = agent,
+                .text_revision = edit.text_revision,
+                .selection = if (edit.selectionRange()) |selection| .{ .start = selection.start, .end = selection.end } else null,
+                .covers = composerCovers(app, agent),
+            };
+            const landing: composer_clipboard.CutLanding = switch (copy.press.kind) {
+                .copy => if (copy.copied) return else .copy_failed,
+                .cut => composer_clipboard.cutLanding(copy.press, now, copy.copied),
+            };
+            debug_trace.logf("input", "composer selection {t} landed {t}", .{ copy.press.kind, landing });
+            switch (landing) {
+                .delete => {
+                    if (!app.input_runtime.selectionState().delete(app.alloc, &agent.pending_images)) return;
+                    syncCatalogMenus(app, agent);
+                    app.shell.render_requests.request(.footer);
+                },
+                .copy_failed => try status_note.showOn(app, .{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = composer_clipboard.failedNote(copy.press.kind),
+                }),
+                .changed => try status_note.showOn(app, .{
+                    .topic = "clipboard",
+                    .tone = .neutral,
+                    .body = composer_clipboard.changed_note,
+                }),
             }
         }
 
@@ -3111,7 +3164,7 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "folder_question");
-            debug_trace.logf("input", "folder question ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "folder question ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
         }
 
@@ -3119,7 +3172,8 @@ pub fn Runtime(comptime App: type) type {
         /// the fork, and Enter retries the open, as it does on any row. Other
         /// text does nothing, so the search behind the row stays; arrows,
         /// Ctrl+J, Ctrl+K, and Tab go back to the list, as Esc does
-        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D keep their exit.
+        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D act as they do on
+        /// any picker row (`ctrlCComposerMenu`, `ctrlDComposerMenu`).
         fn routeBusyRowByte(app: *App, agent: *AppAgent, byte: u8) !bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -3138,7 +3192,7 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "busy_row");
-            debug_trace.logf("input", "busy row ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "busy row ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
         }
 
@@ -3189,8 +3243,22 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "fork_question");
-            debug_trace.logf("input", "fork question ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "fork question ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
+        }
+
+        /// The name a trace gives a key that a question drops: a control
+        /// key by its name, and typed text only as `text`, never its byte
+        /// (R3.8).
+        fn droppedKeyKind(byte: u8) []const u8 {
+            return switch (byte) {
+                ctrl_v_byte => "ctrl_v",
+                ctrl_d_byte => "ctrl_d",
+                '\t' => "tab",
+                10 => "ctrl_j",
+                11 => "ctrl_k",
+                else => if (byte < 0x20 or byte == 0x7f) "control" else "text",
+            };
         }
 
         fn answerForkQuestionOnEscape(app: *App, agent: *AppAgent) !bool {
@@ -5599,6 +5667,34 @@ fn armEscapeClearForTest(input_runtime: *core_input_runtime.Runtime, armed_ms: i
     ).next;
 }
 
+/// The clipboard `RoutingFakeApp`'s composer copies go to. Each copy runs on
+/// the copy's task: it sets `entered`, waits on `hold` when the test set one,
+/// keeps the text, and answers `succeeds`. Read `last` and `copies` only once
+/// the copy has landed.
+const ComposerCopyFake = struct {
+    succeeds: bool = true,
+    hold: ?*std.Io.Event = null,
+    entered: std.Io.Event = .unset,
+    copies: std.atomic.Value(u32) = .init(0),
+    last: [64]u8 = undefined,
+    last_len: usize = 0,
+
+    fn copy(context: ?*anyopaque, text: []const u8) host.ClipboardError!bool {
+        const self: *ComposerCopyFake = @ptrCast(@alignCast(context.?));
+        self.entered.set(std.testing.io);
+        if (self.hold) |hold| hold.waitUncancelable(std.testing.io);
+        const len = @min(text.len, self.last.len);
+        @memcpy(self.last[0..len], text[0..len]);
+        self.last_len = len;
+        _ = self.copies.fetchAdd(1, .release);
+        return self.succeeds;
+    }
+
+    fn lastText(self: *const ComposerCopyFake) []const u8 {
+        return self.last[0..self.last_len];
+    }
+};
+
 const RoutingFakeApp = struct {
     pub const input_byte_limit: usize = 4096;
 
@@ -5718,6 +5814,9 @@ const RoutingFakeApp = struct {
     /// The buffer the last clipboard text read handed out, which its
     /// reader frees (`ClipboardFreeCheck`).
     clipboard_text_handed_out: ?[*]const u8 = null,
+    composer_clipboard: composer_clipboard.State = .{},
+    /// The clipboard the composer's Cmd+C and Cmd+X copy to (`clipboard`).
+    composer_copy: ComposerCopyFake = .{},
 
     pub fn slashRegistry(_: *const RoutingFakeApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -5735,6 +5834,12 @@ const RoutingFakeApp = struct {
 
     pub fn urlOpener(_: *const RoutingFakeApp) host.UrlOpener {
         return .{ .open_fn = routingOpenUrl };
+    }
+
+    /// A clipboard whose copies go to `composer_copy`, so no test writes the
+    /// real clipboard. Its text reads still go through `readClipboardText`.
+    pub fn clipboard(self: *RoutingFakeApp) host.Clipboard {
+        return .{ .context = &self.composer_copy, .copy_fn = ComposerCopyFake.copy };
     }
 
     pub fn readClipboardText(self: *RoutingFakeApp, alloc: std.mem.Allocator) !?[]u8 {
@@ -5781,6 +5886,7 @@ const RoutingFakeApp = struct {
     }
 
     fn deinit(self: *RoutingFakeApp) void {
+        self.composer_clipboard.deinit();
         self.clipboard_read.deinit(self.alloc);
         self.auth.deinit(self.alloc);
         self.agent().approval_prompt.deinit(self.alloc);
@@ -5792,6 +5898,10 @@ const RoutingFakeApp = struct {
         self.agent().pending_images.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
+        // A picker listing still running went to the handed-off tasks with
+        // the store it lists through; both end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.transcript.deinit(self.alloc);
         self.notice_topic.deinit(self.alloc);
         self.notice_body.deinit(self.alloc);
@@ -13515,6 +13625,209 @@ fn feedRoutingBytesWithLimit(app: *RoutingFakeApp, bytes: []const u8, max_input_
     );
 }
 
+/// Types `text` into the composer and selects bytes `start` to `end`.
+fn selectRoutingText(app: *RoutingFakeApp, text: []const u8, start: usize, end: usize) !void {
+    try feedRoutingBytes(app, text);
+    try std.testing.expect(app.input_runtime.selectionState().begin(start));
+    try std.testing.expect(app.input_runtime.selectionState().extend(end));
+}
+
+fn pressComposerShortcut(app: *RoutingFakeApp, action: input_action.ShortcutAction) !void {
+    try Runtime(RoutingFakeApp).routeComposerShortcutAction(app, app.agent(), action, RoutingFakeApp.input_byte_limit);
+}
+
+/// Waits for the composer copy's task to set its done flag, then lets the
+/// tick take it.
+fn landComposerCopy(app: *RoutingFakeApp) !void {
+    while (app.composer_clipboard.job.poll() == null) std.atomic.spinLoopHint();
+    try Runtime(RoutingFakeApp).collectComposerClipboardFacts(app);
+    try std.testing.expect(!app.composer_clipboard.running());
+}
+
+test "Cmd+C copies the composer's selection off the input loop, and says on the status line when the copy fails" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |succeeds| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+        var hold: std.Io.Event = .unset;
+        // Released on every exit, so a failed check never leaves the copy's
+        // task waiting for app.deinit to cancel it.
+        defer hold.set(io);
+        app.composer_copy.hold = &hold;
+        app.composer_copy.succeeds = succeeds;
+        const notices_before = app.notice_write_count;
+
+        try pressComposerShortcut(&app, .copy_selection);
+        app.composer_copy.entered.waitUncancelable(io);
+        // The key returned while the copy waits, and the next key edits the
+        // composer at once.
+        try std.testing.expect(app.composer_clipboard.running());
+        try feedRoutingBytes(&app, "!");
+        try std.testing.expect(std.mem.findScalar(u8, app.input_runtime.edit_state.input.items, '!') != null);
+
+        hold.set(io);
+        try landComposerCopy(&app);
+        try std.testing.expectEqual(@as(u32, 1), app.composer_copy.copies.load(.acquire));
+        try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+        if (succeeds) {
+            try std.testing.expectEqual(notices_before, app.notice_write_count);
+        } else {
+            try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+            try std.testing.expectEqualStrings("Failed to copy to clipboard.", app.notice_body.items);
+        }
+    }
+}
+
+test "Cmd+X deletes the selection it copied once the copy lands, and undo brings it back" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    const notices_before = app.notice_write_count;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    try landComposerCopy(&app);
+
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(notices_before, app.notice_write_count);
+    try std.testing.expect(try app.input_runtime.undoState().undo(alloc));
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+}
+
+test "Cmd+X keeps the text when the composer changed before its copy landed, and says the clipboard has the copy" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Change = enum { typed, selection_moved, selection_gone };
+    for (std.enums.values(Change)) |change| {
+        errdefer std.debug.print("change: {t}\n", .{change});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+        var hold: std.Io.Event = .unset;
+        // Released on every exit, so a failed check never leaves the copy's
+        // task waiting for app.deinit to cancel it.
+        defer hold.set(io);
+        app.composer_copy.hold = &hold;
+
+        try pressComposerShortcut(&app, .cut_selection);
+        app.composer_copy.entered.waitUncancelable(io);
+        switch (change) {
+            .typed => try feedRoutingBytes(&app, "x"),
+            .selection_moved => try std.testing.expect(app.input_runtime.selectionState().extend("alph".len)),
+            .selection_gone => try std.testing.expect(app.input_runtime.edit_state.discardSelection() != null),
+        }
+        const text_before_landing = try alloc.dupe(u8, app.input_runtime.edit_state.input.items);
+        defer alloc.free(text_before_landing);
+        hold.set(io);
+        try landComposerCopy(&app);
+
+        // The clipboard has what the key selected, and the composer keeps
+        // what the person has now.
+        try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+        try std.testing.expectEqualStrings(text_before_landing, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+    }
+}
+
+test "Cmd+X keeps the text and its selection, and says so, when its copy fails" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    app.composer_copy.succeeds = false;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    try landComposerCopy(&app);
+
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("alpha", app.input_runtime.edit_state.selectedText().?);
+    try std.testing.expectEqualStrings(composer_clipboard.cut_failed_note, app.notice_body.items);
+}
+
+test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only the first copy lands" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io);
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .copy_selection);
+    app.composer_copy.entered.waitUncancelable(io);
+    try pressComposerShortcut(&app, .cut_selection);
+    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+
+    hold.set(io);
+    try landComposerCopy(&app);
+    try std.testing.expectEqual(@as(u32, 1), app.composer_copy.copies.load(.acquire));
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+}
+
+test "a sign-in picker that opens during Cmd+X's copy stays open with its prompt retry, and the cut keeps the text" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io);
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    app.composer_copy.entered.waitUncancelable(io);
+    // A turn's sign-in failure opens the picker while the copy runs. The
+    // person never saw it at the key, so the cut's landing must not close
+    // it or cancel the prompt that waits for the sign-in.
+    app.auth.source_inventory = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+    app.auth.openPicker(alloc);
+    app.prompt_retry_after_auth = true;
+    hold.set(io);
+    try landComposerCopy(&app);
+
+    try std.testing.expect(app.auth.pickerView().active);
+    try std.testing.expect(app.prompt_retry_after_auth);
+    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+    try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+}
+
+test "Cmd+X over a shown sign-in picker closes it at the key, as an edit does, and the copy then cuts" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    app.auth.source_inventory = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+    app.auth.openPicker(alloc);
+    app.prompt_retry_after_auth = true;
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io);
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    app.composer_copy.entered.waitUncancelable(io);
+    // Closed at the key, while the copy still runs.
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(!app.prompt_retry_after_auth);
+    hold.set(io);
+    try landComposerCopy(&app);
+
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+}
+
 fn primeComposerHistoryForTest(comptime App: type, app: *App, draft: []const u8) !void {
     try app.input_runtime.composer_history.installTextEntries(
         app.alloc,
@@ -14372,6 +14685,100 @@ test "the session picker's busy row drops typed text and edits, keeps the search
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
     try std.testing.expect(picker.active);
     try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+}
+
+test "Ctrl+C and Ctrl+D on the session picker's busy row close the picker as on any row, and arm no exit" {
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 3, ctrl_d_byte }) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+
+        try feedRoutingBytes(&app, &.{byte});
+
+        try std.testing.expect(!picker.active);
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    }
+}
+
+test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (R3.8)" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "dropped-keys.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16");
+        try std.testing.expect(picker.selection_failure != null);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        persistence.session_picker.active = true;
+        persistence.session_picker.load_state = .ready;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        // The open owns its request and folder, which it frees with the C allocator.
+        open.question = .{
+            .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+            .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+        };
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16\x0a\x0b");
+        try std.testing.expect(open.question != null);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try askRoutingForkQuestion(&app);
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16\x04\x09\x0a\x0b");
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "byte=") == null);
+    const want = [_][]const u8{
+        "busy row ignored key=text reason=not_an_answer",
+        "busy row ignored key=ctrl_v reason=not_an_answer",
+        "folder question ignored key=text reason=not_an_answer",
+        "folder question ignored key=ctrl_v reason=not_an_answer",
+        "folder question ignored key=ctrl_j reason=not_an_answer",
+        "folder question ignored key=ctrl_k reason=not_an_answer",
+        "fork question ignored key=text reason=not_an_answer",
+        "fork question ignored key=ctrl_v reason=not_an_answer",
+        "fork question ignored key=ctrl_d reason=not_an_answer",
+        "fork question ignored key=tab reason=not_an_answer",
+        "fork question ignored key=ctrl_j reason=not_an_answer",
+        "fork question ignored key=ctrl_k reason=not_an_answer",
+    };
+    for (want) |line| {
+        std.testing.expect(std.mem.find(u8, trace, line) != null) catch |err| {
+            std.debug.print("missing trace line: {s}\n", .{line});
+            return err;
+        };
+    }
+    // One line for each byte: z and the two bytes of é are text.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
 }
 
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {

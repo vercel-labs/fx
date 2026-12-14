@@ -8475,6 +8475,54 @@ test "a deleted instruction file outside the workspace gets the answer its path'
     try std.testing.expect(outcome.tool_failure != null);
 }
 
+test "an instruction file outside the workspace whose folder became a file gets the answer its path's rules give" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "front/AGENTS.md", .{ .truncate = true });
+    file.close(io_mod.getIo());
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const rules_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front/AGENTS.md");
+    defer alloc.free(rules_path);
+    const folder_pattern = try alloc.print("{s}/**", .{std.Io.Dir.path.dirname(rules_path).?});
+    defer alloc.free(folder_pattern);
+    try tmp.dir.deleteFile(io_mod.getIo(), "front/AGENTS.md");
+    try tmp.dir.deleteDir(io_mod.getIo(), "front");
+    var plain = try tmp.dir.createFile(io_mod.getIo(), "front", .{ .truncate = true });
+    plain.close(io_mod.getIo());
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+
+    const Case = struct {
+        pattern: ?[]const u8,
+        action: types.PermissionAction = .allow,
+        readable: bool,
+    };
+    for ([_]Case{
+        .{ .pattern = null, .readable = true },
+        .{ .pattern = rules_path, .action = .deny, .readable = false },
+        .{ .pattern = folder_pattern, .action = .deny, .readable = false },
+    }) |case| {
+        var rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast(case.pattern orelse ""),
+            .action = case.action,
+        }};
+        input.permission_rules = if (case.pattern == null) .{} else .{ .rules = &rules };
+        try std.testing.expectEqual(case.readable, try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+    }
+}
+
 test "an instruction file is never readable without a built-in read_file, whatever the rules say" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
