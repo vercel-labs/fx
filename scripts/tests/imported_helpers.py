@@ -12,7 +12,7 @@ import pathlib
 import re
 
 from scripts.tests.job_files import files_job_steps_name, files_python_file_imports
-from scripts.tests.workflow_text import trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import top_level_span, trigger_blocks, workflow_jobs
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
@@ -64,6 +64,8 @@ def scripts_run_by(workflow: str) -> set[str]:
     scripts.pgso.stale`, with the package files it loads), as a path from the
     root (`job_files.files_job_steps_name`)."""
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    # Raises unless jobs: is a whole header line, which may end in a comment.
+    top_level_span(text, "jobs")
     found: set[str] = set()
     for body in workflow_jobs(text).values():
         found |= {path for path in files_job_steps_name(REPO, body) if path.startswith("scripts/")}
