@@ -20,7 +20,11 @@ pub const prompt_history_file_name = "history.jsonl";
 pub const backups_dir_name = "backups";
 /// Workspace file index snapshots, one `<sha256>.idx` per listing.
 pub const file_index_dir_name = "file-index";
+/// Copies of model catalogs, one `<sha256>.json` per place and access.
+pub const model_catalog_dir_name = "model-catalog";
 pub const mcp_credentials_dir_name = "mcp-credentials";
+/// The names of each MCP server's tools from its last list, one `<sha256>.json` per launch config.
+pub const mcp_tool_names_dir_name = "mcp-tools";
 pub const mcp_credentials_file_name = "credentials.json";
 
 const settings_file_name = "settings.json";
@@ -237,6 +241,11 @@ pub fn backupsDir(alloc: Allocator, home: []const u8) ![]u8 {
 /// Workspace file index snapshots. Follows `FX_HOME` like every fx folder.
 pub fn fileIndexDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{file_index_dir_name});
+}
+
+/// Model catalog copies. Follows `FX_HOME` like every fx folder.
+pub fn modelCatalogDir(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
+    return rootPath(alloc, home, &.{model_catalog_dir_name});
 }
 
 pub fn logsDir(alloc: Allocator, home: []const u8) ![]u8 {

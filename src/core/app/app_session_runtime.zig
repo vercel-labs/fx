@@ -687,7 +687,19 @@ const PromptsNotice = struct {
     dropped: usize = 0,
     /// The queued prompts of the subagents a switch stopped.
     subagent: usize = 0,
+    /// The root agent's prompts a request carried with no response byte back, which the session log does not
+    /// keep, from the session a switch left: the provider may not have them.
+    unconfirmed: usize = 0,
 };
+
+/// Names, in a switch's notice, the steering the session it left owes and its log does not keep: what no
+/// request carried with the queued prompts the log does not keep, and what a request carried with no response
+/// byte back as prompts that may not have reached the model. What the log keeps stays in the left session's
+/// turn and comes back with it, so it is not named, as at the exit.
+fn nameStrandedSteering(notice: *PromptsNotice, stranded: worker_runtime.StrandedSteering) void {
+    notice.unsaved += stranded.unsent.unrecorded;
+    notice.unconfirmed += stranded.unconfirmed.unrecorded;
+}
 
 /// Writes one group's sentence: `count` prompts, as "1 queued prompt was" or "2 queued prompts were", with "more"
 /// when another group of queued prompts came before, then `one` or `many` for what follows.
@@ -730,6 +742,14 @@ fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]
         try writeQueuedSentence(&w, notice.unsaved, groups > 0, "", ". It was not saved, so it cannot come back.", ". They were not saved, so they cannot come back.");
         groups += 1;
     }
+    if (notice.unconfirmed > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (notice.unconfirmed == 1) {
+            try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+        } else {
+            try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{notice.unconfirmed});
+        }
+    }
     if (notice.dropped > 0) {
         try writeQueuedSentence(&w, notice.dropped, groups > 0, "", ".", ".");
         groups += 1;
@@ -760,6 +780,9 @@ test "the dropped prompts notice says each group once, in order, with the second
         .{ .notice = .{ .dropped = 2 }, .text = "2 queued prompts were not sent." },
         .{ .notice = .{ .subagent = 1 }, .text = "1 queued subagent prompt was not sent." },
         .{ .notice = .{ .subagent = 2 }, .text = "2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .unconfirmed = 1 }, .text = "1 prompt may not have reached the model. It was not saved, so it cannot come back." },
+        .{ .notice = .{ .unconfirmed = 2 }, .text = "2 prompts may not have reached the model. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .unsaved = 1, .unconfirmed = 1, .subagent = 1 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back. 1 prompt may not have reached the model. It was not saved, so it cannot come back. 1 queued subagent prompt was not sent." },
         // Each pair.
         .{ .notice = .{ .unsent = 1, .back = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left." },
         .{ .notice = .{ .unsent = 1, .here = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen this session." },
@@ -790,7 +813,7 @@ test "the dropped prompts notice says each group once, in order, with the second
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.text, try droppedPromptsNotice(&buf, case.notice));
     const max = std.math.maxInt(usize);
-    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .back = max, .here = max, .gone = max, .unsaved = max, .dropped = max, .subagent = max });
+    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .back = max, .here = max, .gone = max, .unsaved = max, .unconfirmed = max, .dropped = max, .subagent = max });
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -1676,7 +1699,47 @@ pub fn Runtime(comptime App: type) type {
             forgetSwitchInputIds(app, agent);
             notice.back = root.recorded;
             notice.unsaved = root.unrecorded;
+            nameStrandedSteering(&notice, takeSwitchStrandedSteering(agent));
             writePromptsNotice(app, notice);
+        }
+
+        /// Takes the steering the session a switch left still owes from the worker, once it is idle, so no request
+        /// of the next session drops it and no exit names it there. Added, since a second begin finds none.
+        fn keepSwitchStrandedSteering(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_stranded_steering") or
+                !@hasDecl(@TypeOf(agent.worker), "takeStrandedSteering"))
+            {
+                return;
+            }
+            agent.session_persistence.switch_stranded_steering.add(agent.worker.takeStrandedSteering());
+        }
+
+        /// The steering `keepSwitchStrandedSteering` took, which the switch then forgets.
+        fn takeSwitchStrandedSteering(agent: *AppAgent) worker_runtime.StrandedSteering {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_stranded_steering"))
+            {
+                return .{};
+            }
+            const stranded = agent.session_persistence.switch_stranded_steering;
+            agent.session_persistence.switch_stranded_steering = .{};
+            return stranded;
+        }
+
+        fn giveBackStrandedSteering(agent: *AppAgent, stranded: worker_runtime.StrandedSteering) void {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "giveBackStrandedSteering")) return;
+            agent.worker.giveBackStrandedSteering(stranded);
+        }
+
+        /// Closes the session a switch began in, past the switch's last step that can fail before it clears that
+        /// conversation, and notes that it left: from here, a failure leaves the person nowhere that holds what
+        /// they typed, saved session or not.
+        fn closeSessionForSwitch(app: *App, agent: *AppAgent) void {
+            agent.session_persistence.switch_left_session = true;
+            // Every app's `Persistence` has a writable session; only a test app's notice state has none to close.
+            if (comptime !@hasField(@TypeOf(agent.session_persistence), "v2")) return;
+            closeWritableSession(app, agent);
         }
 
         /// The input ids a switch kept for a withdrawal it did not need, which it then forgets.
@@ -1688,6 +1751,7 @@ pub fn Runtime(comptime App: type) type {
             }
             agent.session_persistence.switch_recorded_input_ids.clearAndFree(app.alloc);
             agent.session_persistence.switch_recorded_session = .{};
+            agent.session_persistence.switch_left_session = false;
         }
 
         /// Where a switch that failed left the person, relative to the saved session it began in, whose log holds the recorded
@@ -1709,12 +1773,22 @@ pub fn Runtime(comptime App: type) type {
                 !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids") or
                 !@hasField(@TypeOf(agent.session_persistence), "v2"))
             {
+                // A host that keeps no session log, such as fx-term.wasm, withdraws nothing, but a switch there
+                // that failed after it cleared the conversation has still left it.
+                if (comptime agents.hasAgentField(App, "session_persistence") and
+                    @hasField(@TypeOf(agent.session_persistence), "switch_left_session"))
+                {
+                    const left = agent.session_persistence.switch_left_session;
+                    agent.session_persistence.switch_left_session = false;
+                    return .{ .stayed = !left };
+                }
                 return .{ .stayed = true };
             }
             const persistence = &agent.session_persistence;
             defer forgetSwitchInputIds(app, agent);
-            // The switch began in no saved session, so it closed none.
-            if (!persistence.switch_recorded_session.kept()) return .{ .stayed = true };
+            // The switch began in no saved session, so no log tells whether it went on: the person stays only
+            // while the conversation it began in is still there.
+            if (!persistence.switch_recorded_session.kept()) return .{ .stayed = !persistence.switch_left_session };
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = persistence.v2 orelse return .{ .stayed = false };
@@ -1760,13 +1834,17 @@ pub fn Runtime(comptime App: type) type {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
             const settled = settleFailedSwitchInputs(app, agent);
+            const stranded = takeSwitchStrandedSteering(agent);
             if (settled.stayed) {
                 const withdrawn = @min(settled.withdrawn, root.recorded);
                 notice.here = root.recorded - withdrawn;
                 notice.gone = withdrawn + root.unrecorded;
+                // The person stays in the session that owes the steering, whose next request carries it.
+                giveBackStrandedSteering(agent, stranded);
             } else {
                 notice.back = root.recorded;
                 notice.unsaved = root.unrecorded;
+                nameStrandedSteering(&notice, stranded);
             }
             writePromptsNotice(app, notice);
         }
@@ -1803,7 +1881,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn tracePromptsNoticeLost(notice: PromptsNotice, err: anyerror) void {
-            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} here_queued={d} gone_queued={d} unsaved_queued={d} subagent_queued={d} queued={d} err={s}", .{ notice.unsent, notice.back, notice.here, notice.gone, notice.unsaved, notice.subagent, notice.dropped, @errorName(err) });
+            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} here_queued={d} gone_queued={d} unsaved_queued={d} unconfirmed={d} subagent_queued={d} queued={d} err={s}", .{ notice.unsent, notice.back, notice.here, notice.gone, notice.unsaved, notice.unconfirmed, notice.subagent, notice.dropped, @errorName(err) });
         }
 
         fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
@@ -2046,6 +2124,7 @@ pub fn Runtime(comptime App: type) type {
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchLosses(app, agent);
             retireLiveSessionCompaction(agent);
+            keepSwitchStrandedSteering(agent);
             clearCachedSessionTitle(app, agent);
             agent.worker.discardEvents(std.heap.c_allocator);
 
@@ -2072,7 +2151,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_queued_prompts")) {
                 agent.session_persistence.switch_dropped_queued_prompts += stopped.dropped.queued;
             }
-            closeWritableSession(app, agent);
+            closeSessionForSwitch(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
             agent.session.reset(app.alloc);
@@ -9126,6 +9205,8 @@ const FakeWorker = struct {
     /// how many others there are. A queue clear forgets them.
     queued_recorded_ids: []const u64 = &.{},
     queued_unrecorded: usize = 0,
+    /// The steering a cancelled turn left that the session still owes (`WorkerRuntime.takeStrandedSteering`).
+    stranded: worker_runtime.StrandedSteering = .{},
 
     fn deinit(self: *FakeWorker, alloc: Allocator) void {
         self.model.deinit(alloc);
@@ -9162,6 +9243,16 @@ const FakeWorker = struct {
 
     pub fn requestCancel(self: *FakeWorker) void {
         self.cancel_requested.store(true, .seq_cst);
+    }
+
+    pub fn takeStrandedSteering(self: *FakeWorker) worker_runtime.StrandedSteering {
+        const stranded = self.stranded;
+        self.stranded = .{};
+        return stranded;
+    }
+
+    pub fn giveBackStrandedSteering(self: *FakeWorker, stranded: worker_runtime.StrandedSteering) void {
+        self.stranded.add(stranded);
     }
 
     pub fn countPendingUserPrompts(self: *FakeWorker) worker_runtime.PendingUserPrompts {
@@ -16030,7 +16121,7 @@ test "persistence shutdown drops pending picker work" {
     try std.testing.expect(app.agent().session_persistence.session_picker_load.pending == null);
 }
 
-test "persistence shutdown cancels an active picker task before joining" {
+test "persistence shutdown cancels an active picker task, and the end never waits for it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16060,6 +16151,10 @@ test "persistence shutdown cancels an active picker task before joining" {
     Runtime(TestApp).requestPersistenceShutdown((&app).agent());
     app.agent().session_persistence.session_picker_load.deinit();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 500);
+    // A listing that still ran went to the handed-off tasks; it ends once
+    // its cancel lands.
+    session_persistence.awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), session_persistence.handedOffTasksForTest());
 }
 
 fn createHeldSessionPickerTask(
@@ -16079,6 +16174,9 @@ fn createHeldSessionPickerTask(
 }
 
 fn waitForPickerCancellation(task: *SessionPickerLoad.Task) void {
+    // As the real listing does, after `done`: an owner's end hands a running
+    // listing off, and the app's end waits for this to free it.
+    defer @import("../session/hand_off.zig").noteTaskEnded();
     while (!task.cancel_requested.load(.acquire)) {
         io_mod.sleep(std.time.ns_per_ms);
     }
@@ -16298,6 +16396,9 @@ const TitleGenerationFakeApp = struct {
         self.selected_model.deinit(self.alloc);
         self.agent().session.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
+        // A title request still running went to the handed-off tasks, and its
+        // provider reads this app, so it ends first, as in `App.deinit`.
+        session_persistence.awaitHandedOffTasks(null);
         self.alloc.free(self.workspace_root);
     }
 
@@ -19705,6 +19806,8 @@ fn QueuedNoticeApp(comptime profile: runtime_profile.Profile) type {
                 switch_unsaved_queued_prompts: usize = 0,
                 switch_dropped_unstarted_prompts: usize = 0,
                 switch_dropped_queued_prompts: usize = 0,
+                switch_stranded_steering: worker_runtime.StrandedSteering = .{},
+                switch_left_session: bool = false,
             } = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
@@ -19743,7 +19846,7 @@ test "a prompts notice that cannot be written traces every group, the ones that 
     defer file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "unstarted prompt notice dropped kind=semantic_notice size=1 prompts=1 back_queued=0 here_queued=2 gone_queued=3 unsaved_queued=0 subagent_queued=0 queued=0 err=InjectedNoticeFailure") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "unstarted prompt notice dropped kind=semantic_notice size=1 prompts=1 back_queued=0 here_queued=2 gone_queued=3 unsaved_queued=0 unconfirmed=0 subagent_queued=0 queued=0 err=InjectedNoticeFailure") != null);
 }
 
 /// Queues a prompt the session log keeps and one it does not, runs the switch's cancellation, which clears the
@@ -19781,6 +19884,108 @@ fn expectSwitchQueuedNotice(comptime profile: runtime_profile.Profile, expected:
     try std.testing.expectEqualStrings(expected, app.notices.items[0]);
     try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_kept_queued_prompts);
     try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_unsaved_queued_prompts);
+}
+
+/// A steer the person typed, as the worker queues it for the running turn; `input_id` when the session log keeps it.
+fn strandedSteerPrompt(alloc: Allocator, input_id: ?u64) !worker_runtime.QueuedPrompt {
+    return .{
+        .turn_id = 41,
+        .input_id = input_id,
+        .author = .user,
+        .prompt = try alloc.dupe(u8, "steer"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+    };
+}
+
+/// Leaves in the worker what a cancelled turn strands: a steer whose request left with no response byte, and one no
+/// request carried, then runs the switch: its cancellation, its take once the worker is idle, and its notice.
+fn expectSwitchStrandedSteeringNotice(input_id: ?u64, expected: ?[]const u8) !void {
+    return expectStrandedSteeringSwitchEnd(runtime_profile.native, input_id, .opened, expected);
+}
+
+const StrandedSwitchEnd = enum { opened, failed_in_place, failed_after_wipe };
+
+/// As `expectSwitchStrandedSteeringNotice`, ending the switch as it opened a session or as it failed while the
+/// person stayed in the session that owes the steering.
+fn expectStrandedSteeringSwitchEnd(comptime profile: runtime_profile.Profile, input_id: ?u64, end: StrandedSwitchEnd, expected: ?[]const u8) !void {
+    const App = QueuedNoticeApp(profile);
+    const alloc = std.heap.c_allocator;
+    var app: App = .{};
+    defer app.pacer.deinit(app.alloc);
+    defer app.agent().worker.deinit(alloc);
+    defer {
+        for (app.notices.items) |body| std.testing.allocator.free(body);
+        app.notices.deinit(std.testing.allocator);
+    }
+    const worker = &app.agent().worker;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    try std.testing.expect(worker.beginDirectProcessing(41));
+    try std.testing.expect(try worker.admitActiveSteering(alloc, try strandedSteerPrompt(alloc, input_id)));
+    _ = try worker.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(worker.deliverModelRequest(41));
+    try std.testing.expect(try worker.admitActiveSteering(alloc, try strandedSteerPrompt(alloc, if (input_id) |id| id + 1 else null)));
+    _ = try worker.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    // The switch's cancel ends the turn before any request carries the second steer or a byte answers the first.
+    worker.finishProcessing();
+
+    Runtime(App).beginLiveSessionCancellation(&app, app.agent());
+    Runtime(App).keepSwitchStrandedSteering(app.agent());
+    switch (end) {
+        .opened => Runtime(App).noteSwitchDroppedPrompts(&app, app.agent()),
+        .failed_in_place => Runtime(App).noteSwitchLosses(&app, app.agent()),
+        .failed_after_wipe => {
+            Runtime(App).closeSessionForSwitch(&app, app.agent());
+            Runtime(App).noteSwitchLosses(&app, app.agent());
+        },
+    }
+
+    if (expected) |text| {
+        try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
+        try std.testing.expectEqualStrings(text, app.notices.items[0]);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
+    }
+    // No switch keeps a note that it left for the next one to read.
+    try std.testing.expect(!app.agent().session_persistence.switch_left_session);
+    const left = worker.closeQueueForExit();
+    switch (end) {
+        // Nothing of the left session's steering stays for the next session's requests to drop, or its exit to
+        // name.
+        .opened, .failed_after_wipe => {
+            try std.testing.expectEqual(@as(usize, 0), left.total());
+            try std.testing.expectEqual(@as(usize, 0), left.unconfirmed.total());
+        },
+        // The person stays in the session that owes it, whose exit names it.
+        .failed_in_place => {
+            try std.testing.expectEqual(@as(usize, 1), left.unrecorded);
+            try std.testing.expectEqual(@as(usize, 1), left.unconfirmed.unrecorded);
+        },
+    }
+}
+
+test "a switch that fails while the person stays gives the steering back, unnamed, for that session's exit" {
+    try expectStrandedSteeringSwitchEnd(runtime_profile.native, null, .failed_in_place, null);
+}
+
+test "on a host with no saved sessions, a switch that fails after it cleared the conversation names the steering it stranded" {
+    // As fx-term.wasm, where a fresh session's start can fail after the clear (`beginFreshJsHostSession`).
+    try expectStrandedSteeringSwitchEnd(runtime_profile.wasm, null, .failed_after_wipe, "1 queued prompt was not sent. It was not saved, so it cannot come back. 1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+}
+
+test "on a host with no saved sessions, a switch that fails before it cleared the conversation gives the steering back" {
+    try expectStrandedSteeringSwitchEnd(runtime_profile.wasm, null, .failed_in_place, null);
+}
+
+test "a switch names the steering an unsaved session's cancelled turn left, and leaves none for the next session" {
+    try expectSwitchStrandedSteeringNotice(null, "1 queued prompt was not sent. It was not saved, so it cannot come back. 1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+    // The saved session keeps both in its cancelled turn, which comes back with it, as at the exit.
+    try expectSwitchStrandedSteeringNotice(7, null);
 }
 
 test "a switch promises back only the queued prompts its session log keeps, and on a host with no saved sessions none" {
@@ -19974,6 +20179,173 @@ test "a switch that fails after it closed a saved session says its only queued p
 
     try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
     try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+}
+
+/// The steering a cancelled turn of a session whose log did not keep it leaves: one steer no request carried, and one
+/// whose request got no response byte.
+const unsaved_stranded_steering: worker_runtime.StrandedSteering = .{ .unsent = .{ .unrecorded = 1 }, .unconfirmed = .{ .unrecorded = 1 } };
+
+fn expectNoStrandedSteeringLeft(app: *TestApp) !void {
+    const left = app.agent().worker.stranded;
+    try std.testing.expectEqual(@as(usize, 0), left.unsent.total() + left.unconfirmed.total());
+    const kept = app.agent().session_persistence.switch_stranded_steering;
+    try std.testing.expectEqual(@as(usize, 0), kept.unsent.total() + kept.unconfirmed.total());
+}
+
+test "a switch that fails after it closed a saved session names the steering it stranded once, and keeps no count of it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    app.agent().worker.stranded = unsaved_stranded_steering;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    // The worker is idle, and the switch takes what the session it leaves owes.
+    Runtime(TestApp).keepSwitchStrandedSteering(app.agent());
+
+    // The switch closed the session and opened none, then failed.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 prompt may not have reached the model. It was not saved, so it cannot come back."));
+    try expectNoStrandedSteeringLeft(&app);
+}
+
+test "a switch that began with no saved session and fails after it opened one names the steering it stranded there" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    // A store, but no saved session, as after a save failed: nothing the person typed has a record.
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+    app.agent().worker.queued_unrecorded = 1;
+    app.agent().worker.stranded = unsaved_stranded_steering;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    Runtime(TestApp).keepSwitchStrandedSteering(app.agent());
+
+    // The switch cleared the conversation and opened the next session, then failed: the person is no longer
+    // where the steering was taken.
+    Runtime(TestApp).closeSessionForSwitch(&app, app.agent());
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They were not saved, so they cannot come back."));
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 prompt may not have reached the model. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+    // None goes back into the new session's worker, whose first request would drop it.
+    try expectNoStrandedSteeringLeft(&app);
+}
+
+/// The paths of a switch that began in no saved session and failed after it cleared that conversation.
+const UnsavedSwitchWipe = enum {
+    /// `/resume`: the picked session went in, and the install's `closeWritableSession` closed it again.
+    resume_installed,
+    /// `/new` with a store: `laterInstanceRunPair` or `beginFresh` failed before a session opened.
+    new_before_open,
+    /// No store at all.
+    no_store,
+};
+
+fn expectFailedSwitchAfterWipeNamesStranded(path: UnsavedSwitchWipe) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    // A store but no saved session, as after a save failed, or no store: nothing the person typed has a record.
+    if (path != .no_store) try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+    app.agent().worker.queued_unrecorded = 1;
+    app.agent().worker.stranded = unsaved_stranded_steering;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    Runtime(TestApp).keepSwitchStrandedSteering(app.agent());
+
+    // The switch cleared the conversation it began in, then failed.
+    Runtime(TestApp).closeSessionForSwitch(&app, app.agent());
+    if (path == .resume_installed) {
+        try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+        Runtime(TestApp).closeWritableSession(&app, app.agent());
+    }
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They were not saved, so they cannot come back."));
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 prompt may not have reached the model. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+    // None goes back into the worker, whose next request carries none of the cleared conversation and would drop it.
+    try expectNoStrandedSteeringLeft(&app);
+}
+
+test "a /resume from no saved session that fails after the picked session went in names the steering it stranded" {
+    try expectFailedSwitchAfterWipeNamesStranded(.resume_installed);
+}
+
+test "a /new from a store with no saved session that fails before a session opened names the steering it stranded" {
+    try expectFailedSwitchAfterWipeNamesStranded(.new_before_open);
+}
+
+test "a switch with no session store that fails after it cleared the conversation names the steering it stranded" {
+    try expectFailedSwitchAfterWipeNamesStranded(.no_store);
+}
+
+test "a switch that fails before it cleared the conversation of no saved session keeps the steering there" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    app.agent().worker.stranded = unsaved_stranded_steering;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    Runtime(TestApp).keepSwitchStrandedSteering(app.agent());
+
+    // Stopping the subagents failed: the conversation is still there, and the steering goes back to its worker.
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "may not have reached the model"));
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.stranded.unsent.total() + app.agent().worker.stranded.unconfirmed.total());
+    try std.testing.expect(!app.agent().session_persistence.switch_left_session);
 }
 
 test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {

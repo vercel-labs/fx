@@ -84,6 +84,9 @@ pub const Harness = struct {
     frame_redraw: bool = false,
     footer_surface_opening: bool = false,
     last_frame: TestFrameObservation = .{},
+    /// Footer frames read the transcript through the frame cache, as the
+    /// app's frames do, instead of preparing it again.
+    cached_frame_source: bool = false,
 
     pub fn init(alloc: Allocator, cols: u16, rows: u16, footer_rows: u16) !Harness {
         var tmp = std.testing.tmpDir(.{});
@@ -295,6 +298,8 @@ pub const Harness = struct {
             try self.prepareFullTranscriptSource()
         else if (omitted_entry_id) |entry_id|
             try self.shell.prepareTranscriptSourceOmittingEntry(self.alloc, entry_id)
+        else if (self.cached_frame_source)
+            try self.shell.cachedTranscriptSource(self.alloc)
         else
             try self.shell.prepareTranscriptSource(self.alloc, tracked_entry_id);
         defer source.deinit(self.alloc);
@@ -4817,7 +4822,9 @@ test "settled cancel projection keeps the retained transcript aligned with the f
     try h.flush();
 
     const settled_footer_row = try findFirstDividerRowAfter(&h, cancel_row);
-    try std.testing.expectEqual(TestBodyDisposition.paint, h.last_frame.body_disposition);
+    // The close's reset painted its own reanchor, so the next frame keeps the
+    // body it shows (FXC-4207).
+    try std.testing.expectEqual(TestBodyDisposition.retain, h.last_frame.body_disposition);
     try std.testing.expectEqual(initial_footer_row, settled_footer_row);
     try expectExactlyOneBlankRowBetween(&h, cancel_row, settled_footer_row);
 }
@@ -7736,6 +7743,83 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
+test "the frame after a footer closes with a reset appends its rows, and a folded row lands once" {
+    // The reset frame paints from the viewport it anchors, so that anchor's
+    // invalidation is its own: left pending, the next frame refused its
+    // append while its plan counted the rows as written (FXC-4207).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        try h.shell.writeTranscript(alloc, &h.metrics, try std.mem.print(&buf, "row {d:0>2}\n", .{i}), true);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_offset = try h.file.length(io_mod.getIo());
+    input.inputResetState().clearCurrent(alloc);
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+    if (std.mem.find(u8, close_bytes, "\x1b[3J") == null) return error.TestFooterCloseDidNotReset;
+    for (h.shell.render_requests.pendingInvalidations().ranges()) |range| {
+        if (range.reason == .viewport_reanchor) return error.TestResetLeftItsReanchorPending;
+    }
+
+    try h.shell.writeTranscript(alloc, &h.metrics, "row 14 abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopq\nrow 15\n", true);
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.document_append_bytes == 0) return error.TestFrameAfterResetDidNotAppend;
+    var frames: usize = 0;
+    while (!try fillWritten(&h) or h.shell.hasOwedBytes()) : (frames += 1) {
+        if (frames >= 60) return error.TestRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try capturePhysicalFrameInto(&h, &screen);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
+test "a frame that paints a footer-close reset leaves no work for the next frame" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        try h.shell.writeTranscript(alloc, &h.metrics, try std.mem.print(&buf, "row {d:0>2}\n", .{i}), true);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(!h.shell.render_requests.hasPending());
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    input.inputResetState().clearCurrent(alloc);
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+    if (std.mem.find(u8, close_bytes, "\x1b[3J") == null) return error.TestFooterCloseDidNotReset;
+    try std.testing.expect(!h.shell.terminal_reset_pending);
+    // The reset frame painted the viewport it anchored, so another frame
+    // would change nothing.
+    try std.testing.expect(!h.shell.render_requests.hasPending());
+}
+
 test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
@@ -7860,6 +7944,49 @@ fn driveFooterCloseReset(h: *Harness, drop_states: bool) !FooterCloseBytes {
         .states_before_close = states_before_close,
         .states_after_close = states_after_close,
     };
+}
+
+fn stableCommittedFlow(h: *Harness) ![]const u8 {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |anchor| anchor.flow,
+        .invalid, .recovering => error.TestTranscriptNotStable,
+    };
+}
+
+test "a frame that changes only the composer keeps the committed flow without copying it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    h.cached_frame_source = true;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 01\nline 02\nline 03\nline 04\nline 05\n", true);
+    // The first commit changes the frame cache's key, so the frame after it
+    // prepares the source once more.
+    for (0..2) |_| {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+    const before_ptr = (try stableCommittedFlow(&h)).ptr;
+    const before = try alloc.dupe(u8, try stableCommittedFlow(&h));
+    defer alloc.free(before);
+
+    try input.edit_state.input.appendSlice(alloc, "a");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // A key costs the same whatever the transcript holds: the frame reads
+    // the cached flow and the anchor keeps the very bytes it committed.
+    const after = try stableCommittedFlow(&h);
+    try std.testing.expectEqualStrings(before, after);
+    try std.testing.expectEqual(before_ptr, after.ptr);
 }
 
 test "a footer close reset keeps the presentation states whose bytes are unchanged" {
@@ -17127,7 +17254,7 @@ test "four rows that land in one frame after a resize to 40x9 land once" {
 
 /// The chain `seed` names with the short screens in its resize list: its
 /// start, 24 random steps, a resize, then its settle and check.
-fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
+fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64, with_output: bool) !void {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -17139,19 +17266,27 @@ fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true, .resize_sizes = &small_chain_resize_sizes };
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output, .resize_sizes = &small_chain_resize_sizes };
     defer h.shell.test_tty = null;
-    errdefer std.debug.print("small-screen chain seed {d}\n", .{seed});
+    errdefer std.debug.print("small-screen chain seed {d} output {}\n", .{ seed, with_output });
     try chain.start(rnd);
     for (0..24) |_| try chain.step(rnd, rnd.enumValue(ChainOp));
     try chain.step(rnd, .resize);
     try chain.settleAndCheck();
 }
 
+test "the plain small-screen chain that lost a folded row keeps every row once" {
+    // Seed 20207: a footer closed with a reset while the terminal was busy;
+    // the next frame refused its append on the reset's own pending reanchor
+    // while its plan counted the new rows as written, so a folded row
+    // scrolled into scrollback as blank rows (FXC-4207).
+    try expectSmallScreenChainKeepsEveryRowOnce(20207, false);
+}
+
 test "the small-screen chains that wrote a row twice keep every row once" {
     // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
     // with a row shown twice (FXC-4077).
-    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
+    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed, true);
 }
 
 /// What a short-screen chain reached: its frames that found their append
