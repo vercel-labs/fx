@@ -426,7 +426,7 @@ pub fn execute(
     }
     var pinned_link: ?PinnedVercelDir = null;
     defer if (pinned_link) |*p| p.deinit();
-    const vercel_dir: []const u8 = if (expected_dest != null) blk: {
+    const vercel_dir: []const u8 = if (expected_dest != null or is_agent) blk: {
         pinned_link = createPinnedVercelDir(arena, &state_dir, locked_link) catch |err| {
             sync.writeErrFmt(arena, cb, "fx: could not pin sandbox destination: {s}\n", .{@errorName(err)});
             return 125;
