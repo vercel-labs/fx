@@ -1483,6 +1483,41 @@ tmuxTest(
   90_000,
 );
 
+// Esc ends the allowance wait, as it ends every wait for the user, and
+// nothing goes to Google or to AI Gateway.
+tmuxTest(
+  "TUI on the Google plan: Esc ends the monthly allowance wait with no request to Google or AI Gateway",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("Escape");
+    await run.session.waitForPane((value) => !value.includes("Usage limit reached"), TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+    expect(run.gemini.modelRequests()).toBe(1);
+    expect(run.gateway.requests).toHaveLength(0);
+    expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// A composer of blanks sends nothing either, so its Enter leaves /provider
+// open to a switch too.
+tmuxTest(
+  "TUI on the Google plan: Enter on a composer of blanks at the monthly allowance sends nothing, and /provider still switches after it",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("2");
+    await run.session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+    await run.session.sendKeys("Escape");
+    await run.session.sendKeys("C-u");
+    await run.session.sendLiteral("   ");
+    await run.session.sendKeys("Enter");
+    await run.session.sendKeys("C-u");
+    await run.session.sendText("/provider");
+    await switchToGatewayAndSendAgain(run);
+  },
+  90_000,
+);
+
 // A second instance's request waits and ends on a switch as the first's does.
 tmuxTest(
   "TUI on the Google plan: Switch provider at the monthly allowance in a second instance hands its prompt back and sends it to AI Gateway alone",

@@ -101,7 +101,8 @@ pub const State = union(enum) {
     }
 
     /// Whether the status shown is a request waiting for the user, which one
-    /// Esc ends and Enter on an empty composer continues.
+    /// Esc ends. Enter on an empty composer continues it only when it takes a
+    /// resend (`takesContinue`).
     pub fn waitsForUser(self: *const State) bool {
         return switch (self.*) {
             .route_recovery => |*status| status.status.kind == .need_user,
@@ -268,6 +269,8 @@ test "Enter answers a wait for the user, but not a daily limit, which takes no r
         .{ .status = .{ .kind = .need_user, .need = .rejected }, .takes = true },
         .{ .status = .{ .kind = .need_user, .need = .quota }, .takes = true },
         .{ .status = .{ .kind = .need_user, .need = .sign_in }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .content_filter }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .too_long }, .takes = true },
         .{ .status = .{ .kind = .need_user, .need = .daily_limit }, .takes = false },
     };
     for (cases) |case| {

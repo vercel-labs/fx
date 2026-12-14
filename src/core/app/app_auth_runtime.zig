@@ -2572,19 +2572,28 @@ pub fn Runtime(comptime App: type) type {
             model: []const u8,
         ) !void {
             if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
-            // Every conversation that `requestWaitsForAnswer` lets switch ends
-            // its wait the same way, a second instance or a fork's too.
-            if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) {
-                if (requestWaitsForAnswer(app, agent)) {
-                    debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
-                    agent.worker.requestRecoveryEnd();
-                }
-            }
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
-                if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
+                if (agent != &app.main_agent) {
+                    try provider_runtime.replaceSelectionFor(app, agent, target, model);
+                    endWaitForSwitch(app, agent, target);
+                    return;
+                }
             }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
+            endWaitForSwitch(app, agent, target);
+        }
+
+        /// Ends `agent`'s request that waits for the person's answer, once the
+        /// switch stored its new provider, so the prompt goes back to the
+        /// composer. Every conversation that `requestWaitsForAnswer` lets
+        /// switch ends its wait the same way, a second instance's or a fork's
+        /// too.
+        fn endWaitForSwitch(app: *App, agent: *AppAgent, target: model_provider.ProviderId) void {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return;
+            if (!requestWaitsForAnswer(app, agent)) return;
+            debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
+            agent.worker.requestRecoveryEnd();
         }
 
         fn finishProviderSwitch(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
