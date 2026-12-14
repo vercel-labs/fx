@@ -753,16 +753,78 @@ const RestoreLog = struct {
     /// color's whole escape, as the text did, so the transcript's retint
     /// and a live flip map it as they map the text.
     collapsed: bool = false,
-    /// Each collapse since the last reset wrote a restore that every flip
-    /// `endsPlainAfterAnyFlip` reads retints as it retints the SGRs it
-    /// dropped (`collapseKeepsFlips`), so a line end can still read the
-    /// collapsed log in their place (FXC-4409).
-    collapse_kept_flips: bool = true,
+    /// Where the SGRs after the last collapse start in `bytes`, past the
+    /// collapse's restore.
+    after_collapse: usize = 0,
+    /// What each flip that `endsPlainAfterAnyFlip` reads leaves after the
+    /// SGRs that the collapses since the last reset dropped. A line end
+    /// reads on from there over the SGRs after them, so it reads the text,
+    /// whatever form the collapse's restore has (FXC-4409). Read only while
+    /// `collapsed`.
+    dropped: DroppedFlips = .{},
+
+    /// One flip's pass over a log's SGRs, as `theme_retint.Retint` rewrites
+    /// them: the spans its close pairing holds open, and the style its
+    /// rewrite leaves.
+    const FlipPass = struct {
+        retint: theme_retint.Retint = .{},
+        sgr: SgrState = .{},
+
+        /// Reads `bytes` on from where the pass is. False when their
+        /// rewrite does not fit, which each check reads as a flip that
+        /// leaves a style on.
+        fn feed(self: *FlipPass, bytes: []const u8, map: []const theme_retint.Token) bool {
+            var buf: [max_retinted_bytes]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buf);
+            _ = self.retint.feed(&out, bytes, map) catch return false;
+            applyEscapes(&self.sgr, out.buffered());
+            return true;
+        }
+    };
+
+    /// The most slots whose passes a collapse keeps.
+    const max_dropped_slots = 8;
+
+    /// The most bytes of plain closes that a collapse holds for its passes
+    /// to read with the SGRs after it: a slot's whole close takes 20.
+    const max_carry_bytes = 64;
+
+    /// The passes of the flips `endsPlainAfterAnyFlip` reads over the SGRs
+    /// that a log's collapses dropped.
+    const DroppedFlips = struct {
+        /// The flip of every slot to nothing.
+        nothing: FlipPass = .{},
+        /// For each slot the dropped SGRs held, by its escape's hash, the
+        /// flip of that slot to `theme_retint.fullest_open` and the others
+        /// to nothing. For a slot they did not hold, that flip leaves what
+        /// `nothing` leaves.
+        slot_hashes: [max_dropped_slots]u64 = undefined,
+        slots: [max_dropped_slots]FlipPass = undefined,
+        slot_count: usize = 0,
+        /// The run of plain closes that the dropped SGRs end with, which no
+        /// pass read yet: a close the retint pairs is such a run, so it can
+        /// go on in the SGRs after the collapse, and the passes read it
+        /// with them.
+        carry: [max_carry_bytes]u8 = undefined,
+        carry_len: usize = 0,
+        /// The passes hold every such flip: the dropped SGRs held at most
+        /// `max_dropped_slots` slots and ended with at most
+        /// `max_carry_bytes` of plain closes, and no live flip came after
+        /// them.
+        known: bool = true,
+
+        fn slotPass(self: *const DroppedFlips, hash: u64) ?*const FlipPass {
+            for (self.slot_hashes[0..self.slot_count], self.slots[0..self.slot_count]) |slot_hash, *pass| {
+                if (slot_hash == hash) return pass;
+            }
+            return null;
+        }
+    };
 
     fn clear(self: *RestoreLog) void {
         self.len = 0;
         self.collapsed = false;
-        self.collapse_kept_flips = true;
+        self.after_collapse = 0;
     }
 
     /// Notes one SGR the shown text drew. `state` is the SGR state after
@@ -777,7 +839,8 @@ const RestoreLog = struct {
             .reset_then_sets => self.clear(),
         }
         if (self.len + escape.len > max_bytes) {
-            self.collapse(escape, state, "limit");
+            self.dropFlips(escape);
+            self.collapse(state, "limit");
             return;
         }
         @memcpy(self.bytes[self.len..][0..escape.len], escape);
@@ -790,113 +853,144 @@ const RestoreLog = struct {
     /// leaves the terminal nothing to draw again, so the log drops what came
     /// before it, and a restore inside the next line's marker holds only
     /// that line's own SGRs, which the reply wrap reads back exactly
-    /// (FXC-4335). A collapsed log tells that only when its collapses kept
-    /// what a flip leaves (`collapse_kept_flips`); else it stays (FXC-4409).
+    /// (FXC-4335).
     fn noteLineEnd(self: *RestoreLog, state: SgrState) void {
-        const readable = !self.collapsed or self.collapse_kept_flips;
-        if (!state.isActive() and readable and self.endsPlainAfterAnyFlip()) {
+        if (!state.isActive() and self.endsPlainAfterAnyFlip()) {
             self.clear();
             return;
         }
         if (self.len == 0 or self.bytes[self.len - 1] == '\n') return;
-        if (self.len == max_bytes) self.collapse("", state, "limit");
+        if (self.len == max_bytes) {
+            self.dropFlips("");
+            self.collapse(state, "limit");
+        }
         self.bytes[self.len] = '\n';
         self.len += 1;
     }
 
-    /// Whether the log, whose text ends with no style on, still does after
-    /// any live flip from the active theme. The log holds every SGR since
-    /// the last point that does, also the lines a flip leaves a style on,
-    /// or a collapse's restore in place of the first of them.
-    /// A flip changes only the slots' opens and the closes the retint
-    /// pairs with them, and each new close ends what its new open set, and
-    /// at least `ESC[39m`. So a style that a flip leaves on is one that the
-    /// flip to opens that set nothing leaves on, or one that a slot's new
-    /// open set and no close after it ends, which the flip of that slot to
-    /// `theme_retint.fullest_open` and of the others to nothing leaves on as
-    /// well (FXC-4409).
+    /// Whether the log's text, which ends with no style on, still does
+    /// after any live flip from the active theme. The log holds every SGR
+    /// since the last point that does, also the lines a flip leaves a style
+    /// on; after a collapse, `dropped` holds where the flips left the SGRs
+    /// it dropped. A flip changes only the slots' opens and the closes the
+    /// retint pairs with them, and each new close ends what its new open
+    /// set, and at least `ESC[39m`. So a style that a flip leaves on is one
+    /// that the flip to opens that set nothing leaves on, or one that a
+    /// slot's new open set and no close after it ends, which the flip of
+    /// that slot to `theme_retint.fullest_open` and of the others to
+    /// nothing leaves on as well (FXC-4409).
     fn endsPlainAfterAnyFlip(self: *const RestoreLog) bool {
-        const EndsPlain = struct {
-            log: []const u8,
-
-            fn holds(check: @This(), map: []const theme_retint.Token) bool {
-                var buf: [max_retinted_bytes]u8 = undefined;
-                var pass: theme_retint.Retint = .{};
-                const retinted = retintInto(&buf, &pass, &.{check.log}, map) orelse return false;
-                return !stateAfter(retinted).isActive();
-            }
-        };
-        const log = self.bytes[0..self.len];
-        return holdsForWorstFlips(&.{log}, EndsPlain{ .log = log });
-    }
-
-    /// Whether `restore`, which a collapse writes in place of `log` and
-    /// `pending`, leaves what they leave after each flip that
-    /// `endsPlainAfterAnyFlip` reads: the same style, and the same spans
-    /// open for the retint's close pairing. Then the SGRs after the
-    /// collapse end the same way after those flips too.
-    fn collapseKeepsFlips(log: []const u8, pending: []const u8, restore: []const u8) bool {
-        const SameAfter = struct {
-            log: []const u8,
-            pending: []const u8,
-            restore: []const u8,
-
-            fn holds(check: @This(), map: []const theme_retint.Token) bool {
-                var text_buf: [2 * max_retinted_bytes]u8 = undefined;
-                var text_pass: theme_retint.Retint = .{};
-                const text = retintInto(&text_buf, &text_pass, &.{ check.log, check.pending }, map) orelse return false;
-                var restore_buf: [max_retinted_bytes]u8 = undefined;
-                var restore_pass: theme_retint.Retint = .{};
-                const restored = retintInto(&restore_buf, &restore_pass, &.{check.restore}, map) orelse return false;
-                return text_pass.sameSpans(&restore_pass) and stateAfter(text).restoresAs(stateAfter(restored));
-            }
-        };
-        return holdsForWorstFlips(&.{ log, pending, restore }, SameAfter{ .log = log, .pending = pending, .restore = restore });
-    }
-
-    /// Whether `check.holds(map)` for each flip from the active theme that
-    /// can leave the most on past `texts`: every slot to nothing, and each
-    /// slot that `texts` hold to `theme_retint.fullest_open` with the
-    /// others to nothing.
-    fn holdsForWorstFlips(texts: []const []const u8, check: anytype) bool {
+        if (self.collapsed and !self.dropped.known) return false;
+        var input_buf: [max_carry_bytes + max_bytes]u8 = undefined;
+        const text = self.passInput(&input_buf, "") orelse return false;
         var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
         const map = theme_retint.slotsToNothing(shared_theme.current(), &token_buf);
-        if (!check.holds(map)) return false;
+        var nothing = self.passBefore(null);
+        if (!nothing.feed(text, map) or nothing.sgr.isActive()) return false;
         for (map) |*token| {
-            const held = for (texts) |text| {
-                if (std.mem.find(u8, text, token.from) != null) break true;
-            } else false;
-            if (!held) continue;
+            const hash = std.hash.Wyhash.hash(0, token.from);
+            const dropped = self.collapsed and self.dropped.slotPass(hash) != null;
+            if (!dropped and std.mem.find(u8, text, token.from) == null) continue;
             token.to = theme_retint.fullest_open;
             defer token.to = "";
-            if (!check.holds(map)) return false;
+            var pass = self.passBefore(hash);
+            if (!pass.feed(text, map) or pass.sgr.isActive()) return false;
         }
         return true;
     }
 
-    /// The most bytes a log's retint under a worst flip writes: each escape
-    /// it rewrites, of at least 4 bytes, becomes at most `fullest_open` or
-    /// its close, of 20 bytes each.
-    const max_retinted_bytes = 5 * max_bytes;
-
-    /// Retints `parts`, one text in pieces, under `map` into `buf` with
-    /// `pass`. Null when the retinted text does not fit, which each check
-    /// reads as a flip that leaves a style on.
-    fn retintInto(buf: []u8, pass: *theme_retint.Retint, parts: []const []const u8, map: []const theme_retint.Token) ?[]const u8 {
-        var out: std.Io.Writer = .fixed(buf);
-        for (parts) |part| _ = pass.feed(&out, part, map) catch return null;
-        return out.buffered();
+    /// Where a flip's pass over the log's text starts: no style, or, after
+    /// a collapse, where that flip left the SGRs the collapse dropped.
+    /// `slot_hash` names the slot that flips to `fullest_open`, or is null
+    /// for the flip of every slot to nothing.
+    fn passBefore(self: *const RestoreLog, slot_hash: ?u64) FlipPass {
+        if (!self.collapsed) return .{};
+        const hash = slot_hash orelse return self.dropped.nothing;
+        return (self.dropped.slotPass(hash) orelse &self.dropped.nothing).*;
     }
 
-    /// Begins the log again with `state`'s restore. `pending`, an SGR the
-    /// log has no room for, came after the logged ones.
-    fn collapse(self: *RestoreLog, pending: []const u8, state: SgrState, reason: []const u8) void {
-        var restore: [max_bytes]u8 = undefined;
-        const restore_len = state.writeRestore(&restore);
-        self.collapse_kept_flips = self.collapse_kept_flips and collapseKeepsFlips(self.bytes[0..self.len], pending, restore[0..restore_len]);
-        debug_trace.logf("pacer", "restore log collapsed bytes={d} reason={s} kept_flips={}", .{ self.len, reason, self.collapse_kept_flips });
-        @memcpy(self.bytes[0..restore_len], restore[0..restore_len]);
-        self.len = restore_len;
+    /// Takes into `dropped` where each flip that `endsPlainAfterAnyFlip`
+    /// reads leaves the SGRs that a collapse drops: the log's text, and
+    /// `pending`, an SGR the log has no room for.
+    fn dropFlips(self: *RestoreLog, pending: []const u8) void {
+        if (self.collapsed and !self.dropped.known) return;
+        var input_buf: [max_carry_bytes + 2 * max_bytes]u8 = undefined;
+        const input = self.passInput(&input_buf, pending) orelse return self.forgetDroppedFlips("too_long");
+        const read_end = plainCloseRunStart(input);
+        if (input.len - read_end > max_carry_bytes) return self.forgetDroppedFlips("closes");
+        const read = input[0..read_end];
+        var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        const map = theme_retint.slotsToNothing(shared_theme.current(), &token_buf);
+        var next: DroppedFlips = .{ .nothing = self.passBefore(null) };
+        if (!next.nothing.feed(read, map)) return self.forgetDroppedFlips("too_long");
+        for (map) |*token| {
+            const hash = std.hash.Wyhash.hash(0, token.from);
+            const dropped_before = self.collapsed and self.dropped.slotPass(hash) != null;
+            if (!dropped_before and std.mem.find(u8, input, token.from) == null) continue;
+            if (next.slot_count == max_dropped_slots) return self.forgetDroppedFlips("slots");
+            token.to = theme_retint.fullest_open;
+            defer token.to = "";
+            var pass = self.passBefore(hash);
+            if (!pass.feed(read, map)) return self.forgetDroppedFlips("too_long");
+            next.slot_hashes[next.slot_count] = hash;
+            next.slots[next.slot_count] = pass;
+            next.slot_count += 1;
+        }
+        next.carry_len = input.len - read_end;
+        @memcpy(next.carry[0..next.carry_len], input[read_end..]);
+        self.dropped = next;
+    }
+
+    /// What the flips' passes read next, written into `buf`: after a
+    /// collapse, the plain closes it held, then the log's text past its
+    /// restore, then `pending`. Null when they do not fit.
+    fn passInput(self: *const RestoreLog, buf: []u8, pending: []const u8) ?[]const u8 {
+        const carry = if (self.collapsed) self.dropped.carry[0..self.dropped.carry_len] else "";
+        const text = self.bytes[self.after_collapse..self.len];
+        const len = carry.len + text.len + pending.len;
+        if (len > buf.len) return null;
+        @memcpy(buf[0..carry.len], carry);
+        @memcpy(buf[carry.len..][0..text.len], text);
+        @memcpy(buf[carry.len + text.len ..][0..pending.len], pending);
+        return buf[0..len];
+    }
+
+    /// Where the run of plain closes that `sgrs` ends with starts. Each
+    /// close the retint pairs is such a run, so none that starts before it
+    /// reaches into it.
+    fn plainCloseRunStart(sgrs: []const u8) usize {
+        var run_start: usize = 0;
+        var index: usize = 0;
+        while (index < sgrs.len) {
+            if (sgrs[index] != 0x1b) {
+                index += 1;
+                run_start = index;
+                continue;
+            }
+            const end = display_width.ansiSequenceEnd(sgrs, index);
+            if (!shared_theme.isPlainClose(sgrs[index..end])) run_start = end;
+            index = @max(end, index + 1);
+        }
+        return run_start;
+    }
+
+    /// The collapsed log no longer tells what a flip leaves, so its line
+    /// ends keep it until a reset.
+    fn forgetDroppedFlips(self: *RestoreLog, reason: []const u8) void {
+        debug_trace.logf("pacer", "restore log flips unknown reason={s}", .{reason});
+        self.dropped.known = false;
+    }
+
+    /// The most bytes a pass's rewrite of what it reads (`passInput`) writes:
+    /// each escape it rewrites, of at least 4 bytes, becomes at most
+    /// `fullest_open` or its close, of 20 bytes each.
+    const max_retinted_bytes = 5 * (max_carry_bytes + 2 * max_bytes);
+
+    /// Begins the log again with `state`'s restore.
+    fn collapse(self: *RestoreLog, state: SgrState, reason: []const u8) void {
+        debug_trace.logf("pacer", "restore log collapsed bytes={d} reason={s}", .{ self.len, reason });
+        self.len = state.writeRestore(&self.bytes);
+        self.after_collapse = self.len;
         self.collapsed = true;
     }
 
@@ -922,12 +1016,15 @@ const RestoreLog = struct {
     /// the state it leaves.
     fn retint(self: *RestoreLog, retinted: []const u8, sgr: *SgrState) void {
         sgr.* = stateAfter(retinted);
-        // A collapse checked the flips from the theme before this one, and
-        // the retinted text is not in the log for a collapse to check, so
-        // such a log stays until a reset.
-        if (self.collapsed or retinted.len > max_bytes) self.collapse_kept_flips = false;
+        // The passes of a collapse read flips from the theme before this
+        // one, and the retinted text is not in the log for `dropFlips` to
+        // read, so such a log stays until a reset.
+        if (self.collapsed or retinted.len > max_bytes) {
+            self.forgetDroppedFlips("flip");
+            self.after_collapse = 0;
+        }
         if (retinted.len > max_bytes) {
-            self.collapse("", sgr.*, "retint");
+            self.collapse(sgr.*, "retint");
             return;
         }
         @memcpy(self.bytes[0..retinted.len], retinted);
@@ -942,13 +1039,18 @@ pub const max_restore_bytes = RestoreLog.max_bytes;
 /// The SGR state that every SGR in `bytes` leaves, read from no style.
 fn stateAfter(bytes: []const u8) SgrState {
     var state: SgrState = .{};
+    applyEscapes(&state, bytes);
+    return state;
+}
+
+/// Applies every SGR in `bytes` to `state`, in order.
+fn applyEscapes(state: *SgrState, bytes: []const u8) void {
     var index: usize = 0;
     while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |start| {
         const end = display_width.ansiSequenceEnd(bytes, start);
         state.apply(bytes[start..end]);
         index = @max(end, start + 1);
     }
-    return state;
 }
 
 pub const AssistantPacer = struct {
@@ -3645,6 +3747,117 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
     }
 }
 
+// From #6237's gate (FXC-4409): under a theme whose quote rails and list
+// markers are bold and italic, a line with six or more rails passes the
+// restore log's bound, and the collapse's restore writes bold and italic
+// apart from the slot's escape, which a flip retints otherwise than the
+// text. The log then stayed collapsed until a reset, so each later marker's
+// restore held the lines before it again, and the deep quoted items lost
+// their rails and indent with no flip at all (FXC-4335).
+test "a paced reply keeps deep quoted list rows under a bold italic marker theme after its log collapses" {
+    const alloc = std.testing.allocator;
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var theme = shared_theme.fx_dark;
+    theme.quote_open = "\x1b[1;3;38;2;200;100;50m";
+    theme.list_marker_open = "\x1b[1;3;38;2;100;200;50m";
+    shared_theme.activate(theme);
+    var markdown: std.ArrayList(u8) = .empty;
+    defer markdown.deinit(alloc);
+    for ([_]usize{ 6, 7 }) |depth| for (1..4) |k| {
+        for (0..depth) |_| try markdown.appendSlice(alloc, "> ");
+        try markdown.print(alloc, "- d{d}k{d} alpha `code` beta **gamma** delta epsilon zeta eta theta\n", .{ depth, k });
+        for (0..depth) |_| try markdown.appendSlice(alloc, "> ");
+        try markdown.print(alloc, "{d}. d{d}k{d}o alpha beta *gamma* delta epsilon zeta eta\n", .{ 9 + k, depth, k });
+    };
+    var processor: assistant_presentation.MarkdownProcessor = .{};
+    defer processor.deinit(alloc);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try processor.push(alloc, markdown.items, &text);
+    try processor.flush(alloc, &text);
+    // The log collapses on such a line.
+    var reader: AssistantPacer = .{};
+    defer reader.deinit(alloc);
+    var collapsed = false;
+    var line_start: usize = 0;
+    for (text.items, 0..) |byte, index| {
+        if (byte != '\n') continue;
+        reader.updateSgrFromEmitted(text.items[line_start..index]);
+        collapsed = collapsed or reader.restore_log.collapsed;
+        reader.updateSgrFromEmitted("\n");
+        line_start = index + 1;
+    }
+    try std.testing.expect(collapsed);
+    const cols: u16 = 46;
+    const want = try @import("../render_engine/assistant_wrap.zig").wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+    defer alloc.free(want);
+    const want_cells = try cellsWithoutEscapes(alloc, want);
+    defer alloc.free(want_cells);
+    // Ticks of two lines each, as the reply streams.
+    var lens: std.ArrayList(usize) = .empty;
+    defer lens.deinit(alloc);
+    var tick_start: usize = 0;
+    var line_ends: usize = 0;
+    for (text.items, 0..) |byte, index| {
+        if (byte != '\n') continue;
+        line_ends += 1;
+        if (line_ends % 2 != 0) continue;
+        try lens.append(alloc, index + 1 - tick_start);
+        tick_start = index + 1;
+    }
+    if (tick_start < text.items.len) try lens.append(alloc, text.items.len - tick_start);
+    try expectPacedCells(alloc, text.items, lens.items, cols, want_cells);
+    // A tick after every character and SGR, so a restore comes inside each
+    // marker.
+    lens.clearRetainingCapacity();
+    var at: usize = 0;
+    while (at < text.items.len) {
+        const len = AssistantPacer.firstCompleteUnitLen(text.items[at..]);
+        try lens.append(alloc, len);
+        at += len;
+    }
+    try expectPacedCells(alloc, text.items, lens.items, cols, want_cells);
+}
+
+// From #6237's gate (FXC-4409): a collapse can come between two SGRs of a
+// slot's close, and the retint pairs a close only when it reads all of it,
+// so the passes over the dropped SGRs hold the plain closes they end with
+// and read them with the SGRs after the collapse.
+test "a line that collapses its restore log inside a slot's close still forgets the log at its end" {
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    const marker_open = "\x1b[1;3;38;2;90;90;90m";
+    var theme = shared_theme.fx_dark;
+    theme.list_marker_open = marker_open;
+    shared_theme.activate(theme);
+    const marker = marker_open ++ "\u{2022} " ++ comptime shared_theme.closingFor(marker_open) ++ "item";
+    var collapses: usize = 0;
+    for (200..257) |fill| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        // Closed spans of 14 and 15 SGR bytes, about `fill` of them, so
+        // the marker's open and close cross the log's bound at each SGR.
+        var left = fill;
+        while (left >= 14) {
+            const long = left % 14 != 0 and left >= 15;
+            try text.appendSlice(std.testing.allocator, if (long) "\x1b[38;5;10mw\x1b[39m " else "\x1b[38;5;1mw\x1b[39m ");
+            left -= if (long) 15 else 14;
+        }
+        try text.appendSlice(std.testing.allocator, marker);
+        errdefer std.debug.print("text: \"{f}\"\n", .{std.zig.fmtString(text.items)});
+        var reader: AssistantPacer = .{};
+        defer reader.deinit(std.testing.allocator);
+        reader.updateSgrFromEmitted(text.items);
+        if (reader.restore_log.collapsed) collapses += 1;
+        reader.updateSgrFromEmitted("\n");
+        try std.testing.expect(!reader.restore_log.collapsed);
+        try std.testing.expectEqual(@as(usize, 0), reader.restore_log.len);
+    }
+    try std.testing.expect(collapses >= 15);
+}
+
 /// Checks that `text`, shown by ticks of `lens` bytes, draws `want_cells`
 /// at `cols` columns. Test helper.
 fn expectPacedCells(alloc: Allocator, text: []const u8, lens: []const usize, cols: u16, want_cells: []const u8) !void {
@@ -4377,8 +4590,8 @@ test "the restore log forgets the lines before one that ends with no style on" {
     pacer.updateSgrFromEmitted("\x1b[22m\x1b[1mbold\nmore");
     try std.testing.expectEqualStrings("\x1b[2m\x1b[22m\x1b[1m\n", pacer.restore_log.bytes[0..pacer.restore_log.len]);
 
-    // A collapsed log is forgotten too, when its restore leaves what the
-    // SGRs it dropped leave after any flip.
+    // A collapsed log is forgotten too, when no flip leaves a style on
+    // after the SGRs it dropped either.
     var spans: std.ArrayList(u8) = .empty;
     defer spans.deinit(alloc);
     for (0..20) |_| try spans.appendSlice(alloc, "\x1b[38;5;1mw\x1b[39m ");
@@ -4390,8 +4603,8 @@ test "the restore log forgets the lines before one that ends with no style on" {
     try std.testing.expectEqual(@as(usize, 0), collapsed.restore_log.len);
 
     // A slot that another close ends leaves its new open's italic on after
-    // a flip, which the restore of a collapse after it does not hold, so
-    // that collapsed log stays (FXC-4409).
+    // a flip, which the collapse after it keeps in its passes, so that
+    // collapsed log stays (FXC-4409).
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
     shared_theme.activate(sgr_flip_theme_b);
@@ -4400,7 +4613,7 @@ test "the restore log forgets the lines before one that ends with no style on" {
     kept.updateSgrFromEmitted(unpaired);
     kept.updateSgrFromEmitted(spans.items);
     try std.testing.expect(kept.restore_log.collapsed);
-    try std.testing.expect(!kept.restore_log.collapse_kept_flips);
+    try std.testing.expect(kept.restore_log.dropped.known);
     const kept_len = kept.restore_log.len;
     kept.updateSgrFromEmitted("\n");
     try std.testing.expect(kept.restore_log.collapsed);
@@ -6340,8 +6553,9 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             // The same, then a line with no SGR: the italic stays on past
             // it, so the log keeps the line before.
             sgr_flip_theme_b.inline_code_open ++ "\x1b[39;49m\nnext\n",
-            // The same slot, then a collapse, whose restore does not keep
-            // the italic: the collapsed log stays at the line end.
+            // The same slot, then a collapse, whose passes keep the italic
+            // that its restore drops: the collapsed log stays at the line
+            // end.
             sgr_flip_theme_b.inline_code_open ++ "\x1b[39;49m" ++ sgr_fuzz_closed_spans ++ "\n",
             // Spans that their own closes end, past the log's bound: the
             // collapse keeps what a flip leaves, so the line end still

@@ -233,24 +233,6 @@ pub const Retint = struct {
         return changed;
     }
 
-    /// Whether `other` holds the same spans open as this pass, in the same
-    /// order, so the closes that both read next pair the same way.
-    pub fn sameSpans(self: *const Retint, other: *const Retint) bool {
-        if (self.spans.len != other.spans.len) return false;
-        for (self.spans.spans[0..self.spans.len], other.spans.spans[0..other.spans.len]) |mine, theirs| {
-            if (mine.open_hash != theirs.open_hash) return false;
-            if (!sameClose(mine.from_close, theirs.from_close)) return false;
-            if (!std.mem.eql(u8, mine.to_close, theirs.to_close)) return false;
-            if (!sameClose(mine.attribute_close, theirs.attribute_close)) return false;
-        }
-        return true;
-    }
-
-    fn sameClose(mine: ?[]const u8, theirs: ?[]const u8) bool {
-        if (mine == null or theirs == null) return mine == null and theirs == null;
-        return std.mem.eql(u8, mine.?, theirs.?);
-    }
-
     /// Notes an SGR the map leaves alone: a reset ends every span, and one
     /// that sets something after its last reset opens a span.
     fn noteUnmapped(self: *Retint, escape: []const u8) void {
