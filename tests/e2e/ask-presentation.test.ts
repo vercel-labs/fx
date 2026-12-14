@@ -4781,7 +4781,7 @@ describe("fx ask's late probe answers and pasted text", () => {
 
   /// The pid of the fx that the test terminal's shell started.
   function fxChildPid(shellPid: number): number {
-    const found = Bun.spawnSync(["pgrep", "-P", String(shellPid)]).stdout.toString().trim().split("\n")[0];
+    const found = Bun.spawnSync(["pgrep", "-P", String(shellPid)], { timeout: 10_000 }).stdout.toString().trim().split("\n")[0];
     const pid = Number(found);
     if (!Number.isInteger(pid) || pid <= 0) throw new Error(`no fx child of ${shellPid}: ${found}`);
     return pid;

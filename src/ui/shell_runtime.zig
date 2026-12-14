@@ -288,7 +288,11 @@ pub const TerminalState = struct {
     pub fn disableRawModeKeepingInput(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
-            io_mod.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch {};
+            // A terminal that takes no mode back has hung up or gone; the
+            // close or the next read finds that.
+            io_mod.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch |err| {
+                debug_trace.logf("terminal", "terminal mode not put back after the probe err={s}", .{@errorName(err)});
+            };
         }
         self.raw_enabled = false;
     }

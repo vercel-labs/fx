@@ -262,7 +262,11 @@ fn readOpenPasteToEnd(
         reading.lflag.ECHO = false;
         reading.cc[@backingInt(std.posix.V.MIN)] = 0;
         reading.cc[@backingInt(std.posix.V.TIME)] = 0;
-        io_mod.tcsetattr(fd, .NOW, reading) catch {};
+        // A terminal that takes no mode is read as it is: the wait still
+        // ends at the end marker, a stop, or the end of the input.
+        io_mod.tcsetattr(fd, .NOW, reading) catch |err| {
+            debug_trace.logf("ask", "terminal mode for the open paste read not set err={s}", .{@errorName(err)});
+        };
     }
     defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
         debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
@@ -3012,6 +3016,7 @@ test "an open paste at exit is read to its end marker however late its rest come
         /// The paste's rest, after the wait began.
         fn write(write_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
             var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            // A failed or timed-out poll only acts sooner; the test's checks decide.
             _ = std.posix.poll(&fds, 5_000) catch {};
             const rest = "echo two\n\x1b[201~";
             _ = std.c.write(write_fd, rest, rest.len);
@@ -3079,6 +3084,7 @@ test "a stop request wakes the wait for an open paste at exit at once" {
         /// The Ctrl+C handler's two steps, after the wait began.
         fn send(flag: *std.atomic.Value(bool), wake_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
             var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            // A failed or timed-out poll only acts sooner; the test's checks decide.
             _ = std.posix.poll(&fds, 5_000) catch {};
             flag.store(true, .release);
             _ = std.c.write(wake_fd, "x", 1);
