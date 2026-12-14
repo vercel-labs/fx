@@ -415,6 +415,43 @@ jobs:
             files_each_gated_job_runs(self.root),
         )
 
+    def test_a_script_that_changes_to_a_folder_beside_it_names_paths_from_there(self) -> None:
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.subagent == 'true'
+        run: |
+          tests/e2e/corpus/run.sh
+          tests/tla/c/check.sh
+""")
+        self.write("tests/e2e/corpus/run.sh", "\n".join((
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")/..\"",
+            "bun test ./corpus/",
+            "",
+        )))
+        self.write("tests/e2e/corpus/one.test.ts", 'import { wait } from "../helper";\n')
+        self.write("tests/e2e/helper.ts", "export const wait = 1;\n")
+        self.write("tests/tla/c/check.sh", "\n".join((
+            "cd \"$(dirname \"$0\")/spec\"",
+            "bun ./model.ts",
+            "",
+        )))
+        self.write("tests/tla/c/spec/model.ts", "export {};\n")
+
+        self.assertEqual(
+            {"subagent": {
+                "tests/e2e/corpus/run.sh",
+                "tests/e2e/corpus/one.test.ts",
+                "tests/e2e/helper.ts",
+                "tests/tla/c/check.sh",
+                "tests/tla/c/spec/model.ts",
+            }},
+            files_each_gated_job_runs(self.root),
+        )
+
     def test_a_folder_or_glob_walk_counts_only_files_git_would_track(self) -> None:
         self.write(".gitignore", "node_modules/\n.zig-cache/\nzig-out/\n")
         self.write(".github/workflows/ci.yml", """\

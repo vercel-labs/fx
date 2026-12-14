@@ -39,7 +39,14 @@ IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
 LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
 # Scripts that decide which checks run. They name paths as data in their
 # rules, so only the programs they start count as files they load.
-DECISION_SCRIPTS = frozenset({"scripts/detect-ci-need.sh", "scripts/detect-macos-need.sh"})
+DECISION_SCRIPTS = frozenset({
+    "scripts/detect-ci-need.sh",
+    "scripts/detect-macos-need.sh",
+    "scripts/detect-session-compat-need.sh",
+})
+# A script that changes to a folder beside it: cd -- "$(dirname -- "$0")/..".
+# It names its ./ and ../ paths from that folder.
+CD_BESIDE = re.compile(r"""(?m)^\s*(?:CDPATH=\S*\s+)?cd\s+(?:--\s+)?"\$\(dirname\s+(?:--\s+)?"\$0"\)/([^"$]*)\"""")
 
 
 @functools.cache
@@ -165,8 +172,9 @@ def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
     """The files of the repository at `root` that `path` loads itself: a TS
     or JS file's relative imports and the tests/e2e/ helpers it loads by name,
     a Python file's imports, and what a shell script names
-    (`files_shell_text_names`), or only what it starts when it is one of
-    DECISION_SCRIPTS. Comment lines are left out."""
+    (`files_shell_text_names`), also from a folder it changes to
+    (CD_BESIDE), or only what it starts when it is one of DECISION_SCRIPTS.
+    Comment lines are left out."""
     source = root / path
     if path.endswith(".py"):
         return files_python_file_imports(root, path)
@@ -188,6 +196,8 @@ def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
         loaded |= files_shell_text_starts(root, source.parent, text)
     elif path.endswith(".sh"):
         loaded |= files_shell_text_names(root, source.parent, text)
+        for folder in set(CD_BESIDE.findall(text)) - {"", "."}:
+            loaded |= files_shell_text_names(root, source.parent / folder, text)
     return loaded
 
 
