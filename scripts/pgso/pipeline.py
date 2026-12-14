@@ -53,6 +53,7 @@ from scripts.pgso.model import (
     size_gate,
     text_lines,
     write_text,
+    write_text_replacing,
 )
 from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import (
@@ -3225,6 +3226,25 @@ def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathl
     return summary
 
 
+ZEROEXT_FALLBACK_LOG = "zeroext-i16-fallback.json"
+
+
+def _write_zeroext_record(log: pathlib.Path, record: dict) -> None:
+    alternate = log.with_name(ZEROEXT_FALLBACK_LOG)
+    text = json.dumps(record, sort_keys=True) + "\n"
+    try:
+        write_text(log, text, "zeroext-i16 summary")
+    except PipelineCancelled:
+        raise
+    except PgsoError:
+        if not record["fallback"]:
+            raise
+        # The failed write may have left a previous success at the usual path.
+        write_text_replacing(alternate, text, "zeroext-i16 fallback summary")
+    else:
+        remove_file(alternate, "stale zeroext-i16 fallback summary", missing_ok=True)
+
+
 def run_with_zeroext_i16(
     toolchain: Toolchain, paths: PipelinePaths, build: Callable[[PipelinePaths], T]
 ) -> T:
@@ -3237,7 +3257,7 @@ def run_with_zeroext_i16(
         summary = _stage_zeroext_i16(toolchain, paths, staged)
         result = build(dataclasses.replace(paths, profile_use_bitcode=staged))
         summary.update(applied=True, fallback=False, fallback_reason=None)
-        write_text(log, json.dumps(summary, sort_keys=True) + "\n", "zeroext-i16 summary")
+        _write_zeroext_record(log, summary)
         move_file(staged, paths.profile_use_bitcode, "zeroext-i16 bitcode")
         return result
     except PipelineCancelled:
@@ -3247,7 +3267,7 @@ def run_with_zeroext_i16(
         emit_progress(f"warning: zeroext-i16 fallback ({paths.selector}): {' '.join(reason.split())}")
         record = {"applied": False, "fallback": True, "fallback_reason": reason}
         try:
-            write_text(log, json.dumps(record, sort_keys=True) + "\n", "zeroext-i16 summary")
+            _write_zeroext_record(log, record)
         except PipelineCancelled:
             raise
         except PgsoError as log_error:
@@ -3259,9 +3279,11 @@ def run_with_zeroext_i16(
 
 
 def _zeroext_record(logs: pathlib.Path) -> dict | None:
-    log = logs / "zeroext-i16.json"
+    log = logs / ZEROEXT_FALLBACK_LOG
     try:
         if not checked_is_file(log):
+            log = logs / "zeroext-i16.json"
+        if not present(log):
             return None
         record = json.loads(read_text(log, "zeroext-i16 summary"))
         if not isinstance(record, dict) or not isinstance(record.get("fallback"), bool):

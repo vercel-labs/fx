@@ -1749,6 +1749,42 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
         self.assertEqual(["approval_review"], evidence["fallbacks"])
         self.assertIn("verify failed", evidence["benchmarks"]["approval_review"]["fallback_reason"])
 
+    def test_zeroext_fallback_survives_an_unwritable_summary_and_does_not_stick(self) -> None:
+        from scripts.pgso import pipeline
+
+        bench = PipelinePaths.create(self.paths.root / "heavy" / "file_index", selector="file_index")
+        summary = bench.logs / "zeroext-i16.json"
+        summary.mkdir()
+        self.zeroext_link(bench, production=True)
+        self.assertEqual(b"BC\xc0\xdeoriginal", bench.profile_use_bitcode.read_bytes())
+        evidence = pipeline.zeroext_i16_evidence(self.paths)
+        self.assertEqual(["file_index"], evidence["fallbacks"])
+        reason = evidence["benchmarks"]["file_index"]["fallback_reason"]
+        self.assertIn("could not write zeroext-i16 summary", reason)
+        self.assertIn(str(summary), reason)
+
+        summary.rmdir()
+        self.zeroext_link(bench, production=True)
+        evidence = pipeline.zeroext_i16_evidence(self.paths)
+        self.assertFalse(evidence["any_fallback"])
+        self.assertTrue(evidence["benchmarks"]["file_index"]["applied"])
+
+    def test_zeroext_fallback_supersedes_a_read_only_success(self) -> None:
+        from scripts.pgso import pipeline
+
+        self.zeroext_link(self.paths)
+        summary = self.paths.logs / "zeroext-i16.json"
+        with mock.patch.object(pipeline, "write_text", side_effect=PgsoError("summary is read-only")):
+            for fail in ("", "verify"):
+                with self.subTest(fail=fail):
+                    self.zeroext_link(self.paths, fail=fail)
+                    self.assertTrue(json.loads(summary.read_text())["applied"])
+                    evidence = pipeline.zeroext_i16_evidence(self.paths)
+                    self.assertEqual(["fx"], evidence["fallbacks"])
+                    self.assertFalse(evidence["fx"]["applied"])
+                    reason = "verify failed" if fail else "summary is read-only"
+                    self.assertIn(reason, evidence["fx"]["fallback_reason"])
+
     def test_malformed_zeroext_log_does_not_break_the_manifest(self) -> None:
         from scripts.pgso import pipeline
 

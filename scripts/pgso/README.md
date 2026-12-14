@@ -270,7 +270,9 @@ call has a different signature, or a return attribute or `musttail` call
 prevents the change. This runs on fx, measured benchmarks, and transformed
 unit tests. If the pass, verification, or link fails, the build retries with
 the original bitcode. `logs/zeroext-i16.json` and the candidate manifest's
-`zeroext_i16` entry record the reason.
+`zeroext_i16` entry record the reason. If the summary file isn't writable,
+`logs/zeroext-i16-fallback.json` takes precedence until the next successful
+summary write.
 
 `python3 -m scripts.pgso.distributed plan` emits deterministic, non-empty
 GitHub Actions matrices. The remaining distributed subcommands are workflow
