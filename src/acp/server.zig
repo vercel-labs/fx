@@ -3602,6 +3602,16 @@ pub fn noteSteeringPhase(state: *ServerState, step: u64, phase: libfx_steering.P
     }
 }
 
+/// Records that the running libfx turn's step `step` no longer works on the
+/// tool calls its model streamed, which decides whether a queued steer
+/// interrupts it.
+pub fn noteSteeringToolsPhaseEnded(state: *ServerState, step: u64) void {
+    const active = if (state.active_session) |*session| session else return;
+    if (active.steering.noteToolsPhaseEnded(step, &active.cancel_flag)) {
+        debug_trace.logf("acp", "queued libfx steer interrupts the step once its tools phase ends step={d}", .{step});
+    }
+}
+
 /// Whether the `queued` steers a web host holds should interrupt the running
 /// libfx turn's streaming reply now; if so the turn's cancel flag is set.
 pub fn claimHostSteeringInterrupt(state: *ServerState, queued: usize) bool {

@@ -427,7 +427,9 @@ pub const ToolLifecycleEvent = union(enum) {
 
 pub const TurnPhase = enum {
     /// The turn runs, and its model has not reasoned, written, or called a
-    /// tool in the current request yet.
+    /// tool in the current request yet, or no tool call it made runs here,
+    /// as after a failed attempt or a provider-run tool. It ends the step's
+    /// tools phase, so a steer cuts the turn short again.
     working,
     thinking,
     generating,

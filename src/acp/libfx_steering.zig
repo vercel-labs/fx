@@ -139,6 +139,19 @@ pub const Runtime = struct {
         return self.claimInterruptLocked(cancel_flag);
     }
 
+    /// Records that step `step` of the running turn no longer works on the
+    /// tool calls its model streamed: a request of it starts, or none of
+    /// those calls runs here, as after a failed attempt or a provider-run
+    /// tool. Sets `cancel_flag` and returns true when a queued steer should
+    /// now cut the step short.
+    pub fn noteToolsPhaseEnded(self: *Runtime, step: u64, cancel_flag: *std.atomic.Value(bool)) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.step = step;
+        self.phase = .reply;
+        return self.claimInterruptLocked(cancel_flag);
+    }
+
     /// Records tool call `call_id` starting. The current step works on tools
     /// from here, also when the model sent the call whole, with no streamed
     /// arguments before it, so no steer cuts the step short between its

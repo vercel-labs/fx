@@ -943,6 +943,9 @@ const StepCancel = struct {
         partial_assistant: *[]const u8,
         checkpoint: SteeredWaitCheckpoint,
     ) !ResendWait {
+        // No tool call of the failed attempt runs, so the person's message
+        // ends the wait at once, also after the attempt streamed one.
+        runtime_assistant_stream.endToolsPhase(stream_ctx);
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
@@ -15012,6 +15015,10 @@ fn processQueuedPromptLoop(
         }
 
         if (completion.tool_calls.len == 0) {
+            // No tool runs here, also when the provider ran one, so a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             // This reply finishes an answer that cut replies began, so the
             // turn's text is every part of it.
             const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix);
@@ -18095,6 +18102,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_provider_completion) {
+            // The provider ran every tool call, so none runs here: a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             // The streamed text, as on the other paths: it holds the paragraph
             // break after a tool with no row that the provider's content lacks,
             // and it matches the reply that keeps the provider's replay.
