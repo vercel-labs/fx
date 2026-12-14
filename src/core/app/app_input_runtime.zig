@@ -493,7 +493,7 @@ pub fn Runtime(comptime App: type) type {
                             if (!intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null)
                             {
-                                if (!paste_rt.composerBorrowedAsQuery(app) and !agent.stream.active and try provider_picker_rt.stepBack(app)) {
+                                if (!paste_rt.composerBorrowedAsQuery(app) and completion_rt.providerPickerTakesKeys(app, agent) and try provider_picker_rt.stepBack(app)) {
                                     app.shell.render_requests.request(.footer);
                                     return;
                                 }
@@ -514,7 +514,7 @@ pub fn Runtime(comptime App: type) type {
                             if (!paste_rt.composerBorrowedAsQuery(app) and
                                 !intent.extend_selection and
                                 app.input_runtime.edit_state.selectionRange() == null and
-                                !agent.stream.active and
+                                completion_rt.providerPickerTakesKeys(app, agent) and
                                 app.input_runtime.edit_state.cursor == app.input_runtime.edit_state.input.items.len and
                                 try provider_picker_rt.submit(app))
                             {
@@ -2250,7 +2250,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         app.shell.render_requests.request(.footer);
                     } else if (!commandSkillsMenuActive(app) and provider_picker_rt.hasQuery(app)) {
-                        if (!agent.stream.active) try provider_picker_rt.autocomplete(app);
+                        if (completion_rt.providerPickerTakesKeys(app, agent)) try provider_picker_rt.autocomplete(app);
                     } else if (!commandSkillsMenuActive(app) and completion_rt.hasModelQuery(app)) {
                         try completion_rt.autocompleteModelPickerSelection(app);
                     } else if (completion_rt.visibleInlineCompletion(app, agent) != null) {
@@ -2295,7 +2295,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (app.input_runtime.edit_state.selectionRange() == null and
                         !menu_owns_query and
-                        !agent.stream.active and
+                        completion_rt.providerPickerTakesKeys(app, agent) and
                         provider_picker_rt.hasQuery(app) and
                         try provider_picker_rt.advanceOnSpace(app))
                     {
@@ -7608,7 +7608,7 @@ test "app_input_runtime skills menu navigation clamps before prompt history" {
     defer app.deinit();
     const skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "workspace", .description = "", .path = "/tmp/workspace/SKILL.md", .source = .workspace_shared },
+        .{ .name = "workspace", .description = "", .path = "/tmp/workspace/SKILL.md", .source = .workspace_fx },
     };
     app.skills.items = @constCast(&skills);
     app.skills.openMenu(app.input_runtime.edit_state.input.items);
@@ -7624,7 +7624,7 @@ test "app_input_runtime skills menu navigation clamps before prompt history" {
 
 test "app_input_runtime at path dollars do not enter typed or pasted skill menus" {
     const alloc = std.testing.allocator;
-    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_shared }};
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_fx }};
     for ([_][]const u8{ "@./", "@\"./space ", "@\"./escaped\\" }) |prefix| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -7727,7 +7727,7 @@ test "app_input_runtime skills menu navigation remains interactive while streami
     defer app.deinit();
     const skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "workspace", .description = "", .path = "/tmp/workspace/SKILL.md", .source = .workspace_shared },
+        .{ .name = "workspace", .description = "", .path = "/tmp/workspace/SKILL.md", .source = .workspace_fx },
     };
     app.skills.items = @constCast(&skills);
     app.skills.openMenu(app.input_runtime.edit_state.input.items);
@@ -7966,7 +7966,7 @@ test "app_input_runtime Tab cycles skills menu sources before autocomplete" {
     defer app.deinit();
     const skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "codex", .description = "", .path = "/tmp/codex/SKILL.md", .source = .global_codex },
+        .{ .name = "codex", .description = "", .path = "/tmp/codex/SKILL.md", .source = .global_agents },
     };
     app.skills.items = @constCast(&skills);
     app.skills.openMenu(app.input_runtime.edit_state.input.items);
@@ -7985,7 +7985,7 @@ test "app_input_runtime Tab cycles skills menu sources while streaming" {
     defer app.deinit();
     const skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "codex", .description = "", .path = "/tmp/codex/SKILL.md", .source = .global_codex },
+        .{ .name = "codex", .description = "", .path = "/tmp/codex/SKILL.md", .source = .global_agents },
     };
     app.skills.items = @constCast(&skills);
     app.skills.openMenu(app.input_runtime.edit_state.input.items);
@@ -8133,14 +8133,14 @@ test "app_input_runtime Shift+Tab reverses skills source without changing permis
     defer app.deinit();
     const skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "claw", .description = "", .path = "/tmp/claw/SKILL.md", .source = .global_claw },
+        .{ .name = "agents", .description = "", .path = "/tmp/agents/SKILL.md", .source = .global_agents },
     };
     app.skills.items = @constCast(&skills);
     app.skills.openMenu(app.input_runtime.edit_state.input.items);
 
     try feedRoutingBytes(&app, "\x1b[Z");
 
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.claw, app.skills.menu.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.agents, app.skills.menu.source_filter);
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
 }
@@ -9005,7 +9005,7 @@ test "app_input_runtime enter on tab-filtered empty dollar menu submits raw" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_codex },
+        .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_agents },
         .{ .name = "zeta", .description = "", .path = "/tmp/zeta/SKILL.md", .source = .global_fx },
     };
     app.skills.items = @constCast(&skills);
@@ -12230,7 +12230,7 @@ test "B1829 T3b: bracketed paste of $skill under composer-borrowing catalog menu
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const cases = [_]enum { help, settings, model, model_draft, session }{
         .help,
@@ -12965,7 +12965,7 @@ test "U8: composerBorrowedAsQuery is true under /usage and pasted $demo does not
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     app.input_runtime.usage_menu.active = true;
@@ -15943,7 +15943,7 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     try app.input_runtime.textReplacementState().replace(alloc, "visible draft");
     app.input_runtime.edit_state.cursor = "visible".len;
     // A `$review` pasted into a hidden draft must not open the skill menu on screen.
-    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_shared }};
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_fx }};
     app.skills.items = @constCast(&skills);
     app.clipboard_text = "words $review ";
 
@@ -16008,9 +16008,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
 test "app_input_runtime ctrl+v text pasted into a hidden agent's draft moves its $ list's highlight as the same paste on screen does" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "sk-alpha", .description = "", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
-        .{ .name = "sk-beta", .description = "", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
-        .{ .name = "sk-gamma", .description = "", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-alpha", .description = "", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_fx },
+        .{ .name = "sk-beta", .description = "", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_fx },
+        .{ .name = "sk-gamma", .description = "", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_fx },
     };
     // `-` keeps every row of the `$sk` list, and `-g` keeps only sk-gamma.
     const cases = [_]struct { pasted: []const u8, kept: []const u8 }{
@@ -24753,7 +24753,7 @@ test "app_input_runtime submit projects selected skill spans onto transformed pr
         .raw_start = prefix.len,
         .raw_end = prefix.len + "$review".len,
         .name = try alloc.dupe(u8, "review"),
-        .path = try alloc.dupe(u8, "/tmp/.codex/skills/review/SKILL.md"),
+        .path = try alloc.dupe(u8, "/tmp/.agents/skills/review/SKILL.md"),
     });
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
@@ -24763,7 +24763,7 @@ test "app_input_runtime submit projects selected skill spans onto transformed pr
     try std.testing.expectEqualStrings(image_path, app.last_images[0].path);
     try std.testing.expectEqual(@as(usize, 1), app.last_skill_tokens.items.len);
     try std.testing.expectEqualStrings("review", app.last_skill_tokens.items[0].name);
-    try std.testing.expectEqualStrings("/tmp/.codex/skills/review/SKILL.md", app.last_skill_tokens.items[0].path);
+    try std.testing.expectEqualStrings("/tmp/.agents/skills/review/SKILL.md", app.last_skill_tokens.items[0].path);
     try std.testing.expectEqual(@as(usize, "  pasted [Image #1], ".len), app.last_skill_tokens.items[0].raw_start);
     try std.testing.expectEqual(@as(usize, "  pasted [Image #1], $review".len), app.last_skill_tokens.items[0].raw_end);
 }
@@ -24820,7 +24820,7 @@ test "app_input_runtime submit keeps pasted dollar text separate from selected s
         .raw_start = prefix.len,
         .raw_end = prefix.len + "$review".len,
         .name = try alloc.dupe(u8, "review"),
-        .path = try alloc.dupe(u8, "/tmp/.codex/skills/review/SKILL.md"),
+        .path = try alloc.dupe(u8, "/tmp/.agents/skills/review/SKILL.md"),
     });
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
@@ -25616,7 +25616,7 @@ fn pasteIntoRouting(app: *RoutingFakeApp, text: []const u8) !void {
     try feedRoutingBytes(app, bracketed);
 }
 
-const routing_review_skill = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_shared }};
+const routing_review_skill = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .workspace_fx }};
 
 test "app_input_runtime a paste of two spaces after an image keeps the second space and opens no skill menu" {
     const alloc = std.testing.allocator;

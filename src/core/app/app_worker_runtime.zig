@@ -132,7 +132,20 @@ fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event, _
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
 fn discardContextCompaction(_: *anyopaque, _: worker_runtime.ContextCompaction) !void {}
-fn discardCredentialRefresh(_: *anyopaque, _: credentials.Credential) !void {}
+fn discardCredentialRefresh(_: *anyopaque, _: credentials.Credential) !CredentialEvent {
+    return .taken;
+}
+
+/// What the app did with a worker's refreshed credential event.
+pub const CredentialEvent = enum {
+    /// The selection took it, or the request that refreshed it sends it
+    /// alone.
+    taken,
+    /// The event is stale: the person signed out or chose another authority
+    /// since the worker read the selection, so the selection stays as the
+    /// person left it.
+    dropped,
+};
 fn holdNoModelCall(_: *anyopaque, _: types.ModelCallRecord) !bool {
     return false;
 }
@@ -162,7 +175,7 @@ pub const WorkerEventHandlers = struct {
     open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     open_provider_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
-    credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
+    credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!CredentialEvent = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
     command_output_complete: *const fn (*anyopaque, ?types.ToolLifecycleId) anyerror!void,
     diff_block: *const fn (*anyopaque, diff_mod.DiffEntryPayload) anyerror!void,
@@ -1196,7 +1209,9 @@ pub fn Runtime(comptime App: type) type {
             if (approval_changed or review_changed) {
                 app.shell.render_requests.request(.modal);
             }
-            if (!was_approval_active and agent.approval_prompt.isActive()) {
+            // An approval its parent is to answer gets no attention signal
+            // as it opens (`announceUnansweredApprovals`).
+            if (!was_approval_active and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -1266,6 +1281,11 @@ pub fn Runtime(comptime App: type) type {
         fn subagentIdOf(app: *App, agent: *AppAgent) ?[]const u8 {
             if (comptime !@hasDecl(App, "subagentIdOf")) return null;
             return app.subagentIdOf(agent);
+        }
+
+        fn approvalWaitsOnPerson(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasDecl(App, "approvalWaitsOnPerson")) return true;
+            return app.approvalWaitsOnPerson(agent);
         }
 
         fn runWorkBesidesScreen(app: *App) bool {
@@ -2057,9 +2077,12 @@ pub fn Runtime(comptime App: type) type {
                         // from a login another fx process saved, which the
                         // request now sends instead of this session's own
                         // sign-in.
+                        // A stale event, dropped since the person signed out
+                        // or chose another authority, closes no sign-in the
+                        // person may have opened since.
                         const waited_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
-                        try handlers.credential_refreshed(handlers.ctx, credential.*);
-                        if (waited_for_sign_in) if (comptime @hasDecl(App, "closeRecoverySignInForStoredLogin")) {
+                        const outcome = try handlers.credential_refreshed(handlers.ctx, credential.*);
+                        if (waited_for_sign_in and outcome == .taken) if (comptime @hasDecl(App, "closeRecoverySignInForStoredLogin")) {
                             if (agent == app.screenAgent()) try app.closeRecoverySignInForStoredLogin(credential.source);
                         };
                     },
@@ -3114,6 +3137,8 @@ const FakeApp = struct {
     selected_model: std.ArrayList(u8) = .empty,
     terminal_title_label: [160]u8 = undefined,
     terminal_title_label_len: usize = 0,
+    /// Each sign-in a login another fx process saved closed on screen.
+    stored_login_sign_in_closes: std.ArrayList(credentials.Source) = .empty,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
@@ -3132,6 +3157,15 @@ const FakeApp = struct {
         self.shell.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
+        self.stored_login_sign_in_closes.deinit(self.alloc);
+    }
+
+    pub fn screenAgent(self: *FakeApp) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    pub fn closeRecoverySignInForStoredLogin(self: *FakeApp, source: credentials.Source) !void {
+        try self.stored_login_sign_in_closes.append(self.alloc, source);
     }
 
     fn pacerCallbacks(self: *FakeApp) void {
@@ -3855,6 +3889,29 @@ test "core.app_worker_runtime pushes worker events" {
 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
     try std.testing.expectEqualStrings("hello", app.agent().worker.events.pending()[0].assistant_presentation.text);
+}
+
+fn dropStaleCredential(_: *anyopaque, _: credentials.Credential) !CredentialEvent {
+    return .dropped;
+}
+
+test "core.app_worker_runtime a credential event dropped as stale closes no sign-in, and a taken one closes it" {
+    // The deep review of #6142: after the person signed out and opened a new
+    // sign-in, a stale credential event the app dropped still closed it and
+    // said the session continued with another fx session's login.
+    for ([_]CredentialEvent{ .dropped, .taken }) |outcome| {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+        try std.testing.expect(app.shell.worker_status_state().waitsForSignIn());
+        var token = "stale-token".*;
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .credential_refreshed = &.{ .token = &token, .source = .fx_login } });
+        var handlers = NoopBridge.handlers(&app);
+        if (outcome == .dropped) handlers.credential_refreshed = dropStaleCredential;
+        try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+        const closes: usize = if (outcome == .taken) 1 else 0;
+        try std.testing.expectEqual(closes, app.stored_login_sign_in_closes.items.len);
+    }
 }
 
 test "core.app_worker_runtime assistant chunk trace is metadata only" {
