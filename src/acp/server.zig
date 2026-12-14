@@ -381,6 +381,9 @@ const ActivePrompt = struct {
     accepts_steering: bool = true,
     /// The fx command the prompt runs instead of a turn, if any.
     command: ?prompt_handler.PromptCommand = null,
+    /// Why the launch credential gave a bare `/rename` no sign-in
+    /// (`preparePrompt`).
+    launch_sign_in_failure: ?anyerror = null,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -2667,7 +2670,8 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     }
     // A session that keeps a title runs `/rename` as fx's own command
     // (`prompt_handler.promptCommand`), never as text for the model.
-    if (prompt_handler.commandOfText(std.mem.trim(u8, text, " \t\r\n")) == .rename and session.sink.keeps(.title)) {
+    const steered_command = prompt_handler.commandOfText(std.mem.trim(u8, text, " \t\r\n"));
+    if (steered_command != null and steered_command.?.renames() and session.sink.keeps(.title)) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
             .message = "Rename cannot steer a running turn",
@@ -3329,6 +3333,36 @@ fn prepareTurn(state: *ServerState, alloc: Allocator) !void {
     try catalog_update.beforePrompt(state, alloc);
 }
 
+/// What a prompt takes before it starts. A turn and `/compact` take
+/// `prepareTurn`. `/rename <title>` asks no model, so it waits for neither the
+/// launch credential nor the catalog. A bare `/rename` takes only the launch
+/// credential, for its title request; a read that gives no sign-in keeps the
+/// title, and `prompt_handler.titleFromRecentMessages` says why.
+/// Returns why the launch credential gave a bare `/rename` no sign-in, which
+/// the prompt reports without reading the sign-in again. A bare `/rename`
+/// with nothing to name, or no title model, reads none at all.
+fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler.PromptCommand, session: *const ActiveSessionState) !?anyerror {
+    switch (command orelse {
+        try prepareTurn(state, alloc);
+        return null;
+    }) {
+        .compact => try prepareTurn(state, alloc),
+        .rename => {},
+        .rename_from_messages => {
+            if (!prompt_handler.renameAsksModel(state, session)) return null;
+            settleStartupCredential(state) catch |err| switch (err) {
+                error.Cancelled, error.OutOfMemory => return err,
+                else => {
+                    debug_trace.logf("acp", "event=rename_without_sign_in err={s}", .{@errorName(err)});
+                    const failure: ?anyerror = err;
+                    return failure;
+                },
+            };
+        },
+    }
+    return null;
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3343,7 +3377,10 @@ fn startPromptWithInputId(
     errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
-    prepareTurn(state, alloc) catch |err| switch (err) {
+    const session = if (state.active_session) |*active| active else unreachable;
+    // fx's own commands run no turn a steer could join.
+    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
+    const launch_sign_in_failure = preparePrompt(state, alloc, command, session) catch |err| switch (err) {
         // EOF, a `session/cancel` of the session or a `$/cancel_request` of
         // the prompt ended the wait (`input_watch`). The turn never starts,
         // so no model request goes out after the cancel, and EOF finds no
@@ -3360,9 +3397,6 @@ fn startPromptWithInputId(
         },
         else => return err,
     };
-    const session = if (state.active_session) |*active| active else unreachable;
-    // fx's own commands run no turn a steer could join.
-    const command = try prompt_handler.promptCommand(state, session, alloc, msg.params_raw);
     const accepts_steering = command == null;
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
@@ -3374,6 +3408,7 @@ fn startPromptWithInputId(
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
         .command = command,
+        .launch_sign_in_failure = launch_sign_in_failure,
         .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -3478,7 +3513,12 @@ fn notificationTargetsActiveSession(
 }
 
 fn promptWorkerMain(active: *ActivePrompt) void {
-    if (active.state.active_session) |*session| awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+    // A prompt that sends no model request waits for no Token Pass answer.
+    if (active.state.active_session) |*session| {
+        if (prompt_handler.promptAsksModel(active.state, session, active.command, active.launch_sign_in_failure)) {
+            awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+        }
+    }
     const outcome: prompt_handler.TerminalOutcome = prompt_handler.handlePromptWithInputId(
         active.state,
         active.alloc,
@@ -3488,6 +3528,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         &active.usage,
         active.v2_input_id,
         if (active.command) |command| .{ .command = command } else .turn,
+        active.launch_sign_in_failure,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,
@@ -7314,7 +7355,7 @@ const HeldKeychainFixture = struct {
         const alloc = std.testing.allocator;
         try self.home.install(alloc);
         errdefer self.home.deinit();
-        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
         self.keychain.install();
         self.replies = .empty;
         self.input = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -7558,6 +7599,104 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
     try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
 }
 
+const rename_prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename Release checklist\"}]";
+const bare_rename_prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename\"}]";
+
+test "ACP /rename with a title answers while the launch Keychain read still runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+
+    // The title needs no model: the prompt neither waits for the read nor
+    // fails on it.
+    try fixture.sessionRequest(3, "session/prompt", saved, rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(startupReadRunning(&fixture.state));
+    const info = (try fixture.state.active_session.?.sink.info(alloc)).?;
+    defer if (info.title) |title| alloc.free(title);
+    try std.testing.expectEqualStrings("Release checklist", info.title.?);
+}
+
+test "a bare ACP /rename keeps the title when the launch Keychain read gives no sign-in" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+
+    // The Keychain holds the login but does not hand it over.
+    fixture.keychain.fail_load = error.KeychainReadFailed;
+    fixture.keychain.release();
+    try fixture.sessionRequest(3, "session/prompt", saved, bare_rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    // Not the sign-in error a turn gets: the title stays, and a note says why.
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "Kept \\\"hold me\\\": the title model needs a sign-in that this provider takes (CredentialStorageUnavailable).") != null);
+    try fixture.expectNoHeldReadWaitedOut();
+    // The launch read's failure answers the prompt: no second read.
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+}
+
+test "a bare ACP /rename with nothing to name answers while the launch Keychain read still runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.model_override = "test-model";
+
+    try fixture.request(app_initialize_line);
+    try fixture.request(new_session_line_2);
+    try fixture.expectResultReply(2);
+    const session_id = try fixture.sessionIdOf(2);
+    defer std.testing.allocator.free(session_id);
+    try fixture.sessionRequest(3, "session/prompt", session_id, bare_rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "nothing to name yet") != null);
+    try std.testing.expect(startupReadRunning(&fixture.state));
+}
+
+test "a bare ACP /rename on a provider with no title model answers while the launch Keychain read still runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.provider_set.gateway.title_model = null;
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+    try fixture.sessionRequest(3, "session/prompt", saved, bare_rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "this provider has no title model") != null);
+    try std.testing.expect(startupReadRunning(&fixture.state));
+}
+
 test "ACP session/new with a chosen model answers before a slow Keychain read ends" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -7620,7 +7759,7 @@ test "with no request after initialize, the ACP request loop takes the fx login 
     var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     defer oauth_session.FakeOAuthKeychain.uninstall();
@@ -7738,7 +7877,7 @@ test "an fx login the Keychain holds but does not hand over fails the first prom
     try fixture.init();
     defer fixture.deinit();
     fixture.state.cfg.model_override = "test-model";
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     fixture.keychain.fail_load = error.KeychainReadFailed;
 
     // What a read made before the reply gives, as `initialize` did.
@@ -7824,7 +7963,7 @@ test "ACP authenticate takes the sign-in saved since initialize" {
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
 
     try fixture.request(initialize_line);
     try fixture.expectResultReply(1);
@@ -7894,7 +8033,7 @@ test "an fx login that initialize reads from the Keychain for --fast starts the 
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     // `--fast` makes the reply wait for the read (`settleStartupCredential`).
     fixture.state.cfg.fast_override = true;
 
@@ -7910,7 +8049,7 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     // A login with no team sends no request, so it is no sign-in.
     if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
     fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
@@ -7940,7 +8079,7 @@ test "authenticate while the launch Keychain read still runs takes the login and
     try std.testing.expect(fixture.state.token_pass_run == null);
     // The read `initialize` started stays held; the login `authenticate`
     // reads is answered at once.
-    fixture.keychain.hold_loads = false;
+    fixture.keychain.hold_loads.store(false, .release);
     try fixture.request(authenticate_line_3);
     try fixture.expectResultReply(3);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);

@@ -29,6 +29,9 @@ pub const max_rationale_len: usize = 1024;
 pub const max_attempts: usize = 16;
 /// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
 pub const max_error_name_len: usize = 40;
+/// Bytes kept of AI Gateway's reason for a refused send, as the review's
+/// own log keeps it (`review_retry.max_gateway_reason_bytes`).
+pub const max_gateway_reason_len: usize = 160;
 
 /// What one send to the reviewer returned.
 pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
@@ -42,16 +45,25 @@ pub const Attempt = struct {
     error_name_len: u8 = 0,
     /// The reviewer's HTTP status, or 0 when none came.
     http_status: u16 = 0,
+    gateway_reason_buf: [max_gateway_reason_len]u8 = @splat(0),
+    gateway_reason_len: u8 = 0,
 
-    pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16) Attempt {
+    /// `gateway_reason` comes masked and terminal-safe from the reviewer.
+    pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16, gateway_reason: []const u8) Attempt {
         var attempt: Attempt = .{ .result = result, .elapsed_ms = elapsed_ms, .http_status = http_status };
         attempt.error_name_len = @intCast(copyInto(&attempt.error_name_buf, error_name));
+        attempt.gateway_reason_len = @intCast(copySecretSafe(&attempt.gateway_reason_buf, gateway_reason));
         return attempt;
     }
 
     /// The error or condition that failed the send; empty otherwise.
     pub fn errorName(self: *const Attempt) []const u8 {
         return self.error_name_buf[0..self.error_name_len];
+    }
+
+    /// AI Gateway's reason for a refused send; empty otherwise.
+    pub fn gatewayReason(self: *const Attempt) []const u8 {
+        return self.gateway_reason_buf[0..self.gateway_reason_len];
     }
 };
 

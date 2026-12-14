@@ -1189,6 +1189,8 @@ test "FXC-4370: a sequential call the turn's cancel ended is cancelled, and an o
             try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
         } else {
             try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
+            // The error text lives until the result copies it.
+            try std.testing.expectEqualStrings("read_file failed with Cancelled", run.attempts[0].completed.execution.model_output);
             try std.testing.expectEqualStrings("second output", run.attempts[1].completed.execution.model_output);
             try std.testing.expect(run.first_cancelled_index == null);
         }

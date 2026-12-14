@@ -86,7 +86,7 @@ Key rules:
 
 * `src/core/continuation/` decides how a turn that fx stopped goes on: how each tool call it left running is answered (its recorded result, or a note that it may have partly run) and whether the model reads the notice that the session was interrupted, once per turn. The CLI's session replay and resume and the libfx journal all call it. Like `src/core/recovery/`, it performs no I/O, reads no clock, never allocates, and imports only the standard library. `scripts/check-continuation-boundary.sh` enforces the boundary in CI.
 
-* `src/core/child_env/` owns the variables fx gives a program that its agent starts: every name, such as `AI_AGENT`, and the value each program gets. Captured and direct commands, interactive terminals, and hook processes all take the list from it, and none writes such a name itself. It also owns the `fx mcp call` bridge's two names: every program loses the ones it would inherit, and only a command that the bridge registered gets them, from the bridge. Outside code imports only its front door, `child_env.zig`, and the module imports only the standard library. `scripts/check-child-env-boundary.sh` enforces this in CI.
+* `src/core/child_env/` owns the variables fx gives a program that its agent starts: every name, such as `AI_AGENT`, and the value each program gets. Captured and direct commands, interactive terminals, and hook processes all take the list from it, and none writes such a name itself. Each passes `Tell`, from the `child_cooperation` experiment: while `experimental.child_cooperation` is off, a program gets no `FX_SESSION_ID`, `FX_AGENT`, `FX_PARENT_SESSION_ID`, or `FX_BIN`, not even an inherited one, and `fx session current` is not a command. It also owns the `fx mcp call` bridge's two names: every program loses the ones it would inherit, and only a command that the bridge registered gets them, from the bridge. Outside code imports only its front door, `child_env.zig`, and the module imports only the standard library. `scripts/check-child-env-boundary.sh` enforces this in CI.
 
 * `src/core/agents/` owns `Agent`, one conversation's own state: its session, worker, stream, prompts, submission, title, totals, attachments, diffs, and undo stack. `App.main_agent` holds the main conversation's. Outside code imports only its front door, `agents.zig`, and the folder never imports `src/ui/`, the terminal runtime, or `main.zig`, nor a file that imports `src/ui/` or `main.zig` itself, because the app that shows an agent owns the screen. Generic helpers probe these fields with `agents.hasAgentField`, not `@hasField`, and test apps nest them under `main_agent` the same way. `scripts/check-agents-boundary.sh` enforces the imports in CI.
 
@@ -242,6 +242,8 @@ Use the `zig` skill (`.fx/skills/zig/SKILL.md`) when you write, review, or upgra
 * When a function returns allocated memory, document who owns it (caller or callee).
 
 * Return errors rather than panicking. `@panic` is for programmer bugs, not runtime conditions.
+
+* A struct literal never holds a field that allocates with `try` before another field with `try`: when the later one fails, nothing frees the first. Make each allocation a `const` with an `errdefer` before the literal. CI's `python3 -m scripts.check_alloc_literals` fails when a file has more such literals in production code than `scripts/alloc_literal_baseline.json` allows; when you fix one, lower the baseline with `--write`. A copy into an arena does not count when the call's object or first argument says `arena` or is bound in the same function from one. For an arena passed in, write `// check_alloc_literals: <reason>` on the literal's line or the line above. Test code is out of its scope, since a test helper leaks only under an allocation-failure test, which finds the leak itself.
 
 ### Strings and JSON
 
@@ -501,13 +503,19 @@ main's entries of that cache that no job read for 12 hours
 builds its base instead. When the base commit does not build, such
 as on a broken `main`, the check warns and reports no delta instead of failing.
 
-Each platform check is informational. An increase of at least 52,429 bytes
-(0.050000 MiB) emits a warning and retains that platform's binaries for
-investigation, but does not reject the pull request. Investigate notable
-unexplained growth before changing the threshold. The full macOS arm64, Linux
-arm64, and Linux x86_64 PGSO release qualifications remain authoritative for the
-production ceilings (8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and
-11.500 MiB for Linux x86_64) and performance gates.
+Each platform check compares the ReleaseSafe binary against its base commit and
+the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
+warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
+(`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
+total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
+and fails over the ceiling, and a ceiling edit must land in a pull request of
+its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
+in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the
+workflow retains both binaries and appends symbol-level attribution (top 10
+growing namespaces and top 15 growing functions) to the step summary. The full
+macOS arm64, Linux arm64, and Linux x86_64 PGSO release qualifications remain
+authoritative for the production ceilings (8.750 MiB for macOS arm64, 9.000 MiB
+for Linux arm64, and 11.500 MiB for Linux x86_64) and performance gates.
 
 On a pull request, Binary Size also estimates each PGSO target's size, as an
 early and informational warning (`scripts/pgso_size_estimate.py`). The newest

@@ -124,6 +124,9 @@ pub const RequestRecovery = struct {
     /// request waits for their answer: the wait ends with no send
     /// (`endedForSwitch`).
     end_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person picks another model for this
+    /// subagent request while it waits (`recovery.Event.model_picked`).
+    model_pick_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
@@ -250,6 +253,9 @@ pub const RequestRecovery = struct {
         };
         if (self.end_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=start reason=nothing_waits_for_it", .{});
+        };
+        if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=model_picked origin=start reason=nothing_waits_for_it", .{});
         };
         const from = resumed orelse Resume{};
         return self.event(.{ .start = .{
@@ -546,6 +552,9 @@ pub const RequestRecovery = struct {
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=failed_send reason=the_failed_send_tried_the_saved_login", .{});
         };
+        if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            _ = try self.deliverAnswer(.model_picked, "failed_send");
+        };
         const send = try self.event(.{ .failed = failure });
         // fx compacts a request before it reports it too long, so the turn
         // loop reports a compacted send's failure again at once
@@ -630,6 +639,9 @@ pub const RequestRecovery = struct {
             if (self.cancel_flag.load(.seq_cst)) return null;
             if (self.budgetExhausted()) return null;
             if (self.takeEndForSwitch()) return null;
+            if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+                if (try self.deliverAnswer(.model_picked, "wait")) |send| return send;
+            };
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };

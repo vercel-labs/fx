@@ -14,6 +14,7 @@ on:
       - "scripts/pgso/**"
       - scripts/__init__.py
       - scripts/child_process.py
+      - scripts/clean_git.py
       - scripts/download-verified.sh
       - scripts/release_dry_run.py
       - scripts/smoke-binary.sh

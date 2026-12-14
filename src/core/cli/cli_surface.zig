@@ -7713,7 +7713,7 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
-    else if (!parsed.exact_id and std.mem.eql(u8, target, "current"))
+    else if (!parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
         .current
     else
         .{ .id = try alloc.dupe(u8, target) };
@@ -8669,6 +8669,31 @@ test "session detail args read current as this session, and --id current as an i
         .id => |value| try std.testing.expectEqualStrings("current", value),
         else => return error.TestExpectedExactId,
     }
+}
+
+test "with experimental.child_cooperation off, current is a session id, and help and completion leave it out" {
+    const alloc = std.testing.allocator;
+    const on_help = try command_specs.renderTopLevelCommandHelp(alloc, builtin_commands.topLevelRegistry(), .session);
+    defer alloc.free(on_help);
+    try std.testing.expect(std.mem.find(u8, on_help, "FX_SESSION_ID") != null);
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    var current = try parseSessionDetailArgs(alloc, &.{ "current", "--json" });
+    defer current.deinit(alloc);
+    switch (current.target.?) {
+        .id => |value| try std.testing.expectEqualStrings("current", value),
+        else => return error.TestExpectedId,
+    }
+
+    const dark = builtin_commands.topLevelRegistry();
+    const help = try command_specs.renderTopLevelCommandHelp(alloc, dark, .session);
+    defer alloc.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "recover <id>") != null);
+    try std.testing.expect(std.mem.find(u8, help, "FX_SESSION_ID") == null);
+    try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
+    // Completion reads the same subcommand list (`completion.zig`'s test of
+    // `withoutSessionCurrent`).
 }
 
 test "session target flags keep the last --id and reject two targets" {

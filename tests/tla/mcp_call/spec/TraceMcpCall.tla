@@ -18,9 +18,9 @@
 (* law names below re-export the model's laws, checked on what the code    *)
 (* did.                                                                    *)
 (*                                                                         *)
-(* The core keeps each command's session but takes no context request      *)
-(* yet, so TraceMcpCall.cfg sets ContextOps = {} and two sessions, and     *)
-(* the driver records no status (lib.ts `withoutContext`).                 *)
+(* The core keeps each command's session and takes context requests, so   *)
+(* TraceMcpCall.cfg sets all three ops and two sessions, and each state    *)
+(* records the statuses the core shows.                                    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TraceData
 
@@ -93,4 +93,11 @@ WorkConserving == MC!WorkConserving
 FifoPromotion == MC!FifoPromotion
 GoneLetsGo == MC!GoneLetsGo
 CommandEndRevokes == MC!CommandEndRevokes
+StatusBounded == MC!StatusBounded
+ContextNeverWaits == MC!ContextNeverWaits
+ContextNamesOwnSession == MC!ContextNamesOwnSession
+ContextNeverActs == MC!ContextNeverActs
+RefusedContextChangesNothing == MC!RefusedContextChangesNothing
+ContextAnswersOnlyValid == MC!ContextAnswersOnlyValid
+StatusOnlyFromStatus == MC!StatusOnlyFromStatus
 =============================================================================

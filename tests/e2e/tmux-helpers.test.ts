@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync, type ExecFileSyncOptions } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -187,21 +187,24 @@ tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws t
       throw error;
     };
   };
-  // The real kill, for a session whose kill the test made fail.
-  const realKill = (session: TmuxSession) => TmuxSession.prototype.kill.call(session);
+  // The real kill again, for a session whose kill the test made fail, so the
+  // cleanup's stopSessionsAndServer tries each kill and stops the server
+  // even when one throws (FXC-4436).
+  const restoreKill = (session: TmuxSession | undefined) => {
+    if (session) Reflect.deleteProperty(session, "kill");
+  };
 
   const lone = `fx-stop-lone-${process.pid}-${Date.now().toString(36)}`;
-  const only = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: lone });
+  let only: TmuxSession | undefined;
   const onlyError = new Error("ONLY_KILL_ERROR");
   try {
+    only = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: lone });
     failingKill(only, onlyError);
     expect(await stopSessionsAndServer(lone, only).then(() => null, (error: unknown) => error)).toBe(onlyError);
     expect(serverGone(lone)).toBe(true);
   } finally {
-    await realKill(only);
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: lone });
-    } catch {}
+    restoreKill(only);
+    await stopSessionsAndServer(lone, only);
   }
 
   const pair = `fx-stop-pair-${process.pid}-${Date.now().toString(36)}`;
@@ -225,10 +228,8 @@ tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws t
     await stopSessionsAndServer(pair, null, undefined);
     expect(serverGone(pair)).toBe(true);
   } finally {
-    for (const session of [first, second, third]) if (session) await realKill(session);
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: pair });
-    } catch {}
+    for (const session of [first, second, third]) restoreKill(session);
+    await stopSessionsAndServer(pair, first, second, third);
   }
 });
 
@@ -238,6 +239,7 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
   const socketName = `fx-run-end-${process.pid}-${Date.now().toString(36)}`;
   let running: TmuxSession | undefined;
   let ended: TmuxSession | undefined;
+  let endedRun: TmuxSession["run"] | undefined;
   try {
     running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
     ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
@@ -249,7 +251,7 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
     // The ended session runs no tmux command of its own: `running`, created
     // first, lists the server once for both.
     const calls: string[] = [];
-    const run = ended["run"].bind(ended);
+    const run = (endedRun = ended["run"].bind(ended));
     ended["run"] = ((args: string[], options: object) => {
       calls.push(args[0]);
       return run(args, options);
@@ -259,6 +261,7 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
     expect(running.isAlive()).toBe(false);
     expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
   } finally {
+    if (ended && endedRun) ended["run"] = endedRun;
     await stopSessionsAndServer(socketName, running, ended);
   }
 });
@@ -268,21 +271,91 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
 // session (FXC-4349).
 tmuxTest("killLiveTmuxSessions ends every session and its server when one kill throws", async () => {
   const socketName = `fx-run-end-throw-${process.pid}-${Date.now().toString(36)}`;
-  const failing = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  let failing: TmuxSession | undefined;
+  let later: TmuxSession | undefined;
   try {
+    failing = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
     failing.kill = async () => {
       throw new Error("planted kill failure");
     };
+    const failingScript = failing["launchScriptPath"];
+    expect(existsSync(failingScript)).toBe(true);
     const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
     expect(failing.isAlive()).toBe(false);
+    // Its launch script goes too, as kill() removes it (FXC-4446).
+    expect(existsSync(failingScript)).toBe(false);
     expect(later.isAlive()).toBe(false);
     expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
     expect(String((stopped as AggregateError).errors)).toContain("planted kill failure");
   } finally {
-    await stopSessionsAndServer(socketName, later);
+    if (failing) Reflect.deleteProperty(failing, "kill");
+    await stopSessionsAndServer(socketName, failing, later);
   }
 });
+
+// A kill that never returns must not stop the end-of-run hook either: past its
+// time limit the hook ends that session by name and goes on (FXC-4446).
+tmuxTest("killLiveTmuxSessions goes on past a kill that never returns", async () => {
+  const socketName = `fx-run-end-hang-${process.pid}-${Date.now().toString(36)}`;
+  let hanging: TmuxSession | undefined;
+  let later: TmuxSession | undefined;
+  try {
+    hanging = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    hanging.kill = () => new Promise<void>(() => {});
+    const stopped = await Promise.race([
+      killLiveTmuxSessions().then(() => "resolved" as const, (error: unknown) => error),
+      Bun.sleep(10_000).then(() => "still waiting" as const),
+    ]);
+    expect(stopped).toBeInstanceOf(AggregateError);
+    expect(String((stopped as AggregateError).errors)).toContain("did not end within");
+    expect(hanging.isAlive()).toBe(false);
+    expect(later.isAlive()).toBe(false);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    if (hanging) Reflect.deleteProperty(hanging, "kill");
+    await stopSessionsAndServer(socketName, hanging, later);
+  }
+}, 20_000);
+
+// A real kill is a run of synchronous tmux calls, which block the test process
+// and every timer in it, so the limit above cannot stop one that hangs. Each
+// call has a time limit of its own: a kill-session that blocks throws past it,
+// and the hook ends the session by name and goes on (FXC-4446). The blocking
+// process gets the call's own options, as tmux would.
+tmuxTest("killLiveTmuxSessions goes on past a tmux kill-session that blocks", async () => {
+  const socketName = `fx-run-end-block-${process.pid}-${Date.now().toString(36)}`;
+  let blocking: TmuxSession | undefined;
+  let later: TmuxSession | undefined;
+  let realRun: TmuxSession["run"] | undefined;
+  try {
+    blocking = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const run = blocking["run"].bind(blocking);
+    realRun = run;
+    let blocked = false;
+    blocking["run"] = ((args: string[], options: ExecFileSyncOptions) => {
+      if (args[0] === "kill-session" && !blocked) {
+        blocked = true;
+        return execFileSync("sleep", ["8"], { ...options, stdio: "pipe" });
+      }
+      return run(args, options);
+    }) as typeof run;
+    const started = Date.now();
+    const stopped = await killLiveTmuxSessions().then(() => "resolved" as const, (error: unknown) => error);
+    const elapsed = Date.now() - started;
+    expect(blocked).toBe(true);
+    expect(stopped).toBeInstanceOf(AggregateError);
+    expect(String((stopped as AggregateError).errors)).toContain("did not end within");
+    expect(elapsed).toBeLessThan(6_000);
+    expect(blocking.isAlive()).toBe(false);
+    expect(later.isAlive()).toBe(false);
+  } finally {
+    if (blocking && realRun) blocking["run"] = realRun;
+    await stopSessionsAndServer(socketName, blocking, later);
+  }
+}, 30_000);
 
 // A tmux error from list-sessions other than "no server" says nothing about the
 // server's sessions, so the end-of-run hook closes each one as kill() does.
@@ -291,17 +364,19 @@ tmuxTest("killLiveTmuxSessions ends every session and its server when one kill t
 // every other command for real.
 tmuxTest("killLiveTmuxSessions still kills a running session when only list-sessions fails", async () => {
   const socketName = `fx-run-end-list-${process.pid}-${Date.now().toString(36)}`;
-  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const calls: string[] = [];
-  const run = running["run"].bind(running);
-  running["run"] = ((args: string[], options: object) => {
-    calls.push(args[0]);
-    if (args[0] === "list-sessions") {
-      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: "protocol version mismatch\n" });
-    }
-    return run(args, options);
-  }) as typeof run;
+  let running: TmuxSession | undefined;
+  let realRun: TmuxSession["run"] | undefined;
   try {
+    running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const calls: string[] = [];
+    const run = (realRun = running["run"].bind(running));
+    running["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      if (args[0] === "list-sessions") {
+        throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: "protocol version mismatch\n" });
+      }
+      return run(args, options);
+    }) as typeof run;
     expect(running.isAlive()).toBe(true);
     calls.length = 0;
     await killLiveTmuxSessions();
@@ -309,7 +384,7 @@ tmuxTest("killLiveTmuxSessions still kills a running session when only list-sess
     expect(calls).toContain("kill-session");
     expect(running.isAlive()).toBe(false);
   } finally {
-    running["run"] = run;
+    if (running && realRun) running["run"] = realRun;
     await stopSessionsAndServer(socketName, running);
   }
 });
@@ -318,26 +393,29 @@ tmuxTest("killLiveTmuxSessions still kills a running session when only list-sess
 // no kill-session call for them and only removes their files.
 tmuxTest("killLiveTmuxSessions only removes the files of sessions whose server is gone", async () => {
   const socketName = `fx-run-end-gone-${process.pid}-${Date.now().toString(36)}`;
-  const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const files = [session["launchScriptPath"], session["exitStatusPath"]];
-  const gone = `no server running on /tmp/tmux-1000/${socketName}\n`;
-  expect(tmuxReportsServerGone(gone)).toBe(true);
-  const calls: string[] = [];
-  const run = session["run"].bind(session);
-  session["run"] = ((args: string[], options: object) => {
-    calls.push(args[0]);
-    if (args[0] === "list-sessions") {
-      throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: gone });
-    }
-    return run(args, options);
-  }) as typeof run;
+  // Made inside the try, so a failure after the create still stops the server.
+  let session: TmuxSession | undefined;
+  let realRun: TmuxSession["run"] | undefined;
   try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const files = [session["launchScriptPath"], session["exitStatusPath"]];
+    const gone = `no server running on /tmp/tmux-1000/${socketName}\n`;
+    expect(tmuxReportsServerGone(gone)).toBe(true);
+    const calls: string[] = [];
+    const run = (realRun = session["run"].bind(session));
+    session["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      if (args[0] === "list-sessions") {
+        throw Object.assign(new Error("Command failed: tmux list-sessions"), { status: 1, stderr: gone });
+      }
+      return run(args, options);
+    }) as typeof run;
     expect(existsSync(files[0])).toBe(true);
     await killLiveTmuxSessions();
     expect(calls).toEqual(["list-sessions"]);
     expect(files.filter((path) => existsSync(path))).toEqual([]);
   } finally {
-    session["run"] = run;
+    if (session && realRun) session["run"] = realRun;
     try {
       tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
@@ -349,14 +427,16 @@ tmuxTest("killLiveTmuxSessions only removes the files of sessions whose server i
 tmuxTest("killLiveTmuxSessions still kills a running session when list-sessions lists nothing", async () => {
   for (const answer of ["", " \n\t\n"]) {
     const socketName = `fx-run-end-empty-${process.pid}-${Date.now().toString(36)}`;
-    const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-    const calls: string[] = [];
-    const run = running["run"].bind(running);
-    running["run"] = ((args: string[], options: object) => {
-      calls.push(args[0]);
-      return args[0] === "list-sessions" ? answer : run(args, options);
-    }) as typeof run;
+    let running: TmuxSession | undefined;
+    let realRun: TmuxSession["run"] | undefined;
     try {
+      running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      const calls: string[] = [];
+      const run = (realRun = running["run"].bind(running));
+      running["run"] = ((args: string[], options: object) => {
+        calls.push(args[0]);
+        return args[0] === "list-sessions" ? answer : run(args, options);
+      }) as typeof run;
       expect(running.isAlive()).toBe(true);
       calls.length = 0;
       await killLiveTmuxSessions();
@@ -364,7 +444,7 @@ tmuxTest("killLiveTmuxSessions still kills a running session when list-sessions 
       expect(calls).toContain("kill-session");
       expect(running.isAlive()).toBe(false);
     } finally {
-      running["run"] = run;
+      if (running && realRun) running["run"] = realRun;
       await stopSessionsAndServer(socketName, running);
     }
   }
@@ -413,9 +493,12 @@ tmuxTest("every wait on an ended session names its exit status and the last 2000
 // A live session, and a session whose dead pane tmux keeps, show their pane,
 // so their timeouts add no ended-session note.
 tmuxTest("a wait on a live session or a kept dead pane adds no ended-session note", async () => {
-  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
-  const kept = await TmuxSession.create({ cmd: "sh -c 'exit 5'", startupWaitMs: 0, remainOnExit: true });
+  // Both are made inside the try, so a failed second create still kills the first.
+  let live: TmuxSession | undefined;
+  let kept: TmuxSession | undefined;
   try {
+    live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+    kept = await TmuxSession.create({ cmd: "sh -c 'exit 5'", startupWaitMs: 0, remainOnExit: true });
     const deadline = Date.now() + 5_000;
     while (kept.isPaneAlive() && Date.now() < deadline) await Bun.sleep(25);
     expect(kept.isPaneAlive()).toBe(false);
@@ -429,9 +512,9 @@ tmuxTest("a wait on a live session or a kept dead pane adds no ended-session not
     }
   } finally {
     try {
-      await kept.kill();
+      await kept?.kill();
     } finally {
-      await live.kill();
+      await live?.kill();
     }
   }
 });
@@ -439,9 +522,11 @@ tmuxTest("a wait on a live session or a kept dead pane adds no ended-session not
 // waitForCursor names an ended session in its timeout too, and a cursor read
 // that fails on a live session reaches the caller unchanged.
 tmuxTest("waitForCursor's timeout names an ended session, and a live session's read error passes through", async () => {
-  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 7'", startupWaitMs: 0 });
-  const live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+  let ended: TmuxSession | undefined;
+  let live: TmuxSession | undefined;
   try {
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 7'", startupWaitMs: 0 });
+    live = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
     expect(await ended.waitForSessionEnd()).toBe(true);
     // No time to read the cursor: the timeout itself must carry the note.
     const timeoutMessage = await ended.waitForCursor(() => false, 0).then(() => "", (err: Error) => err.message);
@@ -455,9 +540,9 @@ tmuxTest("waitForCursor's timeout names an ended session, and a live session's r
     expect(await live.waitForCursor(() => false, 200).then(() => null, (err: unknown) => err)).toBe(readError);
   } finally {
     try {
-      await live.kill();
+      await live?.kill();
     } finally {
-      await ended.kill();
+      await ended?.kill();
     }
   }
 });
@@ -608,43 +693,45 @@ test("launched process PID parsing requires one direct child", () => {
 
 tmuxTest("the launched process PID skips a shell that runs the pane command as a child", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-pane-shell-"));
-  // tmux starts the pane through its default shell. This one runs the
-  // command as a child instead of replacing itself, as bash does on Linux.
-  const shell = join(dir, "child-shell");
-  writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
-  const savedShell = process.env.SHELL;
-  process.env.SHELL = shell;
   let session: TmuxSession | undefined;
+  // The folder goes on every path after it is made, also when the write or
+  // the create throws.
   try {
-    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true });
-  } finally {
-    if (savedShell === undefined) delete process.env.SHELL;
-    else process.env.SHELL = savedShell;
-  }
-  try {
-    // The watcher starts the command just after the pane starts.
-    let pid = 0;
-    const deadline = Date.now() + 5_000;
-    while (pid === 0) {
-      try {
-        pid = session.processPid();
-      } catch (err) {
-        if (Date.now() > deadline) throw err;
-        await Bun.sleep(25);
-      }
-    }
-    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
-    expect(name.split("/").at(-1)).toBe("sleep");
-    // The pane's direct child is the watcher shell, not the command.
-    const panePid = session.panePid();
-    const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8", timeout: 10_000 }), panePid);
-    expect(paneChild).not.toBe(pid);
-  } finally {
+    // tmux starts the pane through its default shell. This one runs the
+    // command as a child instead of replacing itself, as bash does on Linux.
+    const shell = join(dir, "child-shell");
+    writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
+    const savedShell = process.env.SHELL;
+    process.env.SHELL = shell;
     try {
-      await session.kill();
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      if (savedShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = savedShell;
     }
+    try {
+      // The watcher starts the command just after the pane starts.
+      let pid = 0;
+      const deadline = Date.now() + 5_000;
+      while (pid === 0) {
+        try {
+          pid = session.processPid();
+        } catch (err) {
+          if (Date.now() > deadline) throw err;
+          await Bun.sleep(25);
+        }
+      }
+      const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      expect(name.split("/").at(-1)).toBe("sleep");
+      // The pane's direct child is the watcher shell, not the command.
+      const panePid = session.panePid();
+      const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8", timeout: 10_000 }), panePid);
+      expect(paneChild).not.toBe(pid);
+    } finally {
+      await session?.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1292,34 +1379,38 @@ function savedCapturePhases(home: string): string[] {
 // file that never comes, so the reply after it never shows.
 tmuxFxTest("test holds in the tmux server's environment never reach fx", async () => {
   const socketName = `fx-held-env-${process.pid}-${Date.now().toString(36)}`;
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-held-env-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  const stderrPath = join(root, "fx.stderr");
-  const captureHeld = join(root, "capture-held");
-  // A start capture that saw its hold goes on at once after its marker.
-  const captureRelease = join(root, "capture-release");
-  const grepRelease = join(root, "grep-release");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace);
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
-  writeFileSync(join(workspace, "notes.txt"), "needle\n");
-  writeFileSync(captureRelease, "");
-  for (const args of [["init", "-q", "-b", "main"], ["add", "notes.txt"], ["commit", "-q", "-m", "first"]]) {
-    execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], {
-      cwd: workspace,
-      env: { HOME: home, GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH ?? "/usr/bin:/bin" },
-      stdio: "pipe",
-    });
-  }
-  const gateway = startDynamicFakeGateway((body) =>
-    body.includes("held-env-grep")
-      ? fakeGatewayFinalText(HELD_ENV_REPLY)
-      : fakeGatewayToolCall("held-env-grep", "grep_files", { pattern: "needle" })
-  );
-
+  let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
   let session: TmuxSession | undefined;
+  // Every step after the folder is made sits inside the try, whose finally
+  // removes it (FXC-4436).
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-held-env-")));
   try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "fx.stderr");
+    const captureHeld = join(root, "capture-held");
+    // A start capture that saw its hold goes on at once after its marker.
+    const captureRelease = join(root, "capture-release");
+    const grepRelease = join(root, "grep-release");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
+    writeFileSync(join(workspace, "notes.txt"), "needle\n");
+    writeFileSync(captureRelease, "");
+    for (const args of [["init", "-q", "-b", "main"], ["add", "notes.txt"], ["commit", "-q", "-m", "first"]]) {
+      execFileSync("git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", ...args], {
+        cwd: workspace,
+        env: { HOME: home, GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        stdio: "pipe",
+      });
+    }
+    const activeGateway = startDynamicFakeGateway((body) =>
+      body.includes("held-env-grep")
+        ? fakeGatewayFinalText(HELD_ENV_REPLY)
+        : fakeGatewayToolCall("held-env-grep", "grep_files", { pattern: "needle" })
+    );
+    gateway = activeGateway;
+
     tmux(
       [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-held-env-seed", "sleep 60"],
       {
@@ -1342,9 +1433,9 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
         AI_GATEWAY_API_KEY: "fake-held-env-key",
         VERCEL_OIDC_TOKEN: undefined,
         FX_AUTO_UPGRADE: "0",
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_GATEWAY_BASE_URL: activeGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: activeGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: activeGateway.chatUrl,
         FX_MODEL: FAKE_GATEWAY_MODEL,
       },
     });
@@ -1361,8 +1452,11 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     try {
       await stopSessionsAndServer(socketName, session);
     } finally {
-      gateway.stop();
-      rmSync(root, { recursive: true, force: true });
+      try {
+        gateway?.stop();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     }
   }
 }, HELD_ENV_TEST_TIMEOUT_MS);

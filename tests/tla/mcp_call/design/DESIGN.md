@@ -76,7 +76,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/McpCal
 - **L20 WorkConserving**: while a request is queued, every call in flight is taken: room never idles while a request waits (bounds, liveness).
 - **L21 GoneLetsGo**: after its client leaves, a request no longer waits for a prompt, a call, or room, so no call runs for a client that left (ownership).
 
-L22 to L27 and L29 are laws of context requests, which the model has and the core does not take yet (Context requests, below). TLC checks them on `MCContext.cfg`; the drivers walk the core along them once it takes the event (`finish:F2b`). The core already keeps each command's session, which L23's answer names: the drivers walk `MCSessions.cfg`, commands in two sessions, against it.
+L22 to L27 and L29 are laws of context requests, which the model and the core both have; the wire and the client take them in a later change (Context requests, below; `finish:F3`). TLC checks them on `MCContext.cfg`, both drivers walk the core along that config's graph, and the code-to-spec traces send context requests. The core keeps each command's session, which L23's answer names: the drivers also walk `MCSessions.cfg`, commands in two sessions, against it.
 
 - **L22 ContextNeverWaits**: a context request (`hello`, `info`, or `status`) with a token in force and the supported version, on an open bridge, is answered in its own step. It waits for no room and no turn, and is never refused busy, however full the table is (bounds, liveness).
 - **L23 ContextNamesOwnSession**: an answer names exactly the session and agent of the token's owner, so two sessions in one process each hear about their own (ownership).
@@ -84,7 +84,7 @@ L22 to L27 and L29 are laws of context requests, which the model has and the cor
 - **L25 StatusBounded**: each owner holds at most one status, the latest it set, and none once it is not registered: a command's end, a stop, and a new process take it away (bounds, ownership).
 - **L26 RefusedContextChangesNothing**: a refused context request (a closed bridge, a token not in force, another version) changes no status (ownership).
 - **L27 ContextAnswersOnlyValid**: as L1 admits a request, a context request is answered only on an open bridge, with a token in force and the supported version (ownership).
-- **L28 CommandEndRevokes**: a command's end revokes its token at once. The owner holds no registration after `owner_removed`, so a request with its token is refused (ownership). Unlike L22 to L27 and L29, it is a law of today's core, so the drivers check it too.
+- **L28 CommandEndRevokes**: a command's end revokes its token at once. The owner holds no registration after `owner_removed`, so a request with its token is refused (ownership). The drivers check it too.
 - **L29 StatusOnlyFromStatus**: only an answered `status` sets a status, and it sets its owner's. A command's end clears only its own status, and a stop or a crash clears every status. An answered `hello` or `info`, and every other act, leaves every status as it is (ownership).
 
 ## Enforcement
@@ -130,14 +130,14 @@ L22 to L27 and L29 are laws of context requests, which the model has and the cor
 | L19 | The queue is first in first out | `prop:FifoPromotion`, `trace:FifoPromotion`, `mutation:S23`, `mutation:C22`, `zig:src/core/tool_bridge/core.zig#an allowed request past the calls in flight waits its turn, first in first out, and runs when one ends`, `zig:src/core/tool_bridge/core.zig#seeded random event sequences keep the bounds, the queue's order, one call per request, and no lost turn` |
 | L20 | Room never idles while a request waits | `inv:WorkConserving`, `trace:WorkConserving`, `mutation:S24`, `mutation:S25`, `mutation:C23`, `mutation:C24`, `zig:src/core/tool_bridge/core.zig#a prompt and a short answer hold no room, so requests waiting for their checks never make a call wait` |
 | L21 | No work for a client that left | `prop:GoneLetsGo`, `trace:GoneLetsGo`, `mutation:S26`, `mutation:C25`, `zig:src/core/tool_bridge/core.zig#a request that waits for room runs nothing when its client leaves, its wait runs out, or its command ends` |
-| L22 | A context request never waits | `prop:ContextNeverWaits`, `mutation:S34`, `finish:F2b` |
-| L23 | An answer names its owner's own session | `prop:ContextNamesOwnSession`, `mutation:S35`, `trace:ConformsToSpec`, `driver:spec-to-code`, `mutation:C32`, `zig:src/core/tool_bridge/core.zig#each command's owner keeps the chat it was added in, and its end removes only its own`, `zig:src/core/tool_bridge/bridge.zig#two chats in one process get two sessions, and a chat keeps its own`, `finish:F2b` |
-| L24 | A context request never acts | `prop:ContextNeverActs`, `mutation:S36`, `finish:F2b` |
-| L25 | One status per owner, gone with the owner | `inv:StatusBounded`, `mutation:S37`, `mutation:S38`, `finish:F2b` |
-| L26 | A refused context request changes nothing | `prop:RefusedContextChangesNothing`, `mutation:S39`, `finish:F2b` |
-| L27 | Answer only a valid context request | `prop:ContextAnswersOnlyValid`, `mutation:S40`, `finish:F2b` |
+| L22 | A context request never waits | `prop:ContextNeverWaits`, `trace:ContextNeverWaits`, `mutation:S34`, `mutation:C33`, `driver:spec-to-code`, `zig:src/core/tool_bridge/core.zig#a context request is answered at once with its owner's session and agent, even with a full table, and starts nothing` |
+| L23 | An answer names its owner's own session | `prop:ContextNamesOwnSession`, `mutation:S35`, `trace:ConformsToSpec`, `driver:spec-to-code`, `mutation:C32`, `zig:src/core/tool_bridge/core.zig#each command's owner keeps the chat it was added in, and its end removes only its own`, `zig:src/core/tool_bridge/bridge.zig#two chats in one process get two sessions, and a chat keeps its own`, `trace:ContextNamesOwnSession`, `mutation:C34`, `zig:src/core/tool_bridge/core.zig#a context request is answered at once with its owner's session and agent, even with a full table, and starts nothing`, `finish:F3` |
+| L24 | A context request never acts | `prop:ContextNeverActs`, `trace:ContextNeverActs`, `mutation:S36`, `mutation:C35`, `zig:src/core/tool_bridge/core.zig#a context request is answered at once with its owner's session and agent, even with a full table, and starts nothing`, `zig:src/core/tool_bridge/core.zig#seeded random event sequences keep the bounds, the queue's order, one call per request, and no lost turn` |
+| L25 | One status per owner, gone with the owner | `inv:StatusBounded`, `trace:StatusBounded`, `mutation:S37`, `mutation:S38`, `zig:src/core/tool_bridge/core.zig#only status sets a status, one per owner, and it goes with the owner, a stop, and a new start`, `review:the core keeps the status as one bool on the owner's registration, which a command's end, a stop, and a new process remove, so S37 and S38 cannot be planted in the code` |
+| L26 | A refused context request changes nothing | `prop:RefusedContextChangesNothing`, `trace:RefusedContextChangesNothing`, `mutation:S39`, `mutation:C36`, `zig:src/core/tool_bridge/core.zig#a context request is refused by the checks of a request but the last, and a refused one changes nothing` |
+| L27 | Answer only a valid context request | `prop:ContextAnswersOnlyValid`, `trace:ContextAnswersOnlyValid`, `mutation:S40`, `mutation:C37`, `zig:src/core/tool_bridge/core.zig#a context request is refused by the checks of a request but the last, and a refused one changes nothing` |
 | L28 | A command's end revokes its token | `prop:CommandEndRevokes`, `trace:CommandEndRevokes`, `mutation:S41`, `mutation:C31`, `zig:src/core/tool_bridge/core.zig#a command's requests act for it, and its end lets them go` |
-| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `mutation:S44`, `mutation:S45`, `mutation:S46`, `mutation:S47`, `mutation:S48`, `finish:F2b` |
+| L29 | Only a status sets a status | `prop:StatusOnlyFromStatus`, `mutation:S42`, `mutation:S43`, `mutation:S44`, `mutation:S45`, `mutation:S46`, `mutation:S47`, `mutation:S48`, `trace:StatusOnlyFromStatus`, `mutation:C38`, `mutation:C39`, `mutation:C40`, `mutation:C41`, `mutation:C42`, `zig:src/core/tool_bridge/core.zig#only status sets a status, one per owner, and it goes with the owner, a stop, and a new start` |
 
 ## Final design
 
@@ -153,15 +153,15 @@ L22 to L27 and L29 are laws of context requests, which the model has and the cor
 - **`abstract`** maps a state onto the spec's `open`, `next`, `registered` (with each owner's agent), `turning`, and `entries`.
 - **Token comparison** (`ownerOf`) compares every registered token in constant time.
 
-### Context requests (modeled; sessions built, requests not)
+### Context requests (core built; the wire takes them later)
 
-A command may ask about its own session: `hello`, `info`, or `status`. The model has them (`ContextRequest` in `spec/McpCall.tla`); the core gets them in a later change (`finish:F2b`).
+A command may ask about its own session: `hello`, `info`, or `status`. The model has them (`ContextRequest` in `spec/McpCall.tla`), and the core takes them (`context_request`, `onContextRequest` in `core.zig`); the wire and `fx session info` and `fx session status` send them in a later change (`finish:F3`).
 
 - **Checks**: a request's checks in the same order, closed, token, version, and not load (`ContextRefusal`), since a context request takes no entry. It holds no room, waits for no turn, and never reaches the permission check or a call (L22, L24); one that fails a check gets no answer (L27).
 - **Answer**: one `answer` effect with the op and the session and agent of the token's owner. A registration carries its session, set by `owner_added`, so two sessions in one process, as in ACP, each hear about their own (L23).
 - **Sessions (built)**: the shell passes the chat's id to `register` (`ctx.program_identity.session_id`, the `FX_SESSION_ID` its commands get, so a subagent's commands are in its parent's chat; null for a run with no chat), and the bridge numbers each chat it sees from 1, the same number for the same chat until it stops (`sessionLocked` in `bridge.zig`). `owner_added` carries the number, the core keeps it on the owner (`Owner.session`), and `abstract` shows it. The bridge's own owner is in session 1, as the model's `s1`, and no command holds its token. The first chat that registers is session 1 too, which the model allows: a command may share `s1` with the main owner.
-- **Status**: `status` sets the owner's one status; the latest replaces the one before. A command's end, a stop, and a new process take it away, and a refused request changes none (L25, L26, L29).
-- **Configs**: `MCContext.cfg` has all three ops and two sessions. `MCSessions.cfg` has two sessions and no context request, and the drivers walk its graph; `TraceMcpCall.cfg` has both sessions, so code traces add commands in either. The other configs send no context request and run one session.
+- **Status**: `status` sets the owner's one status; the latest replaces the one before. A command's end, a stop, and a new process take it away, and a refused request changes none (L25, L26, L29). The core keeps it as one `bool` on the owner's registration (`Owner.status`), which goes with the registration, and the shell keeps the text.
+- **Configs**: `MCContext.cfg` has all three ops and two sessions, and the drivers walk its graph. `MCSessions.cfg` has two sessions and no context request, and the drivers walk its graph too; `TraceMcpCall.cfg` has all three ops and both sessions, so code traces send context requests and add commands in either. The other configs send no context request and run one session.
 
 ### The shell (v1, built)
 
