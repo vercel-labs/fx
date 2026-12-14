@@ -29,9 +29,24 @@ pub const Fault = struct {
     fail_next_sync: bool = false,
     /// One-shot: the next read fails, so the reader gets `fail_error`.
     fail_next_read: bool = false,
+    /// One-shot: the next cut of a file's length fails with `fail_error`,
+    /// as when a log cut back after a failed write cannot be cut.
+    fail_next_set_length: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
+    /// The disk is full, and stays so until a test clears it: it refuses
+    /// every new block. A write past the blocks a file holds keeps the bytes
+    /// that fit, then fails with `NoSpace`, as a real write does; a reserve
+    /// past them fails with `NoSpace` (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// DiskFills).
+    disk_full: bool = false,
+    /// What every reserve fails with, as a file system that turns it down
+    /// for a reason other than space does; null for real behavior.
+    reserve_error: ?storage.Error = null,
+    /// How far each file's blocks reach past its length, by inode, as the
+    /// reserves that landed left them (`storage.reserve`).
+    held: std.ArrayList(Held) = .empty,
     /// Written files, keyed by inode, each with a private duplicate handle so
     /// a power loss can cut it after its owner has closed or renamed it.
     files: std.ArrayList(Tracked) = .empty,
@@ -53,6 +68,21 @@ pub const Fault = struct {
     /// The design closes every written file only after a sync, so tests
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
+    /// Guards `files` and each file's `synced` length, `writers`, and
+    /// `closed_unsynced`: a sync on one thread and the cut of a failed
+    /// snapshot, a first write, or a close on another can note them at once.
+    /// A note that reads a file's length reads it under the lock, so a cut
+    /// on another thread cannot land between the read and the note.
+    synced_lock: Io.Mutex = .init,
+    /// Tests only, one-shot: runs in `noteSync` just before it takes
+    /// `synced_lock`, where another thread can run, so a test can cut the
+    /// file there.
+    before_sync_lock: ?Hook = null,
+
+    pub const Hook = struct {
+        context: *anyopaque,
+        run: *const fn (context: *anyopaque) void,
+    };
 
     pub const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
@@ -67,6 +97,15 @@ pub const Fault = struct {
         dup: Io.File,
         synced: u64,
     };
+
+    const Held = struct {
+        inode: Io.File.INode,
+        end: u64,
+    };
+
+    /// The block size the full disk counts in: a write inside a file's last
+    /// block needs no new one.
+    const block_bytes = 4096;
 
     const NameOp = struct {
         kind: enum { create, rename },
@@ -87,6 +126,7 @@ pub const Fault = struct {
         f.files.deinit(f.gpa);
         f.ops.deinit(f.gpa);
         f.writers.deinit(f.gpa);
+        f.held.deinit(f.gpa);
     }
 
     // -- test controls ------------------------------------------------------
@@ -105,6 +145,8 @@ pub const Fault = struct {
     pub fn powerLoss(f: *Fault) usize {
         const random = f.prng.random();
         var damaged: usize = 0;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         for (f.files.items) |tracked| {
             if (cutUnsynced(f.io, random, tracked)) damaged += 1;
         }
@@ -119,6 +161,8 @@ pub const Fault = struct {
 
     /// The machine comes back: everything on disk now counts as durable.
     pub fn reboot(f: *Fault) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         f.forget();
         f.dead = false;
     }
@@ -126,6 +170,8 @@ pub const Fault = struct {
     /// Whether the first `len` bytes of `name` would survive a power loss
     /// now. A file never written since the last reboot is fully durable.
     pub fn isDurable(f: *Fault, dir: storage.Dir, name: []const u8, len: u64) bool {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const st = dir.handle.statFile(f.io, name, .{ .follow_symlinks = false }) catch return false;
         const tracked = f.find(st.inode) orelse return st.size >= len;
         return tracked.synced >= len;
@@ -186,9 +232,16 @@ pub const Fault = struct {
         return f.fail_next_read;
     }
 
+    pub fn takeSetLengthFailure(f: *Fault) bool {
+        defer f.fail_next_set_length = false;
+        return f.fail_next_set_length;
+    }
+
     /// Before the first write to an inode, everything already in it is
     /// durable (it survived the last reboot or was synced).
     pub fn noteBeforeWrite(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) == null) {
             f.writers.append(f.gpa, file.handle.handle) catch return error.Io;
         }
@@ -204,21 +257,79 @@ pub const Fault = struct {
     }
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
+        if (f.before_sync_lock) |hook| {
+            f.before_sync_lock = null;
+            hook.run(hook.context);
+        }
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const st = file.handle.stat(s.io) catch return error.Io;
         if (f.find(st.inode)) |tracked| tracked.synced = st.size;
     }
 
     pub fn noteSetLength(f: *Fault, file: storage.File, new_length: u64) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const st = file.handle.stat(f.io) catch return;
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
+        // A cut frees the blocks past the new length, a reserve's too.
+        if (f.findHeld(st.inode)) |held| held.end = @min(held.end, new_length);
+    }
+
+    /// On a full disk, how many bytes of a write of `len` at `offset` fit
+    /// in the blocks `file` holds; null when the whole write fits.
+    pub fn roomOnFullDisk(f: *Fault, s: storage.Storage, file: storage.File, offset: u64, len: usize) ?usize {
+        if (!f.disk_full) return null;
+        const holds = f.blocksEnd(s, file) orelse return 0;
+        if (offset + len <= holds) return null;
+        return if (holds > offset) @intCast(holds - offset) else 0;
+    }
+
+    /// Whether the full disk refuses a reserve of `[offset, offset + len)`:
+    /// it does unless the file already holds those blocks.
+    pub fn refusesReserve(f: *Fault, s: storage.Storage, file: storage.File, offset: u64, len: u64) bool {
+        if (!f.disk_full) return false;
+        const holds = f.blocksEnd(s, file) orelse return true;
+        return offset + len > holds;
+    }
+
+    /// A reserve that landed: `file`'s blocks reach at least to `end`.
+    pub fn noteReserve(f: *Fault, s: storage.Storage, file: storage.File, end: u64) void {
+        const st = file.handle.stat(s.io) catch return;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
+        if (f.findHeld(st.inode)) |held| {
+            held.end = @max(held.end, end);
+            return;
+        }
+        // Test-only: with no memory to note the reserve, a later reserve on
+        // this file is refused as though the disk held only its length. That
+        // refuses more, never less, so a test that needs the reserve fails
+        // and none passes by it.
+        f.held.append(f.gpa, .{ .inode = st.inode, .end = end }) catch {};
+    }
+
+    /// How far `file`'s blocks reach: its length rounded up to a block, or
+    /// further where a reserve holds more. Null when it cannot be read.
+    fn blocksEnd(f: *Fault, s: storage.Storage, file: storage.File) ?u64 {
+        const st = file.handle.stat(s.io) catch return null;
+        const blocks = std.mem.alignForward(u64, st.size, block_bytes);
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
+        const held = if (f.findHeld(st.inode)) |h| h.end else 0;
+        return @max(blocks, held);
     }
 
     pub fn forgetWriter(f: *Fault, file: storage.File) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const index = std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) orelse return;
         _ = f.writers.swapRemove(index);
     }
 
     pub fn noteClose(f: *Fault, s: storage.Storage, file: storage.File) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const index = std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) orelse return;
         _ = f.writers.swapRemove(index);
         const st = file.handle.stat(s.io) catch return;
@@ -273,6 +384,13 @@ pub const Fault = struct {
     fn find(f: *Fault, inode: Io.File.INode) ?*Tracked {
         for (f.files.items) |*tracked| {
             if (tracked.inode == inode) return tracked;
+        }
+        return null;
+    }
+
+    fn findHeld(f: *Fault, inode: Io.File.INode) ?*Held {
+        for (f.held.items) |*held| {
+            if (held.inode == inode) return held;
         }
         return null;
     }
@@ -452,6 +570,39 @@ test "a failed sync is reported and changes nothing on disk" {
     fault.fail_next_sync = true;
     try testing.expectError(error.Io, s.sync(file));
     try s.sync(file);
+    try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
+}
+
+test "a sync notes the length the file has under the lock, so a cut just before the lock is not undone" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 5);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "0123456789", 0);
+    // Another thread cuts the file back while this sync waits for the lock,
+    // as a failed snapshot's cut-back does.
+    const Cut = struct {
+        s: storage.Storage,
+        file: storage.File,
+        err: ?anyerror = null,
+        fn run(context: *anyopaque) void {
+            const cut: *@This() = @ptrCast(@alignCast(context));
+            cut.s.setLength(cut.file, 4) catch |err| {
+                cut.err = err;
+            };
+        }
+    };
+    var cut: Cut = .{ .s = s, .file = file };
+    fault.before_sync_lock = .{ .context = &cut, .run = Cut.run };
+    try s.sync(file);
+    try testing.expect(fault.before_sync_lock == null);
+    try testing.expectEqual(@as(?anyerror, null), cut.err);
+    try testing.expectEqual(@as(u64, 4), try s.length(file));
+    // The sync covers the 4 bytes left, not the 10 there were.
     try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
 }
 

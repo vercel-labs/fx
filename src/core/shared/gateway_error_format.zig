@@ -74,6 +74,9 @@ pub fn formatHttpErrorMessage(alloc: Allocator, status: std.http.Status, detail:
 pub const HttpErrorNotice = struct {
     body: []u8,
     codes: []u8,
+    /// The Token Pass cause a 403's JSON error message names, read from the
+    /// provider's reply, never from a notice's text.
+    denied: ?token_pass.DeniedCause = null,
 
     pub fn deinit(self: HttpErrorNotice, alloc: Allocator) void {
         alloc.free(self.body);
@@ -97,9 +100,11 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     const body_source = message orelse (if (error_object == null and detail.len > 0) detail else title);
     var body = try sanitizeExternalText(alloc, body_source, max_published_error_bytes);
     errdefer alloc.free(body);
+    var denied: ?token_pass.DeniedCause = null;
     if (status_code == 403) {
         if (message) |text| {
             if (token_pass.deniedCause(text)) |cause| {
+                denied = cause;
                 const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
                 alloc.free(body);
                 body = with_rows;
@@ -116,7 +121,7 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     defer alloc.free(codes_raw);
     const codes = try sanitizeExternalText(alloc, codes_raw, max_published_error_bytes);
 
-    return .{ .body = body, .codes = codes };
+    return .{ .body = body, .codes = codes, .denied = denied };
 }
 
 fn errorObjectOf(root: std.json.Value) ?std.json.ObjectMap {
@@ -148,8 +153,9 @@ pub fn formatHttpRecoveryDiagnostic(alloc: Allocator, status: std.http.Status, d
 }
 
 /// The codes an error body uses when the account is out of credits or quota:
-/// OpenAI's used-up quota and the AI Gateway's credits requirement.
-const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_required" };
+/// OpenAI's used-up quota, the AI Gateway's credits requirement, and the AI
+/// Gateway's HTTP 402 for a team whose credit balance is not positive.
+const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_required", "insufficient_funds" };
 
 /// Whether an HTTP error body says the account is out of credits or quota,
 /// read from the `error.code` or `error.type` its message shows.
@@ -169,6 +175,9 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     const alloc = std.testing.allocator;
     try std.testing.expect(namesOutOfCredits(alloc,
         \\{"error":{"code":"credit_card_required","message":"Buy credits to use AI Gateway."}}
+    ));
+    try std.testing.expect(namesOutOfCredits(alloc,
+        \\{"error":{"message":"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.","type":"insufficient_funds"}}
     ));
     try std.testing.expect(namesOutOfCredits(alloc,
         \\{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}
@@ -596,8 +605,12 @@ fn formatFallbackBounded(
 }
 
 fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, raw);
-    defer if (masked.ptr != raw.ptr) alloc.free(masked);
+    // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
+    // which `maskSecrets` finds only whole. A later cut that drops the `...`
+    // would leave a start that no mask finds, so both forms go here (R4.8).
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const masked = try text_utils.maskSecretsCutShort(arena.allocator(), raw);
 
     const encoded = try text_utils.encodeTerminalSafe(alloc, masked, max_bytes);
     return encoded.bytes;
@@ -826,6 +839,26 @@ test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows 
     try std.testing.expect(std.mem.find(u8, notice.body, "\n├ \x1b]8;;") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
     try std.testing.expectEqualStrings("HTTP 403 · no_providers_available", notice.codes);
+    try std.testing.expectEqual(token_pass.DeniedCause.no_active_pass, notice.denied.?);
+}
+
+test "formatHttpErrorNotice names a Token Pass cause only for a 403's JSON message" {
+    const alloc = std.testing.allocator;
+    const message =
+        \\{"error":{"message":"This model requires an active Vercel Token Pass.","type":"no_providers_available"}}
+    ;
+    for ([_]struct { status: std.http.Status, detail: []const u8 }{
+        // Another status with the same message.
+        .{ .status = .bad_request, .detail = message },
+        // Plain text that is not the provider's JSON error.
+        .{ .status = .forbidden, .detail = "This model requires an active Vercel Token Pass." },
+        // A 403 whose message names no Token Pass cause.
+        .{ .status = .forbidden, .detail = "{\"error\":{\"message\":\"Forbidden.\"}}" },
+    }) |case| {
+        const notice = try formatHttpErrorNotice(alloc, case.status, case.detail);
+        defer notice.deinit(alloc);
+        try std.testing.expectEqual(@as(?token_pass.DeniedCause, null), notice.denied);
+    }
 }
 
 test "formatHttpErrorNotice reads a message and name that only the param holds" {
@@ -850,6 +883,19 @@ test "formatHttpErrorNotice keeps Token Pass rows for a param-only denial" {
 
     try std.testing.expect(std.mem.startsWith(u8, notice.body, "This model requires an active Vercel Token Pass."));
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
+}
+
+test "formatHttpErrorNotice masks a secret the provider cut short" {
+    const alloc = std.testing.allocator;
+    const detail =
+        \\{"error":{"message":"Key ghp_SplitSecret123456... was rejected."}}
+    ;
+    const notice = try formatHttpErrorNotice(alloc, .unauthorized, detail);
+    defer notice.deinit(alloc);
+
+    try std.testing.expect(std.mem.find(u8, notice.body, "ghp_Split") == null);
+    try std.testing.expect(std.mem.find(u8, notice.body, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, notice.body, "was rejected."));
 }
 
 test "formatHttpErrorNotice names a quota code and no provider" {

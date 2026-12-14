@@ -8,11 +8,14 @@
 # the wasm host's wait for its journal, and that no code there
 # switches over the sink, takes its session log with @field, or declares an
 # extern or @extern, since a host import would reach a store with no import
-# at all.
+# at all. It also checks that no function there but the session/* dispatch in
+# server.zig picks the build target, by is_wasm, a name given one, or a wasm
+# architecture check, beside store work (TargetPickScan), since the sink
+# picks the store by the build target once.
 # So no code in src/acp holds a store, and every fact a session keeps names
-# its barrier once (RULES.md R6.6). Zig's own parser reads the imports and
-# which text is code; scripts/check_boundaries.py holds the rule and runs the
-# check.
+# its barrier once (RULES.md R6.6). Zig's own parser reads the imports, which
+# text is code, and every name, function, and binding (zig_facts --names);
+# scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail
 

@@ -16,8 +16,9 @@ pub const Runtime = struct {
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
     model_requests_blocked: bool = false,
-    /// Counts every change of the selection and every provider choice, so
-    /// work a choice started can tell when a later one replaced it.
+    /// Counts the person's provider choices, so work a choice started can
+    /// tell when a later one replaced it. A change fx makes on its own, such
+    /// as Token Pass's start model, is no choice.
     choice_generation: u64 = 0,
     /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
     /// so the pointer stays stable when this Runtime is copied by value; null
@@ -33,7 +34,7 @@ pub const Runtime = struct {
     pub fn ensureGatewayHttpPool(self: *Self) void {
         if (self.gateway_http_pool != null) return;
         const pool = self.alloc.create(http_pool.HttpPool) catch return;
-        pool.* = http_pool.HttpPool.init(self.alloc);
+        pool.init(self.alloc);
         self.gateway_http_pool = pool;
     }
 
@@ -80,7 +81,6 @@ pub const Runtime = struct {
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
         self.active_provider = target_provider;
-        self.noteChoice();
     }
 
     /// A provider choice counts even when it leaves the selection as it was,

@@ -4,8 +4,9 @@
 //! `session/new`, `session/load`, and `session/resume` may name a different
 //! absolute directory; that session then uses it for file access, shell
 //! commands, project instructions, project skills, project MCP servers, and
-//! its session record. Connection settings such as model, provider,
-//! credentials, and permission policy stay as resolved at `initialize`.
+//! its session record. The provider, credentials, and permission policy stay
+//! as resolved at `initialize`; the session's model follows that
+//! directory's settings (`session_pair.zig`).
 
 const std = @import("std");
 const server = @import("server.zig");
