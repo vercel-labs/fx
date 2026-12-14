@@ -48,6 +48,7 @@ pub const Snapshot = struct {
     bookmark_entry_id: ?u32,
     bookmark_command_line: ?CommandLineBookmark,
     bookmark_intra_row: u32,
+    bookmark_at_end: bool,
     bookmark_pending: bool,
     projection_cols: ?u16,
 };
@@ -66,6 +67,9 @@ pub const State = struct {
     bookmark_entry_id: ?u32 = null,
     bookmark_command_line: ?CommandLineBookmark = null,
     bookmark_intra_row: u32 = 0,
+    /// The pending bookmark lands with its entry's end at the bottom of the
+    /// view rather than its start at the top.
+    bookmark_at_end: bool = false,
     bookmark_pending: bool = false,
     projection_cols: ?u16 = null,
 
@@ -93,6 +97,7 @@ pub const State = struct {
         next.bookmark_entry_id = null;
         next.bookmark_command_line = null;
         next.bookmark_intra_row = 0;
+        next.bookmark_at_end = false;
         next.bookmark_pending = false;
         next.projection_cols = null;
         return next;
@@ -119,7 +124,18 @@ pub const State = struct {
         next.bookmark_entry_id = entry_id;
         next.bookmark_command_line = null;
         next.bookmark_intra_row = 0;
+        next.bookmark_at_end = false;
         next.bookmark_pending = true;
+        return next;
+    }
+
+    /// Like `select_page_boundary`, but the entry's end lands at the bottom
+    /// of the view: a page up then shows what was just above the page before,
+    /// also for an entry the page does not draw, such as a trimmed command
+    /// row that stands for the end of its command's output.
+    pub fn select_page_end(self: State, entry_id: u32) State {
+        var next = self.select_page_boundary(entry_id);
+        next.bookmark_at_end = true;
         return next;
     }
 
@@ -138,6 +154,7 @@ pub const State = struct {
         next.bookmark_entry_id = null;
         next.bookmark_command_line = null;
         next.bookmark_intra_row = 0;
+        next.bookmark_at_end = false;
         next.depth = .inline_mode;
         return next;
     }
@@ -168,6 +185,7 @@ pub const State = struct {
         next.bookmark_entry_id = item.entry_id;
         next.bookmark_command_line = item.command_line;
         next.bookmark_intra_row = self.scroll_rows - item.row;
+        next.bookmark_at_end = false;
         next.bookmark_pending = true;
         return next;
     }
@@ -183,6 +201,8 @@ pub const State = struct {
         const offset = if (next.bookmark_pending) blk: {
             next.bookmark_pending = false;
             next.follow_tail = false;
+            const at_end = next.bookmark_at_end;
+            next.bookmark_at_end = false;
             const item_row = resolve_command_line_row(
                 item_rows,
                 next.bookmark_command_line,
@@ -190,6 +210,10 @@ pub const State = struct {
                 item_rows,
                 next.bookmark_entry_id,
             ) orelse break :blk @min(next.scroll_rows, max_offset);
+            if (at_end) {
+                const entry_end = entry_end_row(item_rows, item_row) orelse total_rows;
+                break :blk @min(entry_end -| visible_rows, max_offset);
+            }
             const item_end = next_bookmark_item_row(item_rows, item_row) orelse
                 total_rows;
             const max_intra_row = item_end -| item_row -| 1;
@@ -222,6 +246,7 @@ pub const State = struct {
             .bookmark_entry_id = self.bookmark_entry_id,
             .bookmark_command_line = self.bookmark_command_line,
             .bookmark_intra_row = self.bookmark_intra_row,
+            .bookmark_at_end = self.bookmark_at_end,
             .bookmark_pending = self.bookmark_pending,
             .projection_cols = self.projection_cols,
         };
@@ -237,6 +262,7 @@ pub const State = struct {
             .bookmark_entry_id = saved.bookmark_entry_id,
             .bookmark_command_line = saved.bookmark_command_line,
             .bookmark_intra_row = saved.bookmark_intra_row,
+            .bookmark_at_end = saved.bookmark_at_end,
             .bookmark_pending = saved.bookmark_pending,
             .projection_cols = saved.projection_cols,
         };
@@ -288,9 +314,21 @@ pub const State = struct {
         next.bookmark_entry_id = item.entry_id;
         next.bookmark_command_line = item.command_line;
         next.bookmark_intra_row = offset -| item.row;
+        next.bookmark_at_end = false;
         return next;
     }
 };
+
+/// Where the entry whose rows start at `row` ends: the row of the next item
+/// of another entry, or null when no entry follows it on the page.
+fn entry_end_row(item_rows: []const ItemRow, row: u32) ?u32 {
+    const start = last_item_index_at_or_before(item_rows, row) orelse return null;
+    const entry_id = item_rows[start].entry_id;
+    for (item_rows[start + 1 ..]) |item| {
+        if (item.entry_id != entry_id and item.row > row) return item.row;
+    }
+    return null;
+}
 
 fn last_item_index_at_or_before(item_rows: []const ItemRow, row: u32) ?usize {
     if (item_rows.len == 0 or item_rows[0].row > row) return null;
@@ -689,6 +727,26 @@ test "transcript presentation pins reading position to a command output line acr
         @as(?CommandLineBookmark, .{ .owner_entry_id = 7, .record_ordinal = 20 }),
         selected.state.bookmark_command_line,
     );
+}
+
+test "transcript presentation page end lands an entry's end at the bottom of the view" {
+    // A note (rows 0-1), a command (rows 2-401) whose trimmed row 50 the
+    // page does not draw, and a note after it (rows 402-404).
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 40, .row = 0 },
+        .{ .entry_id = 41, .row = 2 },
+        .{ .entry_id = 41, .row = 3, .command_line = .{ .owner_entry_id = 41, .record_ordinal = 1 } },
+        .{ .entry_id = 60, .row = 402 },
+    };
+    const full = State{ .depth = .full };
+    const trimmed = full.select_page_end(50).select_visual_offset(405, 30, &item_rows);
+    try std.testing.expectEqual(@as(u32, 402 - 30), trimmed.offset);
+    try std.testing.expect(!trimmed.state.bookmark_at_end);
+    try std.testing.expect(!trimmed.state.bookmark_pending);
+    try std.testing.expectEqual(@as(u32, 405 - 30), full.select_page_end(60).select_visual_offset(405, 30, &item_rows).offset);
+    try std.testing.expectEqual(@as(u32, 0), full.select_page_end(40).select_visual_offset(405, 30, &item_rows).offset);
+    // A page boundary lands an entry's start at the top instead.
+    try std.testing.expectEqual(@as(u32, 2), full.select_page_boundary(50).select_visual_offset(405, 30, &item_rows).offset);
 }
 
 test "transcript presentation resolve_command_line_row falls back to preceding ordinal or entry bookmark" {

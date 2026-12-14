@@ -238,6 +238,15 @@ const JoinedPageStore = struct {
             if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
                 range.start -= 1;
             }
+            // The entries since the trimmed command before open this
+            // command's page too. A page anchored among them stops at that
+            // command (`full_transcript_page.weightedSourceRange`), so both
+            // pages meet there and paging up shows each command once.
+            var lead_left = @min(full_transcript_page.max_source_entries / 2, full_transcript_page.max_source_entries -| range.len());
+            while (range.start > self.trimmed and lead_left > 0 and !self.isEmptyTrimmedAt(range.start - 1)) {
+                range.start -= 1;
+                lead_left -= 1;
+            }
         }
         while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
             range.end += 1;
@@ -2179,8 +2188,9 @@ test "full transcript page boundaries preserve monotonic navigation" {
     );
     runtime.full_transcript = selected.state;
     const after_page_up = installed.source.range.start + @as(usize, @intCast(selected.offset));
-    try std.testing.expectEqual(@as(usize, 743), after_page_up);
-    try std.testing.expect(after_page_up < tail_start);
+    // The view ends on the anchor, right above where the page before started.
+    try std.testing.expectEqual(@as(usize, 743 + 1 - 20), after_page_up);
+    try std.testing.expectEqual(tail_start, after_page_up + 20);
 
     const max_offset = installed.projection.measured_total_rows - 20;
     runtime.full_transcript.scroll_rows = max_offset;
@@ -10063,7 +10073,15 @@ pub const TranscriptRuntime = struct {
             debug_trace.logf("full_transcript_cache", "archive_requested back={d} land_index={d} reason=trimmed", .{ back, land_index });
             return;
         };
-        self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+        self.landOnPageEntry(entry_id, land);
+    }
+
+    /// A page down shows the entry from its start, a page up up to its end.
+    fn landOnPageEntry(self: *TranscriptRuntime, entry_id: u32, land: ArchiveLanding) void {
+        self.full_transcript = switch (land) {
+            .first => self.full_transcript.select_page_boundary(entry_id),
+            .last => self.full_transcript.select_page_end(entry_id),
+        };
     }
 
     /// Installs a cycle the app replayed from the session log for Ctrl+O,
@@ -10139,7 +10157,7 @@ pub const TranscriptRuntime = struct {
             .tail, .entry_index => .{ .entry_index = index },
         };
         const entry_id = self.pageStoreEntryId(anchor, index) orelse return;
-        self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+        self.landOnPageEntry(entry_id, land);
     }
 
     /// The app could not load the requested cycle: Ctrl+O stays on the held
@@ -15818,7 +15836,7 @@ pub const TranscriptRuntime = struct {
             // An older cycle's page comes from the cycle's own entries.
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
             const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
-            const range = full_transcript_page.weightedSourceRange(request, cycle);
+            const range = cycle.sourceRange(request);
             var source = try self.snapshotArchivedRange(held, request, range);
             source.range = range;
             return source;

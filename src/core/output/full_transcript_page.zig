@@ -54,8 +54,10 @@ const UnitCosts = struct {
 /// spent its budget, so the entry that crosses it is its last: a page that
 /// reaches a trimmed command's row holds it, and with it the command's head
 /// (`JoinedPageStore.sourceRange`). It always holds its anchor, or its last
-/// entry at the tail. Around an anchor, the entries before it get half the
-/// budget, or what the anchor leaves if less, and what the end of the
+/// entry at the tail. Around an anchor, the entries before it get at most
+/// half the budget, or what the anchor leaves if less: an entry there that
+/// would cost more stays off the page, so the entries after the anchor keep
+/// the rest and paging down moves a page at a time. What the end of the
 /// document leaves unspent goes further back.
 pub fn weightedSourceRange(request: Request, entries: anytype) SourceRange {
     const total = entries.len();
@@ -74,7 +76,7 @@ pub fn weightedSourceRange(request: Request, entries: anytype) SourceRange {
     const anchor_index = @min(requested_index, total - 1);
     const anchor_cost = clampedCost(entries, anchor_index);
     var start = anchor_index;
-    var spent = extendBack(entries, &start, 0, @min(budget / 2, budget - anchor_cost));
+    var spent = extendBackWithin(entries, &start, @min(budget / 2, budget - anchor_cost));
     var end = anchor_index + 1;
     spent += anchor_cost;
     while (end < total and spent < budget) {
@@ -94,6 +96,19 @@ fn extendBack(entries: anytype, start: *usize, spent: usize, limit: usize) usize
         start.* -= 1;
     }
     return total_spent;
+}
+
+/// Moves `start` back over the entries before it while the next one still
+/// fits in `limit`, and returns what the range spends then.
+fn extendBackWithin(entries: anytype, start: *usize, limit: usize) usize {
+    var spent: usize = 0;
+    while (start.* > 0) {
+        const with_next = spent + clampedCost(entries, start.* - 1);
+        if (with_next > limit) break;
+        spent = with_next;
+        start.* -= 1;
+    }
+    return spent;
 }
 
 fn clampedCost(entries: anytype, index: usize) usize {
@@ -194,9 +209,11 @@ test "a weighted page spends its budget on rows, not entries" {
     // An anchor that costs the whole budget is a page of its own.
     const heavy = weightedSourceRange(.{ .content_revision = 1, .cols = 80, .anchor = .{ .entry_index = 15 } }, store);
     try std.testing.expectEqual(SourceRange{ .start = 15, .end = 16 }, heavy);
-    // A short anchor between runs takes the short rows and reaches the run before.
+    // A short anchor between runs takes the short rows before it, leaves out
+    // the run before, which would spend the budget the rows after it need,
+    // and reaches the next run.
     const short = weightedSourceRange(.{ .content_revision = 1, .cols = 80, .anchor = .{ .entry_index = 20 } }, store);
-    try std.testing.expectEqual(SourceRange{ .start = 15, .end = 21 }, short);
+    try std.testing.expectEqual(SourceRange{ .start = 16, .end = 26 }, short);
 
     // Every page holds its anchor and spends less than twice the budget,
     // and the pages before tile the whole document.
@@ -217,13 +234,41 @@ test "a weighted page spends its budget on rows, not entries" {
     try std.testing.expectEqual(@as(usize, 0), covered_start);
 }
 
+test "weighted pages tile forward past entries that cost the whole budget" {
+    // Trimmed runs right after each other, after short rows, and at the end.
+    var costs: [600]usize = @splat(1);
+    const heavy_entries = [_]usize{ 5, 15, 25, 35, 300, 301, 450, 599 };
+    for (heavy_entries) |heavy| costs[heavy] = 4_000;
+    const store = TestCosts{ .costs = &costs };
+
+    var anchor: ?Anchor = .{ .entry_index = 0 };
+    var covered_end: usize = 0;
+    var pages: usize = 0;
+    while (anchor) |current| {
+        const range = weightedSourceRange(.{ .content_revision = 1, .cols = 80, .anchor = current }, store);
+        try std.testing.expect(range.start <= covered_end);
+        try std.testing.expect(range.end > covered_end);
+        // Below the anchor a page spends its whole budget, unless it reaches
+        // the end, so paging down never stalls one entry at a time.
+        if (range.end < costs.len) {
+            try std.testing.expect(rangeCost(&costs, .{ .start = covered_end, .end = range.end }) >= max_source_entries);
+        }
+        covered_end = range.end;
+        pages += 1;
+        anchor = nextAnchor(range, costs.len);
+    }
+    try std.testing.expectEqual(costs.len, covered_end);
+    const document_cost = rangeCost(&costs, .{ .start = 0, .end = costs.len });
+    try std.testing.expect(pages <= document_cost / max_source_entries + 1);
+}
+
 test "a weighted page holds entries that cost more than the budget" {
     const costs = [_]usize{ 1_000_000, 1, 1_000_000 };
     const store = TestCosts{ .costs = &costs };
     const tail = weightedSourceRange(.{ .content_revision = 1, .cols = 80, .anchor = .tail }, store);
     try std.testing.expectEqual(SourceRange{ .start = 2, .end = 3 }, tail);
     const middle = weightedSourceRange(.{ .content_revision = 1, .cols = 80, .anchor = .{ .entry_index = 1 } }, store);
-    try std.testing.expectEqual(SourceRange{ .start = 0, .end = 2 }, middle);
+    try std.testing.expectEqual(SourceRange{ .start = 1, .end = 3 }, middle);
     const empty = weightedSourceRange(.{ .content_revision = 1, .cols = 80, .anchor = .tail }, TestCosts{ .costs = &.{} });
     try std.testing.expectEqual(@as(usize, 0), empty.len());
 }
