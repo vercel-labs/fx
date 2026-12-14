@@ -19,6 +19,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
 } from "node:fs";
@@ -21552,6 +21553,90 @@ describe("acp: model-independent", () => {
         const thirdBody = gateway.requests[2]!.body;
         expect(thirdBody).not.toContain("+line TWO EDITED");
         expect(thirdBody).not.toContain(`project-rules-update from=\\"${dropped}/AGENTS.md\\"`);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rule file that a note said was deleted gets no reminder when it cannot be read later",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-deleted-rule-reminder-");
+      const rules = join(root.workspace, "sub", "AGENTS.md");
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(rules, "SUB_RULE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "sub", "file.txt"), "sub file\n");
+      const readSub = (id: string) => fakeGatewayToolCall(id, "read_file", { path: join(root.workspace, "sub", "file.txt") });
+      const gateway = startFakeGateway([
+        readSub("first_read"),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+        readSub("third_read"),
+        finalText("third turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await runPrompt(client, "Read the sub file.", TIMEOUT);
+        expect(gateway.requests[1]!.body).toContain("SUB_RULE_SENTINEL");
+
+        rmSync(rules);
+        await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(gateway.requests[2]!.body).toContain("deleted or emptied");
+
+        // A link to itself is there but cannot be read, so fx cannot stamp it.
+        symlinkSync("AGENTS.md", rules);
+        const third = await runPrompt(client, "Read the sub file again.", TIMEOUT);
+        expect(third.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(5);
+        expect(gateway.requests[4]!.body).not.toContain("still apply");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an outside rule file whose folder became a file is reported gone",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-outside-rule-notdir-");
+      const pkg = join(root.external, "pkg");
+      mkdirSync(join(root.external, ".git"), { recursive: true });
+      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, "AGENTS.md"), "PKG_RULE_SENTINEL\n");
+      writeFileSync(join(pkg, "app.ts"), "export const app = 1;\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("outside_read", "read_file", { path: join(pkg, "app.ts") }),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+        expect(gateway.requests[1]!.body).toContain("PKG_RULE_SENTINEL");
+
+        // Ask mode applies the read policy, which allows the file.
+        rmSync(pkg, { recursive: true, force: true });
+        writeFileSync(pkg, "now a plain file\n");
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).toContain("deleted or emptied");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
