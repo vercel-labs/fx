@@ -5,9 +5,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +18,7 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
-import { parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { onlySessionId, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -1171,6 +1173,59 @@ while :; do sleep 1; done
       expect(session.isPaneAlive()).toBe(true);
     },
     TIMEOUT * 2,
+  );
+
+
+  // Pranit, Dec 14: text typed in the box but not sent survives a quit, a
+  // crash, or a restart. It is kept as typed, as a sent prompt is.
+  for (const resumed of [false, true]) test(
+    `unsent box text survives a hard stop (${resumed ? "resumed" : "new"} session), privately, until it is sent`,
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-draft-kept-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      gateway = startFakeGateway([
+        ...(resumed ? [fakeGatewayFinalText("SEED_REPLY_521")] : []),
+        fakeGatewayFinalText("DRAFT_SENT_REPLY_521"),
+      ]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-draft", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      let id: string | undefined;
+      if (resumed) {
+        const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(seeded.code).toBe(0);
+        id = JSON.parse(seeded.stdout).session_id;
+      }
+      const draftsRoot = join(home, ".fx", "drafts");
+      const newDrafts = () => existsSync(draftsRoot) ? readdirSync(draftsRoot).map((name) => join(draftsRoot, name)) : [];
+      const draftFolder = () => id ? sessionDir(home, id) : (newDrafts()[0] ?? join(draftsRoot, "none"));
+      const draftPath = () => join(draftFolder(), "draft.json");
+      const cmd = id ? `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}` : undefined;
+      session = await TmuxSession.create({ cmd, cwd: workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendLiteral("UNSENT_DRAFT_521 with sk-test-key-0123456789abcdef");
+      await waitForCondition(() => existsSync(draftPath()) && readFileSync(draftPath(), "utf8").includes("0123456789abcdef"), "the saved draft");
+      expect(statSync(draftPath()).mode & 0o777).toBe(0o600);
+      expect(statSync(draftFolder()).mode & 0o777).toBe(0o700);
+      process.kill(session.processPid(), "SIGKILL");
+      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
+      await session.kill();
+
+      session = await TmuxSession.create({ cmd, cwd: workspace, isolated: true, width: 110, height: 30, env });
+      await session.waitForText("UNSENT_DRAFT_521 with sk-test-key-0123456789abcdef", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("DRAFT_SENT_REPLY_521", TIMEOUT);
+      expect(gateway.requests.at(-1)!.body).toContain("UNSENT_DRAFT_521");
+      // Sent: no draft is left to come back.
+      const sessionId = id ?? onlySessionId(home);
+      await waitForCondition(() => !existsSync(join(sessionDir(home, sessionId), "draft.json")) &&
+        !newDrafts().some((folder) => existsSync(join(folder, "draft.json"))), "the draft's removal");
+    },
+    TIMEOUT * 3,
   );
 
 });

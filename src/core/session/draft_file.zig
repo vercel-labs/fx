@@ -103,6 +103,13 @@ pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64
     if (wire.v != format_version) return error.BadDraft;
     if (wire.text.len == 0 or wire.text.len > max_bytes) return error.BadDraft;
     if (!std.unicode.utf8ValidateSlice(wire.text)) return error.BadDraft;
+    // The box takes no control bytes but line breaks and tabs, so a draft
+    // with one is not fx's, and none reaches the screen (`RULES.md` R4.6).
+    for (wire.text) |byte| switch (byte) {
+        '\n', '\t' => {},
+        0...8, 11...31, 127 => return error.BadDraft,
+        else => {},
+    };
     if (now_ms -| wire.saved_at_ms > max_age_ms) return .expired;
     return .{ .text = try alloc.dupe(u8, wire.text) };
 }
@@ -185,6 +192,10 @@ test "a draft file others can read, or a folder others can enter, is refused" {
     try testing.expectError(error.DraftFolderUnsafe, store(testing.allocator, testing.io, tmp.dir, "more", test_max_bytes, 3_000));
 }
 
+test "a draft that holds an escape sequence is not fx's and is refused" {
+    try testing.expectError(error.BadDraft, decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"\\u001b[2J\"}", test_max_bytes, 1));
+}
+
 test "a draft past the input limit is not stored" {
     var tmp = try PrivateFolder.init();
     defer tmp.deinit();
@@ -215,6 +226,7 @@ fn fuzzDecode(_: void, smith: *testing.Smith) !void {
             defer testing.allocator.free(text);
             try testing.expect(text.len > 0 and text.len <= 64);
             try testing.expect(std.unicode.utf8ValidateSlice(text));
+            for (text) |byte| try testing.expect(byte >= 32 or byte == '\n' or byte == '\t');
         },
         .none, .expired, .refused => {},
     }
