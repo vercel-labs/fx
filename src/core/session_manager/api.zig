@@ -491,6 +491,21 @@ pub const Manager = struct {
         return try gpa.dupe(u8, id);
     }
 
+    /// `lastOpened`, from only the newest entries of the index, for a check
+    /// that runs at every start: its cost does not grow with saved sessions
+    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// log is read to check an entry (`Catalog.resolveRecent`). The caller
+    /// frees the id.
+    pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
+        try checkText(workspace);
+        if (!try readyToRead(m)) return null;
+        return m.catalog().resolveRecent(gpa, workspace, host) catch |err| switch (err) {
+            error.Busy => error.Busy,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
+    }
+
     /// Whether another process has session `id` open for writing. When none
     /// has, this holds its lock for an instant (`session.zig` `isBusy`).
     pub fn isBusy(m: *Manager, id: []const u8) OpenError!bool {

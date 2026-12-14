@@ -161,7 +161,7 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
 pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
 
-pub const no_text_notice = "this prompt doesn't take pasted text";
+const no_text_notice = "this prompt doesn't take pasted text";
 pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
 
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
@@ -181,12 +181,12 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
 /// entry, and no notice names the secret (`RULES.md` R4.8).
 pub const key_field_paste_notice = "paste not added while a sign-in field is open; paste again";
 pub const key_field_typing_notice = "typing not added while a sign-in field is open";
-pub const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
+const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
 /// The notices for clipboard text or an image whose paste a secret entry
 /// opened during, which lands once the entry no longer holds the composer:
 /// the clipboard may now hold the key.
 pub const key_field_opened_paste_notice = "paste not added because a sign-in field opened during it; paste again";
-pub const key_field_opened_image_notice = "image not attached because a sign-in field opened during it; paste again";
+const key_field_opened_image_notice = "image not attached because a sign-in field opened during it; paste again";
 
 /// The notice for clipboard text that `late` drops.
 pub fn keyFieldPasteNotice(late: LateComposerWrite) []const u8 {
@@ -305,9 +305,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return captureTargetForOwner(app, agent, .composer, max_input_len);
         }
 
-        /// The capture target for a paste that starts now: whichever prompt or
-        /// the auth code entry owns input, otherwise the composer.
+        /// The capture target for a paste that starts now (`pasteOwner`).
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
+            return captureTargetForOwner(app, agent, pasteOwner(app, agent), max_input_len);
+        }
+
+        /// The owner of a paste that starts now: whichever prompt or the
+        /// auth code entry owns input, otherwise the composer.
+        pub fn pasteOwner(app: *App, agent: *AppAgent) paste_framing.Owner {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
@@ -315,7 +320,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // sign-in hide its picker, and the composer takes the paste
             // (`composer_menu.SignInPicker.place`).
             const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
-            const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
+            return if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (prompt_shows and agent.approval_prompt.isAmending())
                 .approval_amendment
@@ -336,7 +341,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .compact_menu
             else
                 .composer;
-            return captureTargetForOwner(app, agent, owner, max_input_len);
         }
 
         fn openPasteCapture(app: *App, capture: PasteCaptureTarget) void {

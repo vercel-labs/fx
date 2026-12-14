@@ -1522,6 +1522,7 @@ class PythonAssertTests(unittest.TestCase):
             "x is not None and isinstance(y, str) and callable(z)",
             "isinstance(a.b, int)",
             "isinstance(a[0], (int, str))",
+            "isinstance(x, mod.Type)",
             "callable(a.f)",
             "a.b[0].c is not None",
         )
@@ -1551,6 +1552,12 @@ class PythonAssertTests(unittest.TestCase):
             "isinstance(obj=x, classinfo=int)",
             "callable(f())",
             "callable()",
+            # The types are read too, so no type check runs a call that -O drops.
+            "isinstance(x, *t)",
+            "isinstance(x, f())",
+            "isinstance(x, (y := int))",
+            "isinstance(x, (int, f()))",
+            "isinstance(x, (int, *t))",
         )
         for text in narrowing:
             with self.subTest(text):
@@ -1563,12 +1570,13 @@ class PythonAssertTests(unittest.TestCase):
 def narrows_a_type(test: ast.expr) -> bool:
     """Whether an assert's test is only `isinstance(place, types)`,
     `callable(place)`, or `place is not None` for a kept place
-    (`kept_place`), or such tests joined by `and`."""
+    (`kept_place`) and plain types (`plain_types`), or such tests joined by
+    `and`."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return all(narrows_a_type(value) for value in test.values)
     if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and not test.keywords:
         if test.func.id == "isinstance":
-            return len(test.args) == 2 and kept_place(test.args[0])
+            return len(test.args) == 2 and kept_place(test.args[0]) and plain_types(test.args[1])
         if test.func.id == "callable":
             return len(test.args) == 1 and kept_place(test.args[0])
         return False
@@ -1588,9 +1596,21 @@ def kept_place(node: ast.expr) -> bool:
     if isinstance(node, ast.Attribute):
         return kept_place(node.value)
     if isinstance(node, ast.Subscript):
-        runs = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
-        return kept_place(node.value) and not any(isinstance(inner, runs) for inner in ast.walk(node.slice))
+        return kept_place(node.value) and runs_nothing(node.slice)
     return False
+
+
+def plain_types(node: ast.expr) -> bool:
+    """Whether `node`, isinstance's types, is one value as written: no
+    unpacking, which could make more or fewer arguments, and nothing that
+    runs, which -O would skip."""
+    return runs_nothing(node) and not any(isinstance(inner, ast.Starred) for inner in ast.walk(node))
+
+
+def runs_nothing(node: ast.expr) -> bool:
+    """Whether reading `node` runs no call, `:=`, `await`, or `yield`."""
+    runs = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
+    return not any(isinstance(inner, runs) for inner in ast.walk(node))
 
 
 if __name__ == "__main__":
