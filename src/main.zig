@@ -2039,6 +2039,7 @@ const App = struct {
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
+            .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
         };
     }
 

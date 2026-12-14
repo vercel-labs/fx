@@ -144,8 +144,13 @@ pub const DraftSaver = struct {
     changed_ms: i64 = 0,
     /// What the draft file holds, as far as this process knows.
     kept_hash: u64 = empty_hash,
+    /// The text whose write failed, so it is tried again only after the next
+    /// change or at the exit, not on every tick.
+    failed_hash: ?u64 = null,
 
     const empty_hash: u64 = 0;
+    /// How often the loop looks at a write that runs.
+    const task_check_ms: i32 = 8;
 
     fn hashOf(text: []const u8) u64 {
         if (text.len == 0) return empty_hash;
@@ -162,10 +167,14 @@ pub const DraftSaver = struct {
         self.changed_ms = if (hash == empty_hash) now_ms - quiet_ms else now_ms;
     }
 
-    /// Whether a change waits to be written, or a write still runs, so the
-    /// loop keeps ticking until it is done.
-    pub fn busy(self: *const DraftSaver) bool {
-        return self.task != null or self.seen_hash != self.kept_hash;
+    /// Milliseconds until `poll` has work, or null when it has none, so an
+    /// idle loop wakes to write the draft soon after the last key.
+    pub fn wakeMs(self: *const DraftSaver, now_ms: i64) ?i32 {
+        if (self.task != null) return task_check_ms;
+        if (!self.ready or self.seen_hash == self.kept_hash) return null;
+        if (self.failed_hash == self.seen_hash) return null;
+        const left = quiet_ms - (now_ms - self.changed_ms);
+        return @intCast(std.math.clamp(left, 0, quiet_ms));
     }
 
     /// Takes a finished write, and starts the next once the box has been
@@ -178,6 +187,7 @@ pub const DraftSaver = struct {
         }
         if (!self.ready) return;
         if (self.seen_hash == self.kept_hash or now_ms - self.changed_ms < quiet_ms) return;
+        if (self.failed_hash == self.seen_hash) return;
         if (hashOf(text) != self.seen_hash) return;
         self.start(folder, text, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=save_not_started bytes={d} err={s}", .{ text.len, @errorName(err) });
@@ -257,8 +267,11 @@ pub const DraftSaver = struct {
         switch (task.op) {
             .save => if (task.failure) |err| {
                 debug_trace.logf("draft", "event=save_failed bytes={d} err={s}", .{ task.text.len, @errorName(err) });
-                // The next change writes again.
+                // The next change, or the exit, writes again.
                 self.kept_hash = 1;
+                self.failed_hash = hashOf(task.text);
+            } else {
+                self.failed_hash = null;
             },
             .open, .open_exclusive => if (task.failure) |err| {
                 // Another window keeps this folder's draft, or it cannot be
@@ -316,4 +329,41 @@ test "a change is written only after the box is still, and a send removes the dr
     saver.poll(folder, "", 1024, 3_000);
     if (saver.task) |task| saver.finish(task);
     try std.testing.expect(load(folder, 1024, 3_100) == null);
+}
+
+test "the loop wakes when the box has been still long enough, and a failed write waits for the next change" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "session" });
+    defer std.testing.allocator.free(folder);
+
+    var saver: DraftSaver = .{};
+    defer saver.deinit();
+    try std.testing.expectEqual(@as(?i32, null), saver.wakeMs(0));
+    try saver.bind(1, folder, false, 1024, 0);
+    try std.testing.expectEqual(@as(?i32, DraftSaver.task_check_ms), saver.wakeMs(0));
+    if (saver.task) |task| saver.finish(task);
+    try std.testing.expectEqual(@as(?i32, null), saver.wakeMs(10));
+
+    saver.note("draft", 1_000);
+    try std.testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(1_000));
+    try std.testing.expectEqual(@as(?i32, quiet_ms - 100), saver.wakeMs(1_100));
+    try std.testing.expectEqual(@as(?i32, 0), saver.wakeMs(1_000 + quiet_ms + 50));
+    // A clock that went back still wakes no later than one quiet wait.
+    try std.testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(500));
+
+    // The draft folder cannot be written: the write fails once, and the loop
+    // does not try it again until the box changes.
+    try std.Io.Dir.cwd().deleteTree(io_mod.getIo(), folder);
+    try std.Io.Dir.cwd().writeFile(io_mod.getIo(), .{ .sub_path = folder, .data = "not a folder" });
+    saver.poll(folder, "draft", 1024, 1_000 + quiet_ms);
+    try std.testing.expect(saver.task != null);
+    if (saver.task) |task| saver.finish(task);
+    try std.testing.expectEqual(@as(?i32, null), saver.wakeMs(5_000));
+    saver.poll(folder, "draft", 1024, 5_000);
+    try std.testing.expect(saver.task == null);
+    saver.note("draft 2", 6_000);
+    try std.testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(6_000));
 }
