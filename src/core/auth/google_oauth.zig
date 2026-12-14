@@ -657,6 +657,9 @@ pub fn runLoginWithOptions(
 /// ToldMatchesSaved). Returns the connected email, owned by the caller.
 fn endOnInterrupt(runtime: *login_flow.SignInRuntime, alloc: Allocator) ![]u8 {
     if (runtime.cancel(alloc)) return error.Interrupted;
+    // The cancel did not wait: a save that passed its gate still ends on its
+    // own, and its end is what fx reports.
+    runtime.awaitSave(null);
     return switch (runtime.pollTransition(alloc)) {
         .succeeded => |completion| connectedEmail(alloc, completion),
         .failed => |err| err,
@@ -2150,7 +2153,7 @@ test "cancel while saveSignIn waits on google-auth.lock leaves no saved login" {
     defer runtime.deinit(alloc);
 
     // Another fx holds google-auth.lock, so the sign-in's save waits for it.
-    // It lets go before `runtime.deinit` joins the worker on every way out.
+    // It lets go before `runtime.deinit` awaits the worker on every way out.
     var other_fx = try google_session.beginMutation(alloc);
     var other_fx_holds = true;
     defer if (other_fx_holds) other_fx.deinit(alloc);
@@ -2161,30 +2164,22 @@ test "cancel while saveSignIn waits on google-auth.lock leaves no saved login" {
     params = try startPastedSignIn(&runtime, alloc, &transport);
     try testing.expect(testing_event.setInTime(&save_waits));
 
-    // The person cancels while the other fx still holds the lock: the save's
-    // lock wait ends at the cancel, so `cancel` does not wait out the hold.
-    const cancel_started_ms = io_mod.awakeMilliTimestamp();
-    const cancel_returned = runtime.cancel(alloc);
-    const cancel_took_ms = io_mod.awakeMilliTimestamp() - cancel_started_ms;
+    // The person cancels while the other fx still holds the lock: `cancel`
+    // retires the attempt at once, and the save's lock wait ends at the
+    // attempt's cancel, so the retired attempt ends while the hold lasts.
+    try testing.expect(runtime.cancel(alloc));
+    try testing.expectEqual(std.meta.Tag(login_flow.SignInTransition).cancelled, std.meta.activeTag(runtime.pollTransition(alloc)));
+    runtime.awaitRetired(io_mod.awakeMilliTimestamp() + cancel_ends_lock_wait_within_ms);
+    // The issuer granted the tokens, so they are kept for the caller to revoke.
+    var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+    defer late.tokens.deinit(alloc);
+    try testing.expectEqualStrings("fxsentinel-l3-refresh", late.tokens.refresh_token.?);
+
     other_fx.deinit(alloc);
     other_fx_holds = false;
-    try testing.expect(cancel_took_ms < cancel_ends_lock_wait_within_ms);
-
     var saved = try google_session.loadActiveAccount(alloc);
     defer if (saved) |*account| account.deinit(alloc);
-    var transition = runtime.pollTransition(alloc);
-    defer switch (transition) {
-        .succeeded => |*completion| completion.deinit(alloc),
-        .none, .failed, .cancelled => {},
-    };
     try testing.expectEqual(@as(?[]const u8, null), if (saved) |account| account.subject else null);
-    try testing.expectEqual(std.meta.Tag(login_flow.SignInTransition).cancelled, std.meta.activeTag(transition));
-    try testing.expect(cancel_returned);
-
-    // The issuer granted the tokens, so they are kept for the caller to revoke.
-    var discarded = runtime.takeDiscarded() orelse return error.TestExpectedDiscardedTokens;
-    defer discarded.deinit(alloc);
-    try testing.expectEqualStrings("fxsentinel-l3-refresh", discarded.refresh_token.?);
 }
 
 test "a Ctrl+C after the Google login was saved reports the saved login" {
@@ -2199,10 +2194,8 @@ test "a Ctrl+C after the Google login was saved reports the saved login" {
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
     params = try startPastedSignIn(&runtime, alloc, &transport);
-    // Joins the worker as `cancel` would, so the save landed before the Ctrl+C.
-    const worker = runtime.thread orelse return error.TestExpectedSignInWorker;
-    runtime.thread = null;
-    worker.join();
+    // The save landed and the worker returned before the Ctrl+C.
+    try runtime.awaitEndForTest(5_000);
 
     const email = try endOnInterrupt(&runtime, alloc);
     defer alloc.free(email);

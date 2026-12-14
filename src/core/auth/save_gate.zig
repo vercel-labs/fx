@@ -7,8 +7,8 @@ const std = @import("std");
 pub const SaveGate = struct {
     context: ?*anyopaque,
     enter_fn: *const fn (?*anyopaque) bool,
-    /// The sign-in's cancel request, for the save's own waits, such as its
-    /// lock wait. Borrowed from the sign-in, which outlives the save.
+    /// The sign-in attempt's cancel flag, for the save's own waits, such as
+    /// its lock wait. Borrowed from the attempt, which outlives the save.
     cancel_flag: *const std.atomic.Value(bool),
 
     /// Whether the save may write. After true, a cancel is too late and the
