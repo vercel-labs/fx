@@ -1055,8 +1055,9 @@ pub const WorkerRuntime = struct {
     /// How far the drain that gave the head events back scanned their
     /// segment; the next take hands it over. Guarded by `worker_mutex`.
     head_segment: ?HeadSegmentProgress = null,
-    /// Set by a time-bounded put-back so the main loop runs its next
-    /// iteration without waiting; read once. Guarded by `worker_mutex`.
+    /// Set by a time-bounded put-back or a deferred drain so the main loop
+    /// runs its next iteration without waiting; read once. Guarded by
+    /// `worker_mutex`.
     drain_continuation_due: bool = false,
     worker_processing: bool = false,
     /// A count that `noteTurnBegins` adds one to, and wakes, each time a turn
@@ -1282,6 +1283,13 @@ pub const WorkerRuntime = struct {
     /// the worker is idle too (`requestPermissionAnyTime`). Guarded by
     /// `worker_mutex`.
     pending_permission_any_time: bool = false,
+    /// A permission request registered and the app loop has not looked since.
+    /// The request queues no event, so it sets this and wakes the loop's armed
+    /// sleep, and the loop's read after its arm takes it
+    /// (`takePermissionRequestPosted`, `tests/tla/loop_wake/LoopWake.tla`
+    /// EveryEventDrawn). Only that read clears it, so a host that never arms
+    /// leaves it set and loses nothing.
+    permission_request_posted: std.atomic.Value(bool) = .init(false),
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -5186,6 +5194,12 @@ pub const WorkerRuntime = struct {
         };
     }
 
+    /// Whether a permission request registered since the last call. Any
+    /// thread may call it with any lock held.
+    pub fn takePermissionRequestPosted(self: *WorkerRuntime) bool {
+        return self.permission_request_posted.swap(false, .seq_cst);
+    }
+
     /// What a turn waits for the user to answer.
     pub const UserWait = enum { approval, question };
 
@@ -5291,6 +5305,9 @@ pub const WorkerRuntime = struct {
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
         self.pending_permission_any_time = any_time;
+        // The mark before the wake, as a queued event comes before its wake.
+        self.permission_request_posted.store(true, .seq_cst);
+        loop_wake.notify();
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -13540,6 +13557,37 @@ test "an event a worker queues wakes an armed app loop, once per arm, and a runn
     try std.testing.expectEqual(@as(u32, 2), loop_wakes_for_test.load(.acquire));
 }
 
+var loop_woke_for_permission_test: std.Io.Event = .unset;
+
+fn setLoopWokeForPermissionTest() void {
+    loop_woke_for_permission_test.set(io_mod.getIo());
+}
+
+test "a permission request wakes an armed app loop, as a queued event does" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    defer loop_wake.disarm();
+    loop_woke_for_permission_test.reset();
+    loop_wake.arm(setLoopWokeForPermissionTest);
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const woke = testing_event.setInTime(&loop_woke_for_permission_test);
+    if (!woke) {
+        runtime.requestStop();
+        thread.join();
+        return error.TestExpectedLoopWake;
+    }
+    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
+    // The mark the loop's read after its arm takes, once.
+    try std.testing.expect(runtime.takePermissionRequestPosted());
+    try std.testing.expect(!runtime.takePermissionRequestPosted());
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    try expectAskReturns(thread, &state.returned, &runtime, null);
+}
+
 /// Joins the thread that asked the user once its call has returned, within
 /// the bound every test wait has, and expects `runtime` to wait for the user as
 /// `expected` says by then: a wait drops its count before its call returns. A
@@ -14207,6 +14255,24 @@ test "a time-bounded give-back hands its segment scan to the next take only" {
     var next = runtime.takeEventBatch();
     defer freeBatch(alloc, &next);
     try std.testing.expectEqual(@as(?HeadSegmentProgress, null), next.head_segment);
+}
+
+test "a deferred drain asks for the next pass once, and only while events wait" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    runtime.noteDrainDeferred();
+    try std.testing.expect(!runtime.takeDrainContinuationDue());
+
+    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("waiting") });
+    runtime.noteDrainDeferred();
+    try std.testing.expect(runtime.takeDrainContinuationDue());
+    try std.testing.expect(!runtime.takeDrainContinuationDue());
+
+    var batch = runtime.takeEventBatch();
+    defer freeBatch(alloc, &batch);
+    try std.testing.expectEqual(@as(usize, 1), batch.events.items.len - batch.start);
 }
 
 test "a plain give-back carries no segment scan or continuation" {

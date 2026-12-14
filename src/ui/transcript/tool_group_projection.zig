@@ -18759,10 +18759,10 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
     };
     // More bytes in one row, and more empty lines, than the checkpoint's
     // work between two polls.
-    const long_row = try alloc.alloc(u8, 4 * 4096);
+    const long_row = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(long_row);
     for (long_row, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'x';
-    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    const empty_lines: [2 * build_checkpoint.work_quota]u8 = @splat('\n');
     for ([_][]const u8{ long_row, &empty_lines }, 0..) |bytes, case| {
         errdefer std.debug.print("case {d}\n", .{case});
         var relationships: Projection = .{};

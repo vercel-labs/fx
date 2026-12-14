@@ -3787,7 +3787,7 @@ test "a pending key stops a literal wrap in a long run of tabs past the row's en
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "abc");
-    try text.appendNTimes(alloc, '\t', 2 * 4096);
+    try text.appendNTimes(alloc, '\t', 2 * build_checkpoint.work_quota);
     try text.append(alloc, 'x');
     var probe = Probe{};
     var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
@@ -3997,7 +3997,7 @@ test "a pending key stops a prose wrap after one scan of a long marker or run of
         }
     };
     // More than the checkpoint's work between two polls.
-    const run_len = 3 * 4096;
+    const run_len = 3 * build_checkpoint.work_quota;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     var context: u8 = 0;
@@ -4988,7 +4988,7 @@ test "a pending key stops the reply and tool wraps while they drop the marks aft
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "\u{65e5}");
-    for (0..2 * 4096) |_| try text.appendSlice(alloc, "\t\u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, "\t\u{301}");
     try text.append(alloc, 'x');
     const Wrap = enum { reply, open_reply, tool };
     for (std.enums.values(Wrap)) |wrap| {
@@ -5838,7 +5838,7 @@ test "a pending key stops the wrap at a long rest-of-line scan" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "abcdefghij");
-    for (0..2 * 4096) |_| try text.appendSlice(alloc, " \t");
+    for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, " \t");
     try text.append(alloc, 'x');
     var probe = Probe{};
     var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);

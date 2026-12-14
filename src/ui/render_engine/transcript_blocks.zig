@@ -4512,7 +4512,7 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
     // More marks than the checkpoint's work between two polls.
     var marks: std.ArrayList(u8) = .empty;
     defer marks.deinit(alloc);
-    for (0..2 * 4096) |_| try marks.appendSlice(alloc, "\t\u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try marks.appendSlice(alloc, "\t\u{301}");
     const text = try std.mem.concat(alloc, u8, &.{ "\u{65e5}", marks.items, "x" });
     defer alloc.free(text);
     const diff = try std.mem.concat(alloc, u8, &.{ "  │ 1 + \u{65e5}", marks.items, "x" });
@@ -4556,7 +4556,7 @@ test "a pending key stops a code block whose line holds only escapes" {
     var escapes: std.ArrayList(u8) = .empty;
     defer escapes.deinit(alloc);
     // More bytes than the checkpoint's work between two polls.
-    for (0..2 * 4096) |_| try escapes.appendSlice(alloc, "\x1b[0m");
+    for (0..2 * build_checkpoint.work_quota) |_| try escapes.appendSlice(alloc, "\x1b[0m");
     const Case = struct { name: []const u8, cols: u16 };
     for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
@@ -4600,7 +4600,7 @@ test "a pending key stops a code block of blank lines" {
         }
     };
     // More lines than the checkpoint's work between two polls.
-    const blank = try alloc.alloc(u8, 2 * 4096);
+    const blank = try alloc.alloc(u8, 2 * build_checkpoint.work_quota);
     defer alloc.free(blank);
     @memset(blank, '\n');
     const Case = struct { name: []const u8, cols: u16 };
@@ -11373,11 +11373,11 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
     // checkpoint's work between two polls.
     var diff: std.ArrayList(u8) = .empty;
     defer diff.deinit(alloc);
-    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
-    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    for (0..build_checkpoint.work_quota) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    const empty_lines: [2 * build_checkpoint.work_quota]u8 = @splat('\n');
     var status: std.ArrayList(u8) = .empty;
     defer status.deinit(alloc);
-    for (0..4096) |index| try status.print(alloc, "\x1b[1mword\x1b[0m {d} ", .{index});
+    for (0..build_checkpoint.work_quota) |index| try status.print(alloc, "\x1b[1mword\x1b[0m {d} ", .{index});
     const Case = enum { diff, empty_lines, status };
     const Run = struct {
         fn run(case: Case, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
