@@ -857,6 +857,25 @@ describe("fx mod add", () => {
     } finally { f.close(); }
   }, 60000);
 
+  // A pipe is no terminal: the question is never asked, so a piped answer,
+  // a y included, installs nothing, as before the decision-line change.
+  // A script installs with --yes.
+  test.each([["y\n"], [""]])("a piped answer %j is no terminal answer: add refuses and installs nothing", async (input) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const env = Object.fromEntries(
+        Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      );
+      const child = bunSpawnFx(["mod", "add", folder], { cwd: f.workspace, env, stdin: new Blob([input]), stdout: "pipe", stderr: "pipe" });
+      const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+      expect(code).toBe(1);
+      expect(stderr).toContain("Cannot confirm installation without a terminal. Re-run with --yes to install.");
+      expect(stderr).not.toContain("[y/N]");
+      expect(isModLink(f, "glm")).toBe(false);
+    } finally { f.close(); }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("the install screen names the mod, its providers, and the program on the runs line before the question; n installs nothing", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     let session: TmuxSession | null = null;
