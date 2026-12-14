@@ -8052,7 +8052,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The permission mode agent `parent_id` works in now, which its
-        /// subagents follow unless their own screen or profile sets one: an
+        /// subagents follow unless their own screen sets one or their profile
+        /// sets a stricter one: an
         /// instance's own, or a subagent's as the host that started it
         /// resolves it. A subagent parent whose mode can't be resolved gives
         /// ask, so no child runs looser than its parent. Null for an id that
