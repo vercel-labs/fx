@@ -3458,9 +3458,10 @@ const App = struct {
         arena: Allocator,
         call: ToolCall,
     ) !tool_admission.PreparedPermissionStateAction {
-        const ctx = AgentAppRuntime.toolContext(
+        const ctx = try AgentAppRuntime.toolContext(
             self,
             agent,
+            arena,
             &ignored_list_entries,
             max_list_entries,
             max_read_file_bytes,
@@ -10903,8 +10904,9 @@ test "the per-step refresh of an MCP tool takes the rules of the mode of the age
     try std.testing.expect(ask_refresh == .unavailable);
 }
 
-fn tuiToolContext(app: *App, agent: *agents.Agent) tool_runtime.Context {
-    return App.AgentAppRuntime.toolContext(app, agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+/// The rules the context copies live in `arena`.
+fn tuiToolContext(app: *App, agent: *agents.Agent, arena: Allocator) !tool_runtime.Context {
+    return App.AgentAppRuntime.toolContext(app, agent, arena, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
 }
 
 /// The context ACP and `fx ask` give a run: `tui`'s, with the MCP operations
@@ -10943,7 +10945,7 @@ test "one catalog adapter: with no MCP host the TUI's toolbox search says what A
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const tui = tuiToolContext(&app, (&app).screenAgent());
+    const tui = try tuiToolContext(&app, (&app).screenAgent(), arena_state.allocator());
     const wired = catalogWiredContext(tui, null);
     const said = try expectSameToolbox(tui, wired, arena_state.allocator(), "{\"search\":\"echo\"}");
     try std.testing.expect(std.mem.find(u8, said, "\"mcp_state\":\"unavailable\"") != null);
@@ -10983,7 +10985,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
         fn run(live_host: *mcp_host.Host, a: *App, agent: *agents.Agent) anyerror!void {
             var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena_state.deinit();
-            const tui = tuiToolContext(a, agent);
+            const tui = try tuiToolContext(a, agent, arena_state.allocator());
             const wired = catalogWiredContext(tui, live_host);
             const said = try expectSameToolbox(tui, wired, arena_state.allocator(), "{\"open\":\"mcp_fake_echo\",\"kind\":\"tool\"}");
             try std.testing.expect(std.mem.find(u8, said, "is not available to this work") != null);
@@ -11015,7 +11017,7 @@ test "one catalog adapter: a search keeps the limits its caller narrowed in the 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const tui = tuiToolContext(&app, (&app).screenAgent());
+    const tui = try tuiToolContext(&app, (&app).screenAgent(), arena);
     const wired = catalogWiredContext(tui, mcp);
     var narrow = tui.context_limits;
     narrow.mcp_search_result_bytes.value = .{ .bytes = 100 };
@@ -11063,7 +11065,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
     // The instance may use only server "other", so the tool of "fake" is gone for it.
     instance.agent.profile.profile.mcp_servers = &[_][]const u8{"other"};
     const deps = app_callbacks.Bindings(App).agentRuntimeDeps(&app, &instance.agent);
-    const tui = tuiToolContext(&app, &instance.agent);
+    const tui = try tuiToolContext(&app, &instance.agent, arena);
     const wired = catalogWiredContext(tui, mcp);
     const from_catalog = try tool_runtime.snapshotMcpDefinition(wired, arena, "mcp_fake_echo", binding);
     const from_tui = try deps.snapshot_mcp_definition.?(deps.ctx, arena, "mcp_fake_echo", binding);
@@ -11097,7 +11099,7 @@ test "one catalog adapter: a context asks the host there is when an operation ru
     const arena = arena_state.allocator();
 
     app.mcp.host = first;
-    const ctx = tuiToolContext(&app, (&app).screenAgent());
+    const ctx = try tuiToolContext(&app, (&app).screenAgent(), arena);
     try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_fake_echo", .unrestricted, null));
 
     // A reload that brought a new host: the context made before it sees the new one.
@@ -17062,7 +17064,9 @@ test "a subagent's tools work under its admission, with no subagent host" {
 
     const Check = struct {
         fn run(admission: *subagent_domain.AdmissionSnapshot, a: *App, agent: *agents.Agent) anyerror!void {
-            const ctx = App.AgentAppRuntime.toolContext(a, agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const ctx = try App.AgentAppRuntime.toolContext(a, agent, arena_state.allocator(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
             try std.testing.expect(ctx.subagent_host == null);
             try std.testing.expect(ctx.subagent_caller_id == null);
             try std.testing.expectEqual(types.PermissionMode.ask, ctx.permission_mode);
@@ -17081,7 +17085,9 @@ test "a subagent's tools work under its admission, with no subagent host" {
     try App.AgentsAppRuntime.visit(&app, child, &child.agent.child_run.?.admission, Check.run);
 
     // The first instance's own tool context follows its own mode.
-    const main_ctx = App.AgentAppRuntime.toolContext(&app, (&app).screenAgent(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    var main_arena = std.heap.ArenaAllocator.init(alloc);
+    defer main_arena.deinit();
+    const main_ctx = try App.AgentAppRuntime.toolContext(&app, (&app).screenAgent(), main_arena.allocator(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     try std.testing.expectEqual(types.PermissionMode.yolo, main_ctx.permission_mode);
     try std.testing.expect(main_ctx.worker == &app.main_agent.worker);
     try std.testing.expect(main_ctx.lifecycle_scope.kind == .interactive);
@@ -17317,8 +17323,7 @@ test "subagents' workers and main's worker add approvals while main's worker and
             defer arena.deinit();
             while (self.writing()) {
                 _ = arena.reset(.retain_capacity);
-                const ctx = App.AgentAppRuntime.toolContext(self.app, &self.app.main_agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
-                _ = ctx;
+                _ = App.AgentAppRuntime.toolContext(self.app, &self.app.main_agent, arena.allocator(), &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl()) catch continue;
                 const own = [_]types.PermissionGrant{.{ .tool_name = @constCast("skill"), .target_path = @constCast("m-own"), .shell_epoch = 0 }};
                 self.check(App.AgentAppRuntime.mergeLiveGrants(self.app, &self.app.main_agent, arena.allocator(), &own));
             }
@@ -19090,7 +19095,9 @@ test "an instance's title, image reads, and safety review use its own provider, 
             const bundle = app.providerSet().select(served.provider);
             try std.testing.expectEqualStrings(bundle.title_model.?, app.sessionTitleModel(served.agent).?);
             try std.testing.expect(bundle.agent_stream_or_unavailable().stream_fn == app.agentStreamProvider(served.agent).stream_fn);
-            const ctx = tuiToolContext(&app, served.agent);
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const ctx = try tuiToolContext(&app, served.agent, arena_state.allocator());
             try std.testing.expect(bundle.agent_stream_or_unavailable().stream_fn == ctx.agent_stream_provider.stream_fn);
             try std.testing.expect(bundle.permission_reviewer.?.review_fn == ctx.permission_reviewer_provider.?.review_fn);
         }

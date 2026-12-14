@@ -385,6 +385,15 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The permission rules, copied under the authority lock: an
+        /// `/allowlist` reload frees the live rules on the UI thread while a
+        /// worker's tool call reads them. The caller owns the copy, in `alloc`.
+        pub fn rulesCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!types.PermissionRuleSet {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return types.dupePermissionRuleSet(alloc, app.permission_engine.rules);
+        }
+
         /// The rules every MCP path reads for `agent` (`permissions.mcpRules`),
         /// copied under the authority lock: an `/allowlist` reload frees the
         /// live rules on the UI thread. The caller owns the copy, in `alloc`.
