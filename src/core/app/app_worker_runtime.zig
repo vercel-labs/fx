@@ -1276,8 +1276,11 @@ pub fn Runtime(comptime App: type) type {
             activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), now_ms);
 
             if (comptime @hasField(App, "program_status")) {
+                // The turn-end sound waits for the same events and paced
+                // text (`runWorkGoing`), so the terminal hears "done" once.
                 reportProgramStatus(app, agent, !cancellation_stops_turn and
-                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction, now_ms);
+                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0 or
+                        worker_events_pending or pacerPending(app)), compaction, now_ms);
             }
         }
 
@@ -1295,6 +1298,19 @@ pub fn Runtime(comptime App: type) type {
         fn runWorkBesidesScreen(app: *App) bool {
             if (comptime !@hasDecl(App, "runWorkBesidesScreen")) return false;
             return app.runWorkBesidesScreen();
+        }
+
+        /// Whether the screen agent's reply is still paced out.
+        fn pacerPending(app: *App) bool {
+            if (comptime !@hasField(App, "pacer")) return false;
+            return app.pacer.hasPending();
+        }
+
+        /// Whether how `agent`'s turns end decides the terminal's program
+        /// status: the agent on screen, or the instance at the top of its run.
+        fn reportsRunResult(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasDecl(App, "reportsRunResult")) return !offScreen(app, agent);
+            return app.reportsRunResult(agent);
         }
 
         /// True when `agent` is a subagent's, on screen or not.
@@ -1362,7 +1378,7 @@ pub fn Runtime(comptime App: type) type {
         /// A turn began with `author`'s prompt.
         fn noteTurnStarted(app: *App, agent: *AppAgent, author: types.MessageAuthor) void {
             if (comptime @hasDecl(App, "noteChildTurnBegun")) App.noteChildTurnBegun(app, agent, author);
-            if (offScreen(app, agent)) return;
+            if (!reportsRunResult(app, agent)) return;
             if (comptime @hasField(App, "program_status")) app.program_status.noteTurnStarted();
         }
 
@@ -2188,7 +2204,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         resetStream(app, agent, false);
                         if (comptime @hasField(App, "program_status")) {
-                            if (notice.tone == .@"error" and !offScreen(app, agent)) app.program_status.noteFailure();
+                            if (notice.tone == .@"error" and reportsRunResult(app, agent)) app.program_status.noteFailure();
                         }
                         observeTokenPassDenial(app, notice.*);
                         app.shell.render_requests.request(.footer);
@@ -2349,7 +2365,7 @@ pub fn Runtime(comptime App: type) type {
                 lifecycle,
             );
             if (comptime @hasField(App, "program_status")) {
-                if (lifecycle == .turn_finished and !offScreen(app, agent)) app.program_status.noteTurnFinished(lifecycle.turn_finished.outcome);
+                if (lifecycle == .turn_finished and reportsRunResult(app, agent)) app.program_status.noteTurnFinished(lifecycle.turn_finished.outcome);
             }
             if (comptime agents.hasAgentField(App, "child_run")) {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
@@ -3070,6 +3086,10 @@ const FakePacer = struct {
 
     fn hasCompletedAssistantPresentationTail(self: *const FakePacer) bool {
         return self.completed_assistant_presentation_tail;
+    }
+
+    fn hasPending(self: *const FakePacer) bool {
+        return self.deferred_presentation != null;
     }
 
     fn attachDeferredStreamMetrics(_: *FakePacer, _: ?i64, _: ?types.TurnTokenProgress) void {}

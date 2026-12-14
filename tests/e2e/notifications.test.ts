@@ -424,17 +424,22 @@ async function waitForTraceText(trace: () => string, predicate: (value: string) 
   throw new Error(`Timed out waiting for notification trace.\n${trace()}`);
 }
 
-// Sends main one more prompt and waits for its turn's own sound: the terminal
-// hears "done" for that turn, then its sound. Every cue owed before the prompt
-// has played by then.
+const STATUS_WORKING = "[program_status] report activity=working";
+
+// Sends main one more prompt and waits for its turn's own sound: once the
+// terminal hears the turn is working, it hears "done" and the sound plays,
+// both in the same pass of the loop. Every cue owed before the prompt has
+// played by then.
 async function endOneMoreTurn(session: TmuxSession, trace: () => string): Promise<string> {
   const offset = trace().length;
   await session.sendText("RUN_USER again");
   await session.waitForReplyAndTurnEnd("MAIN_AGAIN", TIMEOUT);
   return waitForTraceText(trace, (value) => {
     const since = value.slice(offset);
-    const done = since.indexOf(STATUS_DONE);
-    return done >= 0 && since.indexOf(TURN_END_SOUND, done) >= 0;
+    const working = since.indexOf(STATUS_WORKING);
+    if (working < 0) return false;
+    const turn = since.slice(working);
+    return turn.includes(STATUS_DONE) && turn.includes(TURN_END_SOUND);
   });
 }
 
@@ -581,6 +586,99 @@ test.skipIf(!tmuxAvailable())(
       const final = await endOneMoreTurn(session, trace);
       // One sound for the run with the subagent, one for the turn after it.
       expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+      // The terminal heard "done" once for each of them too.
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
+    });
+  },
+  TIMEOUT * 4,
+);
+
+const PACER_FINISH = "[pacer] finish_fired";
+const STATUS_SETTLED = "[program_status] report activity=settled";
+const SUBAGENT_CLEARED = /\[program_status\] subagent report agent=\S+ activity=cleared/;
+
+test.skipIf(!tmuxAvailable())(
+  "viewing an idle subagent holds the turn-end sound and the terminal's done until its hidden instance has shown its reply",
+  async () => {
+    const alpha = heldReply();
+    const mainReply = heldReply();
+    let mainAsked!: () => void;
+    const mainAskedAgain = new Promise<void>((done) => (mainAsked = done));
+    // Long enough that the hidden instance paces it out over several frames.
+    const longReply = `MAIN_SAW_ALPHA ${"word ".repeat(400)}`;
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) {
+        await alpha.promise;
+        return sseText("alpha_done", "ALPHA_DONE");
+      }
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("ALPHA_DONE")) {
+        mainAsked();
+        await mainReply.promise;
+        return sseText(`main_alpha_${body.length}`, longReply);
+      }
+      if (!body.includes('"main_alpha"')) return sseToolCalls([messageSubagent("main_alpha", "alpha", "ALPHA_TASK")]);
+      return sseText(`main_wait_${body.length}`, "MAIN_WAITING");
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await session.waitForReplyAndTurnEnd("MAIN_WAITING", TIMEOUT);
+      alpha.release();
+      await mainAskedAgain;
+      await session.waitForPane((pane) => pane.includes("alpha finished"), TIMEOUT);
+      // Alpha is done and main's reply is on its way: the person looks at alpha.
+      await showAgent(session, "alpha");
+      const offset = trace().length;
+      mainReply.release();
+      const ended = await waitForTraceText(trace, (value) => {
+        const since = value.slice(offset);
+        return since.includes(TURN_END_SOUND) && since.includes(STATUS_SETTLED) && since.includes(PACER_FINISH);
+      });
+      const since = ended.slice(offset);
+      // Main's reply has been shown in full before the run counts as done.
+      expect(since.indexOf(PACER_FINISH)).toBeLessThan(since.indexOf(TURN_END_SOUND));
+      expect(since.indexOf(PACER_FINISH)).toBeLessThan(since.indexOf(STATUS_SETTLED));
+      expect(traceLines(since, STATUS_SETTLED).every((line) => line.includes("settled=done"))).toBe(true);
+      await showAgent(session, "main");
+      const final = await endOneMoreTurn(session, trace);
+      // One sound for the run with the subagent, one for the turn after it.
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
+    }, { env: { FX_TRACE_SCOPES: "notifications,program_status,pacer" } });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an instance that ends its turn while its subagent is on screen reports the turn's result to the terminal",
+  async () => {
+    const mainStep = heldReply();
+    let mainAsked!: () => void;
+    const mainWaits = new Promise<void>((done) => (mainAsked = done));
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) return sseText("alpha_done", "ALPHA_DONE");
+      if (body.includes("ALPHA_DONE")) return sseText(`main_alpha_${body.length}`, "MAIN_SAW_ALPHA");
+      if (!body.includes('"main_alpha"')) return sseToolCalls([messageSubagent("main_alpha", "alpha", "ALPHA_TASK")]);
+      // Main's turn still runs while the person moves to alpha.
+      mainAsked();
+      await mainStep.promise;
+      return sseText(`main_done_${body.length}`, "MAIN_DONE");
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await mainWaits;
+      // Alpha's own record clears once its turn has ended and been applied.
+      await waitForTraceText(trace, (value) => SUBAGENT_CLEARED.test(value));
+      await showAgent(session, "alpha");
+      const offset = trace().length;
+      mainStep.release();
+      const ended = await waitForTraceText(trace, (value) => {
+        const since = value.slice(offset);
+        return since.includes(TURN_END_SOUND) && since.includes(STATUS_SETTLED);
+      });
+      const settled = traceLines(ended.slice(offset), STATUS_SETTLED);
+      // Main's turn completed, so the terminal hears "done", not "idle".
+      expect(settled).not.toEqual([]);
+      expect(settled.every((line) => line.includes("settled=done"))).toBe(true);
     });
   },
   TIMEOUT * 4,
