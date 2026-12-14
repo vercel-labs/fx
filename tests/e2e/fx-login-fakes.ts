@@ -73,6 +73,9 @@ export type FakeIssuerOptions = {
   /// The access token each refresh issues, or a Response to send instead,
   /// such as a 500 or an invalid_grant error. Called once per refresh.
   refresh?: (count: number) => string | Response | Promise<string | Response>;
+  /// A `/login` sign-in gets a device code that nobody approves, so its
+  /// screen stays open with the code until the test ends.
+  pendingDeviceSignIn?: boolean;
 };
 
 export function startFakeIssuer(options: FakeIssuerOptions = {}) {
@@ -90,6 +93,22 @@ export function startFakeIssuer(options: FakeIssuerOptions = {}) {
           token_endpoint: `${issuer}/oauth/token`,
           revocation_endpoint: `${issuer}/oauth/revoke`,
         });
+      }
+      if (options.pendingDeviceSignIn && url.pathname === "/oauth/device") {
+        return Response.json({
+          device_code: "device-code",
+          user_code: "TEST-CODE",
+          verification_uri: `${issuer}/verify`,
+          verification_uri_complete: `${issuer}/verify?code=TEST-CODE`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      if (options.pendingDeviceSignIn && url.pathname === "/oauth/token") {
+        const form = await request.clone().formData();
+        if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
+          return Response.json({ error: "authorization_pending" }, { status: 400 });
+        }
       }
       if (url.pathname === "/oauth/token") {
         refreshes.push({ body: await request.text(), at: Date.now() });

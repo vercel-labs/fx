@@ -7,7 +7,7 @@
 #   one field changed in a good trace -> REJECTED at step 5 (acked 2 -> 3)
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")/." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/session-manager-selftest.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
@@ -75,6 +76,9 @@ pub const OmissionReason = enum {
     symlink,
     selection_cap,
     host_unreadable,
+    /// The caller's instruction filter left the file out. Last, so the backing
+    /// integers of the earlier reasons stay as they are.
+    hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -87,6 +91,7 @@ pub const OmissionReason = enum {
             .symlink => "symlinked rule file",
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
+            .hook_denied => "a hook left it out",
         };
     }
 };
@@ -144,10 +149,22 @@ pub const InstructionFiles = union(enum) {
     /// has no metadata here, so it is stamped by the bytes the host returns.
     /// Never 0; returns 0 when the file cannot be read.
     pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
+        return self.sourceStampChecked(alloc, path) catch 0;
+    }
+
+    pub const StampError = Allocator.Error || error{Unreadable};
+
+    /// `sourceStamp`, but 0 only when the file does not exist. A file fx
+    /// cannot stamp, such as a link loop or a host read that failed, is
+    /// `error.Unreadable`, so a caller does not take it for a deleted one.
+    pub fn sourceStampChecked(self: InstructionFiles, alloc: Allocator, path: []const u8) StampError!u64 {
         var hasher = std.hash.Wyhash.init(0);
         switch (self) {
             .filesystem => {
-                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch return 0;
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch |err| return switch (err) {
+                    error.FileNotFound, error.NotDir => 0,
+                    else => error.Unreadable,
+                };
                 const fields = [_]u64{
                     stat.size,
                     @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds))),
@@ -157,17 +174,42 @@ pub const InstructionFiles = union(enum) {
                 hasher.update(std.mem.sliceAsBytes(&fields));
             },
             .host => |host_files| {
-                const file = (host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch return 0) orelse return 0;
+                const read = host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Unreadable,
+                };
+                const file = read orelse return 0;
                 defer alloc.free(file.bytes);
                 hasher.update(std.mem.asBytes(&file.total_bytes));
                 hasher.update(file.bytes);
             },
-            .host_unreadable, .none => return 0,
+            // A host that cannot read files cannot say that one is gone.
+            .host_unreadable => return error.Unreadable,
+            .none => return 0,
         }
         // 53 bits stay exact for any JSON reader of the saved session.
         return (hasher.final() & ((@as(u64, 1) << 53) - 1)) | 1;
     }
 };
+
+test "a host whose files cannot be read stamps no file as missing" {
+    const files: InstructionFiles = .host_unreadable;
+    try std.testing.expectError(error.Unreadable, files.sourceStampChecked(std.testing.allocator, "/workspace/AGENTS.md"));
+    try std.testing.expectEqual(@as(u64, 0), files.sourceStamp(std.testing.allocator, "/workspace/AGENTS.md"));
+}
+
+/// Whether the folder holding `path` still resolves to itself, so no folder
+/// on the path is a symlink now. A folder that is gone counts as unchanged:
+/// the read then finds the file missing.
+pub fn folderStillCanonical(arena: Allocator, path: []const u8) Allocator.Error!bool {
+    const folder = std.Io.Dir.path.dirname(path) orelse return false;
+    const resolved = io_mod.realpathAlloc(arena, folder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return true,
+        else => return false,
+    };
+    return std.mem.eql(u8, resolved, folder);
+}
 
 pub const ContextOmissionInput = struct {
     source: []const u8,
@@ -221,6 +263,29 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
+/// Why fx is about to load an instruction file, as hooks name it.
+pub const InstructionLoadReason = enum {
+    /// The profile, project, or launch-ancestor file, loaded when the context gathers.
+    session_start,
+    /// A folder file that a tool call's target or an attachment reaches.
+    nested_traversal,
+};
+
+/// Asks whether an instruction file may load. fx leaves the file out, and records a
+/// `hook_denied` omission, when `allow` returns false. `stamp` is the file's `sourceStamp`.
+pub const InstructionFilter = struct {
+    context: *anyopaque,
+    allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
+};
+
+/// Asks whether the permission policy lets fx read an instruction file
+/// outside the workspace, as it would judge a `read_file` of it with no
+/// prompt and no review. Without one, no file outside the workspace loads.
+pub const InstructionReadPolicy = struct {
+    context: *anyopaque,
+    allows: *const fn (context: *anyopaque, path: []const u8) bool,
+};
+
 /// The context of a session's instructions. It names no file a turn attaches,
 /// since those would change the instructions the provider cached: a turn's
 /// attachments reach the model as a note, through `LaterContextInput`
@@ -231,6 +296,8 @@ pub const InitialContextInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
 };
 
 pub const LaterContextInput = struct {
@@ -249,12 +316,83 @@ pub const LaterContextInput = struct {
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
+};
+
+/// The stamp (`InstructionFiles.sourceStamp`) of a rule file a selection
+/// delivered, taken before fx read it, so an edit made during the read still
+/// shows as a change later. A host file's stamp is a read of its own, so the
+/// gather keeps the text it sent instead, with stamp 0. Owns `path` and `text`.
+pub const RuleStamp = struct {
+    path: []u8,
+    stamp: u64,
+    text: ?[]u8 = null,
+};
+
+/// The copy of a rule file that a conversation holds. Borrowed.
+pub const HeldRule = struct {
+    path: []const u8,
+    /// The file's stamp when fx read the copy, or 0 when the file did not exist.
+    stamp: u64,
+    /// The text fx sent, or null when fx knows only the stamp.
+    text: ?[]const u8,
+};
+
+/// The rule files a turn checks against the copies the conversation holds.
+pub const RuleUpdateInput = struct {
+    workspace_root: []const u8,
+    held: []const HeldRule,
+    context_limits: context_limits.Values = .{},
+    /// Assigned by `Registry` from its composition when routed through it.
+    instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each changed file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
+    /// Asked before each changed folder file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
+};
+
+/// A rule file's text as fx read it now. Owns `path` and `text`.
+pub const RuleCopy = struct {
+    path: []u8,
+    stamp: u64,
+    text: []u8,
+};
+
+/// What a turn tells the model about changed rule files. The caller must call
+/// deinit with the allocator passed to the provider.
+pub const RuleUpdates = struct {
+    /// The notes for the turn's message, or null when no file changed.
+    content: ?[]u8 = null,
+    /// Each file `content` covers, with the stamp of the text it sends.
+    note_sources: []RuleStamp = &.{},
+    /// The copy the conversation holds from now on, for each file fx read.
+    copies: []RuleCopy = &.{},
+    /// Files that are gone; the conversation holds no copy of them now.
+    removed: [][]u8 = &.{},
+    notices: [][]u8 = &.{},
+
+    pub fn deinit(self: *RuleUpdates, alloc: Allocator) void {
+        if (self.content) |content| alloc.free(content);
+        freeRuleStamps(alloc, self.note_sources);
+        freeRuleCopies(alloc, self.copies);
+        freeOwnedStrings(alloc, self.removed);
+        freeOwnedStrings(alloc, self.notices);
+        self.* = .{};
+    }
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The
 /// caller must call deinit with the allocator passed to the provider.
 pub const ProviderContext = struct {
     content: ?[]u8 = null,
+    /// One stamp per delivered source, sorted by path.
+    rule_stamps: []RuleStamp = &.{},
+    /// The text and stamp of each file a later selection delivered, which
+    /// becomes the model's copy of it.
+    delivered_rules: []RuleCopy = &.{},
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
@@ -270,6 +408,8 @@ pub const ProviderContext = struct {
         if (self.reminders) |reminders| {
             if (reminders.len > 0) alloc.free(reminders);
         }
+        freeRuleStamps(alloc, self.rule_stamps);
+        freeRuleCopies(alloc, self.delivered_rules);
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
@@ -286,6 +426,8 @@ pub const ProviderContext = struct {
 /// deinit with the allocator passed to gatherDefaultSnapshot or dupe.
 pub const GatheredContextSnapshot = struct {
     contribution: ?GatheredContribution = null,
+    /// The stamp of each rule file the contribution holds, sorted by path.
+    rule_stamps: []RuleStamp = &.{},
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
@@ -295,6 +437,7 @@ pub const GatheredContextSnapshot = struct {
             if (contribution.provider_id.len > 0) alloc.free(contribution.provider_id);
             if (contribution.content.len > 0) alloc.free(contribution.content);
         }
+        freeRuleStamps(alloc, self.rule_stamps);
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
@@ -307,6 +450,7 @@ pub const GatheredContextSnapshot = struct {
         if (self.contribution) |contribution| {
             result.contribution = try dupeContribution(alloc, contribution);
         }
+        result.rule_stamps = try dupeRuleStamps(alloc, self.rule_stamps);
         result.delivered_sources = try dupeOwnedStrings(alloc, self.delivered_sources);
         result.evaluated_endpoints = try dupeOwnedStrings(alloc, self.evaluated_endpoints);
         result.notices = try dupeOwnedStrings(alloc, self.notices);
@@ -360,16 +504,30 @@ pub const HostWorkspaceContext = struct {
     home: []const u8,
 };
 
+/// How this turn's requests run, beside the model that the turn context already
+/// names. Names and switches only: a provider's name, never its binding,
+/// endpoint, or credential.
+pub const TurnSelectionNames = struct {
+    provider: []const u8,
+    effort: []const u8,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 pub const TransientContextInput = struct {
     workspace_root: []const u8,
     host_workspace: ?HostWorkspaceContext = null,
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
+    model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent
     /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
     /// when it has none.
     subagents: ?[]const u8 = null,
+    /// Provider, effort, and speed for the turn context's `model:` line. Null
+    /// when the host does not track them, and then only the model is written.
+    turn_selection: ?TurnSelectionNames = null,
 };
 
 pub const Provider = struct {
@@ -378,6 +536,7 @@ pub const Provider = struct {
     select_applicable_project_context_fn: *const fn (Allocator, LaterContextInput) ProviderError!ProviderContext,
     append_static_fn: *const fn (StaticContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
     append_transient_fn: *const fn (TransientContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
+    select_rule_updates_fn: *const fn (Allocator, RuleUpdateInput) ProviderError!RuleUpdates = selectNoRuleUpdates,
 
     pub fn gatherProjectContext(self: Provider, alloc: Allocator, input: InitialContextInput) ProviderError!ProviderContext {
         return self.gather_project_context_fn(alloc, input);
@@ -416,6 +575,10 @@ pub fn selectNoApplicableProjectContext(_: Allocator, _: LaterContextInput) Prov
     return .{};
 }
 
+fn selectNoRuleUpdates(_: Allocator, _: RuleUpdateInput) ProviderError!RuleUpdates {
+    return .{};
+}
+
 pub const Registry = struct {
     default_provider: Provider,
     /// Every gather and selection routed through this registry reads project
@@ -434,10 +597,12 @@ pub const Registry = struct {
         errdefer gathered.deinit(alloc);
 
         var snapshot: GatheredContextSnapshot = .{
+            .rule_stamps = gathered.rule_stamps,
             .delivered_sources = gathered.delivered_sources,
             .evaluated_endpoints = gathered.evaluated_endpoints,
             .notices = gathered.notices,
         };
+        gathered.rule_stamps = &.{};
         gathered.delivered_sources = &.{};
         gathered.evaluated_endpoints = &.{};
         gathered.notices = &.{};
@@ -465,6 +630,12 @@ pub const Registry = struct {
         return self.defaultProvider().selectApplicableProjectContext(alloc, routed);
     }
 
+    pub fn selectDefaultRuleUpdates(self: Registry, alloc: Allocator, input: RuleUpdateInput) ProviderError!RuleUpdates {
+        var routed = input;
+        routed.instruction_files = self.instruction_files;
+        return self.defaultProvider().select_rule_updates_fn(alloc, routed);
+    }
+
     pub fn appendDefaultStatic(self: Registry, input: StaticContextInput, alloc: Allocator, messages: *std.ArrayList(types.ChatMessage)) ProviderError!void {
         return self.defaultProvider().appendStatic(input, alloc, messages);
     }
@@ -477,6 +648,42 @@ pub const Registry = struct {
 fn freeOwnedStrings(alloc: Allocator, strings: [][]u8) void {
     for (strings) |string| alloc.free(string);
     if (strings.len > 0) alloc.free(strings);
+}
+
+fn freeRuleCopies(alloc: Allocator, copies: []RuleCopy) void {
+    for (copies) |copy| {
+        alloc.free(copy.path);
+        alloc.free(copy.text);
+    }
+    if (copies.len > 0) alloc.free(copies);
+}
+
+fn freeRuleStamps(alloc: Allocator, stamps: []RuleStamp) void {
+    for (stamps) |entry| {
+        alloc.free(entry.path);
+        if (entry.text) |text| alloc.free(text);
+    }
+    if (stamps.len > 0) alloc.free(stamps);
+}
+
+fn dupeRuleStamps(alloc: Allocator, stamps: []const RuleStamp) Allocator.Error![]RuleStamp {
+    if (stamps.len == 0) return &.{};
+    const result = try alloc.alloc(RuleStamp, stamps.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (result[0..initialized]) |entry| {
+            alloc.free(entry.path);
+            if (entry.text) |text| alloc.free(text);
+        }
+        alloc.free(result);
+    }
+    for (stamps, result) |entry, *copy| {
+        const path = try alloc.dupe(u8, entry.path);
+        errdefer alloc.free(path);
+        copy.* = .{ .path = path, .stamp = entry.stamp, .text = if (entry.text) |text| try alloc.dupe(u8, text) else null };
+        initialized += 1;
+    }
+    return result;
 }
 
 fn dupeContribution(alloc: Allocator, contribution: GatheredContribution) Allocator.Error!GatheredContribution {
@@ -650,31 +857,31 @@ pub fn inventory() []const EntrypointInventory {
 }
 
 pub fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("required_fragments:\n");
     for (requiredFragments()) |fragment| {
-        try writer.print("- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
+        try fmt_rt.print(writer, "- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
     }
 }
 
 pub fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("entrypoints:\n");
     for (inventory()) |item| {
-        try writer.print("- entrypoint: {s}\n", .{item.entrypoint.label()});
-        try writer.print("  assembly_path: {s}\n", .{item.assembly_path});
-        try writer.print("  static_context: {s}\n", .{item.static_context});
-        try writer.print("  transient_context: {s}\n", .{item.transient_context});
-        try writer.print("  tools: {s}\n", .{item.tools});
-        try writer.print("  permission: {s}\n", .{item.permission});
-        try writer.print("  session: {s}\n", .{item.session});
-        try writer.print("  drift_status: {s}\n", .{item.drift_status.label()});
-        try writer.print("  drift: {s}\n", .{item.drift});
+        try fmt_rt.print(writer, "- entrypoint: {s}\n", .{item.entrypoint.label()});
+        try fmt_rt.print(writer, "  assembly_path: {s}\n", .{item.assembly_path});
+        try fmt_rt.print(writer, "  static_context: {s}\n", .{item.static_context});
+        try fmt_rt.print(writer, "  transient_context: {s}\n", .{item.transient_context});
+        try fmt_rt.print(writer, "  tools: {s}\n", .{item.tools});
+        try fmt_rt.print(writer, "  permission: {s}\n", .{item.permission});
+        try fmt_rt.print(writer, "  session: {s}\n", .{item.session});
+        try fmt_rt.print(writer, "  drift_status: {s}\n", .{item.drift_status.label()});
+        try fmt_rt.print(writer, "  drift: {s}\n", .{item.drift});
     }
 }
 
 pub fn writeEntrypointLayoutSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll(
         \\model_visible_layout:
         \\- entrypoint: interactive

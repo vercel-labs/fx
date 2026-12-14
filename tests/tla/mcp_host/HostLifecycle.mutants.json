@@ -64,5 +64,11 @@
     "old": "    /\\ ~quit /\\ Stale # {}\n",
     "new": "    /\\ ~quit /\\ Stale # {} /\\ FALSE\n",
     "property": "ApprovedServersSettle"
+  },
+  {
+    "description": "The status line counts the servers that make their first connect attempt (\"MCP: connecting N\"), though they need nothing from the person",
+    "old": "    THEN [k |-> \"many\", who |-> \"\", why |-> \"\", r |-> Cardinality(Needy(h)), e |-> 0]\n    ELSE NoLine",
+    "new": "    THEN [k |-> \"many\", who |-> \"\", why |-> \"\", r |-> Cardinality(Needy(h)), e |-> 0]\n    ELSE IF Connecting(h) # {}\n    THEN [k |-> \"conn\", who |-> \"\", why |-> \"\", r |-> Cardinality(Connecting(h)), e |-> 0]\n    ELSE NoLine",
+    "invariant": "RefreshQuietWhileConnecting"
   }
 ]

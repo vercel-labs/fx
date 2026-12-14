@@ -11,20 +11,41 @@
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const build_options = @import("build_options");
 
 const Allocator = std.mem.Allocator;
+
+/// Whether this build has the toolbox tool. libfx builds have none of fx's
+/// own tools.
+pub const built = build_options.builtin_tools;
 
 /// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
+/// The name a call has when it is the toolbox tool, or null in a build
+/// without it, where a host's own tool may have the name. Code that cannot
+/// import this file, such as the compactor, is handed it; every other reader
+/// of a call's name asks `isCall`.
+pub const call_name: ?[]const u8 = if (built) tool_name else null;
+
+/// Whether a call or tool named `name` is the toolbox tool. Never in a build
+/// without it, where a host's own tool may have the name: there this is false
+/// at compile time, so every toolbox branch after it drops out of the build.
+pub inline fn isCall(name: []const u8) bool {
+    if (comptime call_name == null) return false;
+    return std.mem.eql(u8, name, call_name.?);
+}
+
 /// Whether a request's advertised tools include toolbox.
-pub fn isAdvertised(advertised_names: []const []const u8) bool {
-    for (advertised_names) |name| if (std.mem.eql(u8, name, tool_name)) return true;
+pub inline fn isAdvertised(advertised_names: []const []const u8) bool {
+    if (comptime !built) return false;
+    for (advertised_names) |name| if (isCall(name)) return true;
     return false;
 }
 
@@ -33,7 +54,45 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{"install_skill"};
+pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
+
+/// What a search that names no server looks through, as its row says it.
+pub const all_searched = "skills and tools";
+/// What a list of one server's tools shows when its server has no name.
+pub const unnamed_server_tools = "an MCP server's tools";
+/// What an open shows when it names nothing.
+pub const unnamed_opened = "a skill or tool";
+
+/// The server a search names, without spaces around it, or null for none
+/// or only spaces.
+fn searchedServer(args: std.json.ObjectMap) ?[]const u8 {
+    const server = tool_args.optionalStringArg(args, "server") orelse return null;
+    const name = std.mem.trim(u8, server, " \t\r\n");
+    return if (name.len == 0) null else name;
+}
+
+fn searchWords(args: std.json.ObjectMap) []const u8 {
+    const words = tool_args.optionalStringArg(args, "search") orelse "";
+    return std.mem.trim(u8, words, " \t\r\n");
+}
+
+/// Whether a search lists one server's tools: it names a server and no words.
+pub fn listsServer(args: std.json.ObjectMap) bool {
+    return searchedServer(args) != null and searchWords(args).len == 0;
+}
+
+/// What a search's row names after its verb, in the words a person knows:
+/// "skills and tools for review", "fixture's tools for echo", or, for a
+/// list, "fixture's tools". The caller owns the result.
+pub fn searchTarget(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]u8 {
+    const words = searchWords(args);
+    const server = searchedServer(args) orelse {
+        if (words.len == 0) return alloc.dupe(u8, all_searched);
+        return std.mem.concat(alloc, u8, &.{ all_searched, " for ", words });
+    };
+    if (words.len == 0) return std.mem.concat(alloc, u8, &.{ server, "'s tools" });
+    return std.mem.concat(alloc, u8, &.{ server, "'s tools for ", words });
+}
 
 /// What a toolbox open or search stands for, so the permission rules and a
 /// subagent's profile decide it as the tool it replaced: reading a skill is
@@ -53,7 +112,7 @@ pub fn lookupOf(
     servers: []const []const u8,
     registry: tool_dispatch.Registry,
 ) Allocator.Error!?core_types.ToolboxLookup {
-    if (!std.mem.eql(u8, call.name, tool_name)) return null;
+    if (!isCall(call.name)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -128,6 +187,11 @@ pub fn runArguments(arena: Allocator, value: std.json.Value) Allocator.Error!?st
     return if (decoded == .object) decoded else null;
 }
 
+/// The fields toolbox takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal). Its decode
+/// (`src/tools/capabilities/toolbox.zig`) refuses any other field.
+pub const fields = [_][]const u8{ "open", "kind", "resource", "offset", "run", "arguments", "search", "server", "limit", "cursor" };
+
 /// The keys toolbox reads for open and search. The tool's decode
 /// (`src/tools/capabilities/toolbox.zig`) refuses a run that has any of them.
 const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "offset", "kind", "limit", "cursor" };
@@ -135,15 +199,27 @@ const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "off
 /// The call a `toolbox {run}` call carries: the tool it names and its
 /// arguments as JSON, "{}" when it gives none. Null for any other call and
 /// for arguments the tool's decode doesn't read as a run, such as a run that
-/// also opens or searches, so that call reaches decode and gets its reason.
+/// also opens or searches or sends a field toolbox does not take, so that
+/// call reaches decode and gets its reason.
+/// Null too for arguments nested past `json_depth.stringify_max_depth`,
+/// which std.json.Stringify cannot write back. fx refuses such a call before
+/// decode (`types.ToolArgumentIntegrity.classifySerialized`), but a
+/// transcript row can still hold the text a provider streamed.
 pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!?Carried {
-    if (!std.mem.eql(u8, name, tool_name)) return null;
+    if (!isCall(name)) return null;
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (parsed != .object) return null;
-    for (not_run_keys) |key| if (parsed.object.get(key) != null) return null;
+    var entries = parsed.object.iterator();
+    while (entries.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (tool_args.isOneOf(key, &not_run_keys)) return null;
+        // Decode refuses a field outside the schema unless it is null.
+        if (entry.value_ptr.* != .null and !tool_args.isOneOf(key, &fields)) return null;
+    }
     const target = parsed.object.get("run") orelse return null;
     if (target != .string or std.mem.trim(u8, target.string, " \t\r\n").len == 0) return null;
     var arguments: std.Io.Writer.Allocating = .init(arena);
@@ -151,7 +227,7 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     if (parsed.object.get("arguments")) |value| {
         const object = (try runArguments(arena, value)) orelse return null;
         from_text = value == .string;
-        std.json.Stringify.value(object, .{}, &arguments.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(object, &arguments.writer) catch return error.OutOfMemory;
     } else arguments.writer.writeAll("{}") catch return error.OutOfMemory;
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
@@ -163,6 +239,21 @@ pub fn mcpToolAlias(arena: Allocator, name: []const u8, arguments_json: ?[]const
     if (core_types.isMcpToolName(name)) return name;
     const run = (try carriedCall(arena, name, arguments_json orelse return null)) orelse return null;
     return if (core_types.isMcpToolName(run.name)) run.name else null;
+}
+
+/// `mcpToolAlias`, or the MCP tool a `toolbox {open}` opens. Null for any
+/// other call. Borrows `name` or `arena`.
+pub fn mcpToolTarget(arena: Allocator, name: []const u8, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (try mcpToolAlias(arena, name, arguments_json)) |alias| return alias;
+    if (!isCall(name)) return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json orelse return null, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (parsed != .object) return null;
+    const target = parsed.object.get("open") orelse return null;
+    if (target != .string or !core_types.isMcpToolName(target.string)) return null;
+    return target.string;
 }
 
 test "the MCP tool a call runs is its own name or the one its toolbox run carries" {
@@ -183,6 +274,10 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
             try std.testing.expectEqualStrings(expected, alias orelse return error.TestExpectedAlias);
         } else try std.testing.expect(alias == null);
     }
+    // An open of an MCP tool names it as a target, not as a run.
+    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, tool_name, "{\"open\":\"mcp_slack_read_thread\"}")).?);
+    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, "mcp_slack_read_thread", null)).?);
+    try std.testing.expect(try mcpToolTarget(a, tool_name, "{\"open\":\"demo-review\"}") == null);
 }
 
 /// The call a `toolbox {run}` of a built-in tool shows as on its rows: the
@@ -195,7 +290,7 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
 /// `call` and `arena`.
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (std.mem.eql(u8, run.name, tool_name) or core_types.isMcpToolName(run.name)) return null;
+    if (isCall(run.name) or core_types.isMcpToolName(run.name)) return null;
     const tool = registry.lookup(run.name) orelse return null;
     if (!runs(tool.*)) return null;
     var shown = call;
@@ -248,6 +343,28 @@ test "a run's arguments written as JSON text are carried as their object, and ot
     try std.testing.expect(try carriedCall(arena, tool_name, deep.written()) == null);
 }
 
+test "a run whose object arguments nest past the stringify limit is refused, not carried" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Nested = struct {
+        /// A run whose arguments nest `levels` objects, so the call nests one more.
+        fn run(comptime levels: usize) []const u8 {
+            return "{\"run\":\"edit_file\",\"arguments\":" ++ arguments(levels) ++ "}";
+        }
+        fn arguments(comptime levels: usize) []const u8 {
+            return text_utils.repeat("{\"a\":", levels) ++ "1" ++ text_utils.repeat("}", levels);
+        }
+    };
+    const limit = json_depth.stringify_max_depth;
+    try std.testing.expect(try carriedCall(arena, tool_name, comptime Nested.run(300)) == null);
+    try std.testing.expect(try carriedCall(arena, tool_name, comptime Nested.run(limit)) == null);
+    // At the limit, the run is carried as it was written.
+    const carried = (try carriedCall(arena, tool_name, comptime Nested.run(limit - 1))).?;
+    try std.testing.expectEqualStrings("edit_file", carried.name);
+    try std.testing.expectEqualStrings(comptime Nested.arguments(limit - 1), carried.arguments_json);
+}
+
 test "only a call that is just a run is carried, so any other reaches the tool's decode" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -260,9 +377,10 @@ test "only a call that is just a run is carried, so any other reaches the tool's
         "{\"run\":\"mcp_fixture_echo\",\"arguments\":[1]}",
         "{\"run\":\"  \"}",
         "{\"run\":3}",
+        "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":1}",
     };
     for (refused) |arguments| try std.testing.expect(try carriedCall(arena, tool_name, arguments) == null);
-    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":1}")).?;
+    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":null}")).?;
     try std.testing.expectEqualStrings("mcp_fixture_echo", carried.name);
     try std.testing.expectEqualStrings("{\"text\":\"hi\"}", carried.arguments_json);
     try std.testing.expectEqualStrings("{}", (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\"}")).?.arguments_json);
@@ -408,6 +526,55 @@ pub const Entry = struct {
     open_as: ?[]const u8 = null,
 };
 
+/// One MCP server's tool names, from a list fx already held when the menu was
+/// made. A model that sees only a server's name cannot tell that a request
+/// for its app is a request for it (`tests/evals/mcp-routing.test.ts`).
+pub const ServerTools = struct {
+    server: []const u8,
+    tools: []const []const u8,
+};
+
+/// The menu entry for MCP server `name`: its tool count and tool names when
+/// `known` holds its list, its name alone otherwise. The description is
+/// allocated in `arena`.
+pub fn mcpServerEntry(arena: Allocator, name: []const u8, known: []const ServerTools) Allocator.Error!Entry {
+    const tools = for (known) |server| {
+        if (std.mem.eql(u8, server.server, name)) break server.tools;
+    } else return .{ .kind = .mcp_server, .name = name };
+    if (tools.len == 0) return .{ .kind = .mcp_server, .name = name };
+    return .{
+        .kind = .mcp_server,
+        .name = name,
+        .tool_count = tools.len,
+        .description = try std.mem.join(arena, ", ", tools),
+    };
+}
+
+test "an MCP server's menu line names its tools when fx holds its list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const known = [_]ServerTools{
+        .{ .server = "paper", .tools = &.{ "create_frame", "get_selection", "write_html" } },
+        .{ .server = "empty", .tools = &.{} },
+    };
+    const entries = [_]Entry{
+        try mcpServerEntry(arena, "paper", &known),
+        try mcpServerEntry(arena, "linear", &known),
+        try mcpServerEntry(arena, "empty", &known),
+    };
+    const menu = try render(arena, &entries, .{});
+    try std.testing.expectEqualStrings(
+        "<toolbox>\n" ++
+            "MCP servers\n" ++
+            "- paper (3 tools): create_frame, get_selection, write_html\n" ++
+            "- linear\n" ++
+            "- empty\n" ++
+            "</toolbox>\n",
+        menu[intro.len + mcp_call_hint.len ..],
+    );
+}
+
 /// The most a rendered menu may take; `renderBounded` lists fewer entries of
 /// each kind until it fits.
 pub const max_menu_bytes = 32 * 1024;
@@ -462,7 +629,7 @@ pub const Limits = struct {
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
     "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
-    "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references. A listed server is not a reason to use MCP.\n";
+    "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
     .{ .kind = .skill, .title = "Skills", .noun = "skills" },
@@ -483,10 +650,10 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
 
 /// How to keep a large MCP result out of the conversation, for a menu that
 /// lists MCP servers. Empty where the `fx mcp call` bridge does not exist
-/// (`tool_bridge.supported`), so the model is never told to use it
+/// (`mcp_call_capability.supported`), so the model is never told to use it
 /// there.
-pub const mcp_call_hint = if (tool_bridge.supported)
-    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you.\n"
+pub const mcp_call_hint = if (mcp_call_capability.supported)
+    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends, also after the shell call returns.\n"
 else
     "";
 
@@ -628,7 +795,7 @@ pub const ShortLine = struct {
 /// The first sentence of `description`, trimmed, and no longer than
 /// `max_bytes`, cut at a UTF-8 boundary and a word where it can be.
 pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
-    const trimmed = std.mem.trim(u8, description, " \t\r\n");
+    const trimmed = std.mem.trim(u8, description, &std.ascii.whitespace);
     var end = trimmed.len;
     var index: usize = 0;
     while (index < trimmed.len) : (index += 1) {
@@ -641,11 +808,16 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
     const sentence = trimmed[0..end];
     if (sentence.len <= max_bytes) return .{ .text = sentence, .cut = false };
     const prefix = text_utils.utf8PrefixByBytes(sentence, max_bytes);
-    const at_word = if (std.mem.findScalarLast(u8, prefix, ' ')) |space|
+    // A cut right before whitespace keeps the whole word before it, as the
+    // skill catalog's cut does.
+    const at_word = if (std.ascii.isWhitespace(sentence[prefix.len]))
+        prefix
+    else if (std.mem.findLastAny(u8, prefix, &std.ascii.whitespace)) |space|
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
-    return .{ .text = std.mem.trimEnd(u8, at_word, " ,;:"), .cut = true };
+    // The cut drops the punctuation and every kind of whitespace that ends it.
+    return .{ .text = std.mem.trimEnd(u8, at_word, ",;:" ++ std.ascii.whitespace), .cut = true };
 }
 
 test "the menu lists each kind under its own title with one short line" {
@@ -670,6 +842,13 @@ test "the menu lists each kind under its own title with one short line" {
             "</toolbox>\n",
         menu[intro.len + mcp_call_hint.len ..],
     );
+}
+
+test "the menu never tells the model to pass over a listed MCP server" {
+    // The base prompt routes a request that names a connected server to it
+    // (src/builtins/context.zig "gateway_system_prompt: source routing"); the
+    // menu must not say the opposite.
+    try std.testing.expect(std.mem.find(u8, intro, "not a reason to use MCP") == null);
 }
 
 test "a run names the real tool at any size, and nothing else does" {
@@ -825,8 +1004,38 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
 }
 
+test "a short line cut that falls right on whitespace keeps the word before it" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long file name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 12).text);
+}
+
+test "a short line cut ends a word at any ASCII whitespace, not only a space" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 13).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 13).text);
+}
+
+test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {
+    const vt = shortLine("abcdefgh\x0bmore", 9);
+    try std.testing.expectEqualStrings("abcdefgh", vt.text);
+    try std.testing.expect(vt.cut);
+    try std.testing.expectEqualStrings("Reads files", shortLine("Reads files,\x0b and more words here", 13).text);
+    try std.testing.expectEqualStrings("abcdefgh", shortLine("abcdefgh\x0cmore", 9).text);
+}
+
+test "a short line trims vertical tabs and form feeds as the rest of the menu does" {
+    try std.testing.expectEqualStrings("", shortLine("\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("\x0bReads a file.\x0c More.", 80).text);
+    try std.testing.expectEqualStrings("Reads a file", shortLine("Reads a file\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
+}
+
+/// The most bytes of an input that `fuzzMenu` reads. A saved input past it
+/// reads as empty.
+const toolbox_menu_buffer_bytes = 2048;
+
 fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [toolbox_menu_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var entries: [32]Entry = undefined;
@@ -902,4 +1111,8 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
             "\x00\xc3\xa9\xe2\x82\tdesc\n\x00a\t\x00\x00\x00",
         }) ++ @import("fuzz_corpus").toolbox_menu.*),
     });
+}
+
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").toolbox_menu, toolbox_menu_buffer_bytes);
 }

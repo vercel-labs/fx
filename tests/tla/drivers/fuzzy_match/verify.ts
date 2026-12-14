@@ -17,7 +17,7 @@
 //
 // Settings: FX_FUZZY_SEED (default 20261028), FX_FUZZY_RANDOM (random cases,
 // default 1500), FX_FUZZY_DIFFERENTIAL (engine against oracle, default
-// 20000), FX_BIN (the binary), FX_TLA_OUT (where the report goes).
+// 20000), FX_TLA_BIN (the binary), FX_TLA_OUT (where the report goes).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { binary } from "../lib/context.ts";
@@ -109,7 +109,7 @@ try {
   // 6.
   at = performance.now();
   if (!existsSync(binary)) {
-    stage("binary", false, `missing ${binary}; run zig build first or set FX_BIN`);
+    stage("binary", false, `missing ${binary}; run zig build first or set FX_TLA_BIN`);
   } else {
     const run = await binaryStage(join(out, "binary"));
     report.binary = run;

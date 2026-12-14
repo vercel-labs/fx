@@ -4,8 +4,10 @@ The check reads the real source rather than a model of it:
 
   env       every FX_* name in src/ is registered with a job and a stability,
             test hooks and only test hooks start with FX_TEST_, every other
-            env var read by name is listed, nothing is stale, and the
-            overrides fx config list reports are stable
+            env var read by name is listed, nothing is stale, the
+            overrides fx config list reports are stable, and each setting
+            override is read by name in one place only, the reader its entry
+            names, so one rule reads it on every surface
   flags     flags are kebab-case and carry no value inside their name
   parsing   CLI code reads flags through cli_flags and the option lists help
             renders, so no command compares an argument with a flag by hand
@@ -32,9 +34,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts import zig_text
+from scripts.zig_imports import WHITESPACE, display, show_error
+
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
-MAIN = "src/main.zig"
+VERSION_FILE = "src/version.zig"
 COMMAND_SPECS = "src/core/slash_commands/command_specs.zig"
 CLI_SURFACE = "src/core/cli/cli_surface.zig"
 CLI_ASK = "src/core/cli/cli_ask.zig"
@@ -44,6 +49,10 @@ SETTINGS_KEYS = "src/core/config/settings_keys.zig"
 ACP_SESSIONS = "src/acp/sessions.zig"
 ACP_SERVER = "src/acp/server.zig"
 LIBFX_TYPES = "sdk/types/libfx.d.cts"
+DOCTOR_AREAS = "src/core/cli/doctor_areas.zig"
+DOCTOR_AREA_ENUM = re.compile(r"^pub const Area = enum \{$", re.MULTILINE)
+DOCTOR_AREA_FIELD = re.compile(r"(?P<name>[a-z_][a-z0-9_]*),")
+DOCTOR_MENTION = re.compile(r"fx doctor(?P<after>.?)(?P<word>[a-z]*)")
 
 JOBS = {
     "setting-override",
@@ -62,6 +71,9 @@ SHORT_FLAG = re.compile(r"^-[A-Za-z0-9]$")
 SNAKE_KEY = re.compile(r"^[a-z][a-z0-9_]*$")
 FX_LITERAL = re.compile(r'"(FX_[A-Z0-9_]+)"')
 GETENV_LITERAL = re.compile(r'getenv\("([A-Za-z_][A-Za-z0-9_]*)"\)')
+# A read of an FX_* variable by its name: the raw value, or an override's
+# trimmed text (io_mod.envOverrideText, and config_runtime.envBoolOverride on it).
+ENV_READ = re.compile(r'\b(?:getenv|envOverrideText|envBoolOverride)\("(FX_[A-Z0-9_]+)"\)')
 FLAG_LITERAL = re.compile(r'"(--?[A-Za-z0-9][A-Za-z0-9_<>-]*)=?"')
 KEY_READ = re.compile(r'\.(?:get|getPtr|contains)\("([^"]+)"\)')
 # An ACP config option as sessions.zig writes it: {\"id\":\"model\",\"name\":...
@@ -76,16 +88,23 @@ LIBFX_MODEL_FIELD = re.compile(r"^\s+([a-z][A-Za-z]*)\??:")
 LIBFX_PROVIDER_TYPES = ("FxGatewayProvider", "FxSubscriptionProvider", "FxCustomProvider")
 TOP_LEVEL_KEY_READ = re.compile(r'\broot\.object\.(?:get|getPtr|contains)\("([^"]+)"\)')
 SETTING_ENTRY = re.compile(r'\.name = "([^"]+)", \.where = \.([a-z_]+)')
-TEST_START = re.compile(r"^\s*test\b")
+TEST_START = re.compile(rf"^{WHITESPACE}*test\b")
 HAND_FLAG = r'(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)'
 # `eql(u8, arg, "--x")` and `eql(u8, "--x", arg)`.
-HAND_COMPARE = re.compile(r'(?:eql|startsWith)\(u8,\s*[^,"]+,\s*"' + HAND_FLAG + '"')
-HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"\s*,')
+HAND_COMPARE = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*[^,"]+,{WHITESPACE}*"' + HAND_FLAG + '"')
+HAND_COMPARE_FIRST = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*"' + HAND_FLAG + rf'"{WHITESPACE}*,')
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
-FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
+FLAG_CONSTANT = re.compile(rf'\bconst{WHITESPACE}+(\w+){WHITESPACE}*={WHITESPACE}*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-STRING = re.compile(r'"(?:\\.|[^"\\])*"')
-CHAR = re.compile(r"'(?:\\.|[^'\\])+'")
+# A string, a char literal, a multiline string line, or a line comment, read
+# left to right in one pass so a quote inside one cannot start another. None
+# runs past its line. A string or char literal that is not closed runs to the
+# line's end: a closed-only pattern would retry from each quote in the line,
+# which is quadratic.
+LITERAL_OR_COMMENT = re.compile(
+    r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -104,7 +123,9 @@ class Problem:
     message: str
 
     def render(self) -> str:
-        return f"{self.path}:{self.number}: [{self.check}] {self.message}"
+        # A message quotes names from the source, whose bytes may be control
+        # bytes or not UTF-8.
+        return display(f"{self.path}:{self.number}: [{self.check}] {self.message}")
 
 
 class ShapeSourceError(Exception):
@@ -112,20 +133,30 @@ class ShapeSourceError(Exception):
 
 
 def code_only(text: str) -> str:
-    """Drop strings, character literals, and comments so braces can be counted."""
-    if text.lstrip().startswith("\\\\"):
-        return ""
-    without_strings = CHAR.sub("' '", STRING.sub('""', text))
-    return without_strings.split("//", 1)[0]
+    """Drop strings, character literals, multiline string lines, and comments
+    so braces can be counted."""
+    def blank(match: re.Match[str]) -> str:
+        return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
+
+    return LITERAL_OR_COMMENT.sub(blank, text)
+
+
+def code_part(text: str) -> str:
+    """`text` up to its line comment, if it has one outside a string."""
+    for match in LITERAL_OR_COMMENT.finditer(text):
+        if match.group(0).startswith("//"):
+            return text[: match.start()]
+    return text
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose."""
+    """Every line outside `test` blocks, which use odd arguments on purpose,
+    as Zig counts lines (`zig_text.lines`)."""
     lines: list[Line] = []
     depth = 0
     in_test = False
     opened = False
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(zig_text.lines(text), 1):
         code = code_only(raw)
         if not in_test and TEST_START.match(raw):
             in_test, depth, opened = True, 0, False
@@ -139,19 +170,40 @@ def non_test_lines(path: str, text: str) -> list[Line]:
     return lines
 
 
+def doctor_area_names(text: str) -> list[str]:
+    """The fields of `pub const Area = enum {` in src/core/cli/doctor_areas.zig:
+    one `name,` per line, each with an optional comment, up to the first line
+    that is not a field, such as its first method."""
+    found = DOCTOR_AREA_ENUM.search(text)
+    if found is None:
+        raise ShapeSourceError(f"{DOCTOR_AREAS} no longer declares pub const Area = enum {{...}}")
+    names: list[str] = []
+    for raw in text[found.end():].splitlines():
+        code = code_part(raw).strip()
+        if not code:
+            continue
+        field = DOCTOR_AREA_FIELD.fullmatch(code)
+        if field is None:
+            break
+        names.append(field.group("name"))
+    if not names:
+        raise ShapeSourceError(f"{DOCTOR_AREAS} declares no field in pub const Area = enum {{...}}")
+    return names
+
+
 def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
     """The flag literals a line compares with an argument, in either order or
     through a named constant."""
     flags = [m.group(1) for m in HAND_COMPARE.finditer(text)]
     flags += [m.group(1) for m in HAND_COMPARE_FIRST.finditer(text)]
     for name, flag in constants.items():
-        if re.search(r"(?:eql|startsWith)\(u8,\s*(?:[^,]+,\s*" + name + r"\b|" + name + r"\s*,)", text):
+        if re.search(rf"(?:eql|startsWith)\(u8,{WHITESPACE}*(?:[^,]+,{WHITESPACE}*" + name + rf"\b|" + name + rf"{WHITESPACE}*,)", text):
             flags.append(flag)
     return flags
 
 
 def function_body(lines: list[Line], name: str) -> list[Line]:
-    header = re.compile(rf"^\s*(?:pub\s+)?fn\s+{re.escape(name)}\s*\(")
+    header = re.compile(rf"^{WHITESPACE}*(?:pub{WHITESPACE}+)?fn{WHITESPACE}+{re.escape(name)}{WHITESPACE}*\(")
     for index, line in enumerate(lines):
         if not header.match(line.text):
             continue
@@ -201,7 +253,7 @@ class Checker:
 
     def lines(self, path: str) -> list[Line]:
         if path not in self.cache:
-            self.cache[path] = non_test_lines(path, (self.root / path).read_text())
+            self.cache[path] = non_test_lines(path, zig_text.read(self.root / path))
         return self.cache[path]
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:
@@ -218,12 +270,14 @@ class Checker:
 
     def run(self) -> list[Problem]:
         self.check_env()
+        self.check_env_readers()
         self.check_documented_overrides()
         self.check_flags()
         self.check_parsing()
         self.check_settings()
         self.check_run_options()
         self.check_removal()
+        self.check_doctor_pointers()
         for kind, entries in self.exceptions.items():
             for value in entries:
                 if (kind, value) not in self.used_exceptions:
@@ -233,6 +287,33 @@ class Checker:
                         f'exception {kind} "{value}" no longer matches anything; remove it',
                     )
         return self.problems
+
+    def check_doctor_pointers(self) -> None:
+        """A text that sends the person to fx doctor names the area that
+        finds the problem, because a bare fx doctor checks nothing. Only the
+        report's title, "fx doctor", and its error prefix, "fx doctor:", stand
+        alone."""
+        areas = set(doctor_area_names(zig_text.read(self.root / DOCTOR_AREAS)))
+        for source in sorted((self.root / "src").rglob("*.zig")):
+            path = source.relative_to(self.root).as_posix()
+            if path == DOCTOR_AREAS:
+                continue
+            for line in self.lines(path):
+                for literal in LITERAL_OR_COMMENT.finditer(line.text):
+                    text = literal.group(0)
+                    if text.startswith("//") or text == '"fx doctor"':
+                        continue
+                    for mention in DOCTOR_MENTION.finditer(text):
+                        if mention.group("after") == ":":
+                            continue
+                        if mention.group("after") == " " and mention.group("word") in areas:
+                            continue
+                        self.report(
+                            line,
+                            "doctor",
+                            "a text that sends the person to fx doctor must name an area, such as "
+                            "fx doctor sessions: write it with doctor_areas.Area.command or Area.again",
+                        )
 
     def check_env(self) -> None:
         registered = self.registry.get("env", {})
@@ -287,6 +368,37 @@ class Checker:
                 )
         for name in sorted(external - set(seen_external)):
             self.report(None, "env", f"external_env lists {name}, which src/ no longer reads; remove it")
+
+    def check_env_readers(self) -> None:
+        """Each setting override is read by name once outside tests, in the
+        file its registry entry names as its reader; every other caller asks
+        that reader, so a blank or padded value reads the same everywhere. A
+        read through a variable, not a literal name, is not seen."""
+        reads: dict[str, list[Line]] = {}
+        for source in sorted((self.root / "src").rglob("*.zig")):
+            for line in self.lines(source.relative_to(self.root).as_posix()):
+                for match in ENV_READ.finditer(code_part(line.text)):
+                    reads.setdefault(match.group(1), []).append(line)
+        for name, entry in sorted(self.registry.get("env", {}).items()):
+            reader = entry.get("reader")
+            if entry.get("job") not in JOBS:
+                continue  # check_env reports the job.
+            if entry.get("job") != "setting-override":
+                if reader is not None:
+                    self.report(None, "env", f"{name} names a reader, but only a setting override has one; remove it")
+                continue
+            if not isinstance(reader, str):
+                self.report(None, "env", f"{name} is a setting override; name the file that reads it as its reader")
+                continue
+            found = reads.get(name, [])
+            own = [line for line in found if line.path == reader]
+            for line in found:
+                if line.path != reader:
+                    self.report(line, "env", f"{name} is read here and in its reader {reader}; call the reader, so one rule reads it")
+            if not own:
+                self.report(None, "env", f"{name}'s reader {reader} does not read it by name")
+            for line in own[1:]:
+                self.report(line, "env", f"{reader} reads {name} more than once; read it in one function and call that")
 
     def check_documented_overrides(self) -> None:
         """fx config list shows the variables env_settings.collect reads as the
@@ -475,10 +587,10 @@ class Checker:
         """A spelling that warns it stops working at a release is named by
         old_spelling_removal; once fx reaches that version it must be gone. With
         no such constant, no spelling is scheduled, so there is nothing to check."""
-        command_specs = (self.root / COMMAND_SPECS).read_text()
+        command_specs = zig_text.read(self.root / COMMAND_SPECS)
         if OLD_SPELLING_REMOVAL.search(command_specs) is None:
             return
-        version = version_tuple(VERSION, (self.root / MAIN).read_text(), MAIN)
+        version = version_tuple(VERSION, zig_text.read(self.root / VERSION_FILE), VERSION_FILE)
         removal = version_tuple(OLD_SPELLING_REMOVAL, command_specs, COMMAND_SPECS)
         if version >= removal:
             shown = ".".join(str(part) for part in removal)
@@ -522,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         problems = Checker(args.root).run()
     except (OSError, ValueError, ShapeSourceError) as err:
-        print(f"check_cli_shape: {err}", file=sys.stderr)
+        show_error("check_cli_shape", err)
         return 2
     for problem in problems:
         print(problem.render())

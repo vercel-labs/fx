@@ -1,6 +1,6 @@
 #!/bin/sh
 # Model-check a request's connection open racing Esc and the setup deadline
-# (OpenCancel.tla; src/gateway/open_job.zig and OpenJob in
+# (OpenCancel.tla; src/core/shared/open_job.zig and OpenJob in
 # src/gateway/client.zig) with TLC and require each config's expected verdict.
 #
 # open-cancel.cfg is the design and must pass. open-cancel-today.cfg is fx
@@ -23,7 +23,8 @@
 #   ./check.sh open-cancel open-cancel-mutation-not-atomic
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 OpenCancel open-cancel -

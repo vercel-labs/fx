@@ -7,10 +7,13 @@
 //! `tests/tla/usage/UsageModel.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
+const google = @import("google.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -68,12 +71,19 @@ pub const Grok = struct {
     value: grok.Usage,
 };
 
+/// A Google AI Ultra plan's monthly allowance, from a fetch that started at `at_ms`.
+pub const Google = struct {
+    at_ms: i64,
+    value: google.Usage,
+};
+
 pub const Entry = struct {
     today: ?Today = null,
     finished: ?Finished = null,
     budget: ?Budget = null,
     codex: ?Codex = null,
     grok: ?Grok = null,
+    google: ?Google = null,
 };
 
 /// An entry and the arena that owns its slices.
@@ -103,6 +113,7 @@ pub fn merge(stored: Entry, fetched: Entry, now_ms: i64) Entry {
         .budget = notAfter(Budget, stored.budget, now_ms),
         .codex = notAfter(Codex, stored.codex, now_ms),
         .grok = notAfter(Grok, stored.grok, now_ms),
+        .google = notAfter(Google, stored.google, now_ms),
     };
     return .{
         .today = newer(Today, s.today, fetched.today, todayKey),
@@ -110,10 +121,11 @@ pub fn merge(stored: Entry, fetched: Entry, now_ms: i64) Entry {
         .budget = newer(Budget, s.budget, fetched.budget, budgetKey),
         .codex = mergeCodex(s.codex, fetched.codex),
         .grok = mergeGrok(s.grok, fetched.grok),
+        .google = newer(Google, s.google, fetched.google, googleKey),
     };
 }
 
-fn finishedBy(part: ?Finished, now_ms: i64) ?Finished {
+pub fn finishedBy(part: ?Finished, now_ms: i64) ?Finished {
     const f = part orelse return null;
     return if (f.day > report.utcDay(now_ms)) null else f;
 }
@@ -134,6 +146,10 @@ fn mergeGrok(stored: ?Grok, fetched: ?Grok) ?Grok {
 }
 
 fn grokKey(g: Grok) i64 {
+    return g.at_ms;
+}
+
+fn googleKey(g: Google) i64 {
     return g.at_ms;
 }
 
@@ -178,6 +194,7 @@ const Wire = struct {
     budget: ?Budget = null,
     codex: ?Codex = null,
     grok: ?Grok = null,
+    google: ?Google = null,
 };
 
 pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
@@ -191,6 +208,7 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
         .budget = entry.budget,
         .codex = entry.codex,
         .grok = entry.grok,
+        .google = entry.google,
     }, .{}, &out.writer);
     return out.toOwnedSlice();
 }
@@ -200,24 +218,34 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
 /// string, so `bytes` may be freed right after.
 pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
+    // `encode` writes every text, from a provider's JSON or a hex digest, as
+    // a JSON string, so one saved as an array of numbers is not fx's.
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
         arena.deinit();
         return null;
     };
+    const decoded: Entry = .{
+        .today = wire.today,
+        .finished = wire.finished,
+        .budget = wire.budget,
+        .codex = wire.codex,
+        .grok = wire.grok,
+        .google = wire.google,
+    };
     if (wire.schema_version != schema_version or
         !std.mem.eql(u8, wire.identity, &identity) or
-        !validEntry(.{ .today = wire.today, .finished = wire.finished, .budget = wire.budget, .codex = wire.codex, .grok = wire.grok }))
+        !validEntry(decoded))
     {
         arena.deinit();
         return null;
     }
-    return .{ .arena = arena, .entry = .{ .today = wire.today, .finished = wire.finished, .budget = wire.budget, .codex = wire.codex, .grok = wire.grok } };
+    return .{ .arena = arena, .entry = decoded };
 }
 
 fn validRows(rows: []const report.ModelRow) bool {
     if (rows.len > report.max_models) return false;
     for (rows) |row| {
-        if (row.model.len == 0 or row.model.len > 256) return false;
+        if (row.model.len == 0 or row.model.len > durable_model.max_bytes) return false;
         if (!row.totals.valid()) return false;
     }
     return true;
@@ -233,11 +261,12 @@ fn validEntry(entry: Entry) bool {
     if (entry.budget) |b| if (!validMoney(b.value.limit) or !validMoney(b.value.spent)) return false;
     if (entry.codex) |c| if (!c.value.valid()) return false;
     if (entry.grok) |g| if (!g.value.valid()) return false;
+    if (entry.google) |g| if (!g.value.valid()) return false;
     return true;
 }
 
 fn fileName(buf: *[80]u8, identity: Identity, suffix: []const u8) []const u8 {
-    return std.mem.print(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
+    return fmt_rt.bufPrint(buf, "{s}{s}", .{ &identity, suffix }) catch unreachable;
 }
 
 /// Reads the stored entry for `identity` from `fx_dir` (`~/.fx`), or null.
@@ -308,6 +337,57 @@ fn oneRow(comptime cost: f64) []const report.ModelRow {
     return &.{.{ .model = "anthropic/claude-opus-5.5", .totals = .{ .request_count = 2, .total_cost = cost } }};
 }
 
+/// The most bytes of a cache file the fuzz test reads. A longer one reads as empty.
+const fuzz_input_buffer_bytes = 8192;
+
+/// A fuzzed cache file: it decodes or reads as absent, and an entry that
+/// decodes encodes, with every text a JSON string, to bytes that decode to
+/// the same entry.
+fn fuzzDecode(_: void, smith: *testing.Smith) !void {
+    var buffer: [fuzz_input_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const id: Identity = @splat('a');
+    var decoded = decode(testing.allocator, id, buffer[0..len]) orelse return;
+    defer decoded.deinit();
+    const saved = try encode(testing.allocator, id, decoded.entry);
+    defer testing.allocator.free(saved);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    _ = try json_decode.text_only.parseFromSliceLeaky(Wire, scratch.allocator(), saved, .{});
+    var again = decode(testing.allocator, id, saved) orelse return error.TestUnexpectedResult;
+    defer again.deinit();
+    try testing.expectEqualDeep(decoded.entry, again.entry);
+    const resaved = try encode(testing.allocator, id, again.entry);
+    defer testing.allocator.free(resaved);
+    try testing.expectEqualStrings(saved, resaved);
+}
+
+test "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same" {
+    const head = "{\"schema_version\":2,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
+    const row = "{\"model\":\"google/gemini-3-pro\",\"totals\":{\"request_count\":2,\"total_cost\":1.5}}";
+    try testing.fuzz({}, fuzzDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            head ++ "}",
+            head ++ ",\"today\":{\"day\":20737,\"at_ms\":9,\"models\":[" ++ row ++ "]},\"budget\":{\"at_ms\":7,\"value\":{\"limit\":100,\"spent\":2.5,\"period\":\"weekly\"}}}",
+            head ++ ",\"finished\":{\"day\":20736,\"at_ms\":8,\"days_7\":[" ++ row ++ "],\"month\":[" ++ row ++ "," ++ row ++ "]}}",
+            // A model's name as an array of its bytes, and one that is not
+            // UTF-8, which `encode` never writes.
+            head ++ ",\"today\":{\"day\":1,\"at_ms\":1,\"models\":[{\"model\":[97],\"totals\":{}}]}}",
+            head ++ ",\"today\":{\"day\":1,\"at_ms\":1,\"models\":[{\"model\":[255],\"totals\":{}}]}}",
+            // Another schema, and a budget that is not a number of dollars.
+            "{\"schema_version\":1,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+            head ++ ",\"budget\":{\"at_ms\":7,\"value\":{\"limit\":-1,\"spent\":2.5,\"period\":\"weekly\"}}}",
+            head ++ ",\"google\":{\"at_ms\":4,\"value\":{\"remaining_percent\":94.9,\"used_percent\":5.1,\"reset_time\":\"2027-01-01T08:00:00Z\",\"models\":[{\"model_id\":\"gemini-4-neon\",\"used_percent\":70}]}}}",
+        }) ++ @import("fuzz_corpus").usage_cache.*),
+    });
+}
+
+test "every saved input of the usage_cache fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").usage_cache, fuzz_input_buffer_bytes);
+}
+
 test "merge keeps the newer part of each half" {
     const old: Entry = .{
         .today = .{ .day = 10, .at_ms = 200, .models = oneRow(2) },
@@ -323,6 +403,64 @@ test "merge keeps the newer part of each half" {
     try testing.expectEqual(@as(f64, 3), fresh.today.?.models[0].totals.total_cost);
     try testing.expectEqual(@as(i64, 10), fresh.finished.?.day);
     try testing.expectEqual(@as(f64, 5), fresh.budget.?.value.spent);
+}
+
+test "usage cache decodes a model name of 300 and 1024 bytes" {
+    const id = identityOf(.api_key, "k", "");
+    inline for (.{ 300, 1024 }) |len| {
+        const name = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(name);
+        @memset(name, 'm');
+        const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+        const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = &rows } };
+        const bytes = try encode(testing.allocator, id, entry);
+        defer testing.allocator.free(bytes);
+        var decoded = decode(testing.allocator, id, bytes) orelse return error.TestUnexpectedResult;
+        defer decoded.deinit();
+        try testing.expectEqual(@as(usize, len), decoded.entry.today.?.models[0].model.len);
+        var owned = try own(testing.allocator, id, entry);
+        owned.deinit();
+    }
+}
+
+test "usage cache refuses a model name of 1025 bytes" {
+    const id = identityOf(.api_key, "k", "");
+    const name = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(name);
+    @memset(name, 'm');
+    const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = &rows } };
+    try testing.expectError(error.InvalidCache, own(testing.allocator, id, entry));
+    const bytes = try encode(testing.allocator, id, entry);
+    defer testing.allocator.free(bytes);
+    try testing.expect(decode(testing.allocator, id, bytes) == null);
+}
+
+test "usage cache store keeps a model name of 300 and 1024 bytes and refuses 1025" {
+    const io = testing.io;
+    const id = identityOf(.api_key, "k", "");
+    inline for (.{ 300, 1024 }) |len| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const name = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(name);
+        @memset(name, 'm');
+        const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+        var stored = try store(testing.allocator, io, tmp.dir, id, .{
+            .today = .{ .day = 5, .at_ms = 600, .models = &rows },
+        }, test_now, null);
+        defer stored.deinit();
+        try testing.expectEqual(@as(usize, len), stored.entry.today.?.models[0].model.len);
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const too_long = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(too_long);
+    @memset(too_long, 'm');
+    const rows = [_]report.ModelRow{.{ .model = too_long, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+    try testing.expectError(error.InvalidCache, store(testing.allocator, io, tmp.dir, id, .{
+        .today = .{ .day = 5, .at_ms = 600, .models = &rows },
+    }, test_now, null));
 }
 
 test "the cache file round-trips and rejects other identities" {
@@ -343,6 +481,30 @@ test "the cache file round-trips and rejects other identities" {
     try testing.expect(decode(testing.allocator, b, bytes) == null);
     try testing.expect(decode(testing.allocator, a, "{\"schema_version\":2}") == null);
     try testing.expect(decode(testing.allocator, a, "garbage") == null);
+}
+
+test "the cache file reads its text only from JSON strings" {
+    const alloc = testing.allocator;
+    const id = identityOf(.api_key, "k", "");
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = oneRow(1.5) } };
+    const bytes = try encode(alloc, id, entry);
+    defer alloc.free(bytes);
+    var decoded = decode(alloc, id, bytes).?;
+    decoded.deinit();
+    // The identity and a model's name as arrays of their bytes, which
+    // `encode` never writes.
+    for ([_][]const u8{ &id, oneRow(1.5)[0].model }) |text| {
+        const quoted = try std.mem.concat(alloc, u8, &.{ "\"", text, "\"" });
+        defer alloc.free(quoted);
+        var numbers: std.Io.Writer.Allocating = .init(alloc);
+        defer numbers.deinit();
+        for (text, 0..) |byte, index| try numbers.writer.print("{s}{d}", .{ if (index == 0) "[" else ",", byte });
+        try numbers.writer.writeByte(']');
+        const saved = try std.mem.replaceOwned(u8, alloc, bytes, quoted, numbers.written());
+        defer alloc.free(saved);
+        try testing.expect(!std.mem.eql(u8, saved, bytes));
+        try testing.expect(decode(alloc, id, saved) == null);
+    }
 }
 
 test "a decoded entry outlives the bytes it came from" {
@@ -513,10 +675,17 @@ test "decode reads every cache file exactly as std.json does" {
         \\"onDemandCap":{"val":5000},"onDemandUsed":{"val":300},"prepaidBalance":{"val":1250},
         \\"productUsage":[{"product":"PRODUCT_GROK_BUILD","usagePercent":61.2},{"product":"PRODUCT_CHAT"}]}}
     ;
+    const google_body =
+        \\{"remainingPercentage":94.9,"resetTime":"2027-01-01T08:00:00Z",
+        \\"modelUsages":[{"modelId":"gemini-4-hydrogen","usedPercentage":30.0},
+        \\{"modelId":"gemini-4-neon","usedPercentage":70.0}]}
+    ;
     var codex_usage = try codex.parse(testing.allocator, codex_body, 1_791_752_000_000);
     defer codex_usage.deinit();
     var grok_usage = try grok.parseBilling(testing.allocator, grok_body);
     defer grok_usage.deinit();
+    var google_usage = try google.parse(testing.allocator, google_body);
+    defer google_usage.deinit();
     const id = identityOf(.member, "acct_1", "team_1");
     const bytes = try encode(testing.allocator, id, .{
         .today = .{ .day = 20737, .at_ms = 9, .models = oneRow(1.5) },
@@ -524,6 +693,7 @@ test "decode reads every cache file exactly as std.json does" {
         .budget = .{ .at_ms = 7, .value = .{ .limit = 100, .spent = 2.5, .period = .weekly } },
         .codex = .{ .at_ms = 6, .value = codex_usage.usage },
         .grok = .{ .at_ms = 5, .value = grok_usage.usage },
+        .google = .{ .at_ms = 4, .value = google_usage.usage },
     });
     defer testing.allocator.free(bytes);
     try expectSameWire(bytes);
