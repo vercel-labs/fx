@@ -74,7 +74,7 @@ Run the tests that cover your change, build fx, and then use `./zig-out/bin/fx` 
 ```bash
 zig fmt src/
 zig build -Doptimize=ReleaseSafe
-python3 scripts/check_stable.py --run zig-out/bin/fx
+python3 -m scripts.check_stable --run zig-out/bin/fx
 zig build test
 zig build -Dupdate-channel=dev
 cd tests/e2e

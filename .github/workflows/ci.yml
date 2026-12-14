@@ -576,7 +576,7 @@ jobs:
       - name: Check stable feature set
         run: |
           zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
-          python3 scripts/check_stable.py --run zig-out/stable/bin/fx
+          python3 -m scripts.check_stable --run zig-out/stable/bin/fx
 
       - name: Share the binary with E2E jobs
         uses: actions/upload-artifact@v4

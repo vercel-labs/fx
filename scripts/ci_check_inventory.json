@@ -1170,7 +1170,7 @@
         "Build & Test",
         "E2E (deterministic)"
       ],
-      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable\npython3 scripts/check_stable.py --run zig-out/stable/bin/fx"
+      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable\npython3 -m scripts.check_stable --run zig-out/stable/bin/fx"
     },
     {
       "job": "ci-need",
