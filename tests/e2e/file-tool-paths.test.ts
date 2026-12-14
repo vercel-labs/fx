@@ -1987,6 +1987,36 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "glob_files, edit_file, and write_file refuse a field they do not take before they act",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "old old\n");
+        for (const name of ["a.py", "b.py", "c.py"]) writeFileSync(join(root.workspace, name), "\n");
+        const outputs = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
+          { name: "glob_files", input: { pattern: "*.py", mode: null } },
+        ]);
+        expect(outputs.slice(0, 3)).toEqual([
+          'glob_files has no field "head_limit"; its fields are pattern, path, mode',
+          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'write_file has no field "mode"; its fields are path, content',
+        ]);
+        // Nothing ran: the file keeps both words and no file was made.
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
+        expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
+        // A null asks for nothing, so the search still runs.
+        expect(outputs[3]).toContain("a.py");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();

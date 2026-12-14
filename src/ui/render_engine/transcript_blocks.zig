@@ -409,6 +409,9 @@ pub const TranscriptEntry = union(enum) {
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
         tail_trimmed: bool = false,
+        /// The trimmed rows an empty trimmed row stands for on a Ctrl+O page:
+        /// its own and those of the rows compacted into it.
+        trimmed_rows: u32 = 0,
         turn_recap: TurnRecap = .uncomputed,
     };
 
@@ -9564,7 +9567,7 @@ test "renderEntriesToBytes keeps a semantic table as its own assistant entry" {
     try std.testing.expect(std.mem.find(u8, out, "Name").? < std.mem.find(u8, out, "After table.").?);
 }
 
-test "renderTableForTranscript reasserts bold after an inline strong header span" {
+test "renderTableForTranscript draws an inline strong header span in the header's own bold" {
     const alloc = std.testing.allocator;
     var table = try assistant_presentation.parseTablePayload(
         alloc,
@@ -9579,7 +9582,7 @@ test "renderTableForTranscript reasserts bold after an inline strong header span
     try std.testing.expect(std.mem.find(
         u8,
         out,
-        "\x1b[1mprefix \x1b[1mstrong\x1b[22m\x1b[1m suffix\x1b[22m",
+        "\x1b[1mprefix strong suffix\x1b[22m",
     ) != null);
 }
 

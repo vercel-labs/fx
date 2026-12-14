@@ -468,7 +468,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/auth/browser_callback.zig", "expectResetPreconnectSurvives"),
     ("src/core/auth/google_oauth.zig", "concurrentRefreshCase"),
     ("src/core/auth/login_flow.zig", "start"),
-    ("src/core/auth/login_flow.zig", "startPreparedWithMode"),
     ("src/core/cli/doctor_probes.zig", "arm"),
     ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
     ("src/core/execution/managed_execution.zig", "admitCaptured"),
@@ -622,6 +621,9 @@ ACTS = (
     r"Allocator",
 )
 
+# What Zig allows between `pub` and `fn`.
+FN_QUALIFIERS = r'(?:(?:inline|noinline|export|extern(?:\s+"[^"\n]*")?)\s+)*'
+
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | TargetPickScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
@@ -744,6 +746,33 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/workspace/grep_search.zig", "runGitForTest"),
                 ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
             ),
+        ),
+    ),
+    "live-steering": (
+        FrontDoor("src/core/live_steering", "live_steering.zig", "Only src/core/live_steering/live_steering.zig may be imported from outside the live steering module:"),
+        OwnImports("src/core/live_steering", "The live steering module may import only std and its own files:"),
+        Scan("src/core/live_steering", ACTS, "The live steering module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
+        Scan(
+            ("src/core/live_steering/live_steering.zig",),
+            (
+                # A second operation: any public function but State.step.
+                rf"\bpub\s+{FN_QUALIFIERS}fn\s+(?!step\s*\()",
+                # A re-export: a public constant whose value is an import, a
+                # name in another namespace, or a function under another name,
+                # such as `pub const decide = State.step;`.
+                r"\bpub\s+const\s+\w+\s*(?::[^=]*)?=\s*&?\s*(?:@import\b|[a-z_]\w*\s*\.|(?:[A-Z]\w*\s*\.\s*)+[a-z_]\w*\s*;)",
+            ),
+            "State.step is the only operation of the live steering module, so every host decides each event the same way "
+            "(RULES.md R1.4, R1.7). Keep other functions private, and declare public types and constants in "
+            "live_steering.zig itself rather than re-exporting them:",
+        ),
+        Scan(
+            "src/core/live_steering",
+            # A method of a type: zig fmt indents every declaration inside one.
+            (rf"^\s+pub\s+{FN_QUALIFIERS}fn\b",),
+            "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
+            "method there would be a second operation. Give the front door a top-level function instead:",
+            allowed=("src/core/live_steering/live_steering.zig",),
         ),
     ),
     "mods-store": (
@@ -1183,15 +1212,17 @@ class Tree:
 
     def listing(self, *pathspecs: str) -> list[str]:
         """Every name git lists for `pathspecs`, tracked or untracked but not
-        ignored, as git writes it, and nothing read from the disk. The check
-        runs git only here, on this tree alone (`clean_git`): a variable such
-        as GIT_LITERAL_PATHSPECS or GIT_DIR, or a personal ignore file, would
-        make git list other files or none, and the check pass on them."""
+        ignored by a committed .gitignore, as git writes it, and nothing read
+        from the disk. The check runs git only here, on this tree alone
+        (`clean_git`): a variable such as GIT_LITERAL_PATHSPECS or GIT_DIR, or
+        a personal ignore file, such as the clone's own .git/info/exclude,
+        would make git list other files or none, and the check pass on
+        them."""
         if pathspecs in self.listings:
             return self.listings[pathspecs]
         try:
             result = child_process.run(
-                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs),
+                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-per-directory=.gitignore", "--", *pathspecs),
                 timeout_s=GIT_SECONDS,
                 env=clean_git_environment(),
             )

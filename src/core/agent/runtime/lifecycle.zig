@@ -59,6 +59,7 @@ pub const PostTurnEndCheckpoint = struct {
     turn_id: u64,
     outcome: types.TurnPresentationOutcome,
     provider_disposition: ?types.ProviderCompletionDisposition,
+    opened_by_monitor: bool = false,
 };
 
 pub const AttentionRequiredCheckpoint = struct {
@@ -410,6 +411,7 @@ pub fn dispatchPostTurnEndCheckpoint(
         },
         .outcome = checkpoint.outcome,
         .provider_disposition = checkpoint.provider_disposition,
+        .opened_by_monitor = checkpoint.opened_by_monitor,
     });
 }
 

@@ -38,6 +38,7 @@ const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
@@ -90,11 +91,43 @@ const FrameAttemptResult = struct {
     yolo_warning_visible: bool = false,
     pending_prompt_presented: bool = false,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
+    /// What this frame showed of an approval, inline or on its own screen,
+    /// recorded once it commits (`noteApprovalOnTerminal`).
+    approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
 
     fn is_committed(self: FrameAttemptResult) bool {
         return self.shadow_state.is_committed();
     }
 };
+
+/// What an inline frame showed of `approval`, or null when the footer could
+/// not hold the whole panel. Inline is chosen only when the panel fits, so a
+/// footer band at its natural height shows the command, or the request, whole.
+fn inlineApprovalReceipt(
+    approval: ?approval_prompt.Projection,
+    layout: types.Layout,
+    footer_shown: bool,
+    footer_band: render_engine.paint_plan.FrameBand,
+    footer_natural_rows: ?u16,
+) ?interaction_state.ApprovalScreenCommit {
+    const shown = approval orelse return null;
+    if (!footer_shown or shown.request.file != null) return null;
+    const natural_rows = footer_natural_rows orelse return null;
+    if (footer_band.isEmpty() or footer_band.bottom < footer_band.top) return null;
+    if (footer_band.bottom - footer_band.top + 1 < natural_rows) return null;
+    const labels_whole = approval_ui.approvalChoiceLabelsWhole(shown, layout.cols);
+    return .{
+        .request_id = shown.request.id,
+        .rows = layout.rows,
+        .cols = layout.cols,
+        .identity_visible = true,
+        .all_decision_controls_visible = labels_whole[0] and labels_whole[1] and labels_whole[2],
+        .changed_or_notice_visible = false,
+        .document_scrollable = false,
+        .choice_index = shown.choice_index,
+        .choice_labels_whole = labels_whole,
+    };
+}
 
 const InlineRenderReconciliation = struct {
     alternate_screen_owns_rendering: bool = false,
@@ -1160,10 +1193,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     "",
                 .auth_picker = app.auth.pickerView(),
-                .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
-                else
-                    false,
+                .auth_picker_during_turn = app_auth_runtime.Runtime(App).signInPickerShowsDuringTurn(app, agent),
                 .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
@@ -1397,6 +1427,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 shell_runtime.ResizeFrameCommit.none;
             const attempted = attemptRequestedFrame(app, agent, snapshot) catch |err| {
+                noteApprovalOnTerminal(app, null);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
                     _ = app_lifecycle.closeFullTranscriptIfActive(
@@ -1443,6 +1474,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (!result.is_committed()) {
+                noteApprovalOnTerminal(app, null);
                 input_completion_runtime.CompletionRuntime(App).distrustFilePicker(app);
                 render_requests.resetInputPendingAbortStreak();
                 attempt.restore();
@@ -1485,6 +1517,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
             }
+            noteApprovalOnTerminal(app, result.approval_receipt);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {
                     App.notePendingFrameCommitted(app, agent);
@@ -1526,6 +1559,22 @@ pub fn Runtime(comptime App: type) type {
                     render_requests.animation_next_deadline_ms,
                 },
             );
+        }
+
+        /// Records what the terminal now shows of an approval: what a frame
+        /// that reached it showed, or nothing after a frame that drew none,
+        /// such as the agent list over it, or a write that may have reached
+        /// it in part. Only a yes's check reads it
+        /// (`approval_readiness.screenCommitSupportsAffirmative`). A frame
+        /// stopped for input before it wrote leaves the terminal, and this,
+        /// as it was.
+        fn noteApprovalOnTerminal(app: *App, receipt: ?interaction_state.ApprovalScreenCommit) void {
+            if (comptime !@hasField(App, "approval_screen")) return;
+            if (receipt) |shown| {
+                app.approval_screen.recordScreenCommit(shown.request_id, shown);
+            } else {
+                app.approval_screen.invalidateScreenCommit();
+            }
         }
 
         fn attemptRequestedFrame(
@@ -2349,6 +2398,16 @@ pub fn Runtime(comptime App: type) type {
                 // The committed pending UI permits adoption even when its preview
                 // would overwrite the flow endpoint. Adoption writes the real card.
                 .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                .approval_receipt = if (result.is_committed())
+                    inlineApprovalReceipt(
+                        visible_approval,
+                        app.shell.layout,
+                        presentation_commits_transcript and !presentation_shell.fullTranscriptActive(),
+                        footer_frame.paint.footer_band,
+                        if (footer_measurement) |*measurement| measurement.frameLayoutMeasurement().natural_rows else null,
+                    )
+                else
+                    null,
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
                     footer_measurement.?.picker_kind == .file and footer_measurement.?.picker_rows > 0)
@@ -2370,7 +2429,6 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.layout,
                 app.approval_screen.screen_commit,
             );
-            app.approval_screen.invalidateScreenCommit();
             app_lifecycle.enterApprovalScreen(
                 &app.terminal,
                 &app.shell,
@@ -2434,15 +2492,6 @@ pub fn Runtime(comptime App: type) type {
             };
             app_lifecycle.feedLifecycleShadow(&app.shell, screen.bytes);
 
-            app.approval_screen.recordScreenCommit(request.id, .{
-                .request_id = request.id,
-                .rows = app.shell.layout.rows,
-                .cols = app.shell.layout.cols,
-                .file_identity_visible = screen.file_identity_visible,
-                .all_decision_controls_visible = screen.all_decision_controls_visible,
-                .changed_or_notice_visible = screen.changed_or_notice_visible,
-                .document_scrollable = screen.document_scrollable,
-            });
             app.shell.ui_observer.observeAlternateScreen(app.alloc, .{
                 .request_id = request.id,
                 .rows = app.shell.layout.rows,
@@ -2458,6 +2507,17 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .shadow_state = .committed,
                 .animation_visible = false,
+                .approval_receipt = .{
+                    .request_id = request.id,
+                    .rows = app.shell.layout.rows,
+                    .cols = app.shell.layout.cols,
+                    .identity_visible = screen.file_identity_visible or screen.command_identity_visible,
+                    .all_decision_controls_visible = screen.all_decision_controls_visible,
+                    .changed_or_notice_visible = screen.changed_or_notice_visible,
+                    .document_scrollable = screen.document_scrollable,
+                    .choice_index = approval.choice_index,
+                    .choice_labels_whole = screen.choice_labels_whole,
+                },
             };
         }
 
@@ -5503,6 +5563,8 @@ const CoordinatorFaultTestApp = struct {
     animation_visible: bool = false,
     notification_flushes: usize = 0,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
+    approval_screen: interaction_state.ApprovalScreenState = .{},
+    approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
     last_snapshot: ?render_request.AttemptSnapshot = null,
 
     pub fn flushNotifications(self: *CoordinatorFaultTestApp) void {
@@ -5529,6 +5591,7 @@ const CoordinatorFaultTestApp = struct {
                     .shadow_state = .committed,
                     .animation_visible = self.animation_visible,
                     .file_picker_receipt = self.file_picker_receipt,
+                    .approval_receipt = self.approval_receipt,
                 };
             },
             .preparation_error => error.TestPreparationFailure,
@@ -5576,6 +5639,42 @@ test "file picker receipt aborts preserve authority and uncertain writes revoke 
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
         try std.testing.expect(picker.draft.file_completion.prepared == null);
         try std.testing.expectEqualStrings("file.txt", picker.draft.file_completion.selected(0).?.path);
+    }
+}
+
+fn approvalCommitForTest(request_id: u64) interaction_state.ApprovalScreenCommit {
+    return .{
+        .request_id = request_id,
+        .rows = 24,
+        .cols = 80,
+        .identity_visible = true,
+        .all_decision_controls_visible = true,
+        .changed_or_notice_visible = false,
+        .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
+    };
+}
+
+// From #6337's deep review (FXC-4655): the shown approval is what the
+// terminal holds now. A frame that drew no approval, such as the agent
+// list over it, or a write that may have reached the terminal in part,
+// takes it away; a frame stopped for input before it wrote leaves it.
+test "an approval stays shown only until a frame that does not show it reaches the terminal" {
+    for ([_]CoordinatorFault{ .committed, .preparation_error, .input_pending, .terminal_partial_write, .shadow_feed_failed }) |fault| {
+        var app: CoordinatorFaultTestApp = .{};
+        app.approval_receipt = approvalCommitForTest(7);
+        app.shell.render_requests.request(.modal);
+        try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
+        try std.testing.expectEqual(@as(u64, 7), app.approval_screen.screen_commit.?.request_id);
+
+        app.approval_receipt = null;
+        app.fault = fault;
+        app.shell.render_requests.request(.footer);
+        if (fault == .preparation_error) {
+            try std.testing.expectError(error.TestPreparationFailure, Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent()));
+        } else try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
+        try std.testing.expectEqual(fault == .input_pending, app.approval_screen.screen_commit != null);
     }
 }
 
@@ -9009,7 +9108,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(!app.approval_screen.screen_commit.?.document_scrollable);
     try std.testing.expect(app.terminal.alternate_mouse_tracking_active);
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9024,7 +9123,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(resized_len > first_len);
     try std.testing.expectEqual(@as(u16, 80), app.shell.shadow_vt.?.cols);
     try std.testing.expectEqual(@as(u16, 20), app.shell.shadow_vt.?.rows);
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9038,7 +9137,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     ));
     try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     app.shell.render_requests.request(.modal);
-    try std.testing.expect(!approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(!approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9048,7 +9147,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
 
     try std.testing.expect((try file.length(io_mod.getIo())) > resized_len);
     try std.testing.expect(!app.shell.render_requests.hasPending());
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9158,6 +9257,53 @@ test "core.app_render_runtime restores file review before rendering a generic ap
         @as(usize, 1),
         std.mem.count(u8, terminal_bytes, "\x1b[?1049l"),
     );
+}
+
+// From #6337's deep review (FXC-4655): a frame that stops for a key before
+// it writes leaves the terminal as it was, so the approval it showed stays
+// shown and that key can still answer it.
+test "a frame stopped for input before it writes keeps an inline approval shown" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "inline-approval-input-pending.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{
+                .rows = 24,
+                .cols = 96,
+                .content_bottom = 20,
+                .divider_top_row = 21,
+                .input_row = 22,
+                .divider_bottom_row = 23,
+                .hint_row = 24,
+            },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
+        .id = 42,
+        .label = "web_search latest Zig release",
+    }));
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(@as(u64, 42), app.approval_screen.screen_commit.?.request_id);
+
+    const byte = [_]u8{'x'};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(app.idle_input[1], &byte, 1));
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 1), app.shell.render_requests.consecutive_input_pending_aborts);
+    try std.testing.expectEqual(@as(u64, 42), app.approval_screen.screen_commit.?.request_id);
 }
 
 test "core.app_render_runtime generic approval exits the full transcript screen before rendering inline" {
@@ -9355,7 +9501,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(!app.shell.fullTranscriptActive());
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -10162,10 +10308,12 @@ test "approval screen clear decision rebuilds first request replacements and res
         .request_id = request_a.id,
         .rows = layout.rows,
         .cols = layout.cols,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = false,
         .changed_or_notice_visible = false,
         .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(false),
     };
 
     try std.testing.expect(approvalScreenNeedsClear(false, request_a, layout, commit));
@@ -10252,4 +10400,36 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
     try std.testing.expect(try coordinatorRowHasText(terminal, 1));
     try std.testing.expect(try coordinatorGridContains(terminal, "WRAPPED_TAIL"));
     try std.testing.expect(try coordinatorGridContains(terminal, "run /login"));
+}
+
+test "an inline approval counts as shown only when its frame held the whole footer" {
+    const alloc = std.testing.allocator;
+    var prompt = approval_prompt.ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{
+        .id = 9,
+        .label = "shell.run touch inline-receipt",
+        .command = "touch inline-receipt",
+    }));
+    const wide: types.Layout = .{ .rows = 24, .cols = 80, .content_bottom = 12, .divider_top_row = 13, .input_row = 14, .divider_bottom_row = 15, .hint_row = 16 };
+    const band: render_engine.paint_plan.FrameBand = .{ .top = 13, .bottom = 24, .owner = .footer };
+
+    const receipt = inlineApprovalReceipt(prompt.projection(), wide, true, band, 12).?;
+    try std.testing.expectEqual(@as(u64, 9), receipt.request_id);
+    try std.testing.expect(receipt.identity_visible);
+    try std.testing.expectEqual([3]bool{ true, true, true }, receipt.choice_labels_whole);
+    try std.testing.expectEqual(@as(u8, 0), receipt.choice_index);
+
+    // A footer band shorter than the footer's own rows cut some of the panel.
+    try std.testing.expect(inlineApprovalReceipt(prompt.projection(), wide, true, band, 13) == null);
+    // A frame the footer was not on, such as the full transcript, showed none of it.
+    try std.testing.expect(inlineApprovalReceipt(prompt.projection(), wide, false, band, 12) == null);
+    try std.testing.expect(inlineApprovalReceipt(null, wide, true, band, 12) == null);
+
+    // A narrow pane cuts the second choice's label, which states its scope.
+    var narrow = wide;
+    narrow.cols = 40;
+    const cut = inlineApprovalReceipt(prompt.projection(), narrow, true, band, 12).?;
+    try std.testing.expectEqual([3]bool{ true, false, true }, cut.choice_labels_whole);
+    try std.testing.expect(!cut.all_decision_controls_visible);
 }
