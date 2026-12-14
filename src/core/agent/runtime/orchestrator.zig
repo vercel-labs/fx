@@ -8038,6 +8038,39 @@ test "size rejections retry with fewer images only while images remain" {
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
 }
 
+// Keep job.prompt unchanged for history, hooks, language detection and permission review.
+fn modelPromptText(arena: Allocator, origin: runtime_config.TurnOrigin, job: QueuedPrompt) Allocator.Error![]const u8 {
+    if (!job.agent_settings.respond_style_short or origin != .root or job.author != .user or
+        job.mail != .none or job.prompt.len == 0) return job.prompt;
+    return std.mem.concat(arena, u8, &.{ job.prompt, "\n\nrespond simply" });
+}
+
+test "short response style projects only the current human prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var job: QueuedPrompt = .{
+        .author = .user,
+        .prompt = @constCast("Résumé"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    try std.testing.expectEqualStrings("Résumé", try modelPromptText(arena, .root, job));
+    job.agent_settings.respond_style_short = true;
+    try std.testing.expectEqualStrings("Résumé\n\nrespond simply", try modelPromptText(arena, .root, job));
+    try std.testing.expectEqualStrings("Résumé", job.prompt);
+    try std.testing.expectEqualStrings("Résumé", try modelPromptText(arena, .subagent, job));
+    job.author = .child;
+    try std.testing.expectEqualStrings("Résumé", try modelPromptText(arena, .root, job));
+    job.author = .user;
+    job.prompt = @constCast("");
+    try std.testing.expectEqualStrings("", try modelPromptText(arena, .root, job));
+}
+
 /// fx never asks a model to extend an assistant message, and models without
 /// prefill support reject that shape. Returns `source` unchanged, or an
 /// `arena` copy ending with a host continuation when history projection left
@@ -10042,7 +10075,7 @@ fn processQueuedPromptInner(
         else if (resumed_request)
             session_runtime.resumedRequestNote(resumed_history)
         else
-            job.prompt,
+            try modelPromptText(arena, config.origin, job),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
