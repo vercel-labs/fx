@@ -503,13 +503,19 @@ main's entries of that cache that no job read for 12 hours
 builds its base instead. When the base commit does not build, such
 as on a broken `main`, the check warns and reports no delta instead of failing.
 
-Each platform check is informational. An increase of at least 52,429 bytes
-(0.050000 MiB) emits a warning and retains that platform's binaries for
-investigation, but does not reject the pull request. Investigate notable
-unexplained growth before changing the threshold. The full macOS arm64, Linux
-arm64, and Linux x86_64 PGSO release qualifications remain authoritative for the
-production ceilings (8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and
-11.500 MiB for Linux x86_64) and performance gates.
+Each platform check compares the ReleaseSafe binary against its base commit and
+the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
+warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
+(`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
+total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
+and fails over the ceiling, and a ceiling edit must land in a pull request of
+its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
+in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the
+workflow retains both binaries and appends symbol-level attribution (top 10
+growing namespaces and top 15 growing functions) to the step summary. The full
+macOS arm64, Linux arm64, and Linux x86_64 PGSO release qualifications remain
+authoritative for the production ceilings (8.750 MiB for macOS arm64, 9.000 MiB
+for Linux arm64, and 11.500 MiB for Linux x86_64) and performance gates.
 
 On a pull request, Binary Size also estimates each PGSO target's size, as an
 early and informational warning (`scripts/pgso_size_estimate.py`). The newest

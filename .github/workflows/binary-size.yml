@@ -24,7 +24,7 @@ jobs:
     # measures and runs them.
     name: ${{ matrix.os == 'macos' && 'ReleaseSafe build' || 'ReleaseSafe delta' }} (${{ matrix.os }}-${{ matrix.arch }})
     runs-on: ${{ matrix.os == 'linux' && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     # The PGSO size estimate reads the nightly release dry run's evidence.
     permissions:
       actions: read
@@ -161,18 +161,30 @@ jobs:
         if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
         run: cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$RUNNER_TEMP/fx-binary-size-evidence/base-fx"
 
+      - name: Record changed files for ceiling checks
+        if: matrix.os == 'linux' && github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --name-status -z "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
+
       - name: Report Linux binary size
+        id: linux-report
         if: matrix.os == 'linux'
         uses: ./.github/actions/binary-size-report
         with:
           has-base: ${{ steps.base-binary.outcome == 'success' }}
+          event-name: ${{ github.event_name }}
+          growth-label: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:size-growth') }}
+          changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
+          ceilings: scripts/binary-size-ceilings.json
 
       # An early, informational warning: it estimates each PGSO target's size
       # from this ReleaseSafe build and the newest passed nightly, and warns
       # when one would lack PGSO's preferred headroom
       # (scripts/pgso_size_estimate.py). It never fails the job.
       - name: Estimate the PGSO size
-        if: matrix.os == 'linux' && github.event_name == 'pull_request'
+        if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'pull_request' }}
         continue-on-error: true
         timeout-minutes: 5
         env:
@@ -182,6 +194,43 @@ jobs:
           --repo "$GITHUB_REPOSITORY"
           --measured-target "$TARGET"
           --release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
+          --output-json "$RUNNER_TEMP/fx-binary-size-evidence/pgso-estimate.json"
+
+      # On growth warnings or ceiling breaches, rebuild base and head with
+      # unstripped ELF .symtab symbols to print top 10 growing namespaces and
+      # top 15 growing functions in the step summary. Best-effort only.
+      - name: Attribute Linux size growth
+        if: ${{ !cancelled() && matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          DELTA_BYTES: ${{ steps.linux-report.outputs.delta_bytes }}
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          python3 -m scripts.binary_size attribute \
+            --target "$TARGET" \
+            --total-delta-bytes "$DELTA_BYTES" \
+            --repo-root "$PWD" \
+            --base-sha "$BASE_SHA" \
+            --head-cache-dir "$RUNNER_TEMP/fx-head-cache" \
+            --base-cache-dir "$RUNNER_TEMP/fx-base-cache" \
+            --global-cache-dir "$RUNNER_TEMP/fx-global-cache" \
+            --pgso-estimate-json "$evidence_dir/pgso-estimate.json" \
+            --output-json "$evidence_dir/attribution.json" \
+            --output-markdown "$evidence_dir/attribution.md" \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload size growth attribution
+        if: ${{ !cancelled() && matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/attribution.json
+            ${{ runner.temp }}/fx-binary-size-evidence/attribution.md
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Upload macOS binaries for the macOS runner
         if: matrix.os == 'macos'
