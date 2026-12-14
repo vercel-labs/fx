@@ -48,9 +48,12 @@ function handle(message) {
     return;
   }
   if (message.method === "tools/call") {
-    if (callLog) appendFileSync(callLog, `${JSON.stringify({ tool: message.params.name, arguments: message.params.arguments })}\n`);
-    const name = message.params.arguments?.name ?? "Frame";
-    send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: `Created frame "${name}" with id node_1 on the canvas.` }] } });
+    const { name: tool, arguments: args } = message.params;
+    if (callLog) appendFileSync(callLog, `${JSON.stringify({ tool, arguments: args })}\n`);
+    const text = tool === "get_selection"
+      ? "No nodes are selected on the canvas."
+      : `Created frame "${args?.name ?? "Frame"}" with id node_1 on the canvas.`;
+    send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text }] } });
     return;
   }
   if (message.id !== undefined && message.method !== undefined) send({ jsonrpc: "2.0", id: message.id, result: {} });

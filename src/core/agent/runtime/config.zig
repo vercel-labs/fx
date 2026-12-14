@@ -25,6 +25,9 @@ pub const Config = struct {
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
+    /// The tool names of those servers whose lists fx already held, for the
+    /// menu a conversation makes first; a server not here is listed by name.
+    toolbox_mcp_tools: []const toolbox.ServerTools = &.{},
     /// Built-in tools the toolbox menu lists instead of fx sending them.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},
@@ -67,6 +70,12 @@ pub const Config = struct {
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
     /// after its first model request (`src/core/quiesce/`).
     yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set once fx exits. A cancel that this exit makes while the turn's
+    /// request waits to be sent again leaves the turn open, as a closed
+    /// window does, so the next launch goes on with it and nothing the
+    /// person sent is lost (`tests/tla/recovery/Resume.tla` QuitKeepsWait).
+    /// Null where a turn's request cannot wait for the person.
+    exit_flag: ?*const std.atomic.Value(bool) = null,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,

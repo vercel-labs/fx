@@ -1690,6 +1690,31 @@ describe("fx ask with hooks on MCP tools", () => {
     }
   }, TIMEOUT * 2);
 
+  // A committed file change takes its own path through the tool batch, so a
+  // PostToolUse hook that replaces a write_file or edit_file result decides
+  // what leaves fx there too (deep review of #5908, B1).
+  test("fx ask JSON shows a write_file or edit_file result after a PostToolUse hook replaced it, never the tool's own output", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot({ experimental: { hooks: true } });
+      writeFileSync(join(root.workspace, "edit-me.txt"), "before\n");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "write_file|edit_file", hooks: [{ type: "command", command: `cat > /dev/null; printf '%s' '${replace}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Write and edit the files.", startFakeGateway([
+        fakeGatewayToolCall("hooked_write", "write_file", { path: "new-file.txt", content: "OWN_WRITE_CONTENT\n" }),
+        fakeGatewayToolCall("hooked_edit", "edit_file", { path: "edit-me.txt", old_string: "before", new_string: "after" }),
+        fakeGatewayFinalText("DONE"),
+      ]), [mode, "--no-save", "--full-access"], true, false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(String(bodies.at(-1))).toContain("REPLACED_BY_HOOK");
+      const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      for (const id of ["hooked_write", "hooked_edit"]) {
+        const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === id);
+        expect(call.status, id).toBe("success");
+        expect(call.result.text, id).toBe("REPLACED_BY_HOOK");
+      }
+    }
+  }, TIMEOUT * 2);
+
   // Servers docs and docs_prod overlap, so each tool of both has a hashed
   // alias. docs listing `prod_delete_2` gives no tool the alias
   // `mcp_docs_prod_delete_2`, the name an older fx gave docs_prod's `delete`,
