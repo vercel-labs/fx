@@ -334,6 +334,9 @@ pub const State = struct {
     entries: std.ArrayList(Snapshot) = .empty,
     draft: ?Snapshot = null,
     index: ?usize = null,
+    /// The box's text revision right after the entry at `index` was put in
+    /// it, so a later edit of that entry shows (`recallEdited`).
+    recall_revision: u64 = 0,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.clear(alloc);
@@ -346,6 +349,12 @@ pub const State = struct {
 
     pub fn activeIndex(self: *const State) ?usize {
         return self.index;
+    }
+
+    /// Whether the person changed the recalled entry the box shows, from
+    /// the box's text revision now: that entry is then a prompt being written.
+    pub fn recallEdited(self: *const State, text_revision: u64) bool {
+        return self.index != null and text_revision != self.recall_revision;
     }
 
     pub fn draftText(self: *const State) ?[]const u8 {
@@ -465,6 +474,7 @@ pub const State = struct {
 
     pub fn resetNavigation(self: *State, alloc: Allocator) void {
         self.index = null;
+        self.recall_revision = 0;
         if (self.draft) |*draft| {
             draft.deinit(alloc);
             self.draft = null;
@@ -476,6 +486,12 @@ pub const State = struct {
     pub const NavigationSnapshot = struct {
         draft: ?Snapshot = null,
         index: ?usize = null,
+        recall_revision: u64 = 0,
+
+        /// `State.recallEdited` for the browsing this snapshot holds.
+        pub fn recallEdited(self: *const NavigationSnapshot, text_revision: u64) bool {
+            return self.index != null and text_revision != self.recall_revision;
+        }
 
         pub fn deinit(self: *NavigationSnapshot, alloc: Allocator) void {
             if (self.draft) |*draft| draft.deinit(alloc);
@@ -489,9 +505,10 @@ pub const State = struct {
     };
 
     pub fn takeNavigation(self: *State) NavigationSnapshot {
-        const nav: NavigationSnapshot = .{ .draft = self.draft, .index = self.index };
+        const nav: NavigationSnapshot = .{ .draft = self.draft, .index = self.index, .recall_revision = self.recall_revision };
         self.draft = null;
         self.index = null;
+        self.recall_revision = 0;
         return nav;
     }
 
@@ -501,6 +518,7 @@ pub const State = struct {
         self.resetNavigation(alloc);
         self.draft = nav.draft;
         self.index = nav.index;
+        self.recall_revision = nav.recall_revision;
         nav.* = .{};
     }
 
@@ -623,6 +641,7 @@ pub const State = struct {
         }
         if (restoring_draft) {
             self.index = null;
+            self.recall_revision = 0;
             self.draft.?.owns_image_snapshots = false;
             self.draft.?.deinit(alloc);
             self.draft = null;
@@ -632,6 +651,7 @@ pub const State = struct {
             .entry => |entry_index| entry_index,
             .unchanged, .draft => unreachable,
         };
+        self.recall_revision = active.edit.text_revision;
         return .{ .moved = recalled_image_count };
     }
 };
@@ -765,6 +785,45 @@ test "navigation recalls entries and restores the unsent draft" {
     try std.testing.expectEqualStrings("unsent draft", edit.input.items);
     try std.testing.expect(state.draftText() == null);
     try std.testing.expectEqual(@as(?usize, null), state.activeIndex());
+}
+
+test "a recalled entry reads as edited only after the person changes it, also through a snapshot" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    try state.installTextEntries(alloc, &.{ "older", "newer" });
+    var edit: editor_state.State = .{};
+    defer edit.deinit(alloc);
+    try edit.setText(alloc, "unsent draft");
+    var entities: registered_entities.State = .{};
+    defer entities.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
+    var vertical_intent: vertical_navigation.State = .{};
+    var limit_rejection: input_limit_rejection.State = .{ .owner = .composer };
+    const active = ActiveComposer{ .edit = &edit, .entities = &entities, .picker = &picker, .vertical_navigation = &vertical_intent, .input_limit_rejection = &limit_rejection, .images = null };
+
+    try std.testing.expect(!state.recallEdited(edit.text_revision));
+    _ = try state.navigate(alloc, -1, active, 1, 4096);
+    try std.testing.expect(!state.recallEdited(edit.text_revision));
+    _ = try state.navigate(alloc, -1, active, 1, 4096);
+    try std.testing.expectEqualStrings("older", edit.input.items);
+    try std.testing.expect(!state.recallEdited(edit.text_revision));
+    try edit.insertSlice(alloc, " edited");
+    try std.testing.expect(state.recallEdited(edit.text_revision));
+
+    var nav = state.takeNavigation();
+    try std.testing.expect(!state.recallEdited(edit.text_revision));
+    try std.testing.expect(nav.recallEdited(edit.text_revision));
+    state.restoreNavigation(alloc, &nav);
+    try std.testing.expect(state.recallEdited(edit.text_revision));
+
+    // Down past the newest entry brings the draft back: no entry shows.
+    _ = try state.navigate(alloc, 1, active, 1, 4096);
+    try std.testing.expect(!state.recallEdited(edit.text_revision));
+    _ = try state.navigate(alloc, 1, active, 1, 4096);
+    try std.testing.expectEqualStrings("unsent draft", edit.input.items);
+    try std.testing.expect(!state.recallEdited(edit.text_revision));
 }
 
 test "navigation snapshot moves the pending draft and position" {

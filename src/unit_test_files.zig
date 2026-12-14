@@ -343,6 +343,7 @@ test {
     _ = @import("core/input/input_limit_rejection.zig");
     _ = @import("core/input/input_reset.zig");
     _ = @import("core/input/kill_ring.zig");
+    _ = @import("core/input/own_draft.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/input/pasted_blocks.zig");
     _ = @import("core/input/picker_columns.zig");
@@ -496,13 +497,13 @@ test {
     _ = @import("core/session/artifact_digest.zig");
     _ = @import("core/session/cancel_marker.zig");
     _ = @import("core/session/command_replay_store.zig");
+    _ = @import("core/session/draft_file.zig");
+    _ = @import("core/session/draft_saver.zig");
     _ = @import("core/session/history_snapshot.zig");
     _ = @import("core/session/js_host_prompt_history.zig");
     _ = @import("core/session/js_host_session_store.zig");
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
-    _ = @import("core/session/draft_file.zig");
-    _ = @import("core/session/draft_saver.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/resume_folder.zig");
     _ = @import("core/session/session.zig");
