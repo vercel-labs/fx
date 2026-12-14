@@ -27,9 +27,11 @@ pub const Place = struct {
 
     pub const Kind = enum {
         /// `<profile root>/drafts/<name>`, a new session's, which every
-        /// window that starts a new session in one workspace names. It is
-        /// made private when missing, with the folders above it, and one
-        /// process at a time keeps it, through its lock.
+        /// window that starts a new session in one workspace names. Its
+        /// first text makes it, private, with the profile folders above it,
+        /// so a start that keeps nothing makes nothing. One process at a time
+        /// keeps it, through its lock, which an open takes when the folder
+        /// exists and the first write takes otherwise.
         new_session,
         /// A saved session's own folder, which its store made and which only
         /// the window that writes the session uses.
@@ -62,6 +64,8 @@ const Task = struct {
     const Write = struct {
         place: Place,
         text: []const u8,
+        /// Whether the saver holds the folder's lock already.
+        locked: bool,
     };
 
     const Open = struct {
@@ -90,7 +94,7 @@ const Task = struct {
             .save => |write| {
                 const place = try copyPlace(alloc, write.place);
                 errdefer alloc.free(place.folder);
-                task.job = .{ .save = .{ .place = place, .text = try alloc.dupe(u8, write.text) } };
+                task.job = .{ .save = .{ .place = place, .text = try alloc.dupe(u8, write.text), .locked = write.locked } };
             },
             .open => |open| {
                 const place = try copyPlace(alloc, open.place);
@@ -105,7 +109,7 @@ const Task = struct {
     fn run(self: *Task) void {
         defer self.done.store(true, .release);
         switch (self.job) {
-            .save => |write| save(self.alloc, write.place, write.text, self.max_bytes, self.now_ms) catch |err| {
+            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, write.text, self.max_bytes, self.now_ms) catch |err| {
                 self.failure = err;
             },
             .open => |*open| self.openFolder(open) catch |err| {
@@ -114,19 +118,25 @@ const Task = struct {
         }
     }
 
-    /// Removes the draft from the folder the box leaves, then takes the new
-    /// folder's lock when its kind needs one, and reads its draft.
+    /// Removes the draft from the folder the box leaves, then reads the new
+    /// folder's draft, under its lock when its kind needs one. A new
+    /// session's folder that does not exist yet holds no draft.
     fn openFolder(self: *Task, job: *Open) !void {
         if (job.old) |*old| {
-            if (old.remove) save(self.alloc, old.place, "", self.max_bytes, self.now_ms) catch |err| {
-                debug_trace.logf("draft", "event=old_remove_failed err={s}", .{@errorName(err)});
-            };
+            // Only a folder this process wrote, so it holds its lock, is removed from.
+            if (old.remove) {
+                var taken: ?io_mod.TimedAdvisoryLock = null;
+                save(self.alloc, old.place, old.lock != null, &taken, "", self.max_bytes, self.now_ms) catch |err| {
+                    debug_trace.logf("draft", "event=old_remove_failed err={s}", .{@errorName(err)});
+                };
+                if (taken) |*lock| lock.release();
+            }
             if (old.lock) |*lock| {
                 if (samePlace(old.place, job.place)) self.lock = lock.* else lock.release();
                 old.lock = null;
             }
         }
-        var dir = try openPlace(job.place);
+        var dir = (try openPlace(job.place, .existing)) orelse return;
         defer dir.close();
         if (job.place.kind == .new_session and self.lock == null) {
             self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
@@ -163,10 +173,15 @@ fn samePlace(a: Place, b: Place) bool {
 }
 
 /// Writes `text` as the draft in `place`, or removes the draft when `text`
-/// is empty.
-fn save(alloc: Allocator, place: Place, text: []const u8, max_bytes: usize, now_ms: i64) !void {
-    var dir = try openPlace(place);
+/// is empty. A new session's folder is written only under its lock: when
+/// not `locked`, this takes it into `taken`, and fails with
+/// `error.LockBusy` while another process keeps the folder.
+fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvisoryLock, text: []const u8, max_bytes: usize, now_ms: i64) !void {
+    const mode: OpenMode = if (text.len == 0) .existing else .create;
+    // A folder that does not exist holds no draft to remove.
+    var dir = (try openPlace(place, mode)) orelse return;
     defer dir.close();
+    if (place.kind == .new_session and !locked) taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
     try draft_file.store(alloc, io_mod.getIo(), &dir, text, max_bytes, now_ms);
 }
 
@@ -189,35 +204,51 @@ fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i6
     }
 }
 
+/// Whether opening a new session's folder makes it when it is missing.
+const OpenMode = enum { existing, create };
+
 /// Opens `place`'s folder: a real folder only its owner can enter, never one
-/// reached through a symlink. A new session's folder, and the profile
-/// folders above it, are made private when missing, as every profile folder
-/// is; a saved session's folder is its store's to make.
-fn openPlace(place: Place) !io_mod.VerifiedDir {
+/// reached through a symlink. A new session's folder that is missing is
+/// null, or with `.create` is made private, with the profile folders above
+/// it, as every profile folder is. A saved session's folder is its store's
+/// to make.
+fn openPlace(place: Place, mode: OpenMode) !?io_mod.VerifiedDir {
     const parent_path = std.Io.Dir.path.dirname(place.folder) orelse return error.DraftFolderUnsafe;
     const name = std.Io.Dir.path.basename(place.folder);
     var parent = switch (place.kind) {
         .saved_session => io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent_path, .{ .iterate = true }) },
-        .new_session => try openDraftsDir(parent_path),
+        .new_session => (try openDraftsDir(parent_path, mode)) orelse return null,
     };
     defer parent.close();
     if (try io_mod.openVerifiedPrivateDirIfPresent(&parent, name)) |dir| return dir;
     return switch (place.kind) {
         .saved_session => error.FileNotFound,
-        .new_session => io_mod.openOrCreateVerifiedPrivateDir(&parent, name),
+        .new_session => switch (mode) {
+            .existing => null,
+            .create => try io_mod.openOrCreateVerifiedPrivateDir(&parent, name),
+        },
     };
 }
 
-/// `<profile root>/drafts`, with the profile root made first on a profile
-/// that has none yet.
-fn openDraftsDir(drafts_path: []const u8) !io_mod.VerifiedDir {
+/// `<profile root>/drafts`. With `.create`, it is made, with the profile
+/// root first on a profile that has none yet.
+fn openDraftsDir(drafts_path: []const u8, mode: OpenMode) !?io_mod.VerifiedDir {
     const root_path = std.Io.Dir.path.dirname(drafts_path) orelse return error.DraftFolderUnsafe;
     const home_path = std.Io.Dir.path.dirname(root_path) orelse return error.DraftFolderUnsafe;
     var home = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home_path, .{ .iterate = true }) };
     defer home.close();
-    var root = try io_mod.openOrCreateVerifiedPrivateDir(&home, std.Io.Dir.path.basename(root_path));
-    defer root.close();
-    return io_mod.openOrCreateVerifiedPrivateDir(&root, std.Io.Dir.path.basename(drafts_path));
+    switch (mode) {
+        .create => {
+            var root = try io_mod.openOrCreateVerifiedPrivateDir(&home, std.Io.Dir.path.basename(root_path));
+            defer root.close();
+            return try io_mod.openOrCreateVerifiedPrivateDir(&root, std.Io.Dir.path.basename(drafts_path));
+        },
+        .existing => {
+            var root = (try io_mod.openRealDirIfPresent(&home, std.Io.Dir.path.basename(root_path))) orelse return null;
+            defer root.close();
+            return io_mod.openRealDirIfPresent(&root, std.Io.Dir.path.basename(drafts_path));
+        },
+    }
 }
 
 pub const DraftSaver = struct {
@@ -312,7 +343,7 @@ pub const DraftSaver = struct {
     pub fn startSave(self: *DraftSaver, text: []const u8, max_bytes: usize, now_ms: i64) void {
         if (!self.writeWaits() or hashOf(text) != self.seen_hash) return;
         const place = self.place orelse return;
-        self.startTask(.{ .save = .{ .place = place, .text = text } }, max_bytes, now_ms) catch |err| {
+        self.startTask(.{ .save = .{ .place = place, .text = text, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=save_not_started bytes={d} err={s}", .{ text.len, @errorName(err) });
             self.failed_hash = self.seen_hash;
             return;
@@ -329,7 +360,7 @@ pub const DraftSaver = struct {
         const last = text orelse return;
         const place = self.place orelse return;
         if (!self.ready or hashOf(last) == self.kept_hash) return;
-        save(self.alloc, place, last, max_bytes, now_ms) catch |err| {
+        save(self.alloc, place, self.lock != null, &self.lock, last, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=exit_save_failed bytes={d} err={s}", .{ last.len, @errorName(err) });
             return;
         };
@@ -412,13 +443,20 @@ pub const DraftSaver = struct {
             finished_wait.end();
         }
         switch (task.job) {
-            .save => |write| if (task.failure) |err| {
-                debug_trace.logf("draft", "event=save_failed bytes={d} err={s}", .{ write.text.len, @errorName(err) });
-                // The next change, or the exit, writes again.
-                self.kept_hash = unknown_hash;
-                self.failed_hash = hashOf(write.text);
-            } else {
-                self.failed_hash = null;
+            .save => |write| {
+                if (task.lock) |lock| self.lock = lock;
+                task.lock = null;
+                if (task.failure) |err| {
+                    debug_trace.logf("draft", "event=save_failed bytes={d} err={s}", .{ write.text.len, @errorName(err) });
+                    // Another window made this new session's folder first and
+                    // keeps it: this one neither shows nor writes it.
+                    if (err == error.LockBusy) self.ready = false;
+                    // The next change, or the exit, writes again.
+                    self.kept_hash = unknown_hash;
+                    self.failed_hash = hashOf(write.text);
+                } else {
+                    self.failed_hash = null;
+                }
             },
             .open => if (task.failure) |err| {
                 // Another window keeps this folder's draft, or it cannot be
@@ -484,9 +522,15 @@ fn settle(saver: *DraftSaver) void {
 
 /// The draft in `place`, or null. Caller frees it with the testing allocator.
 fn readDraft(place: Place) !?[]u8 {
-    var dir = try openPlace(place);
+    var dir = (try openPlace(place, .existing)) orelse return null;
     defer dir.close();
     return load(testing.allocator, &dir, test_max_bytes, 0);
+}
+
+/// Writes a draft into a saved session's folder, as an earlier run did.
+fn saveForTest(place: Place, text: []const u8) !void {
+    var taken: ?io_mod.TimedAdvisoryLock = null;
+    try save(testing.allocator, place, true, &taken, text, test_max_bytes, 0);
 }
 
 fn expectDraft(expected: ?[]const u8, place: Place) !void {
@@ -517,14 +561,14 @@ test "a change is written only after the box is still, a send removes the draft,
     try saver.rebind(1, place, test_max_bytes, 900);
     settle(&saver);
     try testing.expect(saver.ready);
-    // A second window may not keep the same new-session folder.
+    // Two windows start new sessions in one workspace before either types.
     var other: DraftSaver = .{ .alloc = testing.allocator };
     defer other.deinit();
     try other.rebind(1, place, test_max_bytes, 900);
     settle(&other);
-    try testing.expect(!other.ready);
-    other.note(1, "not mine", 950);
-    try testing.expect(!other.saveDue(950 + quiet_ms));
+    try testing.expect(other.ready);
+    // A start that keeps nothing makes nothing.
+    try testing.expectError(error.FileNotFound, root.tmp.dir.statFile(testing.io, "home/.fx", .{}));
 
     saver.note(1, "hel", 1_000);
     try testing.expect(!saver.saveDue(1_100));
@@ -533,6 +577,19 @@ test "a change is written only after the box is still, a send removes the draft,
     try testing.expect(saver.task != null);
     saver.flushForExit("hello", test_max_bytes, 2_000);
     try expectDraft("hello", place);
+
+    // The other window's first write finds the folder kept, and it stops.
+    other.note(1, "not mine", 2_100);
+    other.startSave("not mine", test_max_bytes, 2_100 + quiet_ms);
+    settle(&other);
+    try testing.expect(!other.ready);
+    try expectDraft("hello", place);
+    // A window that opens the folder now is refused at once.
+    var third: DraftSaver = .{ .alloc = testing.allocator };
+    defer third.deinit();
+    try third.rebind(1, place, test_max_bytes, 2_200);
+    settle(&third);
+    try testing.expect(!third.ready and third.offered == null);
 
     saver.note(2, "", 3_000);
     try testing.expect(saver.saveDue(3_000));
@@ -602,7 +659,7 @@ test "a kept draft is neither removed nor overwritten before the box takes it" {
     const folder = try root.sessionFolder("session");
     defer testing.allocator.free(folder);
     const place: Place = .{ .folder = folder, .kind = .saved_session };
-    try save(testing.allocator, place, "kept words", test_max_bytes, 0);
+    try saveForTest(place, "kept words");
 
     var saver: DraftSaver = .{ .alloc = testing.allocator };
     defer saver.deinit();
@@ -679,7 +736,7 @@ test "a move waits for a task that runs, and never waits on it" {
     var saver: DraftSaver = .{ .alloc = testing.allocator };
     defer saver.deinit();
     // A task that has not ended, and that nothing would wake.
-    const task = try Task.create(testing.allocator, .{ .save = .{ .place = place, .text = "draft" } }, test_max_bytes, 0);
+    const task = try Task.create(testing.allocator, .{ .save = .{ .place = place, .text = "draft", .locked = false } }, test_max_bytes, 0);
     saver.task = task;
     try testing.expectError(error.TaskRunning, saver.rebind(1, place, test_max_bytes, 0));
     saver.collect();
@@ -729,7 +786,7 @@ test "a draft folder others can enter, or one reached through a symlink, is neve
     const real = try root.sessionFolder("real");
     defer testing.allocator.free(real);
     const real_place: Place = .{ .folder = real, .kind = .saved_session };
-    try save(testing.allocator, real_place, "secret plan", test_max_bytes, 0);
+    try saveForTest(real_place, "secret plan");
     try root.tmp.dir.symLink(testing.io, "real", "linked", .{ .is_directory = true });
     const linked = try root.join(&.{"linked"});
     defer testing.allocator.free(linked);
@@ -769,6 +826,7 @@ test "a new session's draft is kept on a profile that has no profile folder yet"
     try saver.rebind(1, place, test_max_bytes, 0);
     settle(&saver);
     try testing.expect(saver.ready);
+    try testing.expectError(error.FileNotFound, root.tmp.dir.statFile(testing.io, "home/.fx", .{}));
     try typeAndKeep(&saver, 1, "first words", 1_000);
     try expectDraft("first words", place);
     for ([_][]const u8{ "home/.fx", "home/.fx/drafts", "home/.fx/drafts/workspace" }) |sub_path| {
@@ -785,7 +843,7 @@ test "a move leaves a kept draft that the box has not taken" {
     const second = try root.sessionFolder("second");
     defer testing.allocator.free(second);
     const first_place: Place = .{ .folder = first, .kind = .saved_session };
-    try save(testing.allocator, first_place, "never shown", test_max_bytes, 0);
+    try saveForTest(first_place, "never shown");
 
     var saver: DraftSaver = .{ .alloc = testing.allocator };
     defer saver.deinit();
