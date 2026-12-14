@@ -620,14 +620,15 @@ function watchUntil(watched: string, ready: () => boolean, label: string, shown:
       if (failure) reject(failure);
       else resolve();
     };
-    const deadline = setTimeout(
-      () => settle(new Error(`waited ${timeoutMs} ms for ${label}; ${shown} holds:\n${shownFileState(shown)}`)),
-      timeoutMs,
-    );
+    // The watcher comes first: when `watch` throws, no deadline is left to fire.
     const watcher = watch(watched, () => {
       if (ready()) settle();
     });
     watchers.push(watcher);
+    const deadline = setTimeout(
+      () => settle(new Error(`waited ${timeoutMs} ms for ${label}; ${shown} holds:\n${shownFileState(shown)}`)),
+      timeoutMs,
+    );
     if (ready()) settle();
   });
 }
