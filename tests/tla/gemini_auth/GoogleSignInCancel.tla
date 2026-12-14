@@ -1,22 +1,27 @@
 ---- MODULE GoogleSignInCancel ----
 \* How a Ctrl+C ends a Google sign-in while another fx holds google-auth.lock.
-\* The sign-in worker (src/core/auth/login_flow.zig SignInRuntime.completeToken)
-\* calls google_oauth.saveSignIn, which waits for the lock
-\* (google_session.beginCancellableMutation), then passes the runtime's save
-\* gate (SignInRuntime.enterSave, save_gate.SaveGate), which under
-\* SignInRuntime.mutex refuses after a cancel or moves the state to "saving",
-\* then writes. The CLI loop (google_oauth.runLoginWithOptions) sleeps, then
-\* reads the sign-in through SignInRuntime.pollTransition, which takes the
-\* mutex; it acts on a Ctrl+C only between reads, by calling
-\* SignInRuntime.cancel, which records the request, takes the mutex, and joins
-\* the worker. It exits 130 for a cancel. Another fx takes and frees the lock,
-\* and fx can be killed at any step. The write replaces google-auth.json in
-\* one atomic step.
+\* The sign-in attempt's worker (src/core/auth/login_flow.zig
+\* SignInRuntime.completeToken) calls google_oauth.saveSignIn, which waits for
+\* the lock (google_session.beginCancellableMutation, which ends at the
+\* attempt's cancel), then passes the runtime's save gate
+\* (SignInRuntime.AttemptSaveGate.enter, save_gate.SaveGate), which under
+\* SignInRuntime.mutex refuses once the attempt was cancelled or moves the
+\* state to "saving", then writes. The CLI loop (google_oauth.runLoginWithOptions)
+\* sleeps, then reads the sign-in through SignInRuntime.pollTransition, which
+\* takes the mutex; it acts on a Ctrl+C only between reads, by calling
+\* SignInRuntime.cancel. Under the mutex, cancel records the attempt's cancel,
+\* retires the attempt, and returns at once without waiting for the worker;
+\* in "saving" it is too late: it records nothing, leaves the attempt to
+\* publish what the save did, and returns FALSE. The CLI exits 130 when cancel
+\* returned TRUE, else waits for the save's end (SignInRuntime.awaitSave) and
+\* reports it (google_oauth.endOnInterrupt). A retired attempt never publishes
+\* into the runtime. Another fx takes and frees the lock, and fx can be killed
+\* at any step. The write replaces google-auth.json in one atomic step.
 \*
 \* Rules:
-\*   CancelStaysCancel      a cancel recorded before the save began to write
-\*                          saves no login and is reported as a cancel
-\*                          (RULES.md R2.4)
+\*   CancelStaysCancel      a cancel made before the save began to write saves
+\*                          no login and is reported as a cancel, so only a
+\*                          cancel after the gate is too late (RULES.md R2.4)
 \*   ToldMatchesSaved       "cancelled" (exit 130) means no login was saved,
 \*                          and "signed in" means it was
 \*   RevokeWhatIsDropped    a cancel that drops granted tokens keeps them to revoke
@@ -38,7 +43,7 @@ CONSTANTS
                          \* gate), "before_lock", "under_lock"
     SaveFailMapping,     \* when completeToken ends a failed save as a cancel:
                          \* "never", "cancel_error" (only the save's own Cancelled), "after_cancel"
-    CliTrustsCancel,     \* the CLI reports the sign-in's own end when its cancel came after it
+    CliTrustsCancel,     \* the CLI waits for and reports the sign-in's own end when its cancel came too late
     MutexHeldAcrossWait, \* completeToken holds SignInRuntime.mutex while the save waits
     CancellableLockWait, \* the save's lock wait ends once a cancel is recorded
     MaxOtherHolds        \* how many times another fx takes google-auth.lock
@@ -60,7 +65,7 @@ VARIABLES
     kept,            \* the dropped tokens are kept to revoke
     saved,           \* google-auth.json holds this sign-in's login
     state,           \* SignInRuntime.state
-    cancelRequested, \* SignInRuntime.cancel_requested
+    cancelRequested, \* the attempt's cancel flag (Attempt.cancel)
     mutex,           \* holder of SignInRuntime.mutex across a wait
     lock,            \* holder of google-auth.lock
     otherHolds,      \* times another fx took the lock
@@ -68,7 +73,7 @@ VARIABLES
     signalled,       \* the person pressed Ctrl+C (the SIGINT flag)
     told,            \* what the CLI told the person
     cancelReturned,  \* what SignInRuntime.cancel returned
-    recordedEarly,   \* the CLI recorded the cancel before the save began to write
+    recordedEarly,   \* the CLI's cancel took the mutex before the save began to write
     killed
 
 vars == <<worker, granted, kept, saved, state, cancelRequested, mutex, lock, otherHolds,
@@ -86,7 +91,7 @@ TypeOK ==
     /\ mutex \in {None, "worker"}
     /\ lock \in {None, "worker", "other"}
     /\ otherHolds \in 0..MaxOtherHolds
-    /\ person \in {"sleeping", "reading", "cancelling", "joining", "told", "dead"}
+    /\ person \in {"sleeping", "reading", "cancelling", "reporting", "told", "dead"}
     /\ signalled \in BOOLEAN
     /\ told \in {None, "cancelled", "signed_in", "failed"}
     /\ cancelReturned \in BOOLEAN
@@ -112,8 +117,11 @@ Init ==
 
 Alive == ~killed
 
-\* login_flow.zig saveMayWrite.
+\* login_flow.zig saveMayWrite, inside SignInRuntime.currentLocked.
 SaveMayWrite == state = "polling" /\ ~cancelRequested
+
+\* A cancel retired the attempt, so it no longer publishes into the runtime.
+Retired == state = "cancelled"
 
 \* ---- the sign-in worker ----
 
@@ -165,7 +173,7 @@ SaveFailed(stoppedByCancel) ==
                       [] SaveFailMapping = "cancel_error" -> stoppedByCancel /\ state # "saving"
                       [] OTHER -> FALSE
     IN /\ kept' = (kept \/ asCancel)
-       /\ state' = IF asCancel THEN state ELSE "failed"
+       /\ state' = IF asCancel \/ Retired THEN state ELSE "failed"
        /\ UNCHANGED saved
        /\ worker' = "done"
        /\ mutex' = None
@@ -201,11 +209,12 @@ Gate ==
               /\ UNCHANGED <<kept, saved, state, lock, mutex>>
     /\ UNCHANGED granted
 
-\* The write lands; completeToken then publishes the login under the mutex.
+\* The write lands; completeToken then publishes the login under the mutex,
+\* unless a cancel retired the attempt first.
 Write ==
     /\ Alive /\ worker = "writing" /\ CanTakeMutex
     /\ saved' = TRUE
-    /\ state' = "succeeded"
+    /\ state' = IF Retired THEN state ELSE "succeeded"
     /\ worker' = "done"
     /\ lock' = None
     /\ mutex' = None
@@ -228,13 +237,11 @@ PressCtrlC ==
     /\ signalled' = TRUE
     /\ UNCHANGED <<person, told, cancelReturned, recordedEarly, cancelRequested>>
 
-\* Between reads, the loop sees the flag and calls cancel, which records it.
+\* Between reads, the loop sees the flag and calls cancel.
 SeeCtrlC ==
     /\ Alive /\ person = "sleeping" /\ signalled
-    /\ cancelRequested' = TRUE
-    /\ recordedEarly' = (worker \in BeforeWrite)
     /\ person' = "cancelling"
-    /\ UNCHANGED <<signalled, told, cancelReturned>>
+    /\ UNCHANGED <<signalled, told, cancelReturned, recordedEarly, cancelRequested>>
 
 \* The loop wakes and calls pollTransition, which takes the mutex.
 StartRead ==
@@ -251,25 +258,39 @@ FinishRead ==
               /\ UNCHANGED told
     /\ UNCHANGED <<signalled, cancelReturned, recordedEarly, cancelRequested>>
 
+\* cancel takes the mutex and returns without waiting for the worker. After the
+\* gate it is too late: it records nothing and leaves the attempt current.
+\* Before, it records the attempt's cancel and retires a polling attempt.
 CancelTakesMutex ==
     /\ Alive /\ person = "cancelling" /\ mutex = None
-    /\ cancelReturned' = (state = "polling")
-    /\ person' = "joining"
-    /\ UNCHANGED <<signalled, told, recordedEarly, cancelRequested>>
+    /\ recordedEarly' = (worker \in BeforeWrite)
+    /\ IF state = "saving"
+         THEN /\ cancelReturned' = FALSE
+              /\ UNCHANGED <<cancelRequested, state>>
+         ELSE /\ cancelRequested' = TRUE
+              /\ cancelReturned' = (state = "polling")
+              /\ state' = IF state = "polling" THEN "cancelled" ELSE state
+    /\ person' = "reporting"
+    /\ UNCHANGED <<signalled, told>>
 
-\* cancel joins the worker; the CLI then tells the person how the sign-in ended.
-Join ==
-    /\ Alive /\ person = "joining" /\ worker = "done"
-    /\ told' = IF CliTrustsCancel /\ ~cancelReturned THEN Outcome(state) ELSE "cancelled"
+\* The CLI tells the person how the sign-in ended: a cancel that took the
+\* sign-in at once, or else the end the save publishes (awaitSave, then
+\* pollTransition, which takes the mutex).
+Report ==
+    /\ Alive /\ person = "reporting"
+    /\ \/ /\ cancelReturned \/ ~CliTrustsCancel
+          /\ told' = "cancelled"
+       \/ /\ ~cancelReturned /\ CliTrustsCancel
+          /\ state \in Ended /\ worker = "done" /\ mutex = None
+          /\ told' = Outcome(state)
     /\ person' = "told"
     /\ UNCHANGED <<signalled, cancelReturned, recordedEarly, cancelRequested>>
 
 \* cancel sets the state while it holds the mutex, so the gate sees it too.
 PersonStep ==
-    \/ /\ (PressCtrlC \/ SeeCtrlC \/ StartRead \/ FinishRead \/ Join)
+    \/ /\ (PressCtrlC \/ SeeCtrlC \/ StartRead \/ FinishRead \/ Report)
        /\ UNCHANGED <<workerVars, otherHolds, killed>>
     \/ /\ CancelTakesMutex
-       /\ state' = IF state = "polling" THEN "cancelled" ELSE state
        /\ UNCHANGED <<worker, granted, kept, saved, mutex, lock, otherHolds, killed>>
 
 \* ---- the environment ----
