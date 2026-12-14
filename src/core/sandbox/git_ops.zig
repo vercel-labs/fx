@@ -990,13 +990,20 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
     return validatePullPatchInWorktree(patch_bytes, null);
 }
 
-/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`, `vercel-labs/fx/222`).
+/// Maximum uncompressed bytes allowed for a single `GIT binary patch` literal
+/// entry on pull (`vercel-labs/fx/227`), preventing compressed binary bombs.
+const max_binary_file_bytes: u64 = 16 * 1024 * 1024;
+
+/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`, `vercel-labs/fx/222`, `vercel-labs/fx/227`).
 pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]const u8) ?[]const u8 {
     if (patch_bytes.len > max_patch_bytes) return "patch exceeds maximum size limit";
 
     var seen_diff_header = false;
     var deleting_file = false;
     var in_hunk = false;
+    var in_binary_patch = false;
+    var binary_saw_literal = false;
+    var total_binary_decoded: u64 = 0;
     var saw_regular_mode = false;
     var saw_non_regular_mode = false;
     var diff_a_buf: [max_patch_path_bytes]u8 = undefined;
@@ -1013,6 +1020,9 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.startsWith(u8, line, "diff --git ")) {
             if (seen_diff_header) {
+                if (in_binary_patch and !binary_saw_literal) {
+                    return "patch contains a malformed binary patch without a bounded literal size";
+                }
                 if (validateFinishedPatchEntry(
                     worktree_root,
                     diff_a_buf[0..diff_a_len],
@@ -1032,6 +1042,8 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             seen_diff_header = true;
             deleting_file = false;
             in_hunk = false;
+            in_binary_patch = false;
+            binary_saw_literal = false;
             saw_regular_mode = false;
             saw_non_regular_mode = false;
             diff_a_len = pair.a.len;
@@ -1043,6 +1055,26 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
         if (!seen_diff_header) {
             if (line.len == 0) continue;
             return "patch contains unsupported non-git header lines";
+        }
+        if (in_binary_patch) {
+            if (std.mem.startsWith(u8, line, "delta ")) {
+                return "patch contains a compressed binary delta, which pull refuses to prevent unbounded expansion; use fx sandbox pull <path>";
+            }
+            if (std.mem.startsWith(u8, line, "literal ")) {
+                const size_str = line["literal ".len..];
+                const decoded_len = std.fmt.parseInt(u64, size_str, 10) catch {
+                    return "patch contains an invalid binary literal size";
+                };
+                if (decoded_len > max_binary_file_bytes) {
+                    return "patch binary literal exceeds 16 MiB per-file decoded size limit; use fx sandbox pull <path>";
+                }
+                if (total_binary_decoded > max_patch_bytes - decoded_len) {
+                    return "patch binary literals exceed 64 MiB cumulative decoded size limit; use fx sandbox pull <path>";
+                }
+                total_binary_decoded += decoded_len;
+                binary_saw_literal = true;
+            }
+            continue;
         }
         if (!in_hunk) {
             if (std.mem.startsWith(u8, line, "+++ ")) {
@@ -1107,13 +1139,22 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
                 }
                 continue;
             }
-            if (std.mem.startsWith(u8, line, "@@ ") or std.mem.startsWith(u8, line, "GIT binary patch")) {
+            if (std.mem.startsWith(u8, line, "GIT binary patch")) {
+                in_hunk = true;
+                in_binary_patch = true;
+                binary_saw_literal = false;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "@@ ")) {
                 in_hunk = true;
                 continue;
             }
         }
     }
     if (seen_diff_header) {
+        if (in_binary_patch and !binary_saw_literal) {
+            return "patch contains a malformed binary patch without a bounded literal size";
+        }
         if (validateFinishedPatchEntry(
             worktree_root,
             diff_a_buf[0..diff_a_len],
@@ -2095,4 +2136,75 @@ test "validatePullPatchInWorktree and applyPatchHardened reject mode-free symlin
     var link_buf: [256]u8 = undefined;
     const link_len = try tmp.dir.readLink(zio, "repo/link", &link_buf);
     try std.testing.expectEqualStrings("README.md", link_buf[0..link_len]);
+}
+
+test "validatePullPatch bounds GIT binary patch literal sizes and rejects binary deltas (fx/227)" {
+    // 1. Small valid binary literal passes.
+    const small_bin =
+        \\diff --git a/bin.dat b/bin.dat
+        \\new file mode 100644
+        \\index 0000000..1111111
+        \\GIT binary patch
+        \\literal 4
+        \\LcmZQzU|<0R002M$
+        \\
+        \\literal 0
+        \\HcmV?d00001
+        \\
+    ;
+    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatch(small_bin));
+
+    // 2. Single oversized binary literal (> 16 MiB) is rejected.
+    const huge_literal =
+        \\diff --git a/bomb.dat b/bomb.dat
+        \\new file mode 100644
+        \\index 0000000..1111111
+        \\GIT binary patch
+        \\literal 104857600
+        \\HcmV?d00001
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(huge_literal) != null);
+
+    // 3. Cumulative literals exceeding 64 MiB across files are rejected.
+    const cumulative_bomb =
+        \\diff --git a/b1.dat b/b1.dat
+        \\new file mode 100644
+        \\GIT binary patch
+        \\literal 16777216
+        \\HcmV?d00001
+        \\diff --git a/b2.dat b/b2.dat
+        \\new file mode 100644
+        \\GIT binary patch
+        \\literal 16777216
+        \\HcmV?d00001
+        \\diff --git a/b3.dat b/b3.dat
+        \\new file mode 100644
+        \\GIT binary patch
+        \\literal 16777216
+        \\HcmV?d00001
+        \\diff --git a/b4.dat b/b4.dat
+        \\new file mode 100644
+        \\GIT binary patch
+        \\literal 16777216
+        \\HcmV?d00001
+        \\diff --git a/b5.dat b/b5.dat
+        \\new file mode 100644
+        \\GIT binary patch
+        \\literal 1
+        \\HcmV?d00001
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(cumulative_bomb) != null);
+
+    // 4. Compressed binary delta patch is rejected.
+    const delta_bin =
+        \\diff --git a/bin.dat b/bin.dat
+        \\index 1111111..2222222 100644
+        \\GIT binary patch
+        \\delta 16
+        \\HcmV?d00001
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(delta_bin) != null);
 }
