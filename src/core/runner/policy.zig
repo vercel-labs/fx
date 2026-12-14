@@ -181,15 +181,17 @@ pub const Policy = struct {
             .has_asker = consent_ctx.asker != null,
         });
         const display_root = try copy_consent.formatDisplayRoot(arena, current.real_root, self.home);
+        const active_provider = self.provider();
+        const safe_provider = try arena.print("{f}", .{text_utils.terminalSafe(active_provider)});
 
         switch (action) {
             .allow => return .allowed,
-            .refuse_declined => return .{ .refused = .{ .model = try arena.dupe(u8, copy_consent.refusal_declined) } },
+            .refuse_declined => return .{ .refused = .{ .model = try copy_consent.formatRefusalDeclined(arena, safe_provider) } },
             .refuse_subagent => return .{ .refused = try refusalSubagent(arena, display_root) },
-            .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root) },
+            .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root, active_provider) },
             .ask => {
                 const safe_root = try arena.print("{f}", .{text_utils.terminalSafe(display_root)});
-                const question = copy_consent.buildQuestion(safe_root);
+                const question = try copy_consent.buildQuestion(arena, safe_root, safe_provider);
                 const answer = consent_ctx.asker.?.ask(question);
                 switch (copy_consent.decideAfterAsk(answer)) {
                     .write_and_allow => {
@@ -220,7 +222,7 @@ pub const Policy = struct {
                         self.state_mutex.lockUncancelable(zio);
                         defer self.state_mutex.unlock(zio);
                         try self.declines.markDeclined(self.gpa, session_key, consent_ctx.turn_id);
-                        return .{ .refused = .{ .model = try arena.dupe(u8, copy_consent.refusal_declined) } };
+                        return .{ .refused = .{ .model = try copy_consent.formatRefusalDeclined(arena, safe_provider) } };
                     },
                     .mark_declined_and_refuse_e15 => {
                         self.state_mutex.lockUncancelable(zio);
@@ -228,7 +230,7 @@ pub const Policy = struct {
                         try self.declines.markDeclined(self.gpa, session_key, consent_ctx.turn_id);
                         return .{ .refused = .{ .model = try arena.dupe(u8, copy_consent.refusal_timed_out) } };
                     },
-                    .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root) },
+                    .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root, active_provider) },
                     .cancelled => return error.Cancelled,
                     .hung_up => return error.TerminalHungUp,
                 }
@@ -277,6 +279,30 @@ pub const Policy = struct {
         };
     }
 
+    /// Configured sandbox provider name or path (default `"vercel"`).
+    pub fn provider(self: *const Policy) []const u8 {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.provider,
+            .missing, .invalid => config.default_provider,
+        };
+    }
+
+    /// Configured `copy` consent scope (`"all"` or folder list) for `fx sandbox status`.
+    pub fn copyConfig(self: *const Policy) copy_scope.Copy {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.copy,
+            .missing, .invalid => .{},
+        };
+    }
+
+    /// Saved base snapshot from `~/.fx/sandbox/config.json`, if configured.
+    pub fn snapshot(self: *const Policy) ?config.BaseSnapshot {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.snapshot,
+            .missing, .invalid => null,
+        };
+    }
+
     /// The `include` paths configured for `workspace_root` (matching either the
     /// configured path or its symlink-resolved real path).
     pub fn includeFor(self: *const Policy, arena: Allocator, workspace_root: []const u8) Allocator.Error![]const []const u8 {
@@ -319,13 +345,14 @@ fn resolvedPathsFor(arena: Allocator, lists: anytype, workspace_root: []const u8
     return best_paths;
 }
 
-fn refusalNoChannel(arena: Allocator, display_root: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+fn refusalNoChannel(arena: Allocator, display_root: []const u8, provider_name: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "{s}~/.fx/sandbox/config.json does not list {f} under \"copy\", so fx did not copy it to a Vercel Sandbox, and fx cannot ask here. Add {f} or a folder above it to \"copy\".",
+        "{s}~/.fx/sandbox/config.json does not list {f} under \"copy\", so fx did not copy it to a sandbox on {f}, and fx cannot ask here. Add {f} or a folder above it to \"copy\".",
         .{
             copy_consent.refusal_prefix,
             model_context_encoding.scalar(display_root),
+            model_context_encoding.scalar(provider_name),
             model_context_encoding.scalar(display_root),
         },
     );
@@ -493,7 +520,7 @@ test "an invalid config refuses every command with its diagnostic" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectError(error.SandboxConfigInvalid, policy.place(arena.allocator(), "/Users/example/repo", "ls", null));
-    try testing.expect(std.mem.find(u8, policy.message(), "provider: unknown key") != null);
+    try testing.expect(std.mem.find(u8, policy.message(), "provider: must be a string") != null);
 }
 
 const FakeAsker = struct {
@@ -637,10 +664,11 @@ test "policy_consent asker no declines for the turn and asks again on the next t
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    const expected_declined = try copy_consent.formatRefusalDeclined(arena.allocator(), "vercel");
     var fake: FakeAsker = .{ .reply = .no };
     const first = try policy.ensureCopyConsent(arena.allocator(), repo, .{ .asker = fake.asker(), .session_key = "s1", .turn_id = 1 });
     switch (first) {
-        .refused => |texts| try testing.expectEqualStrings(copy_consent.refusal_declined, texts.model),
+        .refused => |texts| try testing.expectEqualStrings(expected_declined, texts.model),
         .allowed => return error.TestExpectedRefused,
     }
     try testing.expectEqual(@as(usize, 1), fake.calls);
@@ -648,7 +676,7 @@ test "policy_consent asker no declines for the turn and asks again on the next t
     // Same turn: declined immediately, no second question.
     const same_turn = try policy.ensureCopyConsent(arena.allocator(), repo, .{ .asker = fake.asker(), .session_key = "s1", .turn_id = 1 });
     switch (same_turn) {
-        .refused => |texts| try testing.expectEqualStrings(copy_consent.refusal_declined, texts.model),
+        .refused => |texts| try testing.expectEqualStrings(expected_declined, texts.model),
         .allowed => return error.TestExpectedRefused,
     }
     try testing.expectEqual(@as(usize, 1), fake.calls);

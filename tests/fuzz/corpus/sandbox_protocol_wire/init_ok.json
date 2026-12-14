@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"name":"vercel","version":"1.0","features":["setup","snapshot","shell","extend"]}}
