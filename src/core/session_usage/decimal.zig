@@ -43,7 +43,7 @@ pub const ParseError = error{InvalidDecimal};
 /// or spaces. Digits past `fraction_digits` round half up.
 pub fn parse(text: []const u8) ParseError!Decimal {
     if (text.len == 0 or text.len > max_text_bytes) return error.InvalidDecimal;
-    const point = std.mem.indexOfScalar(u8, text, '.');
+    const point = std.mem.findScalar(u8, text, '.');
     const whole = text[0 .. point orelse text.len];
     const fraction = if (point) |at| text[at + 1 ..] else "";
     if (whole.len == 0 and fraction.len == 0) return error.InvalidDecimal;

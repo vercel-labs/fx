@@ -31,6 +31,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { bunSpawnFx } from "./fx-spawn";
+import { writeChatGptLogin } from "./usage-fakes";
 import { copyV1Fixture, endedLogLines, logLines, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -1857,6 +1858,64 @@ describe("provider usage", () => {
       expect(afterResume?.output_tokens).toBe(22);
     } finally {
       releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("AI Gateway and Codex replies in one session keep separate shares across restarts", async () => {
+    const fixture = createFixture("fx-provider-usage-codex-");
+    let gatewayReplies: Response[] = [];
+    const gateway = startDynamicFakeGateway(() => gatewayReplies.shift() ?? new Response("unexpected request", { status: 500 }));
+    const codexBodies: string[] = [];
+    const codex = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/models") {
+          return Response.json({ models: [{ slug: "gpt-5.4-mini", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "low" }], input_modalities: ["text"], context_window: 128000 }] });
+        }
+        codexBodies.push(await request.text());
+        const completed = { type: "response.completed", response: { id: "resp_usage_1", status: "completed", usage: { input_tokens: 12_000, output_tokens: 800 } } };
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Codex answered." })}\n\n` + `data: ${JSON.stringify(completed)}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const base = `http://127.0.0.1:${codex.port}`;
+    mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { provider_usage: true } }));
+    writeChatGptLogin(fixture.home);
+    const env = {
+      ...gatewayEnv(fixture, gateway),
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/responses`,
+      FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+      FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+    };
+    const ask = (args: string[]) => runFx(["ask", "--yolo", "--json", ...args], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+    try {
+      gatewayReplies = [fakeGatewaySse([{ type: "text-delta", id: "a", delta: "Gateway answered." }, finish("stop", 64_000, 2_600, generation(11))])];
+      const first = await ask(["--", "Why did the install fail?"]);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id as string;
+
+      const second = await ask(["--resume", id, "--provider", "codex", "--model", "gpt-5.4-mini", "--", "Check the setup guide."]);
+      expect(second.code).toBe(0);
+      expect(codexBodies).toHaveLength(1);
+
+      gatewayReplies = [fakeGatewaySse([{ type: "text-delta", id: "b", delta: "Gateway again." }, finish("stop", 20_000, 600, generation(12))])];
+      const third = await ask(["--resume", id, "--provider", "gateway", "--", "Back to the Gateway."]);
+      expect(third.code).toBe(0);
+      expect(gatewayReplies).toHaveLength(0);
+
+      const saved = savedUsage(fixture.home, id);
+      expect(saved?.input_tokens).toBe(96_000);
+      expect(providerShare(saved, "gateway")).toEqual({ billing: ["metered"], requests: 2, input_tokens: 84_000, open_ids: [generation(11), generation(12)] });
+      expect(providerShare(saved, "codex")).toEqual({ billing: ["subscription"], requests: 1, input_tokens: 12_000, open_ids: ["resp_usage_1"] });
+    } finally {
+      codex.stop(true);
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
     }

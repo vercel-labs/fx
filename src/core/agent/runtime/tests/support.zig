@@ -2117,11 +2117,12 @@ pub const FakeAgentRuntimeDeps = struct {
     fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply) anyerror!void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
         try self.recorded_usages.append(self.alloc, reply.usage);
-        try self.recorded_sources.append(self.alloc, if (reply.source) |source| .{
-            .provider = try self.alloc.dupe(u8, source.provider),
-            .billing = source.billing,
-            .request_id = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null,
-        } else null);
+        const source = reply.source orelse return self.recorded_sources.append(self.alloc, null);
+        const provider = try self.alloc.dupe(u8, source.provider);
+        errdefer self.alloc.free(provider);
+        const request_id: ?[]const u8 = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null;
+        errdefer if (request_id) |id| self.alloc.free(id);
+        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {

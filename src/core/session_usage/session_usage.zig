@@ -298,7 +298,7 @@ pub const Ledger = struct {
     fn settleOldest(self: *Ledger) void {
         const oldest = self.open_buffer[0];
         self.row_buffer[oldest.row].settled.add(.ofRequest(oldest.usage, oldest.price));
-        std.mem.copyForwards(Open, self.open_buffer[0 .. self.open_count - 1], self.open_buffer[1..self.open_count]);
+        @memmove(self.open_buffer[0 .. self.open_count - 1], self.open_buffer[1..self.open_count]);
         self.open_count -= 1;
     }
 };
@@ -566,7 +566,7 @@ test "the oldest open request settles once the ledger holds its most, and the to
     var ledger: Ledger = .{};
     var id_buffer: [16]u8 = undefined;
     for (0..max_open + 3) |index| {
-        const id = std.fmt.bufPrint(&id_buffer, "gen_{d}", .{index}) catch unreachable;
+        const id = std.mem.print(&id_buffer, "gen_{d}", .{index}) catch unreachable;
         _ = ledger.record(.{ .input_tokens = 1 }, withId(gateway, id, .{ .reported = usd("0.004") }));
     }
     try std.testing.expectEqual(@as(u8, max_open), ledger.open_count);
@@ -583,7 +583,7 @@ test "a pair past the row limit, a provider name fx would not save, and an unsaf
     var ledger: Ledger = .{};
     var name_buffer: [16]u8 = undefined;
     for (0..max_rows) |index| {
-        const name = std.fmt.bufPrint(&name_buffer, "host{d}", .{index}) catch unreachable;
+        const name = std.mem.print(&name_buffer, "host{d}", .{index}) catch unreachable;
         try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(.{ .input_tokens = 1 }, .{ .provider = name }));
     }
     try std.testing.expectEqual(Ledger.Outcome.unattributed, ledger.record(.{ .input_tokens = 1 }, .{ .provider = "one-too-many" }));
@@ -606,6 +606,43 @@ test "the row limit holds each built-in provider in every billing mode and each 
     try std.testing.expect(max_rows <= std.math.maxInt(u8));
     // A session holds one ledger of a fixed size, whatever its history.
     try std.testing.expect(@sizeOf(Ledger) <= 20 * 1024);
+}
+
+test "a full record at every limit saves in a bounded value and reads back" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const biggest: Tally = .{
+        .requests = std.math.maxInt(u32),
+        .usage = .{ .input_tokens = std.math.maxInt(u64), .output_tokens = std.math.maxInt(u64), .cache_read_tokens = std.math.maxInt(u64), .cache_write_tokens = std.math.maxInt(u64), .reasoning_tokens = std.math.maxInt(u64) },
+        .usd = .{ .pico = std.math.maxInt(u128) },
+        .credits = .{ .pico = std.math.maxInt(u128) },
+        .reported = std.math.maxInt(u32),
+        .estimated = std.math.maxInt(u32),
+        .partial = std.math.maxInt(u32),
+        .pending = std.math.maxInt(u32),
+        .unavailable = std.math.maxInt(u32),
+    };
+    var ledger: Ledger = .{};
+    var name: [max_provider_bytes]u8 = @splat('p');
+    for (0..max_rows) |index| {
+        name[0] = @intCast('A' + index);
+        ledger.row_buffer[index] = .{ .provider_name = .of(&name), .billing = .subscription, .settled = biggest };
+    }
+    ledger.row_count = max_rows;
+    var id: [max_request_id_bytes]u8 = @splat('g');
+    for (0..max_open) |index| {
+        id[0] = @intCast('A' + index);
+        ledger.open_buffer[index] = .{ .row = @intCast(index), .id = .of(&id), .usage = biggest.usage, .price = .{ .partial = .{ .unit = .credits, .value = .{ .pico = std.math.maxInt(u128) } } } };
+    }
+    ledger.open_count = max_open;
+    const saved: Saved = .{ .ledger = ledger };
+    const value = try encode(a, biggest.usage, &saved);
+    // 35,472 bytes today, against the session log's 4 MiB line limit.
+    try std.testing.expect(value.len <= 40 * 1024);
+    const read = try decode(a, value);
+    try std.testing.expect(read == .ledger);
+    try std.testing.expectEqualStrings(value, try encode(a, biggest.usage, &read));
 }
 
 test "a credential names its billing mode only when fx can tell" {
