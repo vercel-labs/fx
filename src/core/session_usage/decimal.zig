@@ -4,7 +4,6 @@
 //! and write to decimal strings, never JSON numbers.
 
 const std = @import("std");
-const json_decode = @import("../shared/json_decode.zig");
 
 /// Digits kept after the decimal point. A charge finer than this is rounded
 /// half up when read.
@@ -32,8 +31,10 @@ pub const Decimal = struct {
 
     /// Reads only a JSON string, as `parse` takes it.
     pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Decimal {
-        const text = try json_decode.Text.jsonParse(alloc, source, options);
-        return parse(text.text) catch error.UnexpectedToken;
+        return switch (try source.nextAllocMax(alloc, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |text| parse(text) catch error.UnexpectedToken,
+            else => error.UnexpectedToken,
+        };
     }
 };
 
@@ -143,8 +144,8 @@ test "a decimal in JSON is a string, never a number" {
     try std.testing.expectEqualStrings("{\"amount\":\"0.29\"}", written);
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
-    const read = try json_decode.text_only.parseFromSliceLeaky(Holder, arena.allocator(), written, .{});
+    const read = try std.json.parseFromSliceLeaky(Holder, arena.allocator(), written, .{});
     try std.testing.expectEqual((try parse("0.29")).pico, read.amount.pico);
-    try std.testing.expectError(error.UnexpectedToken, json_decode.text_only.parseFromSliceLeaky(Holder, arena.allocator(), "{\"amount\":0.29}", .{}));
-    try std.testing.expectError(error.UnexpectedToken, json_decode.text_only.parseFromSliceLeaky(Holder, arena.allocator(), "{\"amount\":\"-1\"}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(Holder, arena.allocator(), "{\"amount\":0.29}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSliceLeaky(Holder, arena.allocator(), "{\"amount\":\"-1\"}", .{}));
 }

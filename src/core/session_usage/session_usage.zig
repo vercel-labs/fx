@@ -13,29 +13,29 @@
 //! request, so it adds nothing either.
 //!
 //! Pure: no I/O, no clock, and a `Ledger` allocates nothing; the caller
-//! owns it and decides when to save it.
+//! owns it and decides when to save it. It imports only the standard
+//! library, so `tests/tla/drivers/session_usage/walk.ts` builds it alone and
+//! walks it along `tests/tla/session_usage/SessionUsage.tla`.
 
 const std = @import("std");
-const types = @import("../shared/types.zig");
-const json_decode = @import("../shared/json_decode.zig");
-const configured_provider = @import("../config/configured_provider.zig");
-const model_provider = @import("../config/model_provider.zig");
 const decimal = @import("decimal.zig");
 
 pub const Decimal = decimal.Decimal;
 pub const parseDecimal = decimal.parse;
 
-/// The most provider and billing pairs a session keeps apart: each
-/// built-in provider in every billing mode, unknown included, and each
-/// custom connection, whose billing fx cannot tell. Usage of a pair past
-/// the limit stays in the D92 totals only, unattributed.
-pub const max_rows = built_in_providers * (billing_modes + 1) + configured_provider.max_providers;
-const built_in_providers = @typeInfo(model_provider.ProviderId).@"union".field_names.len - 1;
-const billing_modes = @typeInfo(Billing).@"enum".field_names.len;
+/// The most provider and billing pairs a session keeps apart: each of the 4
+/// built-in providers in every billing mode, unknown included, and each of
+/// the 32 custom connections, whose billing fx cannot tell. Usage of a pair
+/// past the limit stays in the D92 totals only, unattributed. A test in
+/// `src/core/shared/types.zig` ties it, and the two limits below, to the
+/// provider and call record limits.
+pub const max_rows = 4 * 3 + 32;
 /// The most requests kept open for their evidence to be replaced.
 pub const max_open = 16;
-pub const max_provider_bytes = configured_provider.max_id_bytes;
-pub const max_request_id_bytes = types.model_call_text_max_bytes;
+/// A custom connection's longest name.
+pub const max_provider_bytes = 64;
+/// A call record's longest provider text.
+pub const max_request_id_bytes = 256;
 /// The version of the saved record. A record of another version is a newer
 /// fx's: this fx keeps its bytes as they are and records nothing into it.
 pub const saved_version = 1;
@@ -48,16 +48,27 @@ pub const Billing = enum {
     subscription,
 };
 
-/// The billing mode a request's credential implies, or null when fx cannot
-/// tell, as for a custom connection or a host's own credential.
-pub fn billingOf(source: ?types.CredentialSource) ?Billing {
-    const known = source orelse return null;
-    return switch (known) {
-        .chatgpt_subscription, .grok_subscription, .google_subscription => .subscription,
-        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key, .gemini_api_key => .metered,
-        .host_managed, .configured => null,
-    };
-}
+/// One reply's provider token counts, or a sum of them. Cached input and
+/// reasoning output are parts of input and output.
+pub const Usage = struct {
+    input_tokens: ?u64 = null,
+    /// Every token the reply produced, reasoning included, so
+    /// `reasoning_tokens` is a part of it.
+    output_tokens: ?u64 = null,
+    cache_read_tokens: ?u64 = null,
+    cache_write_tokens: ?u64 = null,
+    reasoning_tokens: ?u64 = null,
+
+    /// Adds each count `other` reports, saturating at the maximum. A count
+    /// neither side reports stays null.
+    pub fn add(self: *Usage, other: Usage) void {
+        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
+            if (@field(other, name)) |amount| {
+                @field(self, name) = std.math.add(u64, @field(self, name) orelse 0, amount) catch std.math.maxInt(u64);
+            }
+        }
+    }
+};
 
 /// The unit of an amount. Amounts of different units never add.
 pub const Unit = enum { usd, credits };
@@ -93,7 +104,7 @@ pub const Source = struct {
 
 /// One reply's usage as the runtime reports it.
 pub const Reply = struct {
-    usage: types.Usage,
+    usage: Usage,
     /// Null for usage fx does not tie to a request yet; it counts only in
     /// the D92 totals.
     source: ?Source = null,
@@ -102,7 +113,7 @@ pub const Reply = struct {
 /// The sum of some requests. Counts no request reported stay null.
 pub const Tally = struct {
     requests: u32 = 0,
-    usage: types.Usage = .{},
+    usage: Usage = .{},
     usd: ?Decimal = null,
     credits: ?Decimal = null,
     reported: u32 = 0,
@@ -111,7 +122,7 @@ pub const Tally = struct {
     pending: u32 = 0,
     unavailable: u32 = 0,
 
-    fn ofRequest(usage: types.Usage, price: Price) Tally {
+    fn ofRequest(usage: Usage, price: Price) Tally {
         var tally: Tally = .{ .requests = 1, .usage = usage };
         switch (price) {
             .reported => |amount| {
@@ -214,11 +225,16 @@ pub const Row = struct {
     }
 };
 
-const Open = struct {
+/// A request still open for its evidence to be replaced.
+pub const Open = struct {
     row: u8,
     id: RequestId,
-    usage: types.Usage,
+    usage: Usage,
     price: Price,
+
+    pub fn requestId(self: *const Open) []const u8 {
+        return self.id.slice();
+    }
 };
 
 pub const Ledger = struct {
@@ -239,9 +255,9 @@ pub const Ledger = struct {
     };
 
     /// Counts one billed request. Pure and allocation-free.
-    pub fn record(self: *Ledger, usage: types.Usage, source: Source) Outcome {
+    pub fn record(self: *Ledger, usage: Usage, source: Source) Outcome {
         if (!validProvider(source.provider)) return .unattributed;
-        const request_id: ?[]const u8 = if (source.request_id) |id| (if (types.validModelCallText(id)) id else null) else null;
+        const request_id: ?[]const u8 = if (source.request_id) |id| (if (validText(id, max_request_id_bytes)) id else null) else null;
         // The request keeps the billing mode it was first recorded under.
         if (request_id) |id| if (self.findOpen(source.provider, id)) |open| {
             open.usage = usage;
@@ -261,6 +277,11 @@ pub const Ledger = struct {
 
     pub fn rows(self: *const Ledger) []const Row {
         return self.row_buffer[0..self.row_count];
+    }
+
+    /// The open requests, oldest first; each names its row in `rows`.
+    pub fn openRequests(self: *const Ledger) []const Open {
+        return self.open_buffer[0..self.open_count];
     }
 
     /// Everything the row at `index` of `rows` counts: its settled
@@ -304,10 +325,34 @@ pub const Ledger = struct {
 };
 
 fn validProvider(name: []const u8) bool {
-    return name.len <= max_provider_bytes and types.validModelCallText(name);
+    return validText(name, max_provider_bytes);
+}
+
+/// Text a record may hold: valid UTF-8 within `max_bytes`, with no control
+/// characters, so it cannot move the cursor or forge a line where it shows.
+/// The call record's rule (`types.validModelCallText`).
+fn validText(text: []const u8, max_bytes: usize) bool {
+    if (text.len == 0 or text.len > max_bytes) return false;
+    if (!std.unicode.utf8ValidateSlice(text)) return false;
+    for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return true;
 }
 
 // -- the saved record --------------------------------------------------------
+
+/// Records one reply into the session's D92 totals and its providers
+/// record, as the session writer does before it saves both in one line:
+/// the request goes into the ledger, and the totals count it unless the
+/// ledger already counts it (`tests/tla/session_usage/SessionUsage.tla`
+/// TotalsMatch). A record this fx cannot read, or none, takes nothing.
+pub fn recordReply(totals: *Usage, saved: *Saved, reply: Reply) Ledger.Outcome {
+    const outcome: Ledger.Outcome = switch (saved.*) {
+        .ledger => |*ledger| if (reply.source) |source| ledger.record(reply.usage, source) else .unattributed,
+        .absent, .foreign => .unattributed,
+    };
+    if (outcome != .replaced) totals.add(reply.usage);
+    return outcome;
+}
 
 /// The providers' record a `set usage` value holds.
 pub const Saved = union(enum) {
@@ -325,13 +370,13 @@ pub const Saved = union(enum) {
 /// fx cannot read is `foreign`. Slices point into `arena`.
 pub fn decode(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!Saved {
     const Fields = struct { providers: ?std.json.Value = null };
-    const value = json_decode.parseFromSliceLeaky(Fields, arena, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(Fields, arena, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .absent,
     };
     const providers = value.providers orelse return .absent;
     const providers_raw = try std.json.Stringify.valueAlloc(arena, providers, .{});
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, providers_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const wire = std.json.parseFromSliceLeaky(Wire, arena, providers_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .foreign = providers_raw },
     };
@@ -340,17 +385,17 @@ pub fn decode(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error
 
 /// The `set usage` value: the D92 totals, then the providers' record unless
 /// it is absent. Caller owns the result.
-pub fn encode(alloc: std.mem.Allocator, totals: types.Usage, saved: *const Saved) std.mem.Allocator.Error![]u8 {
+pub fn encode(alloc: std.mem.Allocator, totals: Usage, saved: *const Saved) std.mem.Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(alloc, Value{ .totals = totals, .saved = saved }, .{});
 }
 
 const Value = struct {
-    totals: types.Usage,
+    totals: Usage,
     saved: *const Saved,
 
     pub fn jsonStringify(self: Value, writer: anytype) !void {
         try writer.beginObject();
-        inline for (@typeInfo(types.Usage).@"struct".field_names) |name| {
+        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
             try writer.objectField(name);
             try writer.write(@field(self.totals, name));
         }
@@ -378,17 +423,34 @@ const Wire = struct {
 };
 
 const WireRow = struct {
-    provider: []const u8,
+    provider: Text,
     billing: ?Billing = null,
     settled: Tally,
 };
 
 const WireOpen = struct {
-    provider: []const u8,
+    provider: Text,
     billing: ?Billing = null,
-    id: []const u8,
-    usage: types.Usage,
+    id: Text,
+    usage: Usage,
     price: Price,
+};
+
+/// Text read only from a JSON string. `std.json` also reads an array of
+/// numbers as bytes, which this record never holds.
+const Text = struct {
+    text: []const u8,
+
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Text {
+        return switch (try source.nextAllocMax(alloc, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |text| .{ .text = text },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonStringify(self: Text, writer: anytype) !void {
+        try writer.write(self.text);
+    }
 };
 
 /// Writes a ledger in `Wire`'s shape without copying it.
@@ -402,13 +464,13 @@ const WireOf = struct {
         try writer.write(saved_version);
         try writer.objectField("rows");
         try writer.beginArray();
-        for (ledger.rows()) |*row| try writer.write(WireRow{ .provider = row.provider(), .billing = row.billing, .settled = row.settled });
+        for (ledger.rows()) |*row| try writer.write(WireRow{ .provider = .{ .text = row.provider() }, .billing = row.billing, .settled = row.settled });
         try writer.endArray();
         try writer.objectField("open");
         try writer.beginArray();
         for (ledger.open_buffer[0..ledger.open_count]) |*open| {
             const row = &ledger.row_buffer[open.row];
-            try writer.write(WireOpen{ .provider = row.provider(), .billing = row.billing, .id = open.id.slice(), .usage = open.usage, .price = open.price });
+            try writer.write(WireOpen{ .provider = .{ .text = row.provider() }, .billing = row.billing, .id = .{ .text = open.id.slice() }, .usage = open.usage, .price = open.price });
         }
         try writer.endArray();
         try writer.endObject();
@@ -423,15 +485,16 @@ fn ledgerOf(wire: Wire) ?Ledger {
     if (wire.rows.len > max_rows or wire.open.len > max_open) return null;
     var ledger: Ledger = .{};
     for (wire.rows) |row| {
-        if (!validProvider(row.provider) or ledger.findRow(row.provider, row.billing) != null) return null;
-        ledger.row_buffer[ledger.row_count] = .{ .provider_name = .of(row.provider), .billing = row.billing, .settled = row.settled };
+        const provider = row.provider.text;
+        if (!validProvider(provider) or ledger.findRow(provider, row.billing) != null) return null;
+        ledger.row_buffer[ledger.row_count] = .{ .provider_name = .of(provider), .billing = row.billing, .settled = row.settled };
         ledger.row_count += 1;
     }
     for (wire.open) |open| {
-        if (!types.validModelCallText(open.id)) return null;
-        const row = ledger.findRow(open.provider, open.billing) orelse return null;
-        if (ledger.findOpen(open.provider, open.id) != null) return null;
-        ledger.open_buffer[ledger.open_count] = .{ .row = row, .id = .of(open.id), .usage = open.usage, .price = open.price };
+        if (!validText(open.id.text, max_request_id_bytes)) return null;
+        const row = ledger.findRow(open.provider.text, open.billing) orelse return null;
+        if (ledger.findOpen(open.provider.text, open.id.text) != null) return null;
+        ledger.open_buffer[ledger.open_count] = .{ .row = row, .id = .of(open.id.text), .usage = open.usage, .price = open.price };
         ledger.open_count += 1;
     }
     return ledger;
@@ -459,7 +522,7 @@ fn withId(source: Source, id: []const u8, price: Price) Source {
 
 test "a later confirmation replaces a pending charge, and the same confirmation twice counts once" {
     var ledger: Ledger = .{};
-    const counts: types.Usage = .{ .input_tokens = 64_000, .output_tokens = 2_600 };
+    const counts: Usage = .{ .input_tokens = 64_000, .output_tokens = 2_600 };
     try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(counts, withId(gateway, "gen_1", .pending)));
     try std.testing.expectEqual(CostStatus.pending, ledger.total(0).costStatus());
     try std.testing.expect(ledger.total(0).usd == null);
@@ -504,7 +567,7 @@ test "unknown counts stay null, and a count one request reports is kept" {
     _ = ledger.record(.{}, withId(gateway, "gen_1", .unavailable));
     const empty = ledger.total(0);
     try std.testing.expectEqual(@as(u32, 1), empty.requests);
-    inline for (@typeInfo(types.Usage).@"struct".field_names) |name| try std.testing.expect(@field(empty.usage, name) == null);
+    inline for (@typeInfo(Usage).@"struct".field_names) |name| try std.testing.expect(@field(empty.usage, name) == null);
     _ = ledger.record(.{ .output_tokens = 7, .reasoning_tokens = 2 }, withId(gateway, "gen_2", .unavailable));
     const sum = ledger.total(0);
     try std.testing.expectEqual(@as(?u64, 7), sum.usage.output_tokens);
@@ -645,16 +708,6 @@ test "a full record at every limit saves in a bounded value and reads back" {
     try std.testing.expectEqualStrings(value, try encode(a, biggest.usage, &read));
 }
 
-test "a credential names its billing mode only when fx can tell" {
-    try std.testing.expectEqual(@as(?Billing, .subscription), billingOf(.chatgpt_subscription));
-    try std.testing.expectEqual(@as(?Billing, .subscription), billingOf(.google_subscription));
-    try std.testing.expectEqual(@as(?Billing, .metered), billingOf(.gemini_api_key));
-    try std.testing.expectEqual(@as(?Billing, .metered), billingOf(.fx_login));
-    try std.testing.expectEqual(@as(?Billing, null), billingOf(.configured));
-    try std.testing.expectEqual(@as(?Billing, null), billingOf(.host_managed));
-    try std.testing.expectEqual(@as(?Billing, null), billingOf(null));
-}
-
 fn sampleLedger() Ledger {
     var ledger: Ledger = .{};
     _ = ledger.record(.{ .input_tokens = 64_000, .output_tokens = 2_600, .cache_read_tokens = 50_000, .reasoning_tokens = 900 }, withId(gateway, "gen_1", .{ .reported = usd("0.95") }));
@@ -670,7 +723,7 @@ test "a saved record reads back as the ledger that wrote it" {
     defer arena.deinit();
     const a = arena.allocator();
     const saved: Saved = .{ .ledger = sampleLedger() };
-    const totals: types.Usage = .{ .input_tokens = 76_001, .output_tokens = 3_400 };
+    const totals: Usage = .{ .input_tokens = 76_001, .output_tokens = 3_400 };
     const value = try encode(a, totals, &saved);
     // The D92 totals come first, as an fx from before this record wrote them.
     try std.testing.expect(std.mem.startsWith(u8, value, "{\"input_tokens\":76001,\"output_tokens\":3400,\"cache_read_tokens\":null,\"cache_write_tokens\":null,\"reasoning_tokens\":null,\"providers\":{\"v\":1,"));
@@ -699,7 +752,7 @@ test "a value with no record, or one that is not an object, has no record, and a
     );
     // An fx from before this record reads only the D92 totals.
     const saved: Saved = .{ .ledger = sampleLedger() };
-    const old = try json_decode.parseFromSliceLeaky(types.Usage, a, try encode(a, .{ .input_tokens = 9 }, &saved), .{ .ignore_unknown_fields = true });
+    const old = try std.json.parseFromSliceLeaky(Usage, a, try encode(a, .{ .input_tokens = 9 }, &saved), .{ .ignore_unknown_fields = true });
     try std.testing.expectEqual(@as(?u64, 9), old.input_tokens);
 }
 

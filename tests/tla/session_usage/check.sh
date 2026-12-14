@@ -21,6 +21,9 @@
 #   totals-apart      the totals go in a second write             TotalsMatch
 #   keep-first        a confirmation keeps the first evidence     NewestEvidence
 #
+# tests/tla/drivers/session_usage/walk.ts walks the real module along the
+# model's state graph; run it with --self-check after this script.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:

@@ -5314,14 +5314,9 @@ pub const Session = struct {
         // Changed on a copy, so a failed write leaves the record as saved.
         const next = try sa.create(session_usage.Saved);
         next.* = kept.*;
-        const outcome: session_usage.Ledger.Outcome = switch (next.*) {
-            .ledger => |*ledger| if (reply.source) |from| ledger.record(reply.usage, from) else .unattributed,
-            .absent, .foreign => .unattributed,
-        };
-        if (outcome == .unattributed) if (reply.source) |from| {
+        if (session_usage.recordReply(&total, next, reply) == .unattributed) if (reply.source) |from| {
             debug_trace.logf("session", "event=provider_usage_unattributed session={s} provider_bytes={d} record={s}", .{ self.id(), from.provider.len, @tagName(next.*) });
         };
-        if (outcome != .replaced) total.add(reply.usage);
         const value = try session_usage.encode(sa, total, next);
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;

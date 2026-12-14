@@ -17,7 +17,6 @@ const model_provider = @import("../../config/model_provider.zig");
 const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
-const session_usage = @import("../../session_usage/session_usage.zig");
 const history_range = @import("../../shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
@@ -13445,7 +13444,7 @@ fn processQueuedPromptLoop(
                 agent.observeUsage(completion.usage);
                 if (deps.record_usage) |record| record(deps.ctx, .{ .usage = completion.usage, .source = .{
                     .provider = job.provider.label(),
-                    .billing = session_usage.billingOf(job.credential_source),
+                    .billing = types.billingOf(job.credential_source),
                     .request_id = completion.generation_id,
                 } }) catch |err| {
                     debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
