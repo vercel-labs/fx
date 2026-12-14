@@ -71,6 +71,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const test_ui_input = @import("../../ui/input/runtime.zig");
+const terminal_clipboard_runtime = @import("terminal_clipboard_runtime.zig");
 const visual_layout = @import("../../ui/input/visual_layout.zig");
 const cursor_probe = @import("../../ui/terminal/cursor_probe.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
@@ -15332,7 +15333,7 @@ test "a Ctrl+V while a /provider key saves reads nothing from the clipboard, the
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
     try startRoutingKeySave(&app);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     const started = clipboardReadStarted(&app.clipboard_read);
     // The save ends, and the key column with it.
     app.auth.api_key_save.running = false;
@@ -15347,6 +15348,144 @@ test "a Ctrl+V while a /provider key saves reads nothing from the clipboard, the
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
     try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+}
+
+/// Hands one OSC 5522 packet from the terminal to the clipboard reader.
+fn deliverRoutingClipboardPacket(app: *RoutingFakeApp, body: []const u8) void {
+    const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+    reader.beginPacket(app.alloc, 10);
+    for (body) |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+    for ("\x1b\\") |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+}
+
+/// Hands the reader one OSC 5522 read whose data is `bytes` under `mime_b64`.
+fn deliverRoutingClipboardRead(app: *RoutingFakeApp, ok_meta: []const u8, mime_b64: []const u8, bytes: []const u8) !void {
+    const ok_body = try app.alloc.print("type=read:status=OK{s}", .{ok_meta});
+    defer app.alloc.free(ok_body);
+    deliverRoutingClipboardPacket(app, ok_body);
+    const b64 = try app.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+    defer app.alloc.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, bytes);
+    const data_body = try app.alloc.print("type=read:status=DATA:mime={s};{s}", .{ mime_b64, b64 });
+    defer app.alloc.free(data_body);
+    deliverRoutingClipboardPacket(app, data_body);
+    deliverRoutingClipboardPacket(app, "type=read:status=DONE");
+}
+
+/// The input and clipboard trace of one test, in a temp folder, so a test
+/// can show that a secret never reached it (`RULES.md` R4.8).
+const RoutingSecretTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator) !RoutingSecretTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, "input,clipboard");
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Ends the trace and fails if it holds `needle`.
+    fn expectWithout(self: *RoutingSecretTrace, alloc: std.mem.Allocator, needle: []const u8) !void {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
+        defer file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+        defer alloc.free(trace);
+        try std.testing.expect(trace.len > 0);
+        try std.testing.expect(std.mem.find(u8, trace, needle) == null);
+    }
+
+    fn deinit(self: *RoutingSecretTrace, alloc: std.mem.Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+test "a terminal paste event while a /provider key saves reads nothing from the clipboard, then or after the save ends" {
+    const alloc = std.testing.allocator;
+    const secret_text = "sk-LEAKED-OSC5522-6089";
+    const text_mime_b64 = "dGV4dC9wbGFpbg==";
+    // Text, and an image, which a read under the entry may not take either.
+    for ([_][]const u8{ "text/plain", "image/png" }) |mime| {
+        errdefer std.log.err("mime={s}", .{mime});
+        var trace = try RoutingSecretTrace.start(alloc);
+        defer trace.deinit(alloc);
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        var write_buf: [1024]u8 = undefined;
+        var write_sink: std.Io.Writer = .fixed(&write_buf);
+        app.terminal.test_write_sink = &write_sink;
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+        try startRoutingKeySave(&app);
+
+        try deliverRoutingClipboardRead(&app, ":pw=c2VjcmV0MTIz", "Lg==", mime);
+        try terminal_clipboard_runtime.Runtime(RoutingFakeApp).collectFacts(&app);
+        const requested = write_sink.buffered().len > 0;
+        // The save ends, and the key column with it, before the terminal
+        // sends what the clipboard holds.
+        app.auth.api_key_save.running = false;
+        app.input_runtime.picker.key_field_open = false;
+        if (requested and std.mem.eql(u8, mime, "text/plain")) {
+            try deliverRoutingClipboardRead(&app, "", text_mime_b64, secret_text);
+            try terminal_clipboard_runtime.Runtime(RoutingFakeApp).collectFacts(&app);
+        }
+
+        try std.testing.expect(!requested);
+        try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
+        try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, secret_text) == null);
+        try trace.expectWithout(alloc, secret_text);
+    }
+}
+
+test "a bracketed paste that starts while a /provider key saves is dropped and keeps no byte, even when the save ends before the paste does" {
+    const alloc = std.testing.allocator;
+    const secret_text = "sk-LEAKED-BRACKETED-6089";
+    // Long enough that a buffer that kept it would grow and give back
+    // blocks that held it.
+    const filler: [512]u8 = @splat('x');
+    // Whether the save ends before the paste's end marker comes, or after.
+    for ([_]bool{ true, false }) |save_ends_first| {
+        errdefer std.log.err("save_ends_first={}", .{save_ends_first});
+        var trace = try RoutingSecretTrace.start(alloc);
+        defer trace.deinit(alloc);
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+        try startRoutingKeySave(&app);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = secret_text };
+        app.alloc = scan.allocator();
+        for ("\x1b[200~" ++ secret_text) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+        for (filler) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(app.input_runtime.paste.active());
+        if (save_ends_first) {
+            app.auth.api_key_save.running = false;
+            app.input_runtime.picker.key_field_open = false;
+        }
+        try feedRoutingBytes(&app, "\x1b[201~");
+        app.alloc = alloc;
+
+        try std.testing.expect(!app.input_runtime.paste.active());
+        try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+        // No byte of the paste was kept, nor given back to the allocator.
+        try std.testing.expectEqual(@as(usize, 0), scan.holding);
+        const kept = app.input_runtime.paste.buffer;
+        if (kept.capacity > 0) try std.testing.expect(std.mem.allEqual(u8, kept.allocatedSlice(), 0));
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, secret_text) == null);
+        try trace.expectWithout(alloc, secret_text);
+    }
 }
 
 test "Ctrl+V's clipboard text read, where fx reads no image first, is refused while a /provider key saves" {
@@ -15443,7 +15582,7 @@ test "a Ctrl+V clipboard read that the sign-in code entry opened during never re
         app.clipboard_text = "copied-sign-in-code";
         try app.input_runtime.textReplacementState().replace(alloc, "draft ");
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
         try enterPendingTestSignIn(&app, alloc, true);
         try std.testing.expect(app.auth.toggleSignInCodeEntry());
@@ -15479,7 +15618,7 @@ test "a Ctrl+V under a turn that hides the sign-in code entry pastes into the co
         // fx collected its facts once after the entry opened.
         try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
         // The turn ends, and the sign-in picker shows its code entry again.
         if (shows_at_end) app.agent().stream.active = false;
@@ -16882,7 +17021,7 @@ fn openFullTranscriptForTest(app: *RoutingFakeApp, sink: std.Io.File) !void {
 }
 
 /// The status note for each key that a hidden key field drops.
-const hidden_key_field_typing_notice = "typing not added while the key field is open";
+const hidden_key_field_typing_notice = "typing not added while a sign-in field is open";
 
 /// What a key or a paste that the full transcript keeps from `entry` does
 /// to the composer, which held `line`: it adds `text`, unless the entry's
