@@ -12092,6 +12092,13 @@ fn processQueuedPromptLoop(
             },
         };
         step_scope.stream_ctx = &stream_ctx;
+        // A step begins only once every tool of the step before it ended, so the turn works on this step from
+        // here, and its model has done nothing yet. Publishing that ends the tools phase the step before left
+        // set, so a steer during this step's compaction and its PreCompact hooks, or anything else that reads
+        // the phase, sees no tools to wait for, while a step's own tools still keep it waiting between its calls
+        // (`tests/e2e/tui-hooks.test.ts` "steering during a PreCompact hook after a step that ran tools stops the
+        // hook and joins the turn").
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .working);
 
         if (earlier_run.toRestore()) |checkpoint| {
             earlier_run.restored = true;
@@ -15758,19 +15765,9 @@ fn processQueuedPromptLoop(
                     last_tool_call_name = parallel_call.name;
                     last_tool_call_id = parallel_call.id;
                     debug_trace.eventf("tool", "tool_call", step_ctx, "call_id={s} name={s}", .{ parallel_call.id, parallel_call.name });
-                    switch (parallel_prepared_call) {
-                        .blocked => |blocked| {
-                            precomputed_results[group_index] = .{
-                                .status = .failure,
-                                .model_output = blocked.model_output.?,
-                            };
-                            continue;
-                        },
-                        .provider_executed => unreachable,
-                        .ready => {},
-                    }
                     // A call before the group can end with a cancel that only
-                    // the one-thread host's pulse has read.
+                    // the one-thread host's pulse has read, so the check runs
+                    // before a blocked call is settled, as for a single call.
                     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
@@ -15791,6 +15788,17 @@ fn processQueuedPromptLoop(
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
+                    }
+                    switch (parallel_prepared_call) {
+                        .blocked => |blocked| {
+                            precomputed_results[group_index] = .{
+                                .status = .failure,
+                                .model_output = blocked.model_output.?,
+                            };
+                            continue;
+                        },
+                        .provider_executed => unreachable,
+                        .ready => {},
                     }
                     if (preparation_batch.preparations[tool_call_index + group_index]) |preparation| {
                         switch (preparation) {
@@ -17936,15 +17944,50 @@ fn processQueuedPromptLoop(
                 );
             }
         }
+        if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
+            const transition = try runtime_vision_contracts.transition_pending_images(
+                arena,
+                .text_only,
+                pending_image_ids,
+                .{ .valid = settled_vision_ids.items },
+            );
+            pending_image_ids = transition.pending_ids;
+        }
+        // The streamed text, as on the other paths: it holds the paragraph
+        // break after a tool with no row that the provider's content lacks,
+        // and it matches the reply that keeps the provider's replay. The
+        // arena holds it, since the step's stream frees its text when the
+        // step ends and the turn can go on with it.
+        const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
+            null
+        else
+            try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
         // The step's last call can also return normally while a cancel waits
         // in a one-thread host's pulse, and the step's end must not take the
-        // turn on to a retry or a failure past it (RULES.md R2.4). Steering
-        // that set the flag joins here, as at the next step's start.
-        if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse) and
-            !(try step_cancel.joinSteering("")))
-        {
+        // turn on to a hook, a retry, or a failure past it (RULES.md R2.4).
+        // Steering that set the flag joins after the step's notes and reply,
+        // as at the next step's start, when the turn can go on: another step
+        // is allowed and no hook stopped the turn. Otherwise it stays queued
+        // for the next turn (RULES.md R3.8).
+        if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
             runtime_telemetry.traceCancelObserved(step_ctx, true);
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+            if (step_batch.stop_reason == null and
+                agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+                try append_pending_steering_after_assistant(
+                    deps,
+                    arena,
+                    &within_turn_suffix,
+                    turn_id,
+                    terminal_reply orelse "",
+                    if (terminal_reply != null) final_provider_replay else null,
+                    .cancelled,
+                ))
+            {
+                step_cancel.resend.drop();
+                if (terminal_reply != null) try endReply(deps);
+                continue :agent_steps_loop;
+            }
             try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
@@ -17963,15 +18006,6 @@ fn processQueuedPromptLoop(
             &step_batch,
             &within_turn_suffix,
         );
-        if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
-            const transition = try runtime_vision_contracts.transition_pending_images(
-                arena,
-                .text_only,
-                pending_image_ids,
-                .{ .valid = settled_vision_ids.items },
-            );
-            pending_image_ids = transition.pending_ids;
-        }
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
             deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
@@ -18087,11 +18121,7 @@ fn processQueuedPromptLoop(
             );
             return;
         }
-        if (terminal_provider_completion) {
-            // The streamed text, as on the other paths: it holds the paragraph
-            // break after a tool with no row that the provider's content lacks,
-            // and it matches the reply that keeps the provider's replay.
-            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
+        if (terminal_reply) |raw_final| {
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 

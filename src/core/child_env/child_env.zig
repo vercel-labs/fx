@@ -200,8 +200,9 @@ pub const Verdict = enum {
 /// The words that mark a secret's name, found anywhere in it, in any ASCII case.
 pub const secret_name_words = [_][]const u8{ "KEY", "SECRET", "TOKEN", "PASSWORD" };
 
-/// git reads `GIT_CONFIG_KEY_<n>` beside `GIT_CONFIG_COUNT` and fails when one
-/// it counts is gone, so these names are never removed.
+/// git reads `GIT_CONFIG_KEY_<n>`, with `<n>` a number, beside
+/// `GIT_CONFIG_COUNT` and fails when one it counts is gone, so these names are
+/// never removed. Any other name with this prefix is checked as any name is.
 const git_config_key_prefix = "GIT_CONFIG_KEY_";
 
 /// What `secrets` does with the variable `name`. The first rule that matches
@@ -239,7 +240,13 @@ pub fn isKeepableName(name: []const u8) bool {
 }
 
 fn isKeptByFx(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, git_config_key_prefix);
+    if (!std.mem.startsWith(u8, name, git_config_key_prefix)) return false;
+    const number = name[git_config_key_prefix.len..];
+    if (number.len == 0) return false;
+    for (number) |byte| {
+        if (!std.ascii.isDigit(byte)) return false;
+    }
+    return true;
 }
 
 /// How many variables `removeSecrets` removed and kept.
@@ -521,6 +528,11 @@ test "on, a name that holds KEY, SECRET, TOKEN, or PASSWORD in any case is remov
         // git counts these beside GIT_CONFIG_COUNT.
         .{ .name = "GIT_CONFIG_KEY_0", .want = .kept_by_fx },
         .{ .name = "GIT_CONFIG_KEY_12", .want = .kept_by_fx },
+        // git reads only a number after the prefix, so any other name is a secret's.
+        .{ .name = "GIT_CONFIG_KEY_", .want = .removed },
+        .{ .name = "GIT_CONFIG_KEY_SECRET", .want = .removed },
+        .{ .name = "GIT_CONFIG_KEY_0_TOKEN", .want = .removed },
+        .{ .name = "GIT_CONFIG_KEY_-1", .want = .removed },
         .{ .name = "PATH", .want = .pass },
         .{ .name = "HOME", .want = .pass },
         .{ .name = "SSH_AUTH_SOCK", .want = .pass },

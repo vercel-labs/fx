@@ -3988,6 +3988,35 @@ test "invalid skill_symlink_authorities reports a specific diagnostic" {
     try std.testing.expect(found);
 }
 
+test "invalid env_allow reports a specific diagnostic" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"env_allow\":[\"NPM_*\"]}");
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expect(detailed.settings.env_allow == null);
+    var found = false;
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.cause != .invalid_env_allow) continue;
+        found = true;
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writeDiagnosticLine(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), "env_allow must be a list of at most 64 variable names (letters, digits, and _, not starting with a digit)") != null);
+    }
+    try std.testing.expect(found);
+}
+
 test "late reserved custom connection keeps loading sibling connections with a warning" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -591,6 +591,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
             // Only the current row names the subcommand and its variables.
             expect({ experiment, row: /^\s+current\s+Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
             expect({ experiment, named: r.stdout.includes("FX_SESSION_ID") }).toEqual({ experiment, named: experiment });
+            expect({ experiment, row: /^\s+info \[--json\]\s+Ask the live fx session what this command runs in and what it may ask$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
           }
         }
       } finally {
@@ -11937,7 +11938,7 @@ describe("cli: ask input validation", () => {
         fakeGatewayToolCall("dark_ids", "shell", {
           request: {
             action: "run",
-            command: `printf 'IDS=%s/%s/%s/%s AGENT_MARK=%s' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" "\${FX_BIN-unset}" "\${AI_AGENT-unset}" > '${report}'`,
+            command: `printf 'IDS=%s/%s/%s/%s AGENT_MARK=%s SOCKET=%s' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" "\${FX_BIN-unset}" "\${AI_AGENT-unset}" "\${FX_MCP_CALL_SOCKET-unset}" > '${report}'`,
             ...options,
           },
         }),
@@ -11964,8 +11965,9 @@ describe("cli: ask input validation", () => {
         };
         const result = await runFx(["ask", "--json", "Report the ids."], { cwd: home, env, timeoutMs: 60_000 });
         expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
-        // The marker that says fx's agent started the command stays.
-        expect({ options, output: readFileSync(report, "utf8") }).toEqual({ options, output: "IDS=unset/unset/unset/unset AGENT_MARK=fx" });
+        // The marker that says fx's agent started the command stays, and a
+        // session with no MCP tools gives the command no socket.
+        expect({ options, output: readFileSync(report, "utf8") }).toEqual({ options, output: "IDS=unset/unset/unset/unset AGENT_MARK=fx SOCKET=unset" });
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -11982,6 +11984,108 @@ describe("cli: ask input validation", () => {
       cleanupIsolatedTestHome(home);
     }
   }, 180_000);
+
+  test("with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
+    const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
+    for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
+      const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
+      // Each agent's command writes its JSON answer, its exit code, and the text form.
+      const ask = (label: string) => ({
+        action: "run",
+        command: `"$FX_BIN" session info --json > '${join(home, `${label}.json`)}'; echo "$?" > '${join(home, `${label}.code`)}'; "$FX_BIN" session info > '${join(home, `${label}.txt`)}'`,
+        ...options,
+      });
+      const gateway = startDynamicFakeGateway((body: string) => {
+        if (body.includes("You are the subagent")) {
+          if (body.includes('"worker_info"')) return fakeGatewayFinalText("CHILD_DONE\n");
+          return fakeGatewayToolCall("worker_info", "shell", { request: ask("child") });
+        }
+        if (body.includes('"delegate_info"')) return fakeGatewayFinalText("PARENT_DONE\n");
+        if (body.includes('"main_info"')) {
+          return fakeGatewayToolCall("delegate_info", "subagent", { request: { action: "message", agent: "worker", message: "Ask about your session." } });
+        }
+        return fakeGatewayToolCall("main_info", "shell", { request: ask("main") });
+      });
+      try {
+        const env = {
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "info-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+        };
+        const result = await runFx(["ask", "--json", "Ask about the session, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
+        const chat: string = JSON.parse(result.stdout).session_id;
+        for (const [label, agent] of [["main", null], ["child", "worker"]] as const) {
+          expect({ options, label, code: readFileSync(join(home, `${label}.code`), "utf8").trim() }).toEqual({ options, label, code: "0" });
+          const info = JSON.parse(readFileSync(join(home, `${label}.json`), "utf8"));
+          // The session has no MCP tools, so the command may ask only about itself.
+          expect({ options, label, info: { ...info, limits: undefined } }).toEqual({
+            options, label,
+            info: { protocol: 1, fx_version: info.fx_version, ops: ["hello", "info"], limits: undefined, session_id: chat, agent, workspace_root: home },
+          });
+          expect(version).toContain(info.fx_version);
+          const text = readFileSync(join(home, `${label}.txt`), "utf8");
+          expect({ options, label, line: text.includes(`session_id: ${chat}\n`) }).toEqual({ options, label, line: true });
+          expect({ options, label, line: text.includes(`agent: ${agent ?? "none"}\n`) }).toEqual({ options, label, line: true });
+          expect({ options, label, line: text.includes("ops: hello, info\n") }).toEqual({ options, label, line: true });
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 180_000);
+
+  test("fx session info exits 3 outside fx and after its command ended, and is a session id while the experiment is off", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const saved = join(home, "saved-access");
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("save_access", "shell", {
+        request: { action: "run", command: `printf '%s\\n%s\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" > '${saved}'`, profile: "clean" },
+      }),
+      fakeGatewayFinalText("SAVED\n"),
+    ]);
+    try {
+      // While the experiment is off, `info` is a session id like any other.
+      const dark = await runFx(["session", "info", "--json"], { cwd: home, env: { HOME: home } });
+      expect(dark.code).toBe(1);
+      expect(JSON.parse(dark.stdout)).toEqual({ kind: "session", error: "record not found", code: "SessionNotFound" });
+
+      enableChildCooperation(home);
+      const outside = await runFx(["session", "info"], { cwd: home, env: { HOME: home } });
+      expect({ code: outside.code, stderr: outside.stderr }).toEqual({
+        code: 3,
+        stderr: "fx session info: no live fx session to ask. It works only in a command that fx's shell tool runs, until that command ends.\n",
+      });
+
+      const env = {
+        HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "info-end-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      };
+      const result = await runFx(["ask", "--json", "Save the access."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      const [socket, token] = readFileSync(saved, "utf8").split("\n");
+      expect(socket!.length).toBeGreaterThan(0);
+      expect(token!.length).toBe(64);
+      // The command and its fx are gone, so its access answers nothing.
+      const after = await runFx(["session", "info"], { cwd: home, env: { HOME: home, FX_MCP_CALL_SOCKET: socket!, FX_MCP_CALL_TOKEN: token! } });
+      expect(after.code).toBe(3);
+      expect(after.stderr).toStartWith("fx session info: cannot reach fx (");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
 });
 
 describe("cli: session", () => {

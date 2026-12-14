@@ -774,6 +774,7 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 "schedule": [],
                 "pull_request": [
                     "scripts/pgso/**",
+                    "scripts/__init__.py",
                     "scripts/child_process.py",
                     "scripts/clean_git.py",
                     "scripts/release_dry_run.py",
@@ -801,7 +802,7 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         # alone starts the check (FXC-4348).
         text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
         runs = scripts_run_by("pgso-stale-linux-arm64.yml")
-        self.assertEqual({"scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
+        self.assertEqual({"scripts/__init__.py", "scripts/pgso/__init__.py", "scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
         self.assertEqual([], sorted(script for script in runs if not covered(script, triggers(text)["pull_request"])))
 
     def test_only_the_report_job_may_write_and_only_issues(self) -> None:
