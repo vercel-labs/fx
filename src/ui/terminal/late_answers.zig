@@ -24,6 +24,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const owed_replies = @import("owed_replies.zig");
 const paste_marks = @import("paste_marks.zig");
+const ready_read = @import("ready_read.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
 
 /// How long fx ask waits for answers still owed before an outside prompt and
@@ -190,16 +191,13 @@ pub const LateAnswers = struct {
 
     const DeliveryRead = union(enum) { bytes: usize, again, hung_up };
 
-    /// One read(2) of `fd`. A terminal that reads without waiting may have
-    /// nothing although the poll said it had: the loop then waits again, as
-    /// the terminal is still there (vercel-labs/fx#5870 review F3).
+    /// One read(2) of `fd` after a ready poll (`ready_read.afterReady`).
     fn readDelivery(fd: std.posix.fd_t, delivery: []u8) DeliveryRead {
-        const n = std.posix.read(fd, delivery) catch |err| switch (err) {
-            error.WouldBlock => return .again,
-            else => return .hung_up,
+        return switch (ready_read.afterReady(std.posix.read(fd, delivery))) {
+            .bytes => |n| .{ .bytes = n },
+            .again => .again,
+            .ended, .failed => .hung_up,
         };
-        if (n == 0) return .hung_up;
-        return .{ .bytes = n };
     }
 
     /// Nothing more is owed, or fx gives up on it: forgets the answers and

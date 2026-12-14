@@ -909,6 +909,7 @@ test {
     _ = @import("ui/terminal/paste_marks.zig");
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");
+    _ = @import("ui/terminal/ready_read.zig");
     _ = @import("ui/terminal/terminal.zig");
     _ = @import("ui/terminal/terminal_progress.zig");
     _ = @import("ui/terminal/theme_detection.zig");
