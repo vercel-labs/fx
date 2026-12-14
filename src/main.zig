@@ -3979,7 +3979,11 @@ const App = struct {
 
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
-        if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
+        // Owed at the exit only when it went to the transcript the person is looking at. A hidden agent's tick puts
+        // that agent's transcript on the screen while it runs (`visitScreen`): its notice stays in that transcript
+        // and its session, and the exit owes it to no one.
+        const shown = if (self.agent_on_screen) |child| &child.agent else &self.main_agent;
+        if (record and notice.visibility != .full_only and agents.screenAgentOf(self) == shown) self.owed_notices.note(shown.screen_id, notice.body);
     }
 
     /// Shows `notice` in the footer's status line for a few seconds. The transcript and the session log never hold
@@ -9220,6 +9224,45 @@ fn giveTestUnsentPrompts(alloc: Allocator, agent: *agents.Agent, held: usize) !v
     for (0..held) |index| {
         try agent.submission.held.append(alloc, .{ .turn_id = 2 + index, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     }
+}
+
+test "a hidden subagent's notice is not owed at the exit, so it never forces out a later notice on screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    alpha.agent.screen_id = 7;
+    // The hidden subagent's provider error, which its own tick writes into its own transcript (`visitScreen`), too
+    // long for the room the exit keeps.
+    const too_long: [app_lifecycle.owed_notices_max_bytes]u8 = @splat('x');
+    try App.AgentsAppRuntime.writeNoticeForAgent(&app, &alpha.agent, .{ .topic = "error", .tone = .warning, .body = &too_long }, true);
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_SCREEN_NOTICE" }, true);
+    try std.testing.expectEqualStrings("ON_SCREEN_NOTICE\n", app.owed_notices.take());
+}
+
+test "closing an instance keeps the notice it owed from its own screen for the exit, and main's paint still clears main's" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    second.agent.screen_id = 5;
+    // On the second instance's screen, a notice; a switch back to the first before a frame leaves it owed.
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    try app.writeDomainNotice(.{ .topic = "error", .tone = .warning, .body = "ON_SECOND" }, true);
+    app.agent_on_screen = null;
+    app.screen_owner = null;
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_MAIN" }, true);
+
+    // The close, in the same input pass, keeps the second's notice for the exit by the screen it had before its
+    // teardown reset it; a frame of main then shows main's.
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+    app.owed_notices.painted(agents.screenAgentOf(&app).screen_id);
+    try std.testing.expectEqualStrings("ON_SECOND\n", app.owed_notices.take());
 }
 
 test "closing an instance says on the agent left on screen how many of its prompts were not sent" {
