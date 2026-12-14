@@ -3160,6 +3160,45 @@ prompt back in the input box):
   two commands; open the session read-only, which fx has no mode for;
   or let `f` edit the search while the row shows, which forks when the
   person meant to search for a word that starts with f.
+- **D121 Decision:** a listing's first page reads the recent file,
+  `.index-recent` in the store's root, never the whole index
+  (`src/core/session_manager/recent.zig`, `Catalog.recentPage`). The file
+  keeps, for each workspace and for every workspace together, the newest
+  256 root sessions as the folded index held them at one length of one
+  `index.jsonl` file, each row an index `put` line with its checksum, and
+  where a scope's rows stop being known (its boundary). Its header names
+  that index file: its inode, the length folded (whole lines only), and
+  the last folded line's length and CRC32C. A first page reads the
+  header, one scope's rows, and at most 128 KiB of index lines appended
+  since, folds them as `Index.fold` does, places no row past the
+  boundary, and checks only the rows it returns: a gone folder is left
+  out and a log that moved past its entry is read again, as `list` does
+  (D107). When the file is missing, damaged, older, names another index
+  file, or cannot fill the page, the caller lists. A full listing whose
+  writes the store took writes the file after its repairs; fx's own
+  rewrite of the index writes it for the new file; an append under
+  `index.lock` folds its new lines into it once they pass 32 KiB, so many
+  windows never push a reader past its bound. Writers write under a fresh
+  name in `.tmp` and rename, unsynced: a kill leaves the old file, and a
+  temporary file is swept with `.tmp`'s other entries. The file is
+  derived: stable 0.0.20 lists only folders in the root and sweeps only
+  `.tmp` and `.trash`, so it ignores the file, and when it writes the
+  index, the stamp sends a reader to the index until a listing writes
+  the file again. Two limits remain. A missing or damaged file costs one
+  full listing. A log that a crash left ahead of its index line outside
+  the rows a page checks takes its place at the next full listing, as
+  only a stat of every session would find it.
+  `tests/tla/session_manager/RecentPage.tla` models it (`FirstPageExact`),
+  and the law test in `catalog.zig` compares the fold with the whole
+  index's on random histories. **Why:** the index lists sessions in no
+  order, so a first page read from it read and parsed every line and
+  stat'ed every session: 0.6 s with 60,000 sessions and 14 s with
+  200,000 on the reference Mac, against a 5 ms limit (S4.10).
+  **Alternative:** read `index.jsonl` from its end, which cannot prove
+  the order of lines a conversion, a fork, or a repair appended; keep
+  the catalog in memory after startup, which leaves the first open slow
+  and costs every launch; or make the full pass faster, which stays far
+  over 5 ms.
 
 ## Design Risks And Failure Behavior
 

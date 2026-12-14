@@ -18,8 +18,9 @@ const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
 const testing_corpus = @import("testing_corpus.zig");
+const recent = @import("recent.zig");
 
-const index_name = "index.jsonl";
+pub const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
 const lock_name = "index.lock";
 /// How long an index write sleeps between tries of a held `index.lock`.
@@ -61,7 +62,7 @@ pub const Summary = struct {
     log: session_mod.LogStamp = .{},
 };
 
-const Record = union(enum) {
+pub const Record = union(enum) {
     put: Summary,
     /// Read from indexes that older builds wrote; a resume now writes a
     /// whole `put` (D42).
@@ -73,7 +74,7 @@ const Record = union(enum) {
 // Pure core
 
 /// Appends one framed index line.
-fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
+pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     switch (record) {
@@ -398,13 +399,21 @@ pub const Catalog = struct {
     /// Damaged lines are dropped by rewriting the index, reported once, and
     /// a rewrite the store refuses clears `write_allowed` for the pass.
     fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
-        const bytes = try cat.readIndex(gpa);
+        var stamp: recent.Stamp = undefined;
+        return cat.loadStamped(gpa, write_allowed, &stamp);
+    }
+
+    /// As `load`, and says which bytes of which `index.jsonl` the fold holds.
+    fn loadStamped(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool, stamp: *recent.Stamp) Error!Index {
+        const read = try cat.readIndex(gpa);
+        const bytes = read.bytes;
         defer gpa.free(bytes);
+        stamp.* = recent.Stamp.ofIndex(read.inode, bytes);
         var index = try Index.fold(gpa, bytes);
         errdefer index.deinit();
         cat.lock.baseline_bytes.store(index.liveBytes(bytes.len), .monotonic);
         if (index.damaged_lines > 0) {
-            cat.rewriteDamaged(&index) catch |err| switch (err) {
+            stamp.* = cat.rewriteDamaged(&index) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // The fold already dropped the damaged lines, so the listing
                 // is right without the rewrite; a store that will not take it,
@@ -412,9 +421,10 @@ pub const Catalog = struct {
                 // index, not a failed command (R3.1, D107). Either way the
                 // refusal stands for the whole pass, so no later write in it
                 // waits out the lock again (R2.3).
-                else => {
+                else => blk: {
                     write_allowed.* = false;
                     diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = "" });
+                    break :blk stamp.*;
                 },
             };
         }
@@ -422,12 +432,14 @@ pub const Catalog = struct {
     }
 
     /// Drops the folded index's damaged lines from the file, under its lock.
-    fn rewriteDamaged(cat: Catalog, index: *Index) Error!void {
+    /// Returns the stamp of the file it wrote.
+    fn rewriteDamaged(cat: Catalog, index: *Index) Error!recent.Stamp {
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
-        try cat.writeFresh(index);
+        const stamp = try cat.writeFresh(index);
         diag.report(cat.env.diagnostics, .{ .kind = .index_healed, .session_id = "", .count = index.damaged_lines });
         index.damaged_lines = 0;
+        return stamp;
     }
 
     /// Root sessions, newest updated first, `limit` per page. Entries whose
@@ -441,7 +453,8 @@ pub const Catalog = struct {
         // Each attempt can wait out the lock's deadline, so this pass tries
         // once and keeps the rest of its repairs in memory (R2.3, D107).
         var write_allowed = true;
-        var index = try cat.load(gpa, &write_allowed);
+        var stamp: recent.Stamp = undefined;
+        var index = try cat.loadStamped(gpa, &write_allowed, &stamp);
         defer index.deinit();
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
@@ -461,7 +474,98 @@ pub const Catalog = struct {
             page.next = next;
         }
         page.items = items.items;
+        // Every repair this pass made is now a line past `stamp` too, which a
+        // reader folds again to the same row. A pass whose writes the store
+        // refused leaves the file as it is (D121).
+        if (write_allowed) cat.keepRecent(&index, stamp);
         return page;
+    }
+
+    /// The first `limit` root sessions of `filter`, newest first, as `list`
+    /// returns them, or null when the recent file cannot say (D121). Reads
+    /// one block of that file and the index lines appended since it, never
+    /// the whole index, and checks only the rows it returns: one whose folder
+    /// is gone is left out, and one whose log moved past its entry is read
+    /// again from that log, as `list` does. `skip_id`, such as the open
+    /// session, is left out without taking a place. Writes nothing.
+    pub fn recentPage(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) Error!?Page {
+        var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
+        errdefer page.deinit();
+        const arena = page.arena.allocator();
+        const scope = (try recent.read(cat.env, arena, filter)) orelse {
+            page.deinit();
+            return null;
+        };
+        var waiting: std.ArrayList(Summary) = .empty;
+        try waiting.appendSlice(arena, scope.rows);
+        var shown: std.ArrayList(Summary) = .empty;
+        var more = false;
+        var next: usize = 0;
+        while (shown.items.len < limit and next < waiting.items.len) : (next += 1) {
+            const row = waiting.items[next];
+            if (skip_id) |skip| if (std.mem.eql(u8, skip, row.id)) continue;
+            if (!try cat.folderPresent(row.id)) continue;
+            const checked = try cat.checkedRow(arena, row);
+            if (checked.updated_ms == row.updated_ms and checked.role == row.role and std.mem.eql(u8, checked.workspace, row.workspace)) {
+                try shown.append(arena, checked);
+                continue;
+            }
+            // Read again from its log, the row may sort elsewhere or leave
+            // the scope; it stays only where the file can place it.
+            if (!recent.scopeHolds(scope.workspace, &checked) or !scope.places(Key.of(&checked))) continue;
+            if (shown.items.len > 0 and Key.before(Key.of(&checked), Key.of(&shown.items[shown.items.len - 1]))) {
+                try insertSorted(arena, &shown, 0, checked);
+                if (shown.items.len > limit) {
+                    shown.items.len = limit;
+                    more = true;
+                }
+            } else {
+                try insertSorted(arena, &waiting, next + 1, checked);
+            }
+        }
+        if (shown.items.len < limit and next >= waiting.items.len and scope.boundary != null) {
+            // Rows past the boundary would fill the page, and the file never
+            // knew them.
+            page.deinit();
+            return null;
+        }
+        more = more or next < waiting.items.len or scope.boundary != null;
+        page.items = shown.items;
+        if (more and shown.items.len > 0) {
+            const last = shown.items[shown.items.len - 1];
+            var cursor: Cursor = .{ .updated_ms = last.updated_ms, .id_len = last.id.len };
+            @memcpy(cursor.id_buffer[0..last.id.len], last.id);
+            page.next = cursor;
+        }
+        return page;
+    }
+
+    /// Whether `id`'s folder is there, as `healIfGone` sees it, without the
+    /// tombstone it writes: a reader of the recent file writes nothing.
+    fn folderPresent(cat: Catalog, id: []const u8) Error!bool {
+        if (!schema.validId(id)) return false;
+        const st = cat.env.s.stat(cat.env.root, id) catch |err| return switch (err) {
+            error.NotFound => false,
+            else => |io_err| storage.ioFault(io_err),
+        };
+        return st.kind == .directory;
+    }
+
+    /// `row`, or the entry its log gives when the log moved past it, as
+    /// `refreshStale` reads it (D107). A log that cannot be read leaves the
+    /// row as it stands, as there.
+    fn checkedRow(cat: Catalog, arena: std.mem.Allocator, row: Summary) error{OutOfMemory}!Summary {
+        const stamp = cat.logStamp(row.id) orelse return row;
+        if (stamp.same(row.log)) return row;
+        var summary = session_mod.readSummary(cat.env, row.id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return row,
+        };
+        defer summary.deinit(cat.env.gpa);
+        if (!std.mem.eql(u8, row.id, summary.identity.id)) return row;
+        var recovered = try summaryFrom(arena, &summary);
+        recovered.opened_ms = row.opened_ms;
+        return recovered;
     }
 
     /// Resolves `.last` or `.last_opened{host}` to an id the caller owns.
@@ -515,7 +619,7 @@ pub const Catalog = struct {
         const s = env.s;
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
-        const old_bytes = try cat.readIndex(gpa);
+        const old_bytes = (try cat.readIndex(gpa)).bytes;
         defer gpa.free(old_bytes);
         var old = try Index.fold(gpa, old_bytes);
         defer old.deinit();
@@ -548,7 +652,7 @@ pub const Catalog = struct {
         while (it.next()) |kv| {
             if (kv.value_ptr.deleted) try fresh.apply(.{ .del = .{ .id = try arena.dupe(u8, kv.key_ptr.*), .ts_ms = kv.value_ptr.summary.updated_ms } });
         }
-        try cat.writeFresh(&fresh);
+        _ = try cat.writeFresh(&fresh);
         const swept = try cat.sweep();
         if (swept > 0) diag.report(env.diagnostics, .{ .kind = .rebuild_swept, .session_id = "", .count = swept });
         env.observeCatalog("", .rebuilt);
@@ -593,20 +697,49 @@ pub const Catalog = struct {
         if (end != len) s.setLength(file, end) catch |io_err| return storage.ioFault(io_err);
         s.writeAt(file, line.items, end) catch |io_err| return storage.ioFault(io_err);
         const size = end + line.items.len;
-        if (size <= env.options.index_compact_bytes or size <= 2 * cat.lock.baseline_bytes.load(.monotonic)) return;
-        const bytes = try cat.readIndex(gpa);
+        if (size <= env.options.index_compact_bytes or size <= 2 * cat.lock.baseline_bytes.load(.monotonic)) {
+            cat.refreshRecent(file, size, line.items);
+            return;
+        }
+        const bytes = (try cat.readIndex(gpa)).bytes;
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
         defer index.deinit();
         // Rewritten once at least half its lines are stale; otherwise looked
         // at again only once it has doubled, so each fold is paid for by as
         // many appended bytes and a live index is not rewritten every time.
-        if (bytes.len >= 2 * index.liveBytes(bytes.len)) try cat.writeFresh(&index) else cat.lock.baseline_bytes.store(bytes.len, .monotonic);
+        if (bytes.len >= 2 * index.liveBytes(bytes.len)) {
+            _ = try cat.writeFresh(&index);
+        } else {
+            cat.lock.baseline_bytes.store(bytes.len, .monotonic);
+            cat.refreshRecent(file, size, line.items);
+        }
+    }
+
+    /// Writes the recent file again from its own rows and the lines appended
+    /// since, once those pass `recent.refresh_after_bytes`, so a first page
+    /// never folds more than `recent.max_delta_bytes` however many windows
+    /// write (D121). `index` is the open `index.jsonl`, which ends at `size`
+    /// with `last_line`: the caller holds `index.lock` and just wrote it.
+    /// Best effort: the append already landed, and the file only saves time.
+    fn refreshRecent(cat: Catalog, index: storage.File, size: u64, last_line: []const u8) void {
+        var arena_state = std.heap.ArenaAllocator.init(cat.env.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const current = (recent.currentStamp(cat.env, arena) catch return) orelse return;
+        if (current.covered >= size or size - current.covered <= recent.refresh_after_bytes) return;
+        const st = cat.env.s.statFile(index) catch return;
+        if (st.inode != current.inode or st.size != size) return;
+        // Twice the reader's bound: past it the file is far behind, and the
+        // next full listing writes it from the whole index instead.
+        const built = (recent.readRefreshed(cat.env, arena, index, 2 * recent.max_delta_bytes) catch return) orelse return;
+        recent.write(cat.env, recent.Stamp.atLine(st.inode, size, last_line), built);
     }
 
     /// Replaces the index with one line per id, atomically: a temporary
-    /// file, synced, renamed over the old one. Caller holds `index.lock`.
-    fn writeFresh(cat: Catalog, index: *const Index) Error!void {
+    /// file, synced, renamed over the old one, and writes the recent file
+    /// for it. Caller holds `index.lock`. Returns the new index's stamp.
+    fn writeFresh(cat: Catalog, index: *const Index) Error!recent.Stamp {
         const env = cat.env;
         const s = env.s;
         const gpa = env.gpa;
@@ -632,27 +765,53 @@ pub const Catalog = struct {
         defer s.closeFile(file);
         if (bytes.items.len > 0) s.writeAt(file, bytes.items, 0) catch |io_err| return storage.ioFault(io_err);
         s.sync(file) catch |io_err| return storage.ioFault(io_err);
+        const inode = (s.statFile(file) catch |io_err| return storage.ioFault(io_err)).inode;
         s.rename(env.root, index_tmp_name, env.root, index_name) catch |io_err| return storage.ioFault(io_err);
         cat.lock.baseline_bytes.store(bytes.items.len, .monotonic);
         s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
+        const stamp = recent.Stamp.ofIndex(inode, bytes.items);
+        cat.keepRecent(index, stamp);
+        return stamp;
     }
 
-    /// The whole index file; empty when there is none. Caller owns it.
-    fn readIndex(cat: Catalog, gpa: std.mem.Allocator) Error![]u8 {
+    /// Writes the recent file of the folded `index`, which the index bytes
+    /// `stamp` name, unless the file already holds that stamp (D121). A
+    /// store with no session and no file gets none, so a listing leaves an
+    /// empty store as it was. Best effort, as `recent.write` is: running out
+    /// of memory here costs only the time the file saves.
+    fn keepRecent(cat: Catalog, index: *const Index, stamp: recent.Stamp) void {
+        var arena_state = std.heap.ArenaAllocator.init(cat.env.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const current = recent.currentStamp(cat.env, arena) catch return;
+        if (current) |held| if (held.same(stamp)) return;
+        var roots: std.ArrayList(Summary) = .empty;
+        for (index.entries.values()) |entry| {
+            if (entry.deleted or entry.summary.role != .root) continue;
+            roots.append(arena, entry.summary) catch return;
+        }
+        if (roots.items.len == 0 and current == null and !recent.exists(cat.env)) return;
+        const built = recent.buildScopes(arena, roots.items, recent.rows_per_scope) catch return;
+        recent.write(cat.env, stamp, built);
+    }
+
+    /// The whole index file, empty when there is none, and the file it was
+    /// read from (0 for none). Caller owns the bytes.
+    fn readIndex(cat: Catalog, gpa: std.mem.Allocator) Error!struct { bytes: []u8, inode: u64 } {
         const s = cat.env.s;
         const file = s.openFile(cat.env.root, index_name, .read_only) catch |err| return switch (err) {
-            error.NotFound => try gpa.alloc(u8, 0),
+            error.NotFound => .{ .bytes = try gpa.alloc(u8, 0), .inode = 0 },
             else => |io_err| storage.ioFault(io_err),
         };
         defer s.closeFile(file);
-        const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
+        const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
         var bytes: std.ArrayList(u8) = .empty;
         errdefer bytes.deinit(gpa);
-        try bytes.resize(gpa, @intCast(len));
+        try bytes.resize(gpa, @intCast(st.size));
         const n = s.readAt(file, bytes.items, 0) catch |io_err| return storage.ioFault(io_err);
         // Shorter only if a writer cut a torn tail meanwhile.
         bytes.shrinkRetainingCapacity(n);
-        return bytes.toOwnedSlice(gpa);
+        return .{ .bytes = try bytes.toOwnedSlice(gpa), .inode = st.inode };
     }
 
     fn acquireIndexLock(cat: Catalog) Error!storage.File {
@@ -856,6 +1015,15 @@ pub const Catalog = struct {
     }
 };
 
+const Key = recent.Key;
+
+/// Puts `row` into `rows`, sorted newest first, at or after `from`.
+fn insertSorted(arena: std.mem.Allocator, rows: *std.ArrayList(Summary), from: usize, row: Summary) error{OutOfMemory}!void {
+    var at = from;
+    while (at < rows.items.len and Key.before(Key.of(&rows.items[at]), Key.of(&row))) at += 1;
+    try rows.insert(arena, at, row);
+}
+
 fn nowMs(env: *const session_mod.Env) u64 {
     return std.math.cast(u64, std.Io.Timestamp.now(env.s.io, .real).toMilliseconds()) orelse 0;
 }
@@ -1052,6 +1220,132 @@ test "the fold keeps the newest put, merges open times, and a tombstone is final
     var damaged = try Index.fold(testing.allocator, out.items);
     defer damaged.deinit();
     try testing.expectEqual(@as(u64, 1), damaged.damaged_lines);
+}
+
+/// The newest root sessions of `filter` that the whole folded `index`
+/// holds, sorted as `list` sorts them, kept only where `scope` can place
+/// them. Allocates in `arena`.
+fn expectedRows(arena: std.mem.Allocator, index: *const Index, filter: Filter, scope: recent.Scope) ![]const u8 {
+    var rows: std.ArrayList(Summary) = .empty;
+    for (index.entries.values()) |entry| {
+        if (entry.deleted or entry.summary.role != .root) continue;
+        switch (filter) {
+            .all => {},
+            .workspace => |w| if (!std.mem.eql(u8, w, entry.summary.workspace)) continue,
+        }
+        if (!scope.places(Key.of(&entry.summary))) continue;
+        try rows.append(arena, entry.summary);
+    }
+    std.mem.sortUnstable(Summary, rows.items, {}, struct {
+        fn lessThan(_: void, a: Summary, b: Summary) bool {
+            return Key.before(Key.of(&a), Key.of(&b));
+        }
+    }.lessThan);
+    return idList(arena, rows.items);
+}
+
+fn idList(arena: std.mem.Allocator, rows: []const Summary) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (rows) |row| try out.print(arena, "{s}@{d} ", .{ row.id, row.updated_ms });
+    return out.items;
+}
+
+/// A random index history: puts that move sessions between workspaces and
+/// times (with ties), tombstones, open times, children, and damaged lines.
+/// No put follows a tombstone of its id, as no live folder can (Catalog.tla
+/// NoResurrection). Returns the bytes and every line's end.
+fn randomHistory(arena: std.mem.Allocator, random: std.Random) !struct { bytes: []const u8, ends: []const usize } {
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    const workspaces = [_][]const u8{ "/w1", "/w2", "/w3" };
+    var deleted: [ids.len]bool = @splat(false);
+    var bytes: std.ArrayList(u8) = .empty;
+    var ends: std.ArrayList(usize) = .empty;
+    const count = random.intRangeAtMost(usize, 1, 40);
+    for (0..count) |_| {
+        const which = random.uintLessThan(usize, ids.len);
+        const id = ids[which];
+        const roll = random.uintLessThan(u8, 100);
+        if (roll < 65) {
+            if (deleted[which]) continue;
+            const role: schema.Role = if (roll < 60) .root else .child;
+            try encodeRecord(arena, &bytes, .{ .put = .{
+                .id = id,
+                .role = role,
+                .host = .app,
+                .workspace = workspaces[random.uintLessThan(usize, workspaces.len)],
+                .parent = if (role == .child) "a" else null,
+                .created_ms = 1,
+                .updated_ms = random.intRangeAtMost(u64, 1, 12),
+                .turns = 1,
+            } });
+        } else if (roll < 78) {
+            deleted[which] = true;
+            try encodeRecord(arena, &bytes, .{ .del = .{ .id = id, .ts_ms = 1 } });
+        } else if (roll < 92) {
+            try encodeRecord(arena, &bytes, .{ .opened = .{ .id = id, .host = .app, .ts_ms = 5 } });
+        } else {
+            try bytes.appendSlice(arena, "{\"op\":\"put\",\"id\":\"damaged\"}\n");
+        }
+        try ends.append(arena, bytes.items.len);
+    }
+    return .{ .bytes = bytes.items, .ends = ends.items };
+}
+
+test "a recent scope after the lines appended since lists what the whole index lists, wherever it can place a row (D121)" {
+    var prng = std.Random.DefaultPrng.init(0x5ece47);
+    const random = prng.random();
+    const filters = [_]Filter{ .all, .{ .workspace = "/w1" }, .{ .workspace = "/w2" }, .{ .workspace = "/w3" }, .{ .workspace = "/w4" } };
+    for (0..2000) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const history = try randomHistory(a, random);
+        const cut = if (history.ends.len == 0) 0 else history.ends[random.uintLessThan(usize, history.ends.len)] * random.uintLessThan(usize, 2);
+        const limit = random.intRangeAtMost(usize, 1, 4);
+        var before = try Index.fold(a, history.bytes[0..cut]);
+        var whole = try Index.fold(a, history.bytes);
+        var roots: std.ArrayList(Summary) = .empty;
+        for (before.entries.values()) |entry| if (!entry.deleted) try roots.append(a, entry.summary);
+        const built = try recent.buildScopes(a, roots.items, limit);
+        const delta = history.bytes[cut..];
+
+        // A reader: one scope, then the delta.
+        for (filters) |filter| {
+            var scope: recent.Scope = .{ .workspace = switch (filter) {
+                .all => null,
+                .workspace => |w| w,
+            }, .boundary = null, .rows = &.{} };
+            for (built.scopes) |candidate| {
+                const same = switch (filter) {
+                    .all => candidate.workspace == null,
+                    .workspace => |w| if (candidate.workspace) |own| std.mem.eql(u8, own, w) else false,
+                };
+                if (same) scope = candidate;
+            }
+            const folded = try recent.foldDelta(a, scope, delta);
+            try testing.expectEqualStrings(try expectedRows(a, &whole, filter, folded), try idList(a, folded.rows));
+        }
+
+        // A writer: every scope refreshed, each cut to its newest rows.
+        const refreshed = try recent.refresh(a, built, delta, limit);
+        var named: usize = 0;
+        for (refreshed.scopes) |scope| {
+            const filter: Filter = if (scope.workspace) |w| .{ .workspace = w } else .all;
+            const expected = try expectedRows(a, &whole, filter, scope);
+            try testing.expect(scope.rows.len <= limit);
+            try testing.expect(std.mem.startsWith(u8, expected, try idList(a, scope.rows)));
+            if (scope.boundary == null) try testing.expectEqualStrings(expected, try idList(a, scope.rows));
+            if (scope.workspace != null) named += 1;
+        }
+        // Every workspace with a live root has a scope.
+        var live: std.array_hash_map.String(void) = .empty;
+        for (whole.entries.values()) |entry| {
+            if (!entry.deleted and entry.summary.role == .root) try live.put(a, entry.summary.workspace, {});
+        }
+        try testing.expect(named >= live.count());
+        before.deinit();
+        whole.deinit();
+    }
 }
 
 test "open times decode without a second parse as written, and any other spelling as JSON" {

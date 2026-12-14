@@ -78,6 +78,8 @@ const Stat = struct {
     /// Last modification, milliseconds since the epoch, held at the ends of
     /// `i64` (`timestampMs`).
     mtime_ms: i64,
+    /// Tells a file that a rename replaced from the one a reader saw before.
+    inode: u64,
 };
 
 /// `t` in whole milliseconds, as `std.Io.Timestamp.toMilliseconds` gives it,
@@ -270,6 +272,7 @@ pub const Storage = struct {
             },
             .mode = st.permissions.toMode() & 0o777,
             .mtime_ms = timestampMs(st.mtime),
+            .inode = st.inode,
         };
     }
 
@@ -465,6 +468,7 @@ pub const Storage = struct {
             },
             .mode = st.permissions.toMode() & 0o777,
             .mtime_ms = timestampMs(st.mtime),
+            .inode = st.inode,
         };
     }
 
