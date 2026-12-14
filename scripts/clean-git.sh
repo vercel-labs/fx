@@ -35,15 +35,23 @@ clean_git() {
 # config, since a fetch can need their credentials (GIT_ASKPASS,
 # GIT_SSH_COMMAND, or a credential helper in the global config), and drops
 # only the variables that point git at another repository, git's own list
-# (`git rev-parse --local-env-vars`), so it fetches into the repository that
-# clean_git reads.
+# (`git rev-parse --local-env-vars`), and the two that change where it looks
+# for one, so it fetches into the repository that clean_git reads. It returns
+# 1 without running the command when it cannot read git's list.
 fetch_git() {
-  local root=$1 name
+  local root=$1 name names
   shift
+  # A clean git gives the list, so GIT_TRACE cannot write into it; and the
+  # list is a plain value, since bash ignores a failed process substitution.
+  if ! names="$(clean_git "$root" rev-parse --local-env-vars)" || [ -z "$names" ]; then
+    printf 'error: fetch_git cannot read the variables that point git at a repository\n' >&2
+    return 1
+  fi
   (
     while IFS= read -r name; do
-      export -n "${name?}"
-    done < <(git rev-parse --local-env-vars)
+      export -n "${name?}" || exit 1
+    done <<<"$names"
+    export -n GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM || exit 1
     exec git -C "$root" "$@"
   )
 }

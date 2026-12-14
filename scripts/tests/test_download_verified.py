@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.tests.git_env import run_git
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
@@ -367,9 +369,7 @@ class TlaToolsDownloadTests(unittest.TestCase):
 def tracked_texts() -> dict[str, str]:
     """Every file git tracks in this checkout, as text, keyed by its path. A
     file that is not UTF-8 text is read with its bad bytes replaced."""
-    names = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
-    ).stdout.split("\0")
+    names = run_git(REPO_ROOT, "ls-files", "-z").split("\0")
     texts = {}
     for name in filter(None, names):
         path = REPO_ROOT / name
