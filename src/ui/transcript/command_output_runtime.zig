@@ -299,10 +299,11 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 
 /// Notes that the block at `index` changes, and with it the entries it shows
 /// (`derived/derived.zig`). A block's entries go in in the order of their
-/// ids, so its lowest id is the first of them.
+/// ids, so its lowest id is the first of them. A block changes only the
+/// overrides of the entries it shows, never an action (`derived/floors.zig`).
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
-    if (ShownEntryIds.lowest(block)) |id| derived.noteEntryId(&shell.notebook, id);
+    if (ShownEntryIds.lowest(block)) |id| derived.noteRowsEntryId(&shell.notebook, id);
 }
 
 /// Every entry id a block's compact render can show a line on: its first
@@ -870,7 +871,7 @@ fn applyBlockEntryUpdates(shell: anytype, alloc: Allocator, updates: *EntryUpdat
         var raw = &shell.notebook.entries.items[update.index].raw_bytes;
         if (raw.class != .command_output) derived.noteMoved(&shell.notebook, update.index);
         raw.class = .command_output;
-        derived.noteAt(&shell.notebook, update.index);
+        derived.noteRowsAt(&shell.notebook, update.index);
         alloc.free(raw.bytes);
         raw.bytes = update.bytes;
     }
@@ -2907,7 +2908,7 @@ fn syncCommandOutputEntry(
     if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
     if (std.mem.eql(u8, raw.bytes, desired)) return false;
-    derived.noteAt(&shell.notebook, entry_index);
+    derived.noteRowsAt(&shell.notebook, entry_index);
     const replacement = try alloc.dupe(u8, desired);
     alloc.free(raw.bytes);
     raw.bytes = replacement;

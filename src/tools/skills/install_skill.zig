@@ -103,15 +103,6 @@ pub fn executeRunCommand(
     return .{ .success = output };
 }
 
-pub fn execute(arena: Allocator, skills_dir: []const u8, args_json: []const u8) ![]u8 {
-    if (skills_dir.len == 0) return fmt_rt.allocPrint(arena, "Skill installation is unavailable in this runtime.", .{});
-
-    const args = try tool_args.parseToolArgsObject(arena, args_json);
-    const source = try tool_args.requiredStringArg(args, "source");
-    const filter = tool_args.optionalStringArg(args, "skill");
-    return executeFromSource(arena, skills_dir, source, filter);
-}
-
 pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
     if (skills_dir.len == 0) return fmt_rt.allocPrint(alloc, "Skill installation is unavailable in this runtime.", .{});
 
