@@ -309,6 +309,11 @@ pub const State = struct {
     /// How many key fields had opened when the paste began, which its owner
     /// gives (`input_paste_runtime.PasteCaptureTarget`) and reads at its end.
     key_entries_opened: u32 = 0,
+    /// A key entry held the composer when this composer paste began, which
+    /// its owner gives (`input_paste_runtime.PasteCaptureTarget`). Its bytes
+    /// may be the key, so they are counted and never kept: no buffer ever
+    /// holds them, and its owner drops the paste at its end.
+    key_entry_held: bool = false,
     buffer: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
@@ -637,6 +642,7 @@ pub const State = struct {
         self.seen_bytes_at_last = 0;
         self.seen_bytes = 0;
         self.key_entries_opened = 0;
+        self.key_entry_held = false;
         self.buffer.clearRetainingCapacity();
     }
 
@@ -650,6 +656,7 @@ pub const State = struct {
             .decision_prompt, .compact_menu => self.decision_bytes +|= 1,
             .composer, .question_freeform, .approval_amendment, .auth_code, .auth_picker => {
                 self.carried_bytes +|= 1;
+                if (self.key_entry_held) return;
                 const captured_byte: u8 = if (self.owner == .question_freeform and byte == '\t')
                     ' '
                 else
@@ -1019,13 +1026,29 @@ test "paste framing forgets the key field count of a paste it finishes or resets
     for (0..3) |finish| {
         state.begin(.composer, std.math.maxInt(usize));
         state.key_entries_opened = 7;
+        state.key_entry_held = true;
         switch (finish) {
             0 => state.finishHandled(),
             1 => state.finishSecretHandled(),
             else => state.resetWithTrace(.session_reset),
         }
         try std.testing.expectEqual(@as(u32, 0), state.key_entries_opened);
+        try std.testing.expect(!state.key_entry_held);
     }
+}
+
+test "paste framing keeps no byte of a composer paste that began while a key entry held the composer, and still finds its end" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.key_entry_held = true;
+    for ("sk-held-key\x01" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+
+    try std.testing.expect(state.afterEndMarker());
+    try std.testing.expectEqual(@as(usize, 12), state.carried_bytes);
+    try std.testing.expectEqual(@as(usize, 0), state.buffer.capacity);
 }
 
 test "paste framing leaves carried bytes unchanged by a same-epoch suffix" {

@@ -2112,8 +2112,8 @@ tmuxTest(
   60_000,
 );
 
-const KEY_FIELD_TYPING_NOTE = "typing not added while the key field is open";
-const KEY_FIELD_PASTE_NOTE = "paste not added while the key field is open; paste again";
+const KEY_FIELD_TYPING_NOTE = "typing not added while a sign-in field is open";
+const KEY_FIELD_PASTE_NOTE = "paste not added while a sign-in field is open; paste again";
 
 // The full transcript hides a key field whose line holds the composer, so
 // fx drops what is typed or pasted there and says so on the transcript's

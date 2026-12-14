@@ -32,6 +32,12 @@ pub const PasteCaptureTarget = struct {
     /// How many key fields had opened when the paste began
     /// (`provider_picker_runtime.Runtime.keyEntriesOpened`).
     key_entries_opened: u32,
+    /// A key entry held the composer when this composer paste began
+    /// (`provider_picker_runtime.Runtime.keyEntryHoldsComposer`), such as the
+    /// inline `/provider` key field while its key saves. The paste may be
+    /// that key, so it never lands, even when the entry lets the composer go
+    /// before the paste ends (`RULES.md` R4.8).
+    key_entry_held: bool,
 };
 
 fn normalizeApprovalAmendmentPasteInPlace(bytes: []u8) []u8 {
@@ -168,17 +174,19 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
     return if (owner == .compact_menu) compact_menu_paste_notice else no_text_notice;
 }
 
-/// The notices for clipboard text or an image that ends after a masked key
-/// field opened: it is dropped, never held, so it can neither mix with the
-/// key nor land in the draft after it, and the person pastes again.
-pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
-pub const key_field_typing_notice = "typing not added while the key field is open";
-pub const key_field_image_notice = "image not attached while the key field is open; paste again";
-/// The notices for clipboard text or an image whose paste a key field
-/// opened during, which lands once the field no longer holds the composer:
+/// The notices for clipboard text or an image that ends after a secret
+/// entry opened, a masked key field or a sign-in code entry: it is dropped,
+/// never held, so it can neither mix with the key nor land in the draft
+/// after it, and the person pastes again. "Sign-in field" names either
+/// entry, and no notice names the secret (`RULES.md` R4.8).
+pub const key_field_paste_notice = "paste not added while a sign-in field is open; paste again";
+pub const key_field_typing_notice = "typing not added while a sign-in field is open";
+pub const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
+/// The notices for clipboard text or an image whose paste a secret entry
+/// opened during, which lands once the entry no longer holds the composer:
 /// the clipboard may now hold the key.
-pub const key_field_opened_paste_notice = "paste not added because a key field opened during it; paste again";
-pub const key_field_opened_image_notice = "image not attached because a key field opened during it; paste again";
+pub const key_field_opened_paste_notice = "paste not added because a sign-in field opened during it; paste again";
+pub const key_field_opened_image_notice = "image not attached because a sign-in field opened during it; paste again";
 
 /// The notice for clipboard text that `late` drops.
 pub fn keyFieldPasteNotice(late: LateComposerWrite) []const u8 {
@@ -271,10 +279,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .auth_picker => apiKeyRoom(app),
                 .none, .decision_prompt, .question_freeform, .approval_amendment, .compact_menu => max_input_len,
             };
+            const key_rules = provider_picker_runtime.Runtime(App);
             return .{
                 .owner = owner,
                 .buffer_limit = buffer_limit,
-                .key_entries_opened = provider_picker_runtime.Runtime(App).keyEntriesOpened(app),
+                .key_entries_opened = key_rules.keyEntriesOpened(app),
+                .key_entry_held = owner == .composer and key_rules.keyEntryHoldsComposer(app),
             };
         }
 
@@ -336,6 +346,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             );
             app.input_runtime.paste.begin(capture.owner, capture.buffer_limit);
             app.input_runtime.paste.key_entries_opened = capture.key_entries_opened;
+            app.input_runtime.paste.key_entry_held = capture.key_entry_held;
             app.input_runtime.paste.noteStarted(io_mod.milliTimestamp());
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
 
@@ -392,7 +403,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // Decided before any paste state changes: a paste of the key may
             // still be arriving into the field, and opening a capture would
             // reset it.
-            const late = composerPasteVerdict(app, capture.owner, capture.key_entries_opened);
+            const late = composerPasteVerdict(app, capture.owner, capture.key_entries_opened, capture.key_entry_held);
             if (late != .lands) return dropDecodedPasteOverKeyField(app, text.len, late);
 
             if (pasteArriving(app)) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
@@ -547,17 +558,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// What a composer paste that lands now does, by the rule for late
         /// composer writes (`provider_picker_runtime.Runtime.lateComposerWrite`).
-        /// `key_entries_opened` is the count when the paste began. A paste
-        /// for any other owner lands.
-        fn composerPasteVerdict(app: *App, owner: paste_framing.Owner, key_entries_opened: u32) LateComposerWrite {
+        /// `key_entries_opened` is the count when the paste began, and
+        /// `key_entry_held` whether a key entry held the composer then: such
+        /// a paste never lands, as it would not have at its start
+        /// (`PasteCaptureTarget.key_entry_held`). A paste for any other owner
+        /// lands.
+        fn composerPasteVerdict(app: *App, owner: paste_framing.Owner, key_entries_opened: u32, key_entry_held: bool) LateComposerWrite {
             if (owner != .composer) return .lands;
+            if (key_entry_held) return .entry_holds_composer;
             const key_rules = provider_picker_runtime.Runtime(App);
             return key_rules.lateComposerWrite(app, key_rules.keyFieldOpenedSince(app, key_entries_opened));
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             const paste = &app.input_runtime.paste;
-            const late = composerPasteVerdict(app, paste.owner, paste.key_entries_opened);
+            const late = composerPasteVerdict(app, paste.owner, paste.key_entries_opened, paste.key_entry_held);
             if (late != .lands) return dropComposerPasteOverKeyField(app, late);
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.
