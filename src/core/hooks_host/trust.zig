@@ -12,7 +12,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 
-const trust_file_name = "hooks-trust.json";
+pub const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
 /// The most entries each list in the trust file may hold.
 pub const max_entries = 4096;
