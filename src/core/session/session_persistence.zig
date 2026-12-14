@@ -2768,17 +2768,6 @@ pub const Persistence = struct {
         self.deinitWithCatalog(alloc, .free);
     }
 
-    /// Ends the draft saver without waiting (R2.1): the folder's lock goes,
-    /// unless a write that still runs keeps it, and each task that still
-    /// runs goes to `handed_off`. It reads through no store.
-    pub fn endDraft(self: *Persistence) void {
-        var left = self.draft.end();
-        while (left) |task| {
-            left = task.next;
-            handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
-        }
-    }
-
     /// What a person chooses in a session: `/model` and `/provider` choose
     /// the provider and model as one pair, the rest one value each.
     pub const PersonChoice = enum { pair, effort, fast_mode, ultrafast_mode };
@@ -2890,11 +2879,13 @@ pub const Persistence = struct {
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
         self.title_generation.deinit();
-        self.endDraft();
         // Before the store, which the readers read through: a read that
         // still runs takes the store with it (`handed_off`).
         self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
+        // Only the main conversation keeps a draft, and its exit already
+        // ended the draft's task (`flushDraftForExit`).
+        self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker thread, which lists through it, has joined, and
         // after the open, which reads through it.
@@ -4270,6 +4261,21 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
 }
 
+test "a session's close frees its draft saver, its folder, and its lock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "session" });
+    defer std.testing.allocator.free(folder);
+
+    var persistence: Persistence = .{};
+    persistence.draft.alloc = std.testing.allocator;
+    try persistence.draft.rebind(1, .{ .folder = folder, .kind = .saved_session }, 64, 0);
+    persistence.deinit(std.testing.allocator);
+}
+
 test "a person's choice in a session replaces the launch's for it, and leaves the others" {
     const alloc = std.testing.allocator;
     var persistence: Persistence = .{};
@@ -4469,87 +4475,4 @@ test "closing an agent while a pending input restore that a session switch retir
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
-}
-
-/// Test-only: waits for `saver`'s current task to end, on the counter each
-/// such task raises at its end.
-fn waitDraftTaskEnded(saver: *const draft_saver.DraftSaver) void {
-    const io = io_mod.getIo();
-    while (true) {
-        const seen = hand_off.tasks_ended.load(.seq_cst);
-        const task = saver.task orelse return;
-        if (task.done.load(.acquire)) return;
-        io.futexWaitTimeout(u32, &hand_off.tasks_ended.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
-            // The loop looks again either way.
-            error.Canceled => {},
-        };
-    }
-}
-
-test "closing an agent ends its draft saver, so the draft folder's lock goes with it" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(root);
-    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "workspace-draft" });
-    defer std.testing.allocator.free(folder);
-
-    var persistence: Persistence = undefined;
-    Persistence.initInto(&persistence);
-    // A new session's draft folder, which one window at a time keeps.
-    try persistence.draft.bind(1, folder, true, 1024, 0);
-    waitDraftTaskEnded(&persistence.draft);
-    persistence.draft.poll(folder, "", 1024, 0);
-    try std.testing.expect(persistence.draft.ready);
-    // The agent closes on the input loop, as `/close` of the first instance ends its persistence.
-    const reports = input_loop_guard.reportCountForTest();
-    input_loop_guard.enter();
-    persistence.deinit(std.testing.allocator);
-    input_loop_guard.leave();
-    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
-    expectNoHandedOffTasksForTest();
-
-    // Another window that starts a new session in this workspace can keep its draft.
-    var other: draft_saver.DraftSaver = .{};
-    defer other.deinit();
-    try other.bind(1, folder, true, 1024, 0);
-    waitDraftTaskEnded(&other);
-    other.poll(folder, "", 1024, 0);
-    try std.testing.expect(other.ready);
-}
-
-test "closing an agent while its draft's open still runs hands the open off, and its lock goes once it ended" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(root);
-    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "workspace-draft" });
-    defer std.testing.allocator.free(folder);
-
-    var persistence: Persistence = undefined;
-    Persistence.initInto(&persistence);
-    // The open takes the folder's lock: it is held before it starts.
-    draft_saver.holdNextTaskForTest();
-    defer draft_saver.letHeldTaskGoForTest();
-    try persistence.draft.bind(1, folder, true, 1024, 0);
-    draft_saver.waitHeldTaskForTest();
-
-    const reports = input_loop_guard.reportCountForTest();
-    input_loop_guard.enter();
-    persistence.deinit(std.testing.allocator);
-    input_loop_guard.leave();
-    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
-    try std.testing.expect(draft_saver.heldTaskInsideForTest());
-    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
-
-    // Once the open ended, the exit's await frees it and its lock.
-    draft_saver.letHeldTaskGoForTest();
-    awaitHandedOffTasks(null);
-    expectNoHandedOffTasksForTest();
-    var other: draft_saver.DraftSaver = .{};
-    defer other.deinit();
-    try other.bind(1, folder, true, 1024, 0);
-    waitDraftTaskEnded(&other);
-    other.poll(folder, "", 1024, 0);
-    try std.testing.expect(other.ready);
 }

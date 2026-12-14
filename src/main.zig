@@ -1602,7 +1602,7 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.begin("session_close");
-        SessionAppRuntime.flushDraftForExit(self, main_agent, handover_ms);
+        SessionAppRuntime.flushDraftForExit(self, main_agent);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
@@ -1752,7 +1752,7 @@ const App = struct {
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         cache_warmer.awaitLeft();
         shutdown_trace.begin("session_close");
-        SessionAppRuntime.flushDraftForExit(self, main_agent, null);
+        SessionAppRuntime.flushDraftForExit(self, main_agent);
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
@@ -13978,6 +13978,38 @@ test "a terminal's clipboard image that lands while a bracketed paste is still a
         try std.testing.expectEqualStrings("imgAimgB", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
     }
+}
+
+test "a kept draft comes back after what was typed meanwhile, and one that does not fit leaves the typing with a note" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
+
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    try app.input_runtime.edit_state.setText(alloc, "typed first");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try std.testing.expectEqualStrings("typed first\n\nkept draft", app.input_runtime.edit_state.input.items);
+
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    const nearly_full = try alloc.alloc(u8, App.input_limits.composer_bytes - "kept".len);
+    defer alloc.free(nearly_full);
+    @memset(nearly_full, 'x');
+    try app.input_runtime.edit_state.setText(alloc, nearly_full);
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
 }
 
 test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
