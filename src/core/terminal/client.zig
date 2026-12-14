@@ -3202,10 +3202,7 @@ fn expectExitEndsWhatAnEndedTerminalLeft(left: LeftProcess, at_exit: TerminalAtE
     }
 
     fixture.runtime.closeOwnedTerminals();
-    alive.waitGone(2_000) catch |err| {
-        std.debug.print("the process the terminal left still runs after the exit close\n", .{});
-        return err;
-    };
+    try alive.waitGone(2_000);
     fixture.runtime.joinExitDrainForTest(15_000);
     try std.testing.expect(fixture.runtime.backend_drained);
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
