@@ -16137,6 +16137,9 @@ fn createHeldSessionPickerTask(
 }
 
 fn waitForPickerCancellation(task: *SessionPickerLoad.Task) void {
+    // As the real listing does, after `done`: an owner's end hands a running
+    // listing off, and the app's end waits for this to free it.
+    defer @import("../session/hand_off.zig").noteTaskEnded();
     while (!task.cancel_requested.load(.acquire)) {
         io_mod.sleep(std.time.ns_per_ms);
     }
@@ -16356,6 +16359,9 @@ const TitleGenerationFakeApp = struct {
         self.selected_model.deinit(self.alloc);
         self.agent().session.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
+        // A title request still running went to the handed-off tasks, and its
+        // provider reads this app, so it ends first, as in `App.deinit`.
+        session_persistence.awaitHandedOffTasks(null);
         self.alloc.free(self.workspace_root);
     }
 
