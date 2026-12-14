@@ -428,7 +428,9 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.markModelOutput();
     stream_ctx.streamed_output_bytes += chunk.len;
-    publishTurnPhase(stream_ctx, .generating);
+    // The tail names a block that it holds back, and the next tail it sends says Generating again.
+    const writes_reply = if (stream_ctx.published_phase) |phase| phase.writesReply() else false;
+    if (!writes_reply) publishTurnPhase(stream_ctx, .generating);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeContent(chunk)) catch |err| {
             debug_trace.logf("agent", "token progress publication failed source=content err={s}", .{@errorName(err)});
@@ -819,6 +821,7 @@ fn deliverStagedTailSnapshot(
     }
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.staged_markdown.renderProvisional(alloc, &tail);
+    holdOpenBlock(stream_ctx, &tail);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
@@ -931,8 +934,36 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     defer deinitEventList(alloc, &tail);
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.markdown.renderProvisional(alloc, &tail);
+    holdOpenBlock(stream_ctx, &tail);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
+}
+
+/// A code block or a table shows only once the model has written all of it.
+/// The tail ends before the first block it holds, and the turn's word names
+/// that block until it commits. A tail never reaches the scrollback, so a
+/// held block taller than the window would lose its top rows while it streams.
+fn holdOpenBlock(stream_ctx: *StreamChunkContext, tail: *std.ArrayList(assistant_presentation.Event)) void {
+    const held_phase = cutBeforeFirstBlock(stream_ctx.alloc, tail);
+    if (held_phase) |phase| return publishTurnPhase(stream_ctx, phase);
+    const published = stream_ctx.published_phase orelse return;
+    if (published == .writing_code_block or published == .writing_table) publishTurnPhase(stream_ctx, .generating);
+}
+
+/// Removes the first code block or table in `tail` and every event after it,
+/// and returns the phase that names the removed block.
+fn cutBeforeFirstBlock(alloc: Allocator, tail: *std.ArrayList(assistant_presentation.Event)) ?types.TurnPhase {
+    for (tail.items, 0..) |event, index| {
+        const phase: types.TurnPhase = switch (event) {
+            .code_block => .writing_code_block,
+            .table => .writing_table,
+            else => continue,
+        };
+        for (tail.items[index..]) |*held| held.deinit(alloc);
+        tail.shrinkRetainingCapacity(index);
+        return phase;
+    }
+    return null;
 }
 
 /// Hands `events` to the sink and keeps a copy to compare the next tail with.
@@ -2906,6 +2937,147 @@ test "a chunk sends one tail to a sink that shows tails, not one per word" {
     // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "one two three ");
     try std.testing.expectEqual(@as(usize, 1), tail_calls);
+}
+
+/// Keeps what a sink that shows tails gets: each block that commits, and the
+/// kinds of events in the last tail.
+const HeldBlockSink = struct {
+    code_blocks: usize = 0,
+    tables: usize = 0,
+    tails: usize = 0,
+    last_tail_blocks: usize = 0,
+    last_tail_texts: usize = 0,
+
+    fn sink(self: *HeldBlockSink) SemanticPresentationSink {
+        return .{
+            .ctx = self,
+            .table = table,
+            .code_block = codeBlock,
+            .thematic_rule = rule,
+            .assistant_tail = tail,
+        };
+    }
+
+    fn tail(raw: *anyopaque, a: Allocator, events: []assistant_presentation.Event) anyerror!void {
+        const self: *HeldBlockSink = @ptrCast(@alignCast(raw));
+        defer assistant_presentation.freeEventSlice(a, events);
+        self.tails += 1;
+        self.last_tail_blocks = 0;
+        self.last_tail_texts = 0;
+        for (events) |event| switch (event) {
+            .code_block, .table => self.last_tail_blocks += 1,
+            .text => self.last_tail_texts += 1,
+            else => {},
+        };
+    }
+
+    fn table(raw: *anyopaque, payload_value: TablePayload) anyerror!void {
+        const self: *HeldBlockSink = @ptrCast(@alignCast(raw));
+        var owned = payload_value;
+        owned.deinit(std.testing.allocator);
+        self.tables += 1;
+    }
+
+    fn codeBlock(raw: *anyopaque, block: assistant_presentation.CodeBlockPayload) anyerror!void {
+        const self: *HeldBlockSink = @ptrCast(@alignCast(raw));
+        var owned = block;
+        owned.deinit(std.testing.allocator);
+        self.code_blocks += 1;
+    }
+
+    fn rule(_: *anyopaque) anyerror!void {}
+};
+
+test "a code block shows only once it is complete, and the turn says Writing code block until then" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    var held = HeldBlockSink{};
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = held.sink(),
+        .turn_id = 1,
+        .step_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    onStreamContentChunk(&stream_ctx, "Here is the code:\n\n");
+    onStreamContentChunk(&stream_ctx, "```zig\nconst a = 1;\n");
+    try std.testing.expectEqual(@as(usize, 0), held.last_tail_blocks);
+    onStreamContentChunk(&stream_ctx, "const b = 2;\n");
+    try std.testing.expectEqual(@as(usize, 0), held.last_tail_blocks);
+    try std.testing.expectEqual(@as(usize, 0), held.code_blocks);
+    onStreamContentChunk(&stream_ctx, "```\n\nThat is all. ");
+    try std.testing.expectEqual(@as(usize, 1), held.code_blocks);
+    try std.testing.expectEqual(@as(usize, 1), held.last_tail_texts);
+
+    try std.testing.expectEqualSlices(
+        types.TurnPhase,
+        &.{ .generating, .writing_code_block, .generating },
+        capture.phase_updates.items,
+    );
+}
+
+test "a table shows only once it is complete, and the turn says Writing table until then" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    var held = HeldBlockSink{};
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = held.sink(),
+        .turn_id = 1,
+        .step_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    onStreamContentChunk(&stream_ctx, "The results:\n\n");
+    onStreamContentChunk(&stream_ctx, "| Name | Size |\n");
+    try std.testing.expectEqual(@as(usize, 0), held.last_tail_blocks);
+    onStreamContentChunk(&stream_ctx, "|---|---|\n| one | 1 |\n| tw");
+    try std.testing.expectEqual(@as(usize, 0), held.last_tail_blocks);
+    try std.testing.expectEqual(@as(usize, 0), held.tables);
+    onStreamContentChunk(&stream_ctx, "o | 2 |\n\nDone. ");
+    try std.testing.expectEqual(@as(usize, 1), held.tables);
+    try std.testing.expectEqual(@as(usize, 1), held.last_tail_texts);
+
+    try std.testing.expectEqualSlices(
+        types.TurnPhase,
+        &.{ .generating, .writing_table, .generating },
+        capture.phase_updates.items,
+    );
+}
+
+test "a reply with no sink for tails keeps one Generating word through its code block" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .step_id = 1, .alloc = alloc };
+    defer stream_ctx.deinit();
+
+    onStreamContentChunk(&stream_ctx, "Code:\n```\nx\n");
+    onStreamContentChunk(&stream_ctx, "```\nEnd\n");
+
+    try std.testing.expectEqualSlices(types.TurnPhase, &.{.generating}, capture.phase_updates.items);
+}
+
+test "cutBeforeFirstBlock keeps the text before the first block and frees the rest" {
+    const alloc = std.testing.allocator;
+    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+    defer deinitEventList(alloc, &tail);
+    try tail.append(alloc, .{ .text = try alloc.dupe(u8, "before") });
+    try tail.append(alloc, .{ .code_block = .{ .language = try alloc.dupe(u8, "zig"), .code = try alloc.dupe(u8, "x") } });
+    try tail.append(alloc, .{ .text = try alloc.dupe(u8, "after") });
+
+    try std.testing.expectEqual(@as(?types.TurnPhase, .writing_code_block), cutBeforeFirstBlock(alloc, &tail));
+    try std.testing.expectEqual(@as(usize, 1), tail.items.len);
+    try std.testing.expectEqualStrings("before", tail.items[0].text);
+    try std.testing.expectEqual(@as(?types.TurnPhase, null), cutBeforeFirstBlock(alloc, &tail));
 }
 
 const StagedTailCapture = struct {

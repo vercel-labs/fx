@@ -501,7 +501,7 @@ pub const Runtime = struct {
         const row: ActivityRow = switch (phase) {
             .working => .working,
             .thinking => .thinking,
-            .generating, .running, .waiting_for_subagent => .hidden,
+            .generating, .writing_code_block, .writing_table, .running, .waiting_for_subagent => .hidden,
         };
         self.lock();
         defer self.unlock();

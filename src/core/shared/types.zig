@@ -431,8 +431,20 @@ pub const TurnPhase = enum {
     working,
     thinking,
     generating,
+    /// The model writes a code block, which shows only once it is complete.
+    writing_code_block,
+    /// The model writes a table, which shows only once it is complete.
+    writing_table,
     running,
     waiting_for_subagent,
+
+    /// The model writes the reply's text, whether it shows yet or not.
+    pub fn writesReply(self: TurnPhase) bool {
+        return switch (self) {
+            .generating, .writing_code_block, .writing_table => true,
+            .working, .thinking, .running, .waiting_for_subagent => false,
+        };
+    }
 };
 
 pub const TurnPhaseUpdate = struct {
