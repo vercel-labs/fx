@@ -15300,11 +15300,18 @@ test "compacting trimmed command output past a page keeps the Ctrl+O anchor and 
 
     try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
 
+    // Each run keeps its first row, which stands for the run's rows: three
+    // runs around the anchor and the pinned row, which stay as they are.
     var placeholders_after: usize = 0;
+    var rows_after: usize = 0;
     for (runtime.notebook.entries.items) |entry| {
-        if (isTrimmedPlaceholder(entry)) placeholders_after += 1;
+        if (!isTrimmedPlaceholder(entry)) continue;
+        placeholders_after += 1;
+        rows_after += entry.raw_bytes.trimmed_rows;
     }
     try std.testing.expect(placeholders_after < placeholders_before);
+    try std.testing.expectEqual(@as(usize, 5), placeholders_after);
+    try std.testing.expectEqual(placeholders_before, rows_after);
     try std.testing.expect(holdsEntry(&runtime, anchor_id.?));
     try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
     try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());

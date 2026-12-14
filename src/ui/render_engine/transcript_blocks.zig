@@ -409,6 +409,9 @@ pub const TranscriptEntry = union(enum) {
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
         tail_trimmed: bool = false,
+        /// The trimmed rows an empty trimmed row stands for on a Ctrl+O page:
+        /// its own and those of the rows compacted into it.
+        trimmed_rows: u32 = 0,
         turn_recap: TurnRecap = .uncomputed,
     };
 

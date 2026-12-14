@@ -1267,25 +1267,27 @@ pub fn writeRecordedCommandOutputChunkAtomic(
 // Once the stored replay owns a finished command's tail, its empty rows
 // have no display or block identity. Compact only the mutation shadow so a
 // failed publication leaves the live notebook and its anchors untouched.
+// Each run keeps its first row, which carries the run's `trimmed_rows`, so a
+// Ctrl+O page still weighs the run by the rows it stands for.
 fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
     const entries = &shadow.notebook.entries;
-    // Page selection counts source positions before filtering hidden rows.
-    // Keep one full page per run so no page can span a previously wider gap.
-    const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
-    var hidden: usize = 0;
+    var run_head: ?usize = null;
     var kept: usize = 0;
     for (entries.items, 0..) |*entry, index| {
         if (entry.* == .raw_bytes and entry.raw_bytes.class == .command_output and
             entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
             !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor)
         {
-            hidden += 1;
-            if (hidden > page_size) {
+            if (run_head) |head| {
+                const rows = @max(entry.raw_bytes.trimmed_rows, 1);
+                const head_rows = &entries.items[head].raw_bytes.trimmed_rows;
+                head_rows.* = @max(head_rows.*, 1) +| rows;
                 if (kept == index) derived.noteMoved(&shadow.notebook, index);
                 entry.deinit(alloc);
                 continue;
             }
-        } else hidden = 0;
+            run_head = kept;
+        } else run_head = null;
         if (kept != index) entries.items[kept] = entry.*;
         kept += 1;
     }
@@ -2053,6 +2055,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .class = raw.class,
                 .lifecycle_pinned = raw.lifecycle_pinned,
                 .tail_trimmed = raw.tail_trimmed,
+                .trimmed_rows = raw.trimmed_rows,
                 .turn_recap = turn_recap,
             } };
         },
