@@ -10059,8 +10059,9 @@ describe("acp: model-independent", () => {
         const initialPrompt = acpGatewayRequest(gateway.requests[0]!.body).prompt
           .map((message) => acpContentText(message.content))
           .join("\n");
-        // The toolbox menu lists the supplied server by name.
-        expect(initialPrompt).toContain("MCP servers\n- fixture\n");
+        // The toolbox menu lists the supplied server and, since fx loads a
+        // supplied server's list before the first request, names its tools.
+        expect(initialPrompt).toMatch(/MCP servers\n- fixture \(\d+ tools?\): [^\n]*\becho\b/);
         expect(httpFixture.requests.map((entry) => entry.message.method)).toContain("tools/call");
         for (const entry of httpFixture.requests) {
           expect(entry.headers["mcp-protocol-version"]).toBe(MODERN_MCP_VERSION);

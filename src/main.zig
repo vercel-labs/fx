@@ -147,6 +147,7 @@ const subagent_reports = @import("core/subagent/reports.zig");
 const agent_frame = @import("core/shared/agent_frame.zig");
 const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
+const toolbox = @import("core/tooling/toolbox.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
 const experiments = @import("core/config/experiments.zig");
@@ -2979,6 +2980,13 @@ const App = struct {
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {
         return self.mcp.serverNames(alloc);
+    }
+
+    pub fn mcpMenuTools(self: *App, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        // The browser terminal runs no MCP servers, so it holds no tool list,
+        // and wasm32 cannot read the runtime's 64-bit list counters.
+        if (comptime host_target.is_wasm) return &.{};
+        return self.mcp.menuTools(arena, servers, rules);
     }
 
     fn effectiveToolSet(self: *const App, agent: *const agents.Agent) tool_set_contract.ToolSet {
