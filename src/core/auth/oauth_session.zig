@@ -1076,6 +1076,14 @@ fn sessionKey(session: Session) !login_store.KeyBuffer {
     return key;
 }
 
+/// The key a login of `session` is filed under, which the caller owns; null
+/// on a host with no login store, where one login serves every chat.
+pub fn loginKeyAlloc(alloc: Allocator, session: Session) !?[]u8 {
+    if (comptime host_target.is_wasm) return null;
+    const key = try sessionKey(session);
+    return try alloc.dupe(u8, key.slice());
+}
+
 /// The credential a new login of `session`'s account uses: the account's
 /// own, or a new one for a login that names no account.
 fn newCredentialId(session: Session) !login_store.CredentialBuffer {

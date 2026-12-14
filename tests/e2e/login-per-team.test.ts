@@ -23,6 +23,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
@@ -561,6 +562,64 @@ tmuxTest(
       expect(answered).toBe(true);
       const transcript = await chat1.captureFullScrollback();
       expect(transcript.slice(transcript.indexOf("ANSWER-c1-1"))).not.toMatch(LOGIN_NOTICE);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "a chat on team A that signs in to account B and keeps the team its list starts on sends B's login, and another chat on team A keeps team A's",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // Both logins name their account, so neither chat's key takes the other
+      // account's login of the same team.
+      world.acceptedLogins.add("a1");
+      await signInFromAnotherFx(world, "login-a", { login: "a1", account: "acct_a" }, 1);
+      const chat1 = await startChat(world, "chat1");
+      const chat2 = await startChat(world, "chat2");
+      expect(await sendAndWait(chat1, "Q-c1-1 answer on team A.")).toBe(true);
+      expect(await sendAndWait(chat2, "Q-c2-1 answer on team A.")).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+
+      // AI Gateway refuses team A's token and the issuer refuses its renewal:
+      // chat 1's next prompt waits, and fx opens a sign-in in chat 1, where
+      // the person signs in to account B.
+      world.acceptedLogins.delete("a1");
+      world.issuer.refuseRenewals();
+      await chat1.sendText("Q-c1-2 answer once the chat signs in.");
+      const shown = await chat1.waitForText(/CODE-\d+/, TIMEOUT);
+      world.acceptedLogins.add("b1");
+      world.issuer.approve(shown.match(/(CODE-\d+)/)![1]!, { login: "b1", account: "acct_b" });
+      // The team list after the sign-in starts on one team, and Enter keeps it.
+      const listed = await chat1.waitForPane((pane) => pane.includes("Vercel team · Search:"), TIMEOUT);
+      const kept = /›\s*Team B/.test(listed) ? TEAM_B : TEAM_A;
+      await chat1.sendKeys("Enter");
+      await chat1.waitForPane((pane) => !pane.includes("Vercel team · Search:"), TIMEOUT);
+
+      // A turn never changes account, so the prompt held through the sign-in
+      // waits on; the person ends it. The next prompt goes out with account
+      // B's login for the kept team.
+      const heldAnswered = await chat1.waitForReplyAndTurnEnd("ANSWER-c1-2", PICKUP_MS).then(() => true, () => false);
+      if (!heldAnswered) {
+        // One Esc ends a prompt that waits for a sign-in.
+        await chat1.sendKeys("Escape");
+        await chat1.waitForPane((pane) => pane.includes("Cancelled") && turnSettled(pane), TIMEOUT);
+      }
+      console.log(`account B sign-in kept ${kept.slug}; held prompt answered: ${heldAnswered}`);
+      const nextAnswered = await sendAndWait(chat1, "Q-c1-3 answer with the login just chosen.");
+      expect(lastSent(world, "Q-c1-3")).toEqual({ token: "tok-b1-1", team: kept.id });
+      expect(nextAnswered).toBe(true);
+
+      // Chat 2 never chose account B. Account A's refused renewal ended its
+      // login, so chat 2 says so. A chat moved to account B, whose login AI
+      // Gateway accepts, would send B's login and be answered.
+      await chat2.sendText("Q-c2-2 answer only on account A.");
+      await chat2.waitForText(LOGIN_ENDED, TIMEOUT);
+      await Bun.sleep(NOTHING_SENT_MS);
+      expect(sentFor(world, "Q-c2-2").filter((entry) => loginOf(entry.token) !== "a1")).toEqual([]);
+      expect(await chat2.capturePane()).not.toContain("ANSWER-c2-2");
     });
   },
   TEST_TIMEOUT,

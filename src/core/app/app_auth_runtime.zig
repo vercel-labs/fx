@@ -3111,7 +3111,7 @@ pub fn Runtime(comptime App: type) type {
             defer selected_team.deinit(app.alloc);
             // The chat takes the key the pick saved now, before any other work
             // brings a chat key back into focus on this thread.
-            rememberChatLogin(app, agent);
+            if (selected_team.login_key) |key| rememberChatLogin(app, agent, key);
 
             const catalog_has_marks = validation.accepted.has_token_pass_marks;
             const credits_snapshot = if (prepared) |task| task.credits else null;
@@ -3411,19 +3411,16 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// After a sign-in or a team pick in `agent`'s chat: the chat uses the
-        /// key that choice saved, its slot reads that key's login, and no
-        /// other chat moves (`LoginPerTeam.tla` `PickScope` "chat"). A login
-        /// it cannot read leaves the chat asking for a sign-in, never on the
-        /// key it left.
-        fn rememberChatLogin(app: *App, agent: *AppAgent) void {
+        /// After a sign-in or a team pick in `agent`'s chat: the chat uses
+        /// `key`, the key that choice saved, its slot reads that key's login,
+        /// and no other chat moves (`LoginPerTeam.tla` `PickScope` "chat").
+        /// The key comes from the choice itself, also one that kept the saved
+        /// login's team: the key this thread named before is the chat's old
+        /// one. A login it cannot read leaves the chat asking for a sign-in,
+        /// never on the key it left.
+        fn rememberChatLogin(app: *App, agent: *AppAgent, key: []const u8) void {
             if (comptime !chatKeys()) return;
             const chat = loginChatOf(app, agent);
-            const key = (oauth_session.processKey(app.alloc) catch |err| {
-                debug_trace.logf("auth", "chat login key unread after choice err={s}", .{@errorName(err)});
-                return;
-            }) orelse return;
-            defer app.alloc.free(key);
             chat.login_key.set(key) catch |err| {
                 debug_trace.logf("auth", "chat login key dropped reason=invalid err={s}", .{@errorName(err)});
                 return;
@@ -5341,6 +5338,8 @@ test "a sign-out of the selected provider waits while a prompt that passed its c
 }
 
 const TestSelectedTeam = struct {
+    login_key: ?[]const u8 = null,
+
     fn deinit(_: *TestSelectedTeam, _: std.mem.Allocator) void {}
 };
 
