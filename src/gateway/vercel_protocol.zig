@@ -280,7 +280,7 @@ pub fn expandPendingToolReviewMessages(
 /// Returns the review messages without the pending assistant call, after the
 /// checks `expandPendingToolReviewMessages` runs. The result borrows
 /// `messages`. The exact action and its call ID still reach the reviewer as
-/// text in the review instruction.
+/// text in the user message.
 pub fn pendingToolReviewContext(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
@@ -416,10 +416,10 @@ fn buildGatewayRequestBodyValidated(
             budget,
             verified_images,
             &ids,
-            // A marker belongs only to a request that asks the Gateway to
-            // cache; helpers on provider defaults send none. A context note
-            // never carries one.
-            if (options.prompt_caching and !message.context_note) options.cache_markers else .none,
+            // A marker belongs only to a request that asks for caching
+            // (Gateway auto caching or explicit prefix-only caching); helpers
+            // on provider defaults send none. A context note never carries one.
+            if ((options.prompt_caching or options.explicit_prefix_caching) and !message.context_note) options.cache_markers else .none,
         );
         if (budget) |active| try active.check();
         i += 1;
@@ -533,7 +533,8 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
     const gateway_options = options.fast or options.ultrafast or options.prompt_caching or routing;
     const openai_compaction = options.compaction == .openai;
     const anthropic_options = options.compaction == .anthropic;
-    const openai_options = options.ultrafast or options.skip_cache_writes or openai_compaction;
+    const openai_explicit_cache = options.explicit_prefix_caching and options.cache_markers == .openai;
+    const openai_options = options.ultrafast or openai_explicit_cache or openai_compaction;
     if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null) return;
 
     try writer.writeAll(",\"providerOptions\":{");
@@ -567,12 +568,12 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
         if (gateway_options) try writer.writeByte(',');
         try writer.writeAll("\"openai\":{");
         if (options.ultrafast) try writer.writeAll("\"serviceTier\":\"ultrafast\"");
-        if (options.skip_cache_writes) {
+        if (openai_explicit_cache) {
             if (options.ultrafast) try writer.writeByte(',');
             try writer.writeAll("\"promptCacheOptions\":{\"mode\":\"explicit\"}");
         }
         if (openai_compaction) {
-            if (options.ultrafast or options.skip_cache_writes) try writer.writeByte(',');
+            if (options.ultrafast or openai_explicit_cache) try writer.writeByte(',');
             try writer.writeAll("\"compactionTrigger\":true");
         }
         try writer.writeByte('}');
@@ -598,7 +599,7 @@ test "a compaction request asks the provider for its own compaction block" {
 
     var openai: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer openai.deinit();
-    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .skip_cache_writes = true, .prompt_caching = true });
+    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .explicit_prefix_caching = true, .cache_markers = .openai, .prompt_caching = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, openai.written()[",\"providerOptions\":".len..], .{});
     defer parsed.deinit();
     const options = parsed.value.object.get("openai").?.object;
@@ -608,15 +609,20 @@ test "a compaction request asks the provider for its own compaction block" {
     try std.testing.expect(parsed.value.object.get("anthropic") == null);
 }
 
-test "skipping cache writes asks OpenAI for explicit caching with no breakpoints" {
+test "explicit prefix caching asks OpenAI for explicit mode and leaves other families without gateway auto caching" {
     var alone: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer alone.deinit();
-    try writeProviderOptions(&alone.writer, .{ .skip_cache_writes = true });
+    try writeProviderOptions(&alone.writer, .{ .explicit_prefix_caching = true, .cache_markers = .openai });
     try std.testing.expectEqualStrings(",\"providerOptions\":{\"openai\":{\"promptCacheOptions\":{\"mode\":\"explicit\"}}}", alone.written());
+
+    var anthropic: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer anthropic.deinit();
+    try writeProviderOptions(&anthropic.writer, .{ .explicit_prefix_caching = true, .cache_markers = .anthropic });
+    try std.testing.expectEqualStrings("", anthropic.written());
 
     var combined: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer combined.deinit();
-    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .skip_cache_writes = true, .parallel_tool_calls = false });
+    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .explicit_prefix_caching = true, .cache_markers = .openai, .parallel_tool_calls = false });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, combined.written()[",\"providerOptions\":".len..], .{});
     defer parsed.deinit();
     const openai = parsed.value.object.get("openai").?.object;
@@ -2107,7 +2113,8 @@ test "pending review and model requests enforce the same prompt lanes" {
         .{ .role = .system, .content = "rules", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "{}" } },
         .{ .role = .system, .content = "rules", .permission_feedback = true },
     };
-    for (invalid) |instruction| {
+    for (invalid, 0..) |instruction, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const request = stream_provider.RequestData{
             .model = "review-model",
             .instructions = &.{instruction},
@@ -2377,6 +2384,7 @@ test "a model that takes one system message gets the leading instructions joined
         .{ .role = .tool, .content = "ok", .tool_call_id = "call_1", .tool_name = "read_file" },
     };
     for ([_]bool{ true, false }) |single| {
+        errdefer std.debug.print("failed case: single {}\n", .{single});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .single_system_message = single }, .auto);
         defer alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -2406,6 +2414,7 @@ test "Gateway request marks flagged system messages in the requested syntax only
     };
 
     for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
         const cached = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true, .cache_markers = markers }, .auto);
         defer alloc.free(cached);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cached, .{});
@@ -2436,15 +2445,33 @@ test "Gateway request marks flagged system messages in the requested syntax only
     // No syntax, or no caching request, writes no marker in any syntax.
     for ([_]model_capabilities.ResolvedProviderOptions{
         .{ .prompt_caching = true },
+        .{ .explicit_prefix_caching = true },
         .{ .cache_markers = .anthropic },
         .{ .cache_markers = .openai },
         .{ .cache_markers = .bedrock },
-    }) |options| {
+    }, 0..) |options, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, options, .auto);
         defer alloc.free(body);
         try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
         try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
         try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+    }
+
+    // Explicit prefix caching marks flagged system messages without Gateway auto tail caching.
+    for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
+        const prefix_only = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .explicit_prefix_caching = true, .cache_markers = markers }, .auto);
+        defer alloc.free(prefix_only);
+        try std.testing.expect(std.mem.find(u8, prefix_only, "\"caching\"") == null);
+        try std.testing.expectEqual(markers == .openai, std.mem.find(u8, prefix_only, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+        const needle = switch (markers) {
+            .anthropic => "cacheControl",
+            .openai => "promptCacheBreakpoint",
+            .bedrock => "cachePoint",
+            .none => unreachable,
+        };
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, prefix_only, needle));
     }
 }
 
@@ -2538,6 +2565,7 @@ test "grouped tool results retain images and individual error status" {
         .{ .id = "labels", .name = "read_labels", .arguments_json = "{}" },
     };
     for ([_]types.PersistedToolStatus{ .success, .failure }) |status| {
+        errdefer std.debug.print("failed case: {t}\n", .{status});
         const messages = [_]ChatMessage{
             .{ .role = .assistant, .tool_calls = &calls },
             .{ .role = .tool, .tool_call_id = source_id, .tool_name = "capture", .content = "capture", .tool_result_status = status, .tool_result_memory = .{ .tool_images = &images } },

@@ -7,16 +7,17 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
 const FETCH_URL = "https://example.com/docs";
@@ -389,7 +390,7 @@ describe("web_fetch Gateway fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "web_fetch",
           status: "error",
         });
@@ -428,7 +429,7 @@ describe("web_fetch Gateway fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({ name: "web_fetch", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "web_fetch", status: "error" });
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1].body).toContain("web_fetch field");
         expect(gateway.requests[1].body).toContain("prompt");
@@ -575,7 +576,7 @@ describe("web_fetch Gateway fixture", () => {
 
         const json = parseFxJson(result);
         expect(
-          json.tool_calls.filter((call) => call.name === "web_fetch"),
+          withoutCallDetails(json.tool_calls).filter((call) => call.name === "web_fetch"),
         ).toEqual([{ name: "web_fetch", status: "error" }]);
       } finally {
         gateway.stop();
@@ -734,7 +735,7 @@ describe("web_fetch Gateway fixture", () => {
         proc.kill("SIGKILL");
       };
       try {
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
         watchdog.addEventListener("abort", onWatchdog, { once: true });
         proc.kill("SIGINT");
         const exitCode = await proc.exited;
@@ -776,7 +777,7 @@ describe("web_fetch Gateway fixture", () => {
           method: "session/prompt",
           params: { prompt: [{ type: "text", text: "Fetch docs." }] },
         });
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
 
         client.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: {} });
         let promptResp: any = null;
@@ -823,7 +824,7 @@ describe("web_fetch Gateway fixture", () => {
           method: "session/prompt",
           params: { prompt: [{ type: "text", text: "Fetch docs." }] },
         });
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
 
         client.endStdin();
         expect(await client.waitForExit(1_000)).toBe(0);
@@ -855,32 +856,6 @@ function createDnsBoundary(root: string) {
 
 function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
   if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
-}
-
-async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void> {
-  if (existsSync(path)) return;
-  const dir = dirname(path);
-  const base = basename(path);
-  await new Promise<void>((resolve, reject) => {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const onAbort = () => {
-      watcher.close();
-      reject(new Error(`Timed out waiting for ${path}`));
-    };
-    const watcher = watch(dir, (_event, filename) => {
-      if ((filename === null || filename === base) && existsSync(path)) {
-        signal.removeEventListener("abort", onAbort);
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (existsSync(path)) {
-      signal.removeEventListener("abort", onAbort);
-      watcher.close();
-      resolve();
-    }
-  });
 }
 
 describe("the ACP test client's reader", () => {

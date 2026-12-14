@@ -110,6 +110,9 @@ pub fn runCli(
     if (std.mem.eql(u8, sub, "status")) {
         return manage_mod.executeStatus(alloc, fx_home, home, sandbox_execution_enabled, false, rest[1..], cb);
     }
+    if (std.mem.eql(u8, sub, "setup")) {
+        return manage_mod.executeSetup(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
     if (std.mem.eql(u8, sub, "remove") or std.mem.eql(u8, sub, "rm")) {
         return manage_mod.executeRemove(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
@@ -138,7 +141,7 @@ pub fn runCli(
     var buf: [1024]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox: unknown subcommand '{s}' (available: list, status, run, push, diff, pull, shell, remove, snapshot, provider)\n" ++ usage_text,
+        "fx sandbox: unknown subcommand '{s}' (available: list, status, setup, run, push, diff, pull, shell, remove, snapshot, provider)\n" ++ usage_text,
         .{sub},
     ) catch "fx sandbox: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.

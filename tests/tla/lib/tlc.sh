@@ -24,6 +24,8 @@
 # argument names no config. Logs go to $tlc_work, a new private folder that
 # mktemp -d makes under TMPDIR for each run, so another user cannot plant a
 # file or link where a log will be written.
+#
+# TLC_WORKERS sets TLC's worker count for every check; it defaults to auto.
 
 tlc_find() {
     tlc_jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
@@ -71,7 +73,7 @@ tlc_verdicts() {
         # A private java.io.tmpdir per run: TLC unpacks its standard modules
         # there, and concurrent runs sharing one folder can lose them.
         if "$tlc_java" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_work/$config.tmp" -cp "$tlc_jar" tlc2.TLC \
-            -workers auto -cleanup -metadir "$tlc_work/$config.states" \
+            -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
             $flags -config "$config.cfg" "$spec.tla" >"$log" 2>&1; then
             code=0
         else

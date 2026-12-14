@@ -7,7 +7,8 @@
 // what the core shows, mixed with every fault the model allows: a crash at
 // any step (the process is killed), forged and revoked tokens, other
 // versions, an answer delivered twice, late, or for a request that is gone or
-// was never admitted, a disconnect at any stage, a lost reply, a call that
+// was never admitted, a disconnect at any stage, a lost reply, a context
+// request with any token, version, and op, a call that
 // found no room on its server, a queue or turn deadline at any step, an
 // agent's turns starting and ending, and the bridge stopping or a command
 // ending mid-call.
@@ -17,11 +18,12 @@ import { Harness, actFor, checkTlc, limitsOf, seededRandom, specFiles, toTla, ty
 
 const start = (token = "t1"): Event => ({ event: "started", token });
 const stop: Event = { event: "stopped" };
-const add = (token = "t2", owner = "child", agent = "a2"): Event => ({ event: "owner_added", owner, token, agent });
+const add = (token = "t2", owner = "child", agent = "a2", session = "s1"): Event => ({ event: "owner_added", owner, token, agent, session });
 const remove = (owner = "child"): Event => ({ event: "owner_removed", owner });
 const turn = (agent = "a2"): Event => ({ event: "turn_started", agent });
 const turnEnd = (agent = "a2"): Event => ({ event: "turn_ended", agent });
 const request = (token = "t1", version = 1): Event => ({ event: "request", token, version });
+const ask = (op: string, token = "t1", version = 1): Event => ({ event: "context_request", token, version, op });
 const allow = (id: number): Event => ({ event: "authorized", id, decision: "allow" });
 const deny = (id: number): Event => ({ event: "authorized", id, decision: "deny" });
 const needsTurn = (id: number): Event => ({ event: "authorized", id, decision: "needs_turn" });
@@ -47,6 +49,9 @@ export const scripted: Record<string, Event[]> = {
     start(), request(), request(), allow(0), stop, request(), allow(1), start("t2"), request("t2"), finish(0, "ok"), request("t2"), finish(2), allow(2),
   ],
   "a command ends mid-call": [start(), add(), request("t2"), request("t2"), allow(0), remove(), request("t2"), finish(0, "ok"), allow(1), add("t2"), request("t2")],
+  "a command keeps the session it was added in, and the next one gets its own": [
+    start(), add("t2", "child", "a2", "s2"), request("t2"), allow(0), finish(0), replied(0), remove(), add("t2", "child", "a2", "s1"), request("t2"), remove(),
+  ],
   "a command cannot take a token in use or register twice": [start(), add("t1"), add("t2", "main"), add("t2"), add("t1"), remove("main"), request("t2"), remove(), remove()],
   "a command's call is admitted with no shell call or turn, and runs": [start(), add(), request("t2"), allow(0), finish(0), replied(0), gone(0)],
   "a check that needs a person waits for its agent's turn and runs again when one starts": [
@@ -54,6 +59,9 @@ export const scripted: Record<string, Event[]> = {
   ],
   "a turn that starts while a check runs is not missed": [
     start(), add(), request("t2"), turn(), needsTurn(0), turnEnd(), needsTurn(0), turn(), turn(), deny(0), replied(0),
+  ],
+  "a request that waits for a turn holds no room, so the next allowed calls run": [
+    start(), add(), request("t2"), request("t2"), request("t2"), needsTurn(0), allow(1), allow(2), finish(1), replied(1), finish(2), replied(2), gone(0),
   ],
   "a wait for a turn ends at its deadline, with its command, or with its client": [
     start(), add(), request("t2"), request("t2"), request("t2"), needsTurn(0), needsTurn(1), needsTurn(2), turnTimeout(0), turnTimeout(0), replied(0),
@@ -83,6 +91,16 @@ export const scripted: Record<string, Event[]> = {
   "a command's end lets its waiting requests go": [
     start(), add(), request("t2"), request("t2"), request("t2"), allow(0), allow(1), allow(2), remove(), replied(2), finish(0, "failed"), finish(1, "ok"),
   ],
+  "a context request is answered at once with its owner's session, even with a full table, and starts nothing": [
+    start(), add("t2", "child", "a2", "s2"), request(), request(), request("t2"), request("t2"), request("t2"), ask("info", "t2"), ask("hello"),
+    ask("status", "t2"), ask("status", "t2"), allow(0), ask("info", "t2"),
+  ],
+  "a refused context request changes nothing": [
+    ask("status"), start(), ask("status", "forged"), ask("status", "forged", 2), ask("status", "t1", 2), add(), remove(), ask("status", "t2"), ask("info", "t2"),
+  ],
+  "a status goes with its command, a stop, and a crash": [
+    start(), add(), ask("status", "t2"), ask("status"), remove(), add(), ask("hello", "t2"), stop, start(), ask("info"), ask("status"), crash, start(), ask("info"),
+  ],
   "the bridge refuses a request only when it holds its most entries": [
     start(), request(), request(), request(), request(), request(), deny(0), request(), replied(0), request(),
   ],
@@ -108,7 +126,10 @@ function randomEvent(random: () => number, shown: Shown, previous: Event | undef
   const roll = random();
   if (previous && previous.event !== "crash" && roll < 0.05) return previous;
   if (!shown.open && roll < 0.35) return start(pick(random, ["t1", "t2"]));
-  if (roll < 0.28) return request(token(), random() < 0.9 ? 1 : 2);
+  if (roll < 0.28) {
+    const version = random() < 0.9 ? 1 : 2;
+    return random() < 0.75 ? request(token(), version) : ask(pick(random, ["hello", "info", "status"]), token(), version);
+  }
   if (roll < 0.42) {
     const decision = random();
     return decision < 0.6 ? allow(anyId()) : decision < 0.8 ? deny(anyId()) : needsTurn(anyId());
@@ -118,7 +139,7 @@ function randomEvent(random: () => number, shown: Shown, previous: Event | undef
   if (roll < 0.72) return gone(anyId());
   if (roll < 0.76) return timeout(anyId());
   if (roll < 0.79) return turnTimeout(anyId());
-  if (roll < 0.82) return add(pick(random, ["t1", "t2"]), random() < 0.9 ? "child" : "main", pick(random, ["a1", "a2"]));
+  if (roll < 0.82) return add(pick(random, ["t1", "t2"]), random() < 0.9 ? "child" : "main", pick(random, ["a1", "a2"]), pick(random, ["s1", "s2"]));
   if (roll < 0.87) return turn(pick(random, ["a1", "a2"]));
   if (roll < 0.92) return turnEnd(pick(random, ["a1", "a2"]));
   if (roll < 0.95) return remove(random() < 0.9 ? "child" : "main");

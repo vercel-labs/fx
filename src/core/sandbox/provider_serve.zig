@@ -313,7 +313,11 @@ noinline fn handleAuthStatus(arena: Allocator, state: *ServerState, req: wire.In
     try writeOptJsonField(w, "version", cli_version);
     try writeOptJsonField(w, "loginHint", login_hint);
     if (link_info == null and state.fx_home.len > 0) {
-        try writeOptJsonField(w, "setupHint", try link.unlinkedAgentMessage(arena, state.fx_home));
+        try writeOptJsonField(
+            w,
+            "setupHint",
+            "Sandbox provider 'vercel' is not set up yet. Run `fx sandbox setup` to list choices, then `fx sandbox setup --choice team=<team> --choice project=<project>` to link it.",
+        );
     }
     try w.writeAll(if (state.env_local_deleted) ",\"notes\":[\"removed .env.local from ~/.fx/sandbox/vercel\"]}}\n" else ",\"notes\":[]}}\n");
 }
@@ -491,54 +495,194 @@ noinline fn handleSnapshotRemove(arena: Allocator, state: *ServerState, req: wir
     return writeClassifiedCliErr(w, req.id, res.stderr, "snapshot delete failed");
 }
 
-noinline fn handleSetupOptions(arena: Allocator, state: *ServerState, req: wire.IncomingRequest, w: *std.Io.Writer) WriteErr!void {
-    var teams: std.ArrayList([]const u8) = .empty;
-    const argv = try vercel.teamsLsArgv(arena);
-    if (vercel.runCapturedMultiForbidden(state.gpa, argv, vercel.status_cli_timeout_ms, 64 * 1024, 64 * 1024, state.forbidden_roots)) |res| {
-        defer state.gpa.free(res.stdout);
-        defer state.gpa.free(res.stderr);
-        if (res.term == .exited and res.term.exited == 0) {
-            var it = std.mem.splitScalar(u8, res.stdout, '\n');
-            while (it.next()) |raw_line| {
-                const line = std.mem.trim(u8, raw_line, " \t\r");
-                if (line.len == 0 or std.mem.startsWith(u8, line, "id") or std.mem.startsWith(u8, line, "Vercel")) continue;
-                const tok = std.mem.trimStart(u8, line, "* ");
-                const end = std.mem.findAny(u8, tok, " \t") orelse tok.len;
-                if (end > 0) try teams.append(arena, try arena.dupe(u8, tok[0..end]));
+fn getSelectedValue(params: std.json.Value, key: []const u8) ?[]const u8 {
+    if (params != .object) return null;
+    if (params.object.get("selected")) |sel| {
+        if (sel == .object) {
+            if (sel.object.get(key)) |v| {
+                if (v == .string and v.string.len > 0) return v.string;
             }
         }
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {},
+    }
+    return null;
+}
+
+fn isSafeSetupToken(val: []const u8) bool {
+    if (val.len == 0 or val.len > 128 or val[0] == '-') return false;
+    for (val) |c| {
+        if (c < 0x21 or c > 0x7e) return false;
+    }
+    return true;
+}
+
+noinline fn handleSetupOptions(arena: Allocator, state: *ServerState, req: wire.IncomingRequest, w: *std.Io.Writer) WriteErr!void {
+    const step = getOptString(req.params, "step") orelse "";
+    const sel_team = getSelectedValue(req.params, "team");
+    const sel_project = getSelectedValue(req.params, "project");
+    if (sel_team) |t| {
+        if (!isSafeSetupToken(t)) return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "invalid team value");
+    }
+    if (sel_project) |p| {
+        if (!isSafeSetupToken(p)) return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "invalid project value");
     }
 
-    try wire.writeResultPrefix(w, req.id);
-    try w.writeAll("{\"done\":false,\"step\":\"team\",\"prompt\":\"Select Vercel team\",\"options\":[");
-    for (teams.items, 0..) |t, i| {
-        if (i > 0) try w.writeByte(',');
-        try w.writeAll("{\"id\":");
-        try text_utils.writeJsonCompact(t, w);
-        try w.writeAll(",\"label\":");
-        try text_utils.writeJsonCompact(t, w);
-        try w.writeAll(",\"canCreate\":false}");
+    // Step 1: pick Vercel team.
+    if (sel_team == null or std.mem.eql(u8, step, "team")) {
+        var teams: std.ArrayList([]const u8) = .empty;
+        const argv = try vercel.teamsLsArgv(arena);
+        if (vercel.runCapturedMultiForbidden(state.gpa, argv, vercel.status_cli_timeout_ms, 64 * 1024, 64 * 1024, state.forbidden_roots)) |res| {
+            defer state.gpa.free(res.stdout);
+            defer state.gpa.free(res.stderr);
+            if (res.term == .exited and res.term.exited == 0) {
+                // Real `vercel teams ls` writes `\n` to stdout and prints the team table to stderr.
+                const out_trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+                const text = if (out_trimmed.len > 0) out_trimmed else res.stderr;
+                var it = std.mem.splitScalar(u8, text, '\n');
+                while (it.next()) |raw_line| {
+                    const line = std.mem.trim(u8, raw_line, " \t\r");
+                    if (line.len == 0 or std.mem.startsWith(u8, line, "id") or
+                        std.mem.startsWith(u8, line, "Vercel") or std.mem.startsWith(u8, line, ">")) continue;
+                    const tok = std.mem.trimStart(u8, line, "* ");
+                    const end = std.mem.findAny(u8, tok, " \t") orelse tok.len;
+                    if (end > 0 and isSafeSetupToken(tok[0..end])) {
+                        try teams.append(arena, try arena.dupe(u8, tok[0..end]));
+                    }
+                }
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+
+        try wire.writeResultPrefix(w, req.id);
+        try w.writeAll("{\"done\":false,\"step\":\"team\",\"prompt\":\"Select Vercel team\",\"options\":[");
+        for (teams.items, 0..) |t, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"id\":");
+            try text_utils.writeJsonCompact(t, w);
+            try w.writeAll(",\"label\":");
+            try text_utils.writeJsonCompact(t, w);
+            try w.writeAll(",\"canCreate\":false}");
+        }
+        try w.writeAll("]}}\n");
+        return;
     }
-    try w.writeAll("]}}\n");
+
+    // Step 2: pick or create Vercel project under the selected team.
+    if (sel_project == null or std.mem.eql(u8, step, "project")) {
+        const team = sel_team.?;
+        var projects: std.ArrayList([]const u8) = .empty;
+        var has_fx_sandbox = false;
+        const argv = try vercel.projectsLsArgv(arena, team);
+        if (vercel.runCapturedMultiForbidden(state.gpa, argv, vercel.list_timeout_ms, 256 * 1024, 64 * 1024, state.forbidden_roots)) |res| {
+            defer state.gpa.free(res.stdout);
+            defer state.gpa.free(res.stderr);
+            if (res.term == .exited and res.term.exited == 0) {
+                var it = std.mem.splitScalar(u8, res.stdout, '\n');
+                while (it.next()) |raw_line| {
+                    const line = std.mem.trim(u8, raw_line, " \t\r");
+                    if (line.len == 0 or std.mem.startsWith(u8, line, "Project Name") or
+                        std.mem.startsWith(u8, line, ">") or std.mem.startsWith(u8, line, "Vercel") or
+                        std.mem.startsWith(u8, line, "-")) continue;
+                    const end = std.mem.findAny(u8, line, "\t ") orelse line.len;
+                    const name = line[0..end];
+                    if (isSafeSetupToken(name)) {
+                        if (std.mem.eql(u8, name, "fx-sandbox")) has_fx_sandbox = true;
+                        try projects.append(arena, try arena.dupe(u8, name));
+                    }
+                }
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+
+        try wire.writeResultPrefix(w, req.id);
+        try w.writeAll("{\"done\":false,\"step\":\"project\",\"prompt\":\"Select Vercel project (or pass a new project name such as fx-sandbox)\",\"options\":[");
+        var emitted: usize = 0;
+        if (!has_fx_sandbox) {
+            try w.writeAll("{\"id\":\"fx-sandbox\",\"label\":\"fx-sandbox (create new project)\",\"canCreate\":true}");
+            emitted += 1;
+        }
+        for (projects.items) |p| {
+            if (emitted > 0) try w.writeByte(',');
+            try w.writeAll("{\"id\":");
+            try text_utils.writeJsonCompact(p, w);
+            try w.writeAll(",\"label\":");
+            try text_utils.writeJsonCompact(p, w);
+            try w.writeAll(",\"canCreate\":false}");
+            emitted += 1;
+        }
+        try w.writeAll("]}}\n");
+        return;
+    }
+
+    // Both team and project are selected -> ready to apply.
+    try wire.writeResultPrefix(w, req.id);
+    try w.writeAll("{\"done\":true,\"options\":[]}}\n");
 }
 
 noinline fn handleSetupApply(arena: Allocator, state: *ServerState, req: wire.IncomingRequest, w: *std.Io.Writer) WriteErr!void {
-    const team = getReqString(req.params, "team") orelse return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "missing team");
-    const project = getReqString(req.params, "project") orelse return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "missing project");
-    // Best-effort directory creation before `vercel link --cwd`.
-    std.Io.Dir.cwd().createDirPath(io_mod.getIo(), state.vercel_dir) catch {};
-    const argv = try vercel.linkArgv(arena, state.vercel_dir, team, project);
-    const res = (try runCliOrWriteSpawnErr(state, w, req.id, argv, vercel.create_timeout_ms, 64 * 1024, 64 * 1024)) orelse return;
-    defer state.gpa.free(res.stdout);
-    defer state.gpa.free(res.stderr);
+    const team = getSelectedValue(req.params, "team") orelse
+        return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "missing selected.team");
+    const project = getSelectedValue(req.params, "project") orelse
+        return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "missing selected.project");
+    if (!isSafeSetupToken(team) or !isSafeSetupToken(project)) {
+        return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "invalid team or project name");
+    }
+
+    const zio = io_mod.getIo();
+    // Create private ~/.fx/sandbox/vercel directory (0700) before `vercel link --cwd`.
+    std.Io.Dir.cwd().createDirPath(zio, state.vercel_dir) catch {};
+    if (std.Io.Dir.openDirAbsolute(zio, state.vercel_dir, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(zio);
+        dir.setPermissions(zio, .fromMode(0o700)) catch {};
+    } else |_| {}
+
+    const link_argv = try vercel.linkArgv(arena, state.vercel_dir, team, project);
+    const first_res = (try runCliOrWriteSpawnErr(state, w, req.id, link_argv, vercel.create_timeout_ms, 64 * 1024, 64 * 1024)) orelse return;
+    var ok = first_res.term == .exited and first_res.term.exited == 0;
+    var last_stderr: []const u8 = try arena.dupe(u8, first_res.stderr);
+    state.gpa.free(first_res.stdout);
+    state.gpa.free(first_res.stderr);
+
+    // If linking failed because the project does not exist yet, create it and retry `vercel link`.
+    if (!ok) {
+        const create_argv = try vercel.projectCreateArgv(arena, team, project);
+        if (vercel.runCapturedMultiForbidden(state.gpa, create_argv, vercel.create_timeout_ms, 64 * 1024, 64 * 1024, state.forbidden_roots)) |cres| {
+            const create_ok = cres.term == .exited and cres.term.exited == 0;
+            state.gpa.free(cres.stdout);
+            state.gpa.free(cres.stderr);
+            if (create_ok) {
+                const retry_res = (try runCliOrWriteSpawnErr(state, w, req.id, link_argv, vercel.create_timeout_ms, 64 * 1024, 64 * 1024)) orelse return;
+                ok = retry_res.term == .exited and retry_res.term.exited == 0;
+                last_stderr = try arena.dupe(u8, retry_res.stderr);
+                state.gpa.free(retry_res.stdout);
+                state.gpa.free(retry_res.stderr);
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+
+    // Always delete `.env.local` immediately after `vercel link`.
     if (state.fx_home.len > 0) _ = link.deleteEnvLocalReported(state.fx_home);
-    if (!(res.term == .exited and res.term.exited == 0)) return writeClassifiedCliErr(w, req.id, res.stderr, "vercel link failed");
+
+    if (!ok) return writeClassifiedCliErr(w, req.id, last_stderr, "vercel link failed");
+
+    const linked_dest: []const u8 = if (state.fx_home.len > 0) blk: {
+        const k = try link.destinationKey(arena, state.fx_home);
+        break :blk if (k.len > 0) k else try arena.print("{s}/{s}", .{ team, project });
+    } else try arena.print("{s}/{s}", .{ team, project });
+    const summary = try arena.print("Linked vercel sandbox provider to {s}/{s}.", .{ team, project });
+
     try wire.writeResultPrefix(w, req.id);
     try w.writeAll("{\"ready\":true,\"destination\":");
-    try text_utils.writeJsonCompact(try arena.print("{s}/{s}", .{ team, project }), w);
+    try text_utils.writeJsonCompact(linked_dest, w);
+    try w.writeAll(",\"summary\":");
+    try text_utils.writeJsonCompact(summary, w);
     try w.writeAll("}}\n");
 }
 

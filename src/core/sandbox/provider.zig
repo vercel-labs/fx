@@ -228,6 +228,23 @@ pub const Session = struct {
         return self.client.snapshotRemove(arena, snap_id);
     }
 
+    pub noinline fn setupOptions(
+        self: *Session,
+        arena: Allocator,
+        step: ?[]const u8,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupOptionsResult) {
+        return self.client.setupOptions(arena, step, selected);
+    }
+
+    pub noinline fn setupApply(
+        self: *Session,
+        arena: Allocator,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupApplyResult) {
+        return self.client.setupApply(arena, selected);
+    }
+
     /// Runs a short remote command and captures bounded stdout and stderr.
     pub noinline fn execCaptured(
         self: *Session,
@@ -341,13 +358,20 @@ pub fn checkReadyForAdmission(
     };
     defer sess.close();
     return switch (try sess.authStatus(arena, false)) {
-        .ok => |auth| blk: {
-            if (auth.ready) break :blk null;
-            if (auth.setup_hint) |h| break :blk try arena.dupe(u8, h);
-            if (auth.login_hint) |h| break :blk try arena.dupe(u8, h);
-            break :blk try arena.print("fx: sandbox provider '{s}' is not ready.", .{configured});
+        .ok => |a| blk: {
+            if (a.ready) break :blk null;
+            if (!a.signed_in) {
+                break :blk a.login_hint orelse try arena.print("fx: sign in to sandbox provider '{s}' first.", .{sess.name()});
+            }
+            if (sess.hasFeature(.setup)) {
+                break :blk try arena.print(
+                    "fx did not run this command: sandbox provider '{s}' is not set up yet. Run `fx sandbox setup` to list choices, then `fx sandbox setup --choice <key>=<value>` to link it.",
+                    .{sess.name()},
+                );
+            }
+            break :blk a.setup_hint orelse a.login_hint orelse try arena.print("fx: sandbox provider '{s}' is not ready.", .{sess.name()});
         },
-        .err => |ce| try ce.formatForUser(arena, configured),
+        .err => |ce| try ce.formatForUser(arena, sess.name()),
     };
 }
 

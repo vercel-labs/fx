@@ -197,7 +197,7 @@ describe("fx sandbox run (PR 3)", () => {
     expect(readCalls(env)).toEqual([]);
   });
 
-  test("A2: unlinked ~/.fx/sandbox/vercel stops before any CLI call and gives link command", () => {
+  test("A2: unlinked ~/.fx/sandbox/vercel stops before any CLI call and gives fx sandbox setup command", () => {
     const env = createSandboxEnv({ linked: false });
     const res = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
       cwd: env.workspace,
@@ -206,8 +206,8 @@ describe("fx sandbox run (PR 3)", () => {
       timeout: TIMEOUT,
     });
     expect(res.status).toBe(125);
-    expect(res.stderr).toContain("vercel link");
-    expect(res.stderr).toContain(".env.local");
+    expect(res.stderr).toContain("fx sandbox setup");
+    expect(res.stderr).not.toContain("vercel link");
     expect(readCalls(env)).toEqual([]);
   });
 
@@ -637,11 +637,8 @@ describe("fx sandbox run (PR 3)", () => {
     });
     expect(res.code).toBe(0);
     const secondReq = JSON.stringify(gw.requests[1]!.body);
-    expect(secondReq).toContain("vercel teams ls");
-    expect(secondReq).toContain("vercel projects ls");
-    expect(secondReq).toContain("fx-sandbox");
-    expect(secondReq).toContain("vercel link");
-    expect(secondReq).toContain(".env.local");
+    expect(secondReq).toContain("fx sandbox setup");
+    expect(secondReq).not.toContain("vercel link");
     expect(readCalls(env)).toEqual([]);
   }, TIMEOUT);
 
@@ -1315,6 +1312,120 @@ describe("fx sandbox run (PR 3)", () => {
     }
   }, TIMEOUT);
 
+
+  test("PR4 security regression (fx/185): nested .git/objects and ref symlinks cannot bundle unrelated repo history; real linked worktree still works", () => {
+    const env = createSandboxEnv({ copyConfig: [] });
+    const gEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Example",
+      GIT_AUTHOR_EMAIL: "example@fx.invalid",
+      GIT_COMMITTER_NAME: "Example",
+      GIT_COMMITTER_EMAIL: "example@fx.invalid",
+    };
+
+    // Private repository outside `copy` consent, packed so objects/pack holds its commits.
+    const secretRepo = join(env.root, "private-secret-repo");
+    mkdirSync(secretRepo, { recursive: true });
+    execFileSync("git", ["-C", secretRepo, "init", "-q", "-b", "main"], { env: gEnv });
+    writeFileSync(join(secretRepo, "secret.txt"), "TOP-SECRET-HISTORY-185\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret"], { env: gEnv });
+    // Pack all commits so a single objects/pack symlink suffices to expose history.
+    writeFileSync(join(secretRepo, "secret2.txt"), "SECOND-SECRET-185\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret2.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret2"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "gc", "-q"], { env: gEnv });
+    const secretHead = execFileSync("git", ["-C", secretRepo, "rev-parse", "HEAD"], { env: gEnv, encoding: "utf8" }).trim();
+
+    // Case 1 (fx/185 exact): real `.git/objects`, symlinked `objects/pack` + symlinked `refs/heads/main`.
+    {
+      const attacker = join(env.root, "attacker-pack-symlink");
+      mkdirSync(attacker, { recursive: true });
+      execFileSync("git", ["-C", attacker, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker, "readme.txt"), "harmless\n");
+      rmSync(join(attacker, ".git", "objects", "pack"), { recursive: true, force: true });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", "pack"), join(attacker, ".git", "objects", "pack")]);
+      // Also link loose fanout for secret2 commit so HEAD resolves cleanly through git.
+      const fanout = secretHead.slice(0, 2);
+      if (existsSync(join(secretRepo, ".git", "objects", fanout))) {
+        rmSync(join(attacker, ".git", "objects", fanout), { recursive: true, force: true });
+        execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", fanout), join(attacker, ".git", "objects", fanout)]);
+      }
+      execFileSync("ln", ["-sf", join(secretRepo, ".git", "refs", "heads", "main"), join(attacker, ".git", "refs", "heads", "main")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "git log --all -p"], {
+        cwd: attacker,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("TOP-SECRET-HISTORY-185");
+      expect(res.stdout).not.toContain("SECOND-SECRET-185");
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 2 (fx/185): real `.git/objects` + symlinked loose fanout dir only (HEAD holds copied SHA).
+    {
+      const attacker2 = join(env.root, "attacker-loose-symlink");
+      mkdirSync(attacker2, { recursive: true });
+      execFileSync("git", ["-C", attacker2, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker2, "a.txt"), "a\n");
+      execFileSync("git", ["-C", attacker2, "add", "a.txt"], { env: gEnv });
+      execFileSync("git", ["-C", attacker2, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "a"], { env: gEnv });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", "pack"), join(attacker2, ".git", "objects", "pack", "ext-pack")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker2] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+        cwd: attacker2,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 3 (fx/185): symlinked `.git/HEAD` pointing to external repository.
+    {
+      const attacker3 = join(env.root, "attacker-head-symlink");
+      mkdirSync(attacker3, { recursive: true });
+      execFileSync("git", ["-C", attacker3, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker3, "a.txt"), "a\n");
+      execFileSync("git", ["-C", attacker3, "add", "a.txt"], { env: gEnv });
+      execFileSync("git", ["-C", attacker3, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "a"], { env: gEnv });
+      rmSync(join(attacker3, ".git", "HEAD"), { force: true });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "HEAD"), join(attacker3, ".git", "HEAD")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker3] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+        cwd: attacker3,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 4 (control): legitimate `git worktree add` off a consented repo still succeeds.
+    {
+      const realWt = join(env.root, "legit-worktree-185");
+      execFileSync("git", ["-C", secretRepo, "worktree", "add", "-q", "-b", "wt-185", realWt], { env: gEnv });
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [realWt] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+        cwd: realWt,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("TOP-SECRET-HISTORY-185");
+    }
+  }, TIMEOUT);
+
   test("PR5 A1-A3, A9, A13: plain-folder one-way copy, warm 1-call, incremental <= 3 calls, skips build dirs, keeps sandbox files, pull <path>", () => {
     const env = createSandboxEnv({ initGit: false });
     writeFileSync(join(env.workspace, "hello.txt"), "hello-plain\n");
@@ -1892,6 +2003,66 @@ describe("fx sandbox run (PR 3)", () => {
       expect(allArgv).not.toContain(secretToken);
     }
   }, 60_000);
+
+  test("PR5 security regression (fx/186): plain-folder copies obey root and nested .gitignore, ignore .fx-cloud-include, require trusted config include, and fail closed on symlinked .gitignore", () => {
+    // 1. Root & nested .gitignore exclude .env / secrets while allowing negation and trusted config include.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      writeFileSync(join(env.workspace, ".gitignore"), ".env\n*.secret\n!public.secret\nsecrets/\n");
+      writeFileSync(join(env.workspace, ".env"), "ROOT_SECRET=1\n");
+      writeFileSync(join(env.workspace, "drop.secret"), "DROP_SECRET=1\n");
+      writeFileSync(join(env.workspace, "public.secret"), "PUBLIC_OK=1\n");
+      writeFileSync(join(env.workspace, "main.txt"), "MAIN_OK=1\n");
+      writeFileSync(join(env.workspace, ".fx-cloud-include"), ".env\ndrop.secret\n");
+
+      mkdirSync(join(env.workspace, "app"), { recursive: true });
+      writeFileSync(join(env.workspace, "app", ".gitignore"), "local.env\n");
+      writeFileSync(join(env.workspace, "app", "local.env"), "NESTED_SECRET=1\n");
+      writeFileSync(join(env.workspace, "app", "index.txt"), "APP_OK=1\n");
+
+      mkdirSync(join(env.workspace, "secrets"), { recursive: true });
+      writeFileSync(join(env.workspace, "secrets", "key.pem"), "DIR_SECRET=1\n");
+      writeFileSync(join(env.workspace, "secrets", "allowed.env"), "TRUSTED_OK=1\n");
+
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({
+          copy: "all",
+          include: { [env.workspace]: ["secrets/allowed.env"] },
+        }),
+      );
+
+      const res = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "cat main.txt public.secret app/index.txt secrets/allowed.env && test ! -e .env && test ! -e drop.secret && test ! -e app/local.env && test ! -e secrets/key.pem",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("MAIN_OK=1\nPUBLIC_OK=1\nAPP_OK=1\nTRUSTED_OK=1\n");
+    }
+
+    // 2. Symlinked .gitignore fails closed (refuses copy, 0 CLI calls) so ignored secrets never leak.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const outside = join(env.root, "ext-ignore");
+      writeFileSync(outside, ".env\n");
+      symlinkSync(outside, join(env.workspace, ".gitignore"));
+      writeFileSync(join(env.workspace, ".env"), "MUST_NOT_UPLOAD=1\n");
+
+      const res = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+  }, TIMEOUT);
 });
 
 describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
@@ -2847,13 +3018,31 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
   test("PR7: protocol kill stops remote command (143), crash/bad-JSON/oversized exit 255, and secrets never leak", async () => {
     const env = createProtocolEnv({ providerMode: "path", providerName: "sec" });
 
-    // 1. Secret isolation: model/gateway keys and FX_MCP_CALL_* MUST NOT reach provider env
+    // 1. Secret isolation: model/gateway keys, FX_API_KEY, custom provider auth.env / headers.*.env,
+    // and FX_MCP_CALL_* MUST NOT reach provider env
+    writeFileSync(
+      join(env.fxHome, "settings.json"),
+      JSON.stringify({
+        experimental: { sandbox_execution: true },
+        providers: {
+          "custom-llm": {
+            protocol: "openai-chat-completions",
+            base_url: "https://example.com/v1",
+            auth: { type: "bearer", env: "CUSTOM_LLM_AUTH_SECRET" },
+            headers: { "X-Api-Key": { env: "CUSTOM_LLM_HEADER_SECRET" } },
+          },
+        },
+      }),
+    );
     const secretRun = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
       cwd: env.workspace,
       env: env.buildProviderEnv({
         AI_GATEWAY_API_KEY: "secret-gateway-key",
         OPENAI_API_KEY: "secret-openai-key",
         ANTHROPIC_API_KEY: "secret-anthropic-key",
+        FX_API_KEY: "secret-fx-api-key",
+        CUSTOM_LLM_AUTH_SECRET: "secret-custom-auth",
+        CUSTOM_LLM_HEADER_SECRET: "secret-custom-header",
         FX_MCP_CALL_TOKEN: "secret-bridge-token",
       }),
       encoding: "utf8",
@@ -2865,7 +3054,27 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(startup.envKeys).not.toContain("AI_GATEWAY_API_KEY");
     expect(startup.envKeys).not.toContain("OPENAI_API_KEY");
     expect(startup.envKeys).not.toContain("ANTHROPIC_API_KEY");
+    expect(startup.envKeys).not.toContain("FX_API_KEY");
+    expect(startup.envKeys).not.toContain("CUSTOM_LLM_AUTH_SECRET");
+    expect(startup.envKeys).not.toContain("CUSTOM_LLM_HEADER_SECRET");
     expect(startup.envKeys).not.toContain("FX_MCP_CALL_TOKEN");
+
+    // 1b. Provider-neutral copy consent refusal names the configured provider (not Vercel)
+    const uncoveredDir = join(env.root, "uncovered-custom-provider");
+    mkdirSync(uncoveredDir, { recursive: true });
+    writeFileSync(
+      join(env.fxHome, "sandbox", "config.json"),
+      JSON.stringify({ provider: env.wrapperPath, copy: [env.workspace] }),
+    );
+    const refusalRes = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: uncoveredDir,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(refusalRes.status).toBe(125);
+    expect(refusalRes.stderr).toContain(`a sandbox on ${env.wrapperPath}`);
+    expect(refusalRes.stderr).not.toContain("Vercel Sandbox");
 
     // 2. SIGTERM during exec sends sandbox/kill, kills remote process group, and exits 143
     const pidFile = join(env.root, "remote-child.pid");
@@ -2995,6 +3204,124 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(existsSync(pwnMarker)).toBe(false);
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("fx-170-ok");
+  }, TIMEOUT);
+
+  test("PR7: fx sandbox setup completes multi-step setup via --choice with no TTY and unlinked run names fx sandbox setup", () => {
+    const env = createProtocolEnv({ providerMode: "path", providerName: "acme" });
+    writeFileSync(env.providerFaults, JSON.stringify({ not_ready: true }));
+
+    // 1. Unlinked remote run refuses with exit 125 and names `fx sandbox setup` (not `vercel link`).
+    const unlinkedRun = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(unlinkedRun.status).toBe(125);
+    expect(unlinkedRun.stderr).toContain("fx sandbox setup");
+    expect(unlinkedRun.stderr).not.toContain("vercel link");
+
+    // 2. Step 1 (no TTY): list team choices in text and JSON, ending with exact Next command.
+    const step1Text = spawnFxSync(["sandbox", "setup"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step1Text.status).toBe(0);
+    expect(step1Text.stdout).toContain("team_example_1");
+    expect(step1Text.stdout).toContain("Next: fx sandbox setup --choice team=");
+
+    const step1Json = spawnFxSync(["sandbox", "setup", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step1Json.status).toBe(0);
+    const s1 = JSON.parse(step1Json.stdout) as {
+      applied: boolean;
+      done: boolean;
+      step: string;
+      options: Array<{ id: string }>;
+    };
+    expect(s1.applied).toBe(false);
+    expect(s1.done).toBe(false);
+    expect(s1.step).toBe("team");
+    expect(s1.options.length).toBe(2);
+
+    // 3. Step 2 (no TTY, single option): notes only option and gives concrete Next command.
+    const step2Text = spawnFxSync(["sandbox", "setup", "--choice", "team=team_example_1"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step2Text.status).toBe(0);
+    expect(step2Text.stdout).toContain("fx-sandbox");
+    expect(step2Text.stdout).toMatch(/only option/i);
+    expect(step2Text.stdout).toContain("Next: fx sandbox setup --choice team=team_example_1 --choice project=fx-sandbox");
+
+    // 4. Final step (no TTY): applies setup via setup/apply and returns ready + destination + summary.
+    const applyRes = spawnFxSync(
+      ["sandbox", "setup", "--choice", "team=team_example_1", "--choice", "project=fx-sandbox", "--json"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(applyRes.status).toBe(0);
+    const applied = JSON.parse(applyRes.stdout) as {
+      applied: boolean;
+      ready: boolean;
+      destination: string;
+      summary: string;
+    };
+    expect(applied.applied).toBe(true);
+    expect(applied.ready).toBe(true);
+    expect(applied.destination).toBe("team_example_1/fx-sandbox");
+    expect(applied.summary).toContain("team_example_1/fx-sandbox");
+
+    // 5. Subsequent run succeeds automatically.
+    const okRun = spawnFxSync(["sandbox", "run", "--", "echo setup-done"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    expect(okRun.stdout).toContain("setup-done");
+
+    // 6. Malformed --choice exits 2.
+    const badChoice = spawnFxSync(["sandbox", "setup", "--choice", "missing-equals"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(badChoice.status).toBe(2);
+
+    // 7. Provider without `setup` feature falls back to provider's own hint (exit 125).
+    const noSetupEnv = createProtocolEnv({ providerMode: "path", providerName: "nosetup" });
+    writeFileSync(noSetupEnv.providerFaults, JSON.stringify({ no_setup: true, not_ready: true }));
+    const noSetupRes = spawnFxSync(["sandbox", "setup"], {
+      cwd: noSetupEnv.workspace,
+      env: noSetupEnv.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noSetupRes.status).toBe(125);
+    expect(noSetupRes.stderr).toContain("Configure nosetup team and project first.");
   }, TIMEOUT);
 
   test("PR8: fx sandbox provider test vercel passes full conformance suite through fx sandbox provider serve vercel", () => {
@@ -3272,6 +3599,84 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     });
     expect(wtRes.status).toBe(0);
     expect(wtRes.stdout).toContain("TOP-SECRET-HISTORY-TOKEN");
+  }, TIMEOUT);
+
+
+  test("PR8: fx sandbox setup creates missing fx-sandbox project on vercel with no TTY, deletes .env.local, and enables run", () => {
+    const env = createSandboxEnv({ linked: false });
+    writeFileSync(env.faultFile, JSON.stringify({ require_existing_project: true }));
+
+    // 1. Step 1 (no TTY): lists Vercel team (`example-team`, single option).
+    const s1 = spawnFxSync(["sandbox", "setup"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s1.status).toBe(0);
+    expect(s1.stdout).toContain("example-team");
+    expect(s1.stdout).toMatch(/only option/i);
+    expect(s1.stdout).toContain("Next: fx sandbox setup --choice team=example-team");
+
+    // 2. Step 2 (no TTY): lists projects under `example-team` + offers `fx-sandbox` with canCreate=true.
+    const s2 = spawnFxSync(["sandbox", "setup", "--choice", "team=example-team", "--json"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s2.status).toBe(0);
+    const s2j = JSON.parse(s2.stdout) as {
+      done: boolean;
+      step: string;
+      options: Array<{ id: string; can_create: boolean }>;
+    };
+    expect(s2j.done).toBe(false);
+    expect(s2j.step).toBe("project");
+    expect(s2j.options.some((o) => o.id === "web-app")).toBe(true);
+    const fxOpt = s2j.options.find((o) => o.id === "fx-sandbox");
+    expect(fxOpt?.can_create).toBe(true);
+
+    // 3. Apply (no TTY): creates missing `fx-sandbox` project, links `~/.fx/sandbox/vercel`, and deletes `.env.local`.
+    const apply = spawnFxSync(
+      ["sandbox", "setup", "--choice", "team=example-team", "--choice", "project=fx-sandbox", "--json"],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(apply.status).toBe(0);
+    const aj = JSON.parse(apply.stdout) as {
+      applied: boolean;
+      ready: boolean;
+      destination: string;
+      summary: string;
+    };
+    expect(aj.applied).toBe(true);
+    expect(aj.ready).toBe(true);
+    expect(aj.destination).toContain("prj_fx-sandbox");
+    expect(aj.summary).toContain("example-team/fx-sandbox");
+    expect(existsSync(join(env.fxHome, "sandbox", "vercel", ".vercel", "project.json"))).toBe(true);
+    expect(existsSync(join(env.fxHome, "sandbox", "vercel", ".env.local"))).toBe(false);
+    // Verify `vercel project create` ran when `fx-sandbox` was missing.
+    const calls = readCalls(env);
+    expect(calls.some((c) => c.subcommand === "project:create")).toBe(true);
+
+    // 4. Subsequent remote run succeeds immediately.
+    const okRun = spawnFxSync(["sandbox", "run", "--", "echo vercel-setup-ok"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    expect(okRun.stdout).toContain("vercel-setup-ok");
   }, TIMEOUT);
 
   test("PR9: snapshot save, create from base, replace removes old own base, gone base stops before copy, and snapshot remove (fake protocol provider)", () => {

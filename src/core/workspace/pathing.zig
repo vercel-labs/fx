@@ -1159,6 +1159,21 @@ fn invalidPathEntryBasename(basename: []const u8) bool {
     return basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..");
 }
 
+/// The nearest folder at or above `start` that holds a `.git` entry (the
+/// directory, or the file a linked worktree has), as a prefix of `start`, or
+/// null outside a repository. An entry that cannot be inspected counts as
+/// absent, so callers keep an out-of-memory-only error set.
+pub fn repositoryRoot(alloc: std.mem.Allocator, start: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    var current: ?[]const u8 = start;
+    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
+        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
+        defer alloc.free(marker);
+        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
+        return dir;
+    }
+    return null;
+}
+
 pub fn pathInside(root: []const u8, candidate: []const u8) bool {
     if (std.mem.eql(u8, root, candidate)) return true;
     if (!std.mem.startsWith(u8, candidate, root)) return false;

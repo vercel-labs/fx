@@ -1189,7 +1189,8 @@ pub fn executeShell(
     }
 
     if (is_plain_candidate) {
-        const plain_res = try plain.inspectPlainDir(alloc, arena, real_root, home, &state_dir);
+        const include_specs = try policy.includeFor(arena, real_root);
+        const plain_res = try plain.inspectPlainDir(alloc, arena, real_root, home, include_specs, &state_dir);
         switch (plain_res) {
             .ok => |snap| {
                 var needs_copy = true;
@@ -1397,9 +1398,11 @@ fn runInteractiveConnect(
     if (conn.argv.len > 1) @memcpy(argv[1..], conn.argv[1..]);
 
     var inherited = io_mod.cloneEnvironMap(arena) catch std.process.Environ.Map.init(arena);
-    var env_map = resolve_mod.buildProviderEnvironMap(arena, &inherited, forbidden) catch return 125;
+    const custom_secret_envs = resolve_mod.readCustomProviderSecretEnvNames(arena, fx_home) catch &.{};
+    var env_map = resolve_mod.buildProviderEnvironMap(arena, &inherited, custom_secret_envs, forbidden) catch return 125;
     for (conn.env) |pair| {
         if (resolve_mod.isStrippedProviderEnv(pair.key)) continue;
+        if (resolve_mod.isInNameList(custom_secret_envs, pair.key)) continue;
         env_map.put(pair.key, pair.value) catch return 125;
     }
 
@@ -1442,6 +1445,303 @@ fn runInteractiveConnect(
         },
         else => 1,
     };
+}
+
+pub const SetupSnapshot = struct {
+    provider: []const u8,
+    applied: bool,
+    done: bool,
+    ready: bool = false,
+    step: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    only_option: bool = false,
+    options: []const wire.SetupOption = &.{},
+    next_command: ?[]const u8 = null,
+    destination: ?[]const u8 = null,
+    summary: ?[]const u8 = null,
+};
+
+/// Executes `fx sandbox setup [--json] [--step <name>] [--choice <key>=<value>]...`.
+/// Never reads from stdin or prompts; every step is driven strictly by `--choice`
+/// so agents (with only the shell tool) and scripts can complete setup alone.
+pub fn executeSetup(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var as_json = false;
+    var step_opt: ?[]const u8 = null;
+    var choices: std.ArrayList(wire.ConnectEnvPair) = .empty;
+
+    var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest);
+    while (parser.next() catch {
+        sync.writeErr(cb, "fx sandbox setup: unknown flag\nusage: fx sandbox setup [--json] [--step <name>] [--choice <key>=<value>]...\n");
+        return 2;
+    }) |item| switch (item) {
+        .positional => {
+            sync.writeErr(cb, "fx sandbox setup: unexpected argument\nusage: fx sandbox setup [--json] [--step <name>] [--choice <key>=<value>]...\n");
+            return 2;
+        },
+        .option => |match| switch (sync.sandbox_flag_ids[match.index].?) {
+            .json => as_json = true,
+            .step => {
+                const v = match.value orelse {
+                    sync.writeErr(cb, "fx sandbox setup: --step requires a value\n");
+                    return 2;
+                };
+                if (v.len == 0 or std.mem.findScalar(u8, v, 0) != null) {
+                    sync.writeErr(cb, "fx sandbox setup: invalid --step value\n");
+                    return 2;
+                }
+                step_opt = v;
+            },
+            .choice => {
+                const raw = match.value orelse {
+                    sync.writeErr(cb, "fx sandbox setup: --choice requires <key>=<value>\n");
+                    return 2;
+                };
+                const eq = std.mem.findScalar(u8, raw, '=') orelse {
+                    sync.writeErr(cb, "fx sandbox setup: --choice must be <key>=<value>\n");
+                    return 2;
+                };
+                const key = raw[0..eq];
+                const val = raw[eq + 1 ..];
+                if (key.len == 0 or val.len == 0 or
+                    std.mem.findScalar(u8, key, 0) != null or
+                    std.mem.findScalar(u8, val, 0) != null)
+                {
+                    sync.writeErr(cb, "fx sandbox setup: --choice requires non-empty <key>=<value>\n");
+                    return 2;
+                }
+                // Replace prior value for the same key if repeated, else append.
+                var replaced = false;
+                for (choices.items) |*existing| {
+                    if (std.mem.eql(u8, existing.key, key)) {
+                        existing.value = val;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    try choices.append(arena, .{ .key = key, .value = val });
+                }
+            },
+            else => {
+                sync.writeErr(cb, "fx sandbox setup: unsupported flag\nusage: fx sandbox setup [--json] [--step <name>] [--choice <key>=<value>]...\n");
+                return 2;
+            },
+        },
+    };
+
+    if (!sandbox_execution_enabled) {
+        sync.writeErr(
+            cb,
+            "fx: sandbox execution is experimental; enable it with: fx config set experimental.sandbox_execution true\n",
+        );
+        return 125;
+    }
+
+    const policy = try sandbox_policy.load(alloc, fx_home, home);
+    defer policy.destroy();
+    if (policy.message().len > 0) {
+        sync.writeErrFmt(arena, cb, "fx: invalid sandbox config: {f}\n", .{text_utils.terminalSafe(policy.message())});
+        return 125;
+    }
+
+    const session = switch (try sync.openProviderOrReport(alloc, arena, policy.provider(), fx_home, home, null, cb)) {
+        .ok => |s| s,
+        .exit => |code| return code,
+    };
+    defer session.close();
+
+    // When the provider lacks the `setup` feature, fall back to its own auth/status hint.
+    if (!session.hasFeature(.setup)) {
+        switch (try session.authStatus(arena, true)) {
+            .ok => |st| {
+                if (st.ready) {
+                    const summary = try arena.print(
+                        "Sandbox provider '{s}' is already configured ({s}).",
+                        .{ session.name(), st.destination orelse "ready" },
+                    );
+                    const snap: SetupSnapshot = .{
+                        .provider = session.name(),
+                        .applied = false,
+                        .done = true,
+                        .ready = true,
+                        .destination = st.destination,
+                        .summary = summary,
+                    };
+                    var out: std.Io.Writer.Allocating = .init(arena);
+                    if (as_json) try renderSetupJson(&out.writer, snap) else try renderSetupText(&out.writer, snap);
+                    try writeOut(cb, out.written());
+                    return 0;
+                }
+                const hint = st.setup_hint orelse st.login_hint orelse try arena.print(
+                    "fx: sandbox provider '{s}' does not support `fx sandbox setup`; configure it directly.",
+                    .{session.name()},
+                );
+                sync.writeErr(cb, hint);
+                if (hint.len == 0 or hint[hint.len - 1] != '\n') sync.writeErr(cb, "\n");
+                return 125;
+            },
+            .err => |ce| {
+                const msg = try ce.formatForUser(arena, session.name());
+                sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
+                return if (ce.isProtocolOrCrash()) 255 else 125;
+            },
+        }
+    }
+
+    const opts = switch (try session.setupOptions(arena, step_opt, choices.items)) {
+        .ok => |r| r,
+        .err => |ce| {
+            const msg = try ce.formatForUser(arena, session.name());
+            sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
+            return if (ce.isProtocolOrCrash()) 255 else 125;
+        },
+    };
+
+    if (!opts.done) {
+        const next_cmd = try buildNextSetupCommand(arena, choices.items, opts.step, opts.options);
+        const snap: SetupSnapshot = .{
+            .provider = session.name(),
+            .applied = false,
+            .done = false,
+            .step = opts.step,
+            .prompt = opts.prompt,
+            .only_option = opts.options.len == 1,
+            .options = opts.options,
+            .next_command = next_cmd,
+        };
+        var out: std.Io.Writer.Allocating = .init(arena);
+        if (as_json) try renderSetupJson(&out.writer, snap) else try renderSetupText(&out.writer, snap);
+        try writeOut(cb, out.written());
+        return 0;
+    }
+
+    const applied = switch (try session.setupApply(arena, choices.items)) {
+        .ok => |r| r,
+        .err => |ce| {
+            const msg = try ce.formatForUser(arena, session.name());
+            sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
+            return if (ce.isProtocolOrCrash()) 255 else 125;
+        },
+    };
+
+    const snap: SetupSnapshot = .{
+        .provider = session.name(),
+        .applied = true,
+        .done = true,
+        .ready = applied.ready,
+        .destination = applied.destination,
+        .summary = applied.summary,
+    };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    if (as_json) try renderSetupJson(&out.writer, snap) else try renderSetupText(&out.writer, snap);
+    try writeOut(cb, out.written());
+    return if (applied.ready) 0 else 125;
+}
+
+fn buildNextSetupCommand(
+    arena: Allocator,
+    prior: []const wire.ConnectEnvPair,
+    next_step: ?[]const u8,
+    options: []const wire.SetupOption,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.writeAll("fx sandbox setup") catch return error.OutOfMemory;
+    for (prior) |pair| {
+        if (next_step) |ns| {
+            if (std.mem.eql(u8, pair.key, ns)) continue;
+        }
+        w.print(" --choice {f}={f}", .{
+            text_utils.terminalSafe(pair.key),
+            text_utils.terminalSafe(pair.value),
+        }) catch return error.OutOfMemory;
+    }
+    if (next_step) |ns| {
+        const val_hint = if (options.len == 1) options[0].id else "<id>";
+        w.print(" --choice {f}={f}", .{
+            text_utils.terminalSafe(ns),
+            text_utils.terminalSafe(val_hint),
+        }) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+fn renderSetupText(w: *std.Io.Writer, snap: SetupSnapshot) !void {
+    if (snap.applied or snap.done) {
+        if (snap.summary) |s| {
+            try w.print("{f}\n", .{text_utils.terminalSafe(s)});
+        } else if (snap.destination) |d| {
+            try w.print("Configured {f}: {f}\n", .{
+                text_utils.terminalSafe(snap.provider),
+                text_utils.terminalSafe(d),
+            });
+        }
+        return;
+    }
+    if (snap.prompt) |p| {
+        try w.print("{f}\n", .{text_utils.terminalSafe(p)});
+    }
+    for (snap.options) |opt| {
+        if (std.mem.eql(u8, opt.id, opt.label)) {
+            try w.print("  {f}", .{text_utils.terminalSafe(opt.id)});
+        } else {
+            try w.print("  {f}  ({f})", .{
+                text_utils.terminalSafe(opt.id),
+                text_utils.terminalSafe(opt.label),
+            });
+        }
+        if (opt.can_create) {
+            try w.writeAll(" [can create]");
+        }
+        try w.writeByte('\n');
+    }
+    if (snap.only_option) {
+        try w.writeAll("(only option; can be selected without asking)\n");
+    }
+    if (snap.next_command) |cmd| {
+        try w.print("Next: {s}\n", .{cmd});
+    }
+}
+
+fn renderSetupJson(w: *std.Io.Writer, snap: SetupSnapshot) !void {
+    try w.writeAll("{\"provider\":");
+    try text_utils.writeJsonCompact(snap.provider, w);
+    try w.print(",\"applied\":{s},\"done\":{s},\"ready\":{s}", .{
+        if (snap.applied) "true" else "false",
+        if (snap.done) "true" else "false",
+        if (snap.ready) "true" else "false",
+    });
+    try w.writeAll(",\"step\":");
+    try text_utils.writeJsonCompact(snap.step, w);
+    try w.writeAll(",\"prompt\":");
+    try text_utils.writeJsonCompact(snap.prompt, w);
+    try w.print(",\"only_option\":{s},\"options\":[", .{if (snap.only_option) "true" else "false"});
+    for (snap.options, 0..) |opt, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"id\":");
+        try text_utils.writeJsonCompact(opt.id, w);
+        try w.writeAll(",\"label\":");
+        try text_utils.writeJsonCompact(opt.label, w);
+        try w.print(",\"can_create\":{s}}}", .{if (opt.can_create) "true" else "false"});
+    }
+    try w.writeAll("],\"next_command\":");
+    try text_utils.writeJsonCompact(snap.next_command, w);
+    try w.writeAll(",\"destination\":");
+    try text_utils.writeJsonCompact(snap.destination, w);
+    try w.writeAll(",\"summary\":");
+    try text_utils.writeJsonCompact(snap.summary, w);
+    try w.writeAll("}\n");
 }
 
 fn writeOptBoolJson(w: *std.Io.Writer, value: ?bool) !void {

@@ -140,7 +140,9 @@ if (cmd === "whoami") {
 
 if (cmd === "teams") {
   logCall({ subcommand: "teams", argv: rawArgs });
-  process.stdout.write("id            Team name\nexample-team  Example Team\n");
+  // Match real Vercel CLI 68.x: `vercel teams ls` writes `\n` to stdout and the table to stderr.
+  process.stdout.write("\n");
+  process.stderr.write("id            Team name\nexample-team  Example Team\n");
   process.exit(0);
 }
 
@@ -185,6 +187,16 @@ if (cmd === "link") {
     }
   }
   logCall({ subcommand: "link", argv: rawArgs, cwd: targetDir, scope, project });
+  const faults = readFaults();
+  if (faults.require_existing_project) {
+    const projectsPath = join(stateRoot, "projects.json");
+    const projects: string[] = existsSync(projectsPath)
+      ? (JSON.parse(readFileSync(projectsPath, "utf8")) as string[])
+      : ["web-app"];
+    if (!projects.includes(project)) {
+      fail(`Error: Project "${project}" not found under ${scope}`);
+    }
+  }
   mkdirSync(join(targetDir, ".vercel"), { recursive: true });
   writeFileSync(
     join(targetDir, ".vercel", "project.json"),

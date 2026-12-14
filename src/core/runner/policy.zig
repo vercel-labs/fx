@@ -11,9 +11,10 @@ const copy_scope = @import("copy_scope.zig");
 const copy_writer = @import("copy_writer.zig");
 const decide = @import("decide.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const fmt_rt = @import("../shared/fmt_rt.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const no_follow = @import("no_follow.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -180,15 +181,17 @@ pub const Policy = struct {
             .has_asker = consent_ctx.asker != null,
         });
         const display_root = try copy_consent.formatDisplayRoot(arena, current.real_root, self.home);
+        const active_provider = self.provider();
+        const safe_provider = try arena.print("{f}", .{text_utils.terminalSafe(active_provider)});
 
         switch (action) {
             .allow => return .allowed,
-            .refuse_declined => return .{ .refused = .{ .model = try arena.dupe(u8, copy_consent.refusal_declined) } },
+            .refuse_declined => return .{ .refused = .{ .model = try copy_consent.formatRefusalDeclined(arena, safe_provider) } },
             .refuse_subagent => return .{ .refused = try refusalSubagent(arena, display_root) },
-            .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root) },
+            .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root, active_provider) },
             .ask => {
                 const safe_root = try arena.print("{f}", .{text_utils.terminalSafe(display_root)});
-                const question = copy_consent.buildQuestion(safe_root);
+                const question = try copy_consent.buildQuestion(arena, safe_root, safe_provider);
                 const answer = consent_ctx.asker.?.ask(question);
                 switch (copy_consent.decideAfterAsk(answer)) {
                     .write_and_allow => {
@@ -219,7 +222,7 @@ pub const Policy = struct {
                         self.state_mutex.lockUncancelable(zio);
                         defer self.state_mutex.unlock(zio);
                         try self.declines.markDeclined(self.gpa, session_key, consent_ctx.turn_id);
-                        return .{ .refused = .{ .model = try arena.dupe(u8, copy_consent.refusal_declined) } };
+                        return .{ .refused = .{ .model = try copy_consent.formatRefusalDeclined(arena, safe_provider) } };
                     },
                     .mark_declined_and_refuse_e15 => {
                         self.state_mutex.lockUncancelable(zio);
@@ -227,7 +230,7 @@ pub const Policy = struct {
                         try self.declines.markDeclined(self.gpa, session_key, consent_ctx.turn_id);
                         return .{ .refused = .{ .model = try arena.dupe(u8, copy_consent.refusal_timed_out) } };
                     },
-                    .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root) },
+                    .refuse_no_channel => return .{ .refused = try refusalNoChannel(arena, display_root, active_provider) },
                     .cancelled => return error.Cancelled,
                     .hung_up => return error.TerminalHungUp,
                 }
@@ -342,13 +345,14 @@ fn resolvedPathsFor(arena: Allocator, lists: anytype, workspace_root: []const u8
     return best_paths;
 }
 
-fn refusalNoChannel(arena: Allocator, display_root: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+fn refusalNoChannel(arena: Allocator, display_root: []const u8, provider_name: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "{s}~/.fx/sandbox/config.json does not list {f} under \"copy\", so fx did not copy it to a Vercel Sandbox, and fx cannot ask here. Add {f} or a folder above it to \"copy\".",
+        "{s}~/.fx/sandbox/config.json does not list {f} under \"copy\", so fx did not copy it to a sandbox on {f}, and fx cannot ask here. Add {f} or a folder above it to \"copy\".",
         .{
             copy_consent.refusal_prefix,
             model_context_encoding.scalar(display_root),
+            model_context_encoding.scalar(provider_name),
             model_context_encoding.scalar(display_root),
         },
     );
@@ -431,24 +435,24 @@ fn read(self: *Policy, arena: Allocator, fx_home: []const u8, home: []const u8) 
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, no_follow.words(fx_home, fx_home, err) });
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
     var sandbox = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-        return invalid(self, arena, "could not open {s}/sandbox: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}/sandbox: {f}", .{ fx_home, error_words.of(err) });
     }) orelse return;
     defer sandbox.close();
 
     const config_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "config.json" });
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ config_path, error_words.of(err) });
     };
     defer file.close(zio);
     const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not read {s} (at most 256 KiB): {f}", .{ config_path, error_words.of(err) });
     };
 
     var diagnostic: config.Diagnostic = .{};
@@ -460,7 +464,7 @@ fn read(self: *Policy, arena: Allocator, fx_home: []const u8, home: []const u8) 
 }
 
 fn invalid(self: *Policy, arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!void {
-    self.loaded = .{ .invalid = try fmt_rt.allocPrint(arena, format, args) };
+    self.loaded = .{ .invalid = try arena.print(format, args) };
 }
 
 const testing = std.testing;
@@ -660,10 +664,11 @@ test "policy_consent asker no declines for the turn and asks again on the next t
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    const expected_declined = try copy_consent.formatRefusalDeclined(arena.allocator(), "vercel");
     var fake: FakeAsker = .{ .reply = .no };
     const first = try policy.ensureCopyConsent(arena.allocator(), repo, .{ .asker = fake.asker(), .session_key = "s1", .turn_id = 1 });
     switch (first) {
-        .refused => |texts| try testing.expectEqualStrings(copy_consent.refusal_declined, texts.model),
+        .refused => |texts| try testing.expectEqualStrings(expected_declined, texts.model),
         .allowed => return error.TestExpectedRefused,
     }
     try testing.expectEqual(@as(usize, 1), fake.calls);
@@ -671,7 +676,7 @@ test "policy_consent asker no declines for the turn and asks again on the next t
     // Same turn: declined immediately, no second question.
     const same_turn = try policy.ensureCopyConsent(arena.allocator(), repo, .{ .asker = fake.asker(), .session_key = "s1", .turn_id = 1 });
     switch (same_turn) {
-        .refused => |texts| try testing.expectEqualStrings(copy_consent.refusal_declined, texts.model),
+        .refused => |texts| try testing.expectEqualStrings(expected_declined, texts.model),
         .allowed => return error.TestExpectedRefused,
     }
     try testing.expectEqual(@as(usize, 1), fake.calls);
@@ -736,4 +741,65 @@ test "policy_consent symlinked worktree resolves links before matching copy" {
     const cov = try policy.coversWorktree(arena.allocator(), link_app);
     try testing.expect(cov.covered);
     try testing.expectEqualStrings(real_app, cov.real_root);
+}
+test "a sandbox config fx can't read says why in words, not by its error's name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+
+    // Past the 256 KiB a config may hold.
+    const large = try alloc.alloc(u8, max_config_bytes + 1);
+    defer alloc.free(large);
+    @memset(large, ' ');
+    try writeConfigFile(tmp.dir, large);
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not read {s}/sandbox/config.json (at most 256 KiB): the file is too large", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+
+    // A folder where the config file goes.
+    try tmp.dir.deleteFile(testing.io, "fxhome/sandbox/config.json");
+    try tmp.dir.createDirPath(testing.io, "fxhome/sandbox/config.json");
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}/sandbox/config.json: it is a link, or not the kind of file or folder fx expects", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+}
+
+test "an fx home that is not a folder or is a link says why in words when the config loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, "fxhome" });
+    defer alloc.free(fx_home);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome", .data = "not a folder" });
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}: a part of the path is not a folder", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+
+    try tmp.dir.deleteFile(testing.io, "fxhome");
+    try tmp.dir.createDirPath(testing.io, "elsewhere");
+    try tmp.dir.symLink(testing.io, "elsewhere", "fxhome", .{ .is_directory = true });
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}: it is a link, which fx does not follow", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
 }

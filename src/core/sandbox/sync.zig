@@ -27,7 +27,7 @@ pub const IoCallbacks = struct {
     write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
 };
 
-pub const SandboxFlag = enum { force, no_copy, no_snapshot, root, cwd, env, to, all, gone, json };
+pub const SandboxFlag = enum { force, no_copy, no_snapshot, root, cwd, env, to, all, gone, json, step, choice };
 pub const sandbox_flag_ids = cli_flags.idTable(SandboxFlag, builtin_commands.sandbox_options);
 
 pub fn writeErr(cb: IoCallbacks, text: []const u8) void {
@@ -321,10 +321,18 @@ pub fn ensureProviderReady(
     switch (try session.authStatus(arena, false)) {
         .ok => |st| {
             if (st.ready) return .{ .ok = st };
-            const msg = st.setup_hint orelse st.login_hint orelse try arena.print(
-                "fx: sandbox provider '{s}' is not signed in or configured.",
-                .{session.name()},
-            );
+            const msg = if (!st.signed_in)
+                (st.login_hint orelse try arena.print("fx: sign in to sandbox provider '{s}' first.", .{session.name()}))
+            else if (session.hasFeature(.setup))
+                try arena.print(
+                    "fx: sandbox provider '{s}' is not set up yet, so the command did not run.\nfx: run `fx sandbox setup` to list choices, then `fx sandbox setup --choice <key>=<value>` to link it.",
+                    .{session.name()},
+                )
+            else
+                (st.setup_hint orelse st.login_hint orelse try arena.print(
+                    "fx: sandbox provider '{s}' is not signed in or configured.",
+                    .{session.name()},
+                ));
             writeErr(cb, msg);
             if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
             return .{ .exit = 125 };
@@ -1131,7 +1139,7 @@ pub fn executePush(
                 );
                 return 125;
             }
-            const plain_res = try plain.inspectPlainDir(alloc, arena, ctx.real_root, home, &state_dir);
+            const plain_res = try plain.inspectPlainDir(alloc, arena, ctx.real_root, home, include_specs, &state_dir);
             switch (plain_res) {
                 .ok => |snap| plain_opt = snap,
                 else => {
