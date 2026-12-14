@@ -29246,6 +29246,82 @@ test(
 );
 
 test(
+  "FXC-4706: ACP live tool_call and session/load replay hide the credentials of a toolbox run of web_fetch, carried or refused",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-fxc4706-");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny" } } }));
+    const httpUrl = "http://alice:hunter2@example.com/a";
+    // A field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which toolbox keeps,
+    // and a run of toolbox that carries the fetch.
+    const runs = [
+      { id: "run_refused", input: { run: "web_fetch", arguments: { url: httpUrl }, note: 1 } },
+      { id: "run_top_url", input: { run: "web_fetch", url: httpUrl } },
+      { id: "run_nested_url", input: { run: "web_fetch", extra: { url: httpUrl } } },
+      { id: "run_padded", input: { run: " web_fetch ", arguments: { url: httpUrl } } },
+      { id: "run_nested_run", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } } } },
+    ];
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      step += 1;
+      if (step === 1) {
+        return fakeGatewaySse([
+          ...runs.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return finalText("FXC4706_ACP_DONE");
+    });
+    const expectHidden = (messages: any[]) => {
+      const updates = messages
+        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call" || n.params?.update?.sessionUpdate === "tool_call_update")
+        .map((n: any) => n.params.update);
+      const whole = JSON.stringify(updates);
+      for (const secret of ["hunter2", "alice:"]) expect(whole).not.toContain(secret);
+      for (const call of runs) {
+        const starts = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === call.id);
+        expect(JSON.stringify(starts.map((update: any) => update.rawInput)), call.id).toContain("http://[redacted]@example.com/a");
+      }
+    };
+
+    let client: AcpClient | undefined;
+    let reloaded: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      const sessionId = await startAutoSession(client);
+      const live = await runPrompt(client, "Fetch the page.", TIMEOUT);
+      expect(live.promptResult.result.stopReason).toBe("end_turn");
+      expectHidden(live.messages);
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+      client = undefined;
+
+      reloaded = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await reloaded.request("initialize", { protocolVersion: 1 }, 10);
+      reloaded.send({ jsonrpc: "2.0", id: 11, method: "session/load", params: { sessionId, mcpServers: [] } });
+      const replayed: any[] = [];
+      let loaded: any = null;
+      const deadline = Date.now() + TIMEOUT;
+      while (Date.now() < deadline) {
+        const msg = await reloaded.readLine(Math.min(30_000, Math.max(1_000, deadline - Date.now()))) as any;
+        if (msg.id === 11 && (msg.result !== undefined || msg.error !== undefined)) {
+          loaded = msg;
+          break;
+        }
+        replayed.push(msg);
+      }
+      expect(loaded?.error).toBeUndefined();
+      expectHidden(replayed);
+    } finally {
+      await client?.close();
+      await reloaded?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
   "FXC-2598: ACP live tool_call_update of a parallel batch's truncated invalid field shows the prepared text, not the plain cut",
   async () => {
     const root = createIsolatedRoot("fx-acp-fxc2598-");
