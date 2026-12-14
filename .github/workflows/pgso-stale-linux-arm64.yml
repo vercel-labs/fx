@@ -12,13 +12,17 @@ on:
   pull_request:
     paths:
       - "scripts/pgso/**"
+      - scripts/__init__.py
       - scripts/child_process.py
       - scripts/clean_git.py
+      - scripts/download-verified.sh
       - scripts/release_dry_run.py
       - scripts/smoke-binary.sh
       - scripts/zig_imports.py
       - scripts/zig_verbose.py
       - build.zig
+      - ".github/actions/setup-llvm/**"
+      - ".github/actions/setup-pgso/**"
       - .github/workflows/pgso-stale-linux-arm64.yml
   workflow_dispatch:
 

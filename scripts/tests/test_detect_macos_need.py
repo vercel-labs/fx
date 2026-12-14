@@ -366,6 +366,7 @@ class DetectMacosNeedTests(unittest.TestCase):
         self.base = self.git("rev-parse", "HEAD")
 
         for path in (
+            "scripts/__init__.py",
             "scripts/detect-macos-need.sh",
             "scripts/zig_platform_code.py",
             "scripts/child_process.py",
