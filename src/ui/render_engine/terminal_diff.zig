@@ -253,24 +253,24 @@ pub const TerminalMovementSegments = struct {
     alignment_scroll: TerminalMovementSegment = .{},
 };
 
-pub const FrameScrollAttribution = struct {
+const FrameScrollAttribution = struct {
     control_prefix_scroll_rows: u16 = 0,
     document_append_scroll_rows: u16 = 0,
     alignment_scroll_rows: u16 = 0,
     movement_gap_scroll_rows: u16 = 0,
     paint_tail_scroll_rows: u16 = 0,
 
-    pub fn movementScrollRows(self: FrameScrollAttribution) u16 {
+    fn movementScrollRows(self: FrameScrollAttribution) u16 {
         return self.document_append_scroll_rows +| self.alignment_scroll_rows;
     }
 
-    pub fn neutralScrollRows(self: FrameScrollAttribution) u16 {
+    fn neutralScrollRows(self: FrameScrollAttribution) u16 {
         return self.control_prefix_scroll_rows +|
             self.movement_gap_scroll_rows +|
             self.paint_tail_scroll_rows;
     }
 
-    pub fn totalScrollRows(self: FrameScrollAttribution) u16 {
+    fn totalScrollRows(self: FrameScrollAttribution) u16 {
         return self.movementScrollRows() +| self.neutralScrollRows();
     }
 };
@@ -6201,6 +6201,11 @@ test "a cut in an append's leading move or clear is before its document, and a c
         const whole = try flushCutFrame(alloc, &full, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, std.math.maxInt(usize));
         defer alloc.free(whole.taken);
         const document_start = std.mem.find(u8, whole.taken, case.append.bytes) orelse return error.TestDocumentNotFound;
+        // The cut's part of the frame moves forward with the bytes taken, in
+        // the frame's order, and a cut before the append's first byte is
+        // before the append.
+        var last_cut: ?FrameCut = null;
+        var seen: std.EnumSet(FrameCut) = .empty;
         var take: usize = 0;
         while (take <= document_start + 16) : (take += 1) {
             var shadow = try base.clone(alloc);
@@ -6208,6 +6213,9 @@ test "a cut in an append's leading move or clear is before its document, and a c
             const frame = try flushCutFrame(alloc, &shadow, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, take);
             defer alloc.free(frame.taken);
             const cut = frame.result.cut orelse continue;
+            if (last_cut) |previous| try std.testing.expect(@backingInt(previous) <= @backingInt(cut));
+            last_cut = cut;
+            seen.insert(cut);
             // The cleanup moves no cursor, so the shadow's cursor is where
             // the terminal's bytes stopped.
             errdefer std.debug.print("{s}: cut after {d} bytes, document at {d}: cut={t} cursor_row={d}\n", .{ case.name, take, document_start, cut, shadow.cursor_row });
@@ -6218,5 +6226,9 @@ test "a cut in an append's leading move or clear is before its document, and a c
                 try std.testing.expect(shadow.cursor_row >= case.append.start_row);
             }
         }
+        errdefer std.debug.print("{s}: a part of the frame no cut fell in\n", .{case.name});
+        try std.testing.expect(seen.contains(.before_document_append));
+        try std.testing.expect(seen.contains(.document_clear));
+        try std.testing.expect(seen.contains(.document_append));
     }
 }

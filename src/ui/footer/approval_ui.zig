@@ -1828,6 +1828,18 @@ fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8) !vo
     }
 }
 
+/// Each choice whose whole label a panel row `width` columns wide shows: a
+/// choice row is two spaces, a two-column marker, then the label, cut at the
+/// width (`approvalChoiceLine`). A label cut short hides the scope it grants.
+pub fn approvalChoiceLabelsWhole(approval: ApprovalProjection, width: u16) [3]bool {
+    var whole: [3]bool = @splat(false);
+    for (&whole, 0..) |*fits, choice| {
+        const label = approvalChoiceLabel(approval, @intCast(choice));
+        fits.* = label.len > 0 and 4 + text_utils.terminalSafeVisibleWidth(label) <= width;
+    }
+    return whole;
+}
+
 fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
     if (!approval.request.confirmation_only and approval.amendmentChoice() == choice) return approvalAmendmentLabel(choice);
     return requestChoiceLabel(approval.request, choice);

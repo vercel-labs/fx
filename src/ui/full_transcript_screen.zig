@@ -5598,6 +5598,11 @@ const PagedLiteralCommandRecord = struct {
     /// A unit that draws a cell, not a space, is on the row, so a space can
     /// break it, as in the shared wrap. A tab is no such unit.
     row_has_word: bool = false,
+    /// The row goes on from a row with the line's word on it, as one that
+    /// the zero-width bound starts does, so a space on it is a break from its
+    /// start. The shared renderer that draws the held rows starts from it.
+    row_starts_after_word: bool = false,
+    pending_starts_after_word: bool = false,
     last_space_byte: ?usize = null,
     zero_width_run_bytes: usize = 0,
     /// The command decoder hands the text on one codepoint at a time.
@@ -5675,9 +5680,8 @@ const PagedLiteralCommandRecord = struct {
                     // at once. Its bytes still count as work (R2.1). It draws
                     // no cell, so the zero-width run goes on past it, and a row
                     // of such tabs and zero-width characters still ends at
-                    // `literal_command_zero_width_row_byte_limit`. The shared
-                    // wrap starts a new run at each tab, so its row has no
-                    // bound there (FXC-4327).
+                    // `literal_command_zero_width_row_byte_limit`, as in the
+                    // shared wrap (FXC-4327).
                     const run_end = std.mem.findNonePos(u8, text, offset, "\t") orelse text.len;
                     try build_checkpoint.consume(self.walker.build_checkpoint, run_end - offset);
                     try self.keepTabRun(alloc, &self.row, run_end - offset);
@@ -5702,12 +5706,13 @@ const PagedLiteralCommandRecord = struct {
                     try self.row.appendSlice(alloc, text[offset .. offset + unit.byte_len]);
                     self.zero_width_run_bytes += unit.byte_len;
                 } else {
-                    // No reflow crosses this break, so the row goes out at
-                    // once rather than with the held rows, which the shared
-                    // renderer would join again across the tabs that draw
-                    // nothing (FXC-4327).
+                    // The bound starts a row that goes on with the line, as
+                    // in the shared wrap: a space on it after the line's word
+                    // is still a break (FXC-4327).
+                    const had_word = self.row_has_word;
                     try self.emitCurrentRow(alloc, "");
-                    try self.emitPendingRow();
+                    self.row_has_word = had_word;
+                    self.row_starts_after_word = had_word;
                     try self.row.appendSlice(alloc, text[offset .. offset + unit.byte_len]);
                     self.zero_width_run_bytes = unit.byte_len;
                 }
@@ -5780,6 +5785,8 @@ const PagedLiteralCommandRecord = struct {
         self.row_tabs.clearRetainingCapacity();
         self.row_width = 0;
         self.row_has_word = false;
+        self.row_starts_after_word = false;
+        self.pending_starts_after_word = false;
         self.last_space_byte = null;
         self.zero_width_run_bytes = 0;
     }
@@ -5799,12 +5806,13 @@ const PagedLiteralCommandRecord = struct {
             try tail.appendSlice(alloc, self.pending_separator.items);
         }
         try appendWithTabs(&tail, alloc, self.row.items, 0, self.row_tabs.items);
-        return command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
+        return command_output_runtime.renderFullDetailCommandRowsInterruptible(
             alloc,
             self.styles,
             tail.items,
             self.walker.cols,
             self.walker.build_checkpoint,
+            if (self.pending_valid) self.pending_starts_after_word else self.row_starts_after_word,
         );
     }
 
@@ -6070,6 +6078,7 @@ const PagedLiteralCommandRecord = struct {
         self.row_tabs.clearRetainingCapacity();
         self.row_width = 0;
         self.row_has_word = false;
+        self.row_starts_after_word = false;
         self.last_space_byte = null;
     }
 
@@ -6091,6 +6100,8 @@ const PagedLiteralCommandRecord = struct {
         try self.pending_tabs.appendSlice(alloc, content_tabs);
         self.pending_separator.clearRetainingCapacity();
         try appendWithTabs(&self.pending_separator, alloc, separator, separator_base, separator_tabs);
+        // `content` starts where the current row does.
+        self.pending_starts_after_word = self.row_starts_after_word;
         self.pending_valid = true;
     }
 
@@ -6498,23 +6509,12 @@ test "a paged command record keeps no entry for the tabs past a row's end, alone
         try projector.finish(alloc);
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
-        if (shape.zero_width.len == 0) {
-            // It draws what the shared wrap draws.
-            const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
-            defer alloc.free(expected);
-            try std.testing.expectEqualStrings(expected, actual);
-            continue;
-        }
-        // The shared wrap starts a new zero-width run at each tab, so it draws
-        // the whole line on one row (FXC-4327). The record draws every
-        // zero-width character, and no run of them between two cells is
-        // longer than the zero-width limit. Each cell here is an ASCII byte.
-        try std.testing.expectEqual(shape.count, std.mem.count(u8, actual, shape.zero_width));
-        var run_bytes: usize = 0;
-        for (actual) |byte| {
-            run_bytes = if (byte >= 0x80) run_bytes + 1 else 0;
-            try std.testing.expect(run_bytes <= assistant_wrap.literal_command_zero_width_row_byte_limit);
-        }
+        // It draws what the shared wrap draws, which bounds each run of
+        // zero-width characters across the tabs that draw nothing (FXC-4327).
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+        if (shape.zero_width.len > 0) try std.testing.expectEqual(shape.count, std.mem.count(u8, actual, shape.zero_width));
     };
 }
 
@@ -6557,12 +6557,12 @@ test "a paged command record takes no more memory through its end for 4 MiB of t
 }
 
 test "a paged command record ends a row of zero-width characters where the shared wrap does" {
-    // A row that its zero-width limit ends now goes out at once, not with
-    // the rows the record holds (FXC-4327). With no tab that draws nothing
-    // in the run, the shared wrap ends it at the same place.
+    // The rows the record holds go through the shared renderer, which ends a
+    // run at the same place, also across tabs that draw nothing (FXC-4327).
     const alloc = std.testing.allocator;
     const zero_width = text_utils.repeat("\u{200b}", 100);
     const marks = text_utils.repeat("\u{301}", 200);
+    const tabbed = text_utils.repeat("\t\u{200b}", 100);
     const tails = [_][]const u8{
         "ab cd " ++ zero_width ++ " ef gh",
         "\nab" ++ zero_width ++ zero_width ++ "cd ef",
@@ -6570,6 +6570,8 @@ test "a paged command record ends a row of zero-width characters where the share
         "\nab\t" ++ zero_width ++ "cd",
         "\n" ++ zero_width ++ " x " ++ marks ++ " y z",
         "\nabc def" ++ marks ++ marks ++ marks,
+        "\nab" ++ tabbed ++ tabbed ++ "cd ef",
+        "\nab cd" ++ tabbed ++ "\n" ++ tabbed ++ " ef",
     };
     for (tails) |tail| for (1..25) |cols_usize| {
         const cols: u16 = @intCast(cols_usize);
@@ -6579,6 +6581,47 @@ test "a paged command record ends a row of zero-width characters where the share
         const actual = try pagedRecordRowsForTest(alloc, tail, cols);
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+    };
+}
+
+// Since #6138 a row that the zero-width bound starts goes on with the line,
+// so a space on it after the line's word is still a break, and a word that
+// does not fit after the run wraps whole (FXC-4327). The record started that
+// row with no word, and so did the shared renderer that it hands its last
+// rows to: the space stayed at the row's end, and the word moved without it.
+test "a paged command record keeps a space a break on a row that the zero-width bound starts" {
+    const alloc = std.testing.allocator;
+    const units = [_][]const u8{ "\u{200b}", "\t\u{200b}", "\t\u{301}", "\t\t\t\u{fe0f}", "\t\u{200d}\t" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var widths: [26]u16 = undefined;
+    for (widths[0..24], 1..) |*cols, width| cols.* = @intCast(width);
+    widths[24] = 40;
+    widths[25] = 80;
+    for (units) |unit| for ([_]usize{ 100, 200, 600 }) |count| for ([_][]const u8{ "a", "ab cd" }) |prefix| for ([_][]const u8{ " TAILMARK", " x y" }) |suffix| for (widths) |cols| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, prefix);
+        for (0..count) |_| try text.appendSlice(alloc, unit);
+        try text.appendSlice(alloc, suffix);
+        errdefer std.debug.print("{d} of {f} after {s}, then {s}, at {d} columns\n", .{ count, std.zig.fmtString(unit), prefix, suffix, cols });
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
+        defer alloc.free(expected);
+        const actual = try pagedRecordRowsForTest(alloc, text.items, cols);
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+        // One codepoint at a time, as the command decoder hands it on.
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = test_plain_styles, .streaming = true };
+        defer projector.deinit(alloc);
+        var sink = PagedRecordDecodedSink{ .alloc = alloc, .projector = &projector };
+        var decoder: command_output_content.Decoder = .{};
+        for (text.items) |byte| try decoder.append(&.{byte}, &sink);
+        try decoder.finish(&sink);
+        try projector.finish(alloc);
+        const decoded = try walker.toOwnedSlice();
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings(expected, decoded);
     };
 }
 
@@ -6824,6 +6867,44 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
             .inline_result => if (appendInlineCommandResultRangeWithBuilder(&out.writer, null, 0, alloc, plain, result, 80, 0, std.math.maxInt(usize), &checkpoint)) |_| {} else |err| err,
         };
         try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// FXC-4328: the Ctrl+O build reflowed a diff and wrapped a notice's gray rows
+// with no checkpoint, so a pending key waited for a large one (R2.1).
+test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a notice's rows" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    // More diff lines, and more bytes of notice, than the checkpoint's work
+    // between two polls.
+    var diff: std.ArrayList(u8) = .empty;
+    defer diff.deinit(alloc);
+    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (0..4096) |index| try body.print(alloc, "word {d} ", .{index});
+    const Case = enum { diff, notice };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        const entries = [_]transcript_blocks.TranscriptEntry{switch (case) {
+            .diff => .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = diff.items, .class = .diff_block } },
+            .notice => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = body.items, .visibility = .compact_and_full } },
+        }};
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const result = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint);
+        if (result) |projection| {
+            var owned = projection;
+            owned.deinit(alloc);
+        } else |_| {}
+        try std.testing.expectError(error.InputPending, result);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
@@ -8978,7 +9059,7 @@ const ProjectionComposeContext = struct {
     ) !bool {
         const self = fromOpaque(context);
         if (self.diffForEntry(entry)) |diff| {
-            const reflowed = try transcript_blocks.reflowDiffBlock(self.alloc, diff, self.cols);
+            const reflowed = try transcript_blocks.reflowDiffBlockInterruptible(self.alloc, diff, self.cols, self.checkpoint);
             defer self.alloc.free(reflowed);
             try out.writer.writeAll(reflowed);
             return std.mem.endsWith(u8, reflowed, "\n");
@@ -9094,7 +9175,7 @@ const ProjectionComposeContext = struct {
     /// Word-wraps `text` to the screen, later rows under the detail indent,
     /// each row gray on its own.
     fn appendGrayRows(self: *ProjectionComposeContext, out: *std.Io.Writer.Allocating, text: []const u8) !void {
-        const wrapped = try transcript_blocks.wrapFullToolStatus(self.alloc, text, self.cols, detail_indent);
+        const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(self.alloc, text, self.cols, detail_indent, self.checkpoint);
         defer self.alloc.free(wrapped);
         const styles = self.builder.styles();
         var rows = std.mem.splitScalar(u8, wrapped, '\n');

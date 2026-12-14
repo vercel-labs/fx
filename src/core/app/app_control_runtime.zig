@@ -1537,10 +1537,16 @@ pub fn Runtime(comptime App: type) type {
                     if (approvalMismatch(answer, shown, open)) |why| {
                         return .{ .status = .rejected, .reason = why };
                     }
-                    const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
+                    const outcome = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
                     };
-                    return if (applied) .{ .status = .applied } else .{ .status = .rejected, .reason = "no_active_approval" };
+                    return switch (outcome) {
+                        .applied => .{ .status = .applied },
+                        // A file allow also needs the TUI to have shown it; it
+                        // waits, and the controller sends it again.
+                        .not_shown => .{ .status = .busy, .reason = "approval_not_shown" },
+                        .no_active_approval => .{ .status = .rejected, .reason = "no_active_approval" },
+                    };
                 },
                 .answer_recovery => |r| {
                     if (!agent.question_prompt.isActive() or
