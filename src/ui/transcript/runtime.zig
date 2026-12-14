@@ -159,7 +159,7 @@ const JoinedPageStore = struct {
     archived: []const TranscriptEntry,
     held: []const TranscriptEntry,
 
-    fn len(self: JoinedPageStore) usize {
+    pub fn len(self: JoinedPageStore) usize {
         return self.trimmed + self.archived.len + self.held.len;
     }
 
@@ -180,6 +180,11 @@ const JoinedPageStore = struct {
         return entry == .raw_bytes and
             entry.raw_bytes.class == .command_output and
             entry.raw_bytes.tail_trimmed;
+    }
+
+    fn trimmedRowsCost(entry: TranscriptEntry) usize {
+        if (!isEmptyTrimmedCommandOutput(entry)) return 1;
+        return @max(entry.raw_bytes.trimmed_rows, 1);
     }
 
     fn countsTowardPage(self: JoinedPageStore, index: usize) bool {
@@ -212,9 +217,15 @@ const JoinedPageStore = struct {
         return entry == .raw_bytes and entry.raw_bytes.class == .tool_status;
     }
 
+    /// What the entry adds to a page's render: an empty trimmed row stands
+    /// for the rows compacted into it, which the page draws from the replay.
+    pub fn cost(self: JoinedPageStore, index: usize) usize {
+        return trimmedRowsCost(self.entryAt(index) orelse return 1);
+    }
+
     fn sourceRange(self: JoinedPageStore, request: full_transcript_page.Request) full_transcript_page.SourceRange {
         const total = self.len();
-        var range = full_transcript_page.sourceRange(request, total);
+        var range = full_transcript_page.weightedSourceRange(request, self);
         if (range.start > self.trimmed and range.start < total and self.isEmptyTrimmedAt(range.start)) {
             while (range.start > self.trimmed and self.isEmptyTrimmedAt(range.start - 1)) {
                 range.start -= 1;
@@ -5219,6 +5230,28 @@ test "prepared canonical command mutation stays bounded across twenty four thous
     for (block.lines.items, 0..) |line, record_ordinal| {
         try std.testing.expectEqual(record_ordinal, line.record_ordinal);
     }
+}
+
+test "a command output batch that keeps no record leaves the replaceable line after it" {
+    // #6343's deep review: a batch whose first record alone is over the
+    // command's retention cap keeps no record and appends no entry, so the
+    // tail does not change and its replaceable line stays.
+    const alloc = testing_allocator.no_resize;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    runtime.notebook.command_output_block_cap = 4096;
+    var metrics: Metrics = .{};
+    // Past the compact rows, so the next whole record goes as a batch.
+    for (0..command_output_runtime.compact_output_row_limit + 1) |_| {
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "r\n", true);
+    }
+    const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const entries_len = runtime.notebook.entries.items.len;
+    const too_big = text_utils.repeat("x", 5000) ++ "\n";
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, too_big, true);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].retention_overflow);
+    try std.testing.expectEqual(entries_len, runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
 }
 
 test "oversized open command record stops growing after overflow" {
@@ -15727,7 +15760,8 @@ pub const TranscriptRuntime = struct {
         if (request.anchor == .archive) {
             // An older cycle's page comes from the cycle's own entries.
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
-            const range = full_transcript_page.sourceRange(request, held.runtime.notebook.entries.items.len);
+            const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
+            const range = full_transcript_page.weightedSourceRange(request, cycle);
             var source = try self.snapshotArchivedRange(held, request, range);
             source.range = range;
             return source;
@@ -17401,6 +17435,17 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     var document_cut = result;
     document_cut.cut = .document_append;
     try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, document_cut, commit));
+    // A replay cut before its append wrote nothing, so nothing was erased:
+    // it keeps the end it started from.
+    var early_cut = result;
+    early_cut.cut = .before_document_append;
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, early_cut, commit));
+    // An append with no band clear cut in its leading move erased no row
+    // either, so it keeps that end too.
+    transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3 };
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    try std.testing.expect(transition.materialized_without_append.flow_len != null);
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
 }
 
 test "a partial publication keeps its flow and debt and requests the next frame" {

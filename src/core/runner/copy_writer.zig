@@ -8,6 +8,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -154,6 +155,9 @@ fn writeUnderLock(
         error.OutOfMemory => ioFailed(alloc, "out of memory", .{}),
         error.InvalidSandboxConfig => refusedFmt(alloc, "{s}: could not update copy list", .{config_path}),
     };
+    if (bytes.len > config.max_bytes) {
+        return refusedFmt(alloc, "{s}: updated config exceeds 256 KiB limit", .{config_path});
+    }
 
     var check: config.Diagnostic = .{};
     _ = config.parse(arena, bytes, paths.home, &check) catch |err| return switch (err) {
@@ -190,7 +194,7 @@ fn configWithCopyFolder(
             .string => |word| {
                 if (std.mem.eql(u8, word, "all")) {
                     var out_all: std.Io.Writer.Allocating = .init(arena);
-                    std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out_all.writer) catch return error.OutOfMemory;
+                    text_utils.writeJsonCompact(root, &out_all.writer) catch return error.OutOfMemory;
                     out_all.writer.writeByte('\n') catch return error.OutOfMemory;
                     return out_all.written();
                 }
@@ -209,7 +213,7 @@ fn configWithCopyFolder(
     try root.object.put(arena, "copy", .{ .array = copy_list });
 
     var out: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(root, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.written();
 }
@@ -225,7 +229,7 @@ fn readConfigText(arena: Allocator, sandbox: *io_mod.VerifiedDir) !?[]const u8 {
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(arena, &file, config.max_bytes);
+    return try io_mod.readFileToEnd(arena, &file, config.max_bytes + 1);
 }
 
 fn removeStaleTemps(dir: *io_mod.VerifiedDir, prefix: []const u8, now_s: i64) void {

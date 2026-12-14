@@ -1140,7 +1140,7 @@ test "buildUserPromptCardWithSkillTokens hides an ambiguous source" {
         .raw_end = 11,
         .name = "review",
         .path = "/tmp/review",
-        .display_source = .workspace_codex,
+        .display_source = .workspace_agents,
     }};
     const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, 80, &tokens);
     defer alloc.free(card);

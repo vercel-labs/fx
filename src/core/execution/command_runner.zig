@@ -8,6 +8,7 @@ const process_tree = @import("process_tree.zig");
 const process_group = @import("../shared/process_group.zig");
 const io_mod = @import("../shared/io.zig");
 const experiments = @import("../config/experiments.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -62,6 +63,11 @@ pub const Config = struct {
     /// Variables added to the command's environment after `child_env`'s,
     /// such as the `fx mcp call` bridge's address. Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
+    /// What the command gets of fx's variables whose names look secret. A
+    /// sandbox runner's own launch keeps them: it is fx itself, signing in with
+    /// the person's credentials, and the sandbox config's `env` list decides
+    /// what reaches the remote command.
+    secrets: SecretsUse = .agent_rule,
     /// Optional lifecycle hooks for the spawned command process (`pid` is valid
     /// between `on_process_started` and `on_process_exited`).
     process_observer_ctx: ?*anyopaque = null,
@@ -74,7 +80,20 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
+pub const SecretsUse = enum {
+    /// The agent's rule (`env_secrets.removeFrom`).
+    agent_rule,
+    /// Every variable of fx's.
+    keep_all,
+};
+
+/// The secrets go first, so fx's own variables and the bridge's are always
+/// the ones it sets.
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
+    switch (cfg.secrets) {
+        .agent_rule => _ = env_secrets.removeFrom(environment),
+        .keep_all => {},
+    }
     try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
@@ -102,6 +121,26 @@ test "a command the bridge did not register loses the inherited fx mcp call name
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
     try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
     try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+}
+
+test "a command loses fx's secret names but keeps its registered bridge token, and a runner launch keeps every name" {
+    experiments.forceForTest(.remove_env_secrets, true);
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
+    try environment.put("PATH", "/usr/bin");
+    const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
+    };
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
+    try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+
+    try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .secrets = .keep_all });
+    try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
 }
 
 pub const CallbackProjection = enum {
@@ -1020,6 +1059,7 @@ pub fn executeRunnerLaunch(
 
     var effective_cfg = cfg;
     effective_cfg.timeout_stop = .graceful;
+    effective_cfg.secrets = .keep_all;
     if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
     try ExecutionControl.init(effective_cfg).check();
     const invocation = shell_resolver.runnerLaunch(launch_text);

@@ -473,6 +473,77 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   test(
+    "a signed allow grants a command approval the pane is too narrow to show, and an allow for another wait is refused",
+    async () => {
+      // The signed wait proves what the controller saw; the terminal's own
+      // screen proves nothing about a remote person, so a narrow pane that
+      // cannot show the command does not hold a control answer (FXC-4491).
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-narrow-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(workspace, "control-narrow");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "narrow");
+      const marker = join(workspace, "control-narrow-marker");
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CONTROL_NARROW_RAN")) return fakeGatewayFinalText("CONTROL_NARROW_GRANTED_OK");
+        if (body.includes("Run the narrow command now")) {
+          return fakeGatewayToolCall("ctrl_narrow_1", "shell", { action: "run", command: "touch control-narrow-marker && echo CONTROL_NARROW_RAN" });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      active = await TmuxSession.create({
+        cmd: ctrl.command(FX_BIN, "--ask", "control-narrow"),
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(ctrl, sessionId, dir, "cmd-run", { op: "send_prompt", text: "Run the narrow command now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-run")).status).toBe("applied");
+      const waitState = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(waitState.kind).toBe("approval");
+
+      await active.resizeWindow(30, 5, 0);
+      await active.waitForText("Widen to see the command", TIMEOUT);
+
+      // An allow for another wait is refused, and nothing runs.
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-other-wait", {
+        op: "answer_approval",
+        wait_id: "not-the-shown-wait",
+        request_id: waitState.request_id,
+        decision: "allow_once",
+      });
+      const otherAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-other-wait");
+      expect(otherAck.status).toBe("rejected");
+      expect(otherAck.reason).toBe("wrong_wait_id");
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-allow", { op: "answer_approval", wait_id: waitState.wait_id, request_id: waitState.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow")).status).toBe("applied");
+      await waitFor("the granted command ran", () => (existsSync(marker) ? true : null));
+
+      await active.resizeWindow(100, 32, 0);
+      await active.waitForReplyAndTurnEnd("CONTROL_NARROW_GRANTED_OK", TIMEOUT);
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "an MCP approval's wait.json names its server, tool, and arguments, and only an allow that names that prompt's wait_id and request_id runs it",
     async () => {
       // Under /tmp, so the MCP owner's socket path fits macOS's limit.
