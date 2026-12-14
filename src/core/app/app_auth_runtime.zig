@@ -4195,6 +4195,33 @@ test "a provider switch ends the wait for an answer of every conversation but a 
     }
 }
 
+test "a provider switch that cannot store its provider leaves the wait for an answer" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_instance| {
+        var app = ProviderSwitchFakeApp.init(alloc);
+        defer app.deinit();
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        app.waits_for_answer = true;
+        const target = if (second_instance) &app.child_agent else &app.main_agent;
+        if (second_instance) {
+            target.role = .instance;
+            target.session_persistence.session_preferences = .{
+                .provider = .gateway,
+                .model = try alloc.dupe(u8, "openai/gpt-5"),
+                .effort = .auto,
+                .fast_mode = false,
+            };
+        }
+        // The store runs out of memory: the request keeps waiting on the
+        // provider it has, and the person can try again or press Esc.
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+        app.alloc = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini"));
+        app.alloc = alloc;
+        try std.testing.expect(!target.worker.recovery_end_requested.load(.seq_cst));
+    }
+}
+
 test "the provider switch gate lets a wait for the person's answer through, and not a request on the wire" {
     const Case = struct { status: ?types.RouteRecoveryStatus, continue_given: bool, blocked: bool };
     const cases = [_]Case{

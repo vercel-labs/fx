@@ -1486,9 +1486,30 @@ tmuxTest(
 // Esc ends the allowance wait, as it ends every wait for the user, and
 // nothing goes to Google or to AI Gateway.
 tmuxTest(
-  "TUI on the Google plan: Esc ends the monthly allowance wait with no request to Google or AI Gateway",
+  "TUI on the Google plan: Esc on the allowance question ends the wait with no request to Google or AI Gateway",
   async () => {
     const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("Escape");
+    await run.session.waitForPane((value) => !value.includes("Usage limit reached"), TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+    expect(run.gemini.modelRequests()).toBe(1);
+    expect(run.gateway.requests).toHaveLength(0);
+    expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// With the question answered by "Switch provider" and the picker closed, the
+// wait stays, and Esc on the composer ends it.
+tmuxTest(
+  "TUI on the Google plan: after the provider picker closes at the monthly allowance, Esc on the composer ends the wait with no request",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("2");
+    await run.session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+    await run.session.sendKeys("Escape");
+    await run.session.sendKeys("C-u");
+    await run.session.waitForPane((value) => value.includes("Usage limit reached") && composerRow(value) === "┃", TIMEOUT);
     await run.session.sendKeys("Escape");
     await run.session.waitForPane((value) => !value.includes("Usage limit reached"), TIMEOUT);
     await run.session.waitForComposer(TIMEOUT);
@@ -1511,7 +1532,7 @@ tmuxTest(
     await run.session.sendKeys("C-u");
     await run.session.sendLiteral("   ");
     await run.session.sendKeys("Enter");
-    await run.session.sendKeys("C-u");
+    // No Ctrl+U: the blanks must not stand in front of the command.
     await run.session.sendText("/provider");
     await switchToGatewayAndSendAgain(run);
   },
