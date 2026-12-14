@@ -115,18 +115,12 @@ pub const Reporter = struct {
     }
 
     /// Sends the next report even when it matches the last one, for example
-    /// after the terminal dropped fx's record while fx was suspended. A
-    /// result that was already reported comes back as idle.
+    /// after the terminal dropped fx's record while fx was suspended, or
+    /// after fx painted the screen again. A result that was already reported
+    /// comes back as idle, so a host does not notify again for it.
     pub fn invalidate(self: *Reporter) void {
         self.last_len = 0;
         if (self.settled_reported) self.settle(.idle);
-    }
-
-    /// Sends the next report even when it matches the last one, and keeps
-    /// what it reports: fx drew the whole screen again, as for a terminal
-    /// that attached again, which holds none of fx's records yet.
-    pub fn resend(self: *Reporter) void {
-        self.last_len = 0;
     }
 
     /// Returns the report to write when it differs from the last one. The
@@ -509,23 +503,23 @@ test "program status writes only changed reports until invalidated" {
     try std.testing.expect(reporter.update(.{ .blocked = .{ .kind = .question, .message = "Second?" } }) != null);
 }
 
-test "program status reports the same state again after the screen was drawn again" {
+test "program status after a repaint reports a wait again and a seen result as idle" {
     var reporter = Reporter{};
     const question: Activity = .{ .blocked = .{ .kind = .question, .message = "Which branch?" } };
     const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\";
     try expectReport(&reporter, question, blocked);
     try std.testing.expect(reporter.update(question) == null);
-    reporter.resend();
+    // A terminal attached again learns that fx waits on the user.
+    reporter.invalidate();
     try expectReport(&reporter, question, blocked);
     try std.testing.expect(reporter.update(question) == null);
 
-    // A result the user saw stays the result: a terminal attached again has
-    // not seen it.
+    // The user saw the result, so a resize does not report it again.
     reporter.noteTurnStarted();
     reporter.noteTurnFinished(.completed);
     try expectReport(&reporter, .settled, "\x1b]7501;state=done:app=fx\x1b\\");
-    reporter.resend();
-    try expectReport(&reporter, .settled, "\x1b]7501;state=done:app=fx\x1b\\");
+    reporter.invalidate();
+    try expectReport(&reporter, .settled, "\x1b]7501;state=idle:app=fx\x1b\\");
     try std.testing.expect(reporter.update(.settled) == null);
 }
 

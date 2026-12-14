@@ -5080,6 +5080,18 @@ describe("terminal status signals on a direct PTY", () => {
         ).toBe(true);
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Run tests");
+
+        // A redraw after the turn ended reports the result the user saw as
+        // idle, so a host that notifies on `done` does not notify again.
+        const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
+        const done = "\x1b]7501;state=done:app=fx\x1b\\";
+        for (const redraw of [() => pty.write("\x0c"), () => process.kill(pty.pid, "SIGWINCH")]) {
+          expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+          const before = pty.output().length;
+          redraw();
+          expect(await pty.waitForOutput((out) => out.slice(before).includes(idle), TIMEOUT / 6)).toBe(true);
+          expect(pty.output().slice(before)).not.toContain(done);
+        }
         pty.write("/quit\r");
         expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
         expect(pty.stderr()).toBe("");

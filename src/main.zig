@@ -1798,9 +1798,10 @@ const App = struct {
 
     /// fx painted the whole screen again, as after Ctrl+L or a resize. A
     /// terminal that attached again, as by dtach, holds none of fx's status
-    /// records, so the next reports go out unchanged.
+    /// records, so the next reports go out again. A result the user already
+    /// saw goes out as idle, so a resize never notifies again.
     pub fn noteScreenRepainted(self: *App) void {
-        self.program_status.resend();
+        self.program_status.invalidate();
         AgentsAppRuntime.resendSubagentStatus(self);
     }
 
