@@ -1944,8 +1944,8 @@ fn commandOutputOverridesFrom(
     for (blocks) |block| {
         try build_checkpoint.tick(checkpoint);
         // Every entry from `start` on has an id at least `lowest_id`.
-        if (blockHighestEntryId(block) < lowest_id) continue;
-        if (!blockShowsAny(block, &index_of)) continue;
+        if (blockHighestEntryId(&block) < lowest_id) continue;
+        if (!blockShowsAny(&block, &index_of)) continue;
         try build_checkpoint.poll(checkpoint);
         if (builtin.is_test) override_blocks_rendered_for_test += 1;
         var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
@@ -1968,19 +1968,17 @@ fn commandOutputOverridesFrom(
     return overrides;
 }
 
-fn blockHighestEntryId(block: command_output_runtime.CommandOutputBlock) u32 {
-    var highest: u32 = block.entry_id orelse 0;
-    for ([_][]const u32{ block.live_entry_ids.items, block.source_entry_ids.items }) |ids| {
-        for (ids) |id| highest = @max(highest, id);
-    }
+fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) u32 {
+    var highest: u32 = 0;
+    var shown = block.shownEntryIds();
+    while (shown.next()) |id| highest = @max(highest, id);
     return highest;
 }
 
 /// Whether `block` shows a line on any entry of `index_of`.
-fn blockShowsAny(block: command_output_runtime.CommandOutputBlock, index_of: *const std.AutoHashMapUnmanaged(u32, usize)) bool {
-    if (block.entry_id) |id| if (index_of.contains(id)) return true;
-    for (block.live_entry_ids.items) |id| if (index_of.contains(id)) return true;
-    for (block.source_entry_ids.items) |id| if (index_of.contains(id)) return true;
+fn blockShowsAny(block: *const command_output_runtime.CommandOutputBlock, index_of: *const std.AutoHashMapUnmanaged(u32, usize)) bool {
+    var shown = block.shownEntryIds();
+    while (shown.next()) |id| if (index_of.contains(id)) return true;
     return false;
 }
 
@@ -2361,4 +2359,47 @@ test "minimal projection does not take ownership of command output overrides" {
     const bytes = try renderCompactTranscriptBytes(&source, alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "replacement") != null);
+}
+
+test "the overrides from an entry on take a block that shows rows only on its pruned ranges' anchors" {
+    // #6369's deep review: the overrides from a dirty floor skipped a block
+    // whose only entry from there on was a pruned range's anchor, which the
+    // full build takes.
+    const alloc = std.testing.allocator;
+    const TestSource = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
+
+        fn deinit(self: *@This(), allocator: Allocator) void {
+            for (self.notebook.command_output_blocks.items) |*block| block.deinit(allocator);
+            self.notebook.command_output_blocks.deinit(allocator);
+            self.notebook.tool_details.deinit(allocator);
+            self.notebook.entries.deinit(allocator);
+        }
+    };
+
+    var source: TestSource = .{};
+    defer source.deinit(alloc);
+    try source.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = 1, .bytes = @constCast("earlier row\n") } });
+    try source.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = 2, .bytes = @constCast(""), .class = .command_output } });
+    // The block's own entry comes before the anchor, and every line is pruned.
+    try source.notebook.command_output_blocks.append(alloc, .{ .entry_id = 1, .total_lines = 3 });
+    try source.notebook.command_output_blocks.items[0].pruned_ranges.append(alloc, .{ .anchor_entry_id = 2, .start_record = 0, .end_record = 3 });
+
+    var full = try buildCommandOutputOverrides(&source, alloc);
+    defer full.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), full.items.items.len);
+    try std.testing.expectEqual(@as(u32, 2), full.items.items[0].entry_id);
+
+    var from_anchor = try commandOutputOverridesFrom(&source, alloc, 1, null);
+    defer derived.freeOverrides(alloc, &from_anchor);
+    try std.testing.expectEqual(@as(usize, 1), from_anchor.items.len);
+    try std.testing.expectEqual(@as(usize, 1), from_anchor.items[0].index);
+    try std.testing.expectEqualStrings(full.items.items[0].bytes, from_anchor.items[0].bytes);
 }

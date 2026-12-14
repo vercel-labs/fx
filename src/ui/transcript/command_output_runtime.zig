@@ -51,10 +51,11 @@ fn requestTranscriptPaint(shell: anytype, entry_id: ?u32) void {
     }
 }
 
-fn commandBlockDirtyEntryId(block: CommandOutputBlock) ?u32 {
-    if (block.entry_id) |entry_id| return entry_id;
-    if (block.live_entry_ids.items.len > 0) return block.live_entry_ids.items[0];
-    if (block.source_entry_ids.items.len > 0) return block.source_entry_ids.items[0];
+/// The entry that stands for the block: the first one it shows rows on, or
+/// else its first line's.
+pub fn commandBlockEntryId(block: CommandOutputBlock) ?u32 {
+    var shown = block.shownEntryIds();
+    if (shown.next()) |entry_id| return entry_id;
     for (block.lines.items) |line| {
         if (line.entry_id) |entry_id| return entry_id;
     }
@@ -64,7 +65,7 @@ fn commandBlockDirtyEntryId(block: CommandOutputBlock) ?u32 {
 pub fn openCommandOutputDirtyEntryId(shell: anytype) ?u32 {
     const index = shell.notebook.command_output_display.open_command_block orelse return null;
     if (index >= shell.notebook.command_output_blocks.items.len) return null;
-    return commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[index]);
+    return commandBlockEntryId(shell.notebook.command_output_blocks.items[index]);
 }
 
 pub fn commandOutputDirtyEntryIdForLifecycle(
@@ -73,7 +74,7 @@ pub fn commandOutputDirtyEntryIdForLifecycle(
 ) ?u32 {
     const index = commandOutputBlockIndexForLifecycle(shell, lifecycle_id) orelse
         return null;
-    return commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[index]);
+    return commandBlockEntryId(shell.notebook.command_output_blocks.items[index]);
 }
 
 pub const CommandOutputLine = struct {
@@ -124,11 +125,53 @@ pub const CommandOutputBlock = struct {
         self.source_entry_ids.deinit(alloc);
     }
 
+    /// The entries the block shows rows on: its own entry, its live and
+    /// source entries, then its pruned ranges' anchors, which can sit before
+    /// its first line.
+    pub fn shownEntryIds(self: *const CommandOutputBlock) ShownEntryIds {
+        return .{ .block = self };
+    }
+
     pub fn canReconstructEntries(self: CommandOutputBlock) bool {
         return !self.tail_trimmed and
             self.pruned_ranges.items.len == 0 and
             self.lines.items.len >= self.live_entry_ids.items.len and
             self.lines.items.len >= self.source_entry_ids.items.len;
+    }
+};
+
+pub const ShownEntryIds = struct {
+    block: *const CommandOutputBlock,
+    part: enum { own, live, source, pruned } = .own,
+    index: usize = 0,
+
+    pub fn next(self: *ShownEntryIds) ?u32 {
+        const block = self.block;
+        while (true) switch (self.part) {
+            .own => {
+                self.part = .live;
+                if (block.entry_id) |entry_id| return entry_id;
+            },
+            .live => {
+                if (self.index < block.live_entry_ids.items.len) return self.take(block.live_entry_ids.items[self.index]);
+                self.part = .source;
+                self.index = 0;
+            },
+            .source => {
+                if (self.index < block.source_entry_ids.items.len) return self.take(block.source_entry_ids.items[self.index]);
+                self.part = .pruned;
+                self.index = 0;
+            },
+            .pruned => {
+                if (self.index < block.pruned_ranges.items.len) return self.take(block.pruned_ranges.items[self.index].anchor_entry_id);
+                return null;
+            },
+        };
+    }
+
+    fn take(self: *ShownEntryIds, entry_id: u32) u32 {
+        self.index += 1;
+        return entry_id;
     }
 };
 
@@ -308,6 +351,7 @@ fn noteBlock(shell: anytype, index: usize) void {
     if (block.entry_id) |id| derived.noteEntryId(&shell.notebook, id);
     if (block.live_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.live_entry_ids.items[0]);
     if (block.source_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.source_entry_ids.items[0]);
+    for (block.pruned_ranges.items) |range| derived.noteEntryId(&shell.notebook, range.anchor_entry_id);
 }
 
 pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) void {
@@ -553,7 +597,7 @@ fn applyPreparedCommandOutputMutationAt(
                 .overflow_record_visible[commandStreamIndex(stream)] = true;
             requestTranscriptPaint(
                 shell,
-                commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[block_index]),
+                commandBlockEntryId(shell.notebook.command_output_blocks.items[block_index]),
             );
             break :blk null;
         },
@@ -567,7 +611,7 @@ fn applyPreparedCommandOutputMutationAt(
             block.overflow_record_visible[index] = prepared.open;
             requestTranscriptPaint(
                 shell,
-                commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[prepared.block_index]),
+                commandBlockEntryId(shell.notebook.command_output_blocks.items[prepared.block_index]),
             );
             break :blk null;
         },
@@ -601,7 +645,7 @@ fn requestDecodedOutputPaint(shell: anytype, first_entry_id: ?u32) void {
     const block_index = shell.notebook.command_output_display.open_command_block.?;
     requestTranscriptPaint(
         shell,
-        first_entry_id orelse commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[block_index]),
+        first_entry_id orelse commandBlockEntryId(shell.notebook.command_output_blocks.items[block_index]),
     );
 }
 
@@ -645,7 +689,7 @@ const DecodeUndo = struct {
     blocks_len: usize,
     display: transcript_blocks.CommandOutputDisplayState,
     render: CommandOutputRenderPolicy,
-    notes: ?derived.Notes,
+    notes: derived.Notes,
     block: ?SavedBlock,
 
     const SavedBlock = struct {
@@ -671,7 +715,7 @@ const DecodeUndo = struct {
             .blocks_len = notebook.command_output_blocks.items.len,
             .display = notebook.command_output_display,
             .render = shell.command_output_render,
-            .notes = if (comptime hasNotebookField(@TypeOf(shell.*), "derived")) notebook.derived.notes() else null,
+            .notes = derived.savedNotes(notebook),
             .block = null,
         };
         const index = block_index orelse return undo;
@@ -714,7 +758,7 @@ const DecodeUndo = struct {
         replaceable_line.restore(notebook, self.replaceable);
         notebook.command_output_display = self.display;
         shell.command_output_render = self.render;
-        if (comptime hasNotebookField(@TypeOf(shell.*), "derived")) notebook.derived.restoreNotes(self.notes.?);
+        derived.restoreNotes(notebook, self.notes);
     }
 
     fn restoreBlock(block: *CommandOutputBlock, alloc: Allocator, saved: SavedBlock) void {
@@ -914,7 +958,7 @@ fn applyCanonicalCommandOutputBatch(
     }
     requestTranscriptPaint(
         shell,
-        first_entry_id orelse commandBlockDirtyEntryId(block.*),
+        first_entry_id orelse commandBlockEntryId(block.*),
     );
     return first_entry_id;
 }
@@ -1786,10 +1830,11 @@ pub fn isPrunedRangeAnchor(block: CommandOutputBlock, entry_id: u32) bool {
 }
 
 pub fn commandBlockOwnsEntry(block: CommandOutputBlock, entry_id: u32) bool {
-    return block.entry_id == entry_id or
-        isPrunedRangeAnchor(block, entry_id) or
-        containsEntryId(block.live_entry_ids.items, entry_id) or
-        containsEntryId(block.source_entry_ids.items, entry_id);
+    var shown = block.shownEntryIds();
+    while (shown.next()) |shown_id| {
+        if (shown_id == entry_id) return true;
+    }
+    return false;
 }
 
 fn commandBlockOwnsSourcePosition(block: CommandOutputBlock, entry_id: u32) bool {
@@ -2788,7 +2833,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
         try shell.rebuildTranscriptCacheFromEntries(alloc, "trim finished command output");
     }
     shell.recomputeCursorFromTranscript();
-    requestTranscriptPaint(shell, commandBlockDirtyEntryId(block.*));
+    requestTranscriptPaint(shell, commandBlockEntryId(block.*));
     return true;
 }
 
