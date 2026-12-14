@@ -21248,6 +21248,40 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "session/prompt carries the person's own AGENTS.md edited mid-session as a global-rules update without fx's repository note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-profile-update-");
+      const homePath = join(root.home, ".fx", "AGENTS.md");
+      const homeRules = ["# Rules", "Use tabs.", "Test first.", "Keep functions small.", "Name things for what they are."];
+      const laterHomeGrant = "ACP_LATER_HOME_GRANT: commit when the tests pass.";
+      writeFileSync(homePath, `${homeRules.join("\n")}\n`);
+      const gateway = startFakeGateway([finalText("first profile turn complete"), finalText("second profile turn complete")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await runPrompt(client, "Fix the typo in notes.txt.", TIMEOUT);
+        writeFileSync(homePath, `${[...homeRules, laterHomeGrant].join("\n")}\n`);
+        const second = await runPrompt(client, "Fix the next typo.", TIMEOUT);
+
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const conversation = acpConversation(gateway.requests[1]!.body);
+        const update = conversation.slice(conversation.lastIndexOf("<global-rules-update from="));
+        expect(update).toContain(`+${laterHomeGrant}`);
+        expect(update).toContain("</global-rules-update>");
+        expect(conversation).not.toContain("<project-rules-update");
+        expect(conversation).not.toContain(REPOSITORY_RULES_NOTE);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "session/prompt keeps the instructions and carries an edited rule file to the next turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-context-refresh-");
