@@ -13,6 +13,7 @@ on:
       - src/fuzz_targets.zig
       - tests/fuzz/targets.json
       - scripts/fuzz_nightly.py
+      - scripts/__init__.py
       - scripts/child_process.py
       - scripts/zig_imports.py
       - scripts/zig_verbose.py

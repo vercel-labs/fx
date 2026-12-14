@@ -2247,7 +2247,7 @@ fn blockquoteMarkerEnd(restores: *MarkerRestores, start: usize) ?usize {
     i = restores.skip(i);
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
-    return markerCloseEnd(restores, i, open.close);
+    return markerCloseEnd(restores, i, open.style);
 }
 
 /// Recognizes MarkdownProcessor's list prefix and pacer reassertions.
@@ -2269,7 +2269,7 @@ fn listContinuationIndentWidth(restores: *MarkerRestores, start: usize) ?usize {
         i = restores.skip(i);
         if (i >= text.len or text[i] != ' ') return null;
         i += 1;
-        _ = markerCloseEnd(restores, i, open.close) orelse return null;
+        _ = markerCloseEnd(restores, i, open.style) orelse return null;
         return indent + 2;
     }
 
@@ -2282,7 +2282,7 @@ fn listContinuationIndentWidth(restores: *MarkerRestores, start: usize) ?usize {
     if (marker_width == 0 or i >= text.len or (text[i] != '.' and text[i] != ')')) return null;
     i += 1;
     marker_width += 1;
-    i = markerCloseEnd(restores, i, open.close) orelse return null;
+    i = markerCloseEnd(restores, i, open.style) orelse return null;
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
 
@@ -2293,7 +2293,6 @@ fn listContinuationIndentWidth(restores: *MarkerRestores, start: usize) ?usize {
 
 fn dimTaskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
     const text = restores.text;
-    const dim_close = "\x1b[22m";
     const pending = "\xe2\x98\x90";
 
     var i = restores.skip(start);
@@ -2309,7 +2308,7 @@ fn dimTaskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
         i = after_box + 1;
         width += 1;
     }
-    _ = markerCloseEnd(restores, i, dim_close) orelse return null;
+    _ = markerCloseEnd(restores, i, dim_marker) orelse return null;
     return width;
 }
 
@@ -2319,29 +2318,23 @@ fn taskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
     const completed_opens = [_][]const u8{ shared_theme.fx_dark.task_completed_open, shared_theme.fx_light.task_completed_open, shared_theme.current().task_completed_open };
-    const completed_close = "\x1b[39m";
     const completed = "\xe2\x9c\x93";
 
     if (std.mem.startsWith(u8, text[start..], dim_open)) {
         return dimTaskMarkerWidth(restores, start + dim_open.len);
     }
 
-    var i = start;
-    const open_len = for (completed_opens) |open| {
-        if (std.mem.startsWith(u8, text[i..], open)) break open.len;
+    const open = for (completed_opens) |open| {
+        if (std.mem.startsWith(u8, text[start..], open)) break open;
     } else return null;
-    i += open_len;
+    var i = restores.skip(start + open.len);
     if (!std.mem.startsWith(u8, text[i..], completed)) return null;
     i += completed.len;
-    if (!std.mem.startsWith(u8, text[i..], completed_close)) return null;
-    i += completed_close.len;
-
-    var width: usize = 1;
-    if (i < text.len and text[i] == ' ') {
-        i += 1;
-        width += 1;
-    }
-    return width;
+    // The open's close, with every SGR it needs (`ansi.zig` `applyTheme`),
+    // and then the box's separator (`block_render.zig` `writeTaskListMarker`).
+    i = markerCloseEnd(restores, i, .{ .open = open, .close = shared_theme.closingFor(open) }) orelse return null;
+    i = restores.skip(i);
+    return if (i < text.len and text[i] == ' ') 2 else 1;
 }
 
 fn skipPacerDimReassertions(text: []const u8, start: usize) usize {
@@ -2351,36 +2344,44 @@ fn skipPacerDimReassertions(text: []const u8, start: usize) usize {
     return i;
 }
 
-/// A list or quote marker's open, and the close that ends it.
-const MarkerOpen = struct { end: usize, close: []const u8 };
+/// A marker's open, and the close that ends it.
+const MarkerStyle = struct { open: []const u8, close: []const u8 };
+
+/// The end of a list or quote marker's open, and its style.
+const MarkerOpen = struct { end: usize, style: MarkerStyle };
 
 /// The list or quote marker's open at `start`: dim, as the builtin themes
 /// draw it, or `themed`, the theme's color for the marker, which closes
 /// with every SGR it needs (`shared_theme.closingFor`), as
 /// `block_render.zig` `writeListLine` and `writeBlockquoteLine` write it.
 fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?MarkerOpen {
-    const dim_open = "\x1b[2m";
-    if (std.mem.startsWith(u8, text[start..], dim_open)) return .{ .end = start + dim_open.len, .close = "\x1b[22m" };
-    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return .{ .end = start + themed.len, .close = shared_theme.closingFor(themed) };
+    const dim_open = dim_marker.open;
+    if (std.mem.startsWith(u8, text[start..], dim_open)) return .{ .end = start + dim_open.len, .style = dim_marker };
+    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return .{ .end = start + themed.len, .style = .{ .open = themed, .close = shared_theme.closingFor(themed) } };
     return null;
 }
 
-/// The end of `close`, the close of a marker's open (`markerOpenEnd`), at
+/// The builtin themes' marker style.
+const dim_marker: MarkerStyle = .{ .open = "\x1b[2m", .close = "\x1b[22m" };
+
+/// The end of the close of `style`, a marker's (`markerOpenEnd`), at
 /// `start`. The pacer's restores can come before it and, since a theme's
 /// close can be several SGRs, between them (FXC-4335). An unread restore,
 /// as after a log that passed its limit, runs on into the rest of the
-/// close (`MarkerRestores.skip`), which is then the run's last match
-/// (`pacerMarkerCloseStart`), also between two SGRs of the close
-/// (FXC-4358).
-fn markerCloseEnd(restores: *MarkerRestores, start: usize, close: []const u8) ?usize {
+/// close (`unreadRestoreClose`), also between two SGRs of the close and
+/// when more ticks end in it (FXC-4358, FXC-4603).
+fn markerCloseEnd(restores: *MarkerRestores, start: usize, style: MarkerStyle) ?usize {
     const text = restores.text;
     var i = start;
-    var rest = close;
+    var rest = style.close;
     while (true) {
         i = restores.skipExact(i);
         if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
-            i = pacerMarkerCloseStart(text, i, rest);
-            return if (std.mem.startsWith(u8, text[i..], rest)) i + rest.len else null;
+            const read = unreadRestoreClose(text, i, style, rest) orelse return null;
+            if (read.rest.len == 0) return read.end;
+            i = read.end;
+            rest = read.rest;
+            continue;
         }
         const escape_len = sgrEnd(rest, 0) orelse return null;
         if (!std.mem.startsWith(u8, text[i..], rest[0..escape_len])) return null;
@@ -2475,34 +2476,65 @@ const MarkerRestores = struct {
 
 /// Skips one restore the wrap cannot read exactly: its reset and the SGRs
 /// after it up to the next reset or a character. A marker's close after it
-/// is in that run (`pacerMarkerCloseStart`).
+/// is in that run (`unreadRestoreClose`).
 fn skipUnreadRestore(text: []const u8, start: usize) usize {
     var i = start + MarkerRestores.reset.len;
     while (!std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) i = sgrEnd(text, i) orelse break;
     return i;
 }
 
-/// Where a list or quote marker's close starts when an unread restore
-/// comes before it at `start`. The restore ends with the reply's last SGRs
-/// before the tick ended, and the marker's writer puts only the next
-/// marker's open between the close and a character (`block_render.zig`
-/// `writeListLine`, `writeTaskListMarker`), so the close is the run's last
-/// `close`, read whole, since a theme's close can be several SGRs.
-/// `start` when no restore comes there.
-fn pacerMarkerCloseStart(text: []const u8, start: usize, close: []const u8) usize {
-    var run_end = start;
-    while (std.mem.startsWith(u8, text[run_end..], MarkerRestores.reset)) run_end = skipUnreadRestore(text, run_end);
+/// What `unreadRestoreClose` read: where it stopped, and the part of the
+/// close still to come there, empty when the close ended.
+const ClosePart = struct { end: usize, rest: []const u8 };
+
+/// Reads the close of `style` past the unread restore at `start`, before
+/// which the close drew all but `rest`. The restore is a reset and SGRs
+/// that leave on what the marker's open turned on and the close did not
+/// yet turn off, the state at the tick's end, and the next tick starts
+/// with the rest of the close (`pacer.zig` `RestoreLog`). When another
+/// restore follows before a character, that tick also ended in the close
+/// or after it: the part of `rest` it drew ends the run, and the rest of
+/// it comes after that restore. Else the close is the run's last whole
+/// `rest`, since the marker's writer puts only the next marker's open
+/// between the close and a character (`block_render.zig` `writeListLine`,
+/// `writeTaskListMarker`). Null when the SGRs before it would not leave
+/// the marker's style on, as in a run that is no marker's, such as a dim
+/// heading's `ESC[2m` after rails' closes (FXC-4603).
+fn unreadRestoreClose(text: []const u8, start: usize, style: MarkerStyle, rest: []const u8) ?ClosePart {
+    const run_start = start + MarkerRestores.reset.len;
+    const run_end = skipUnreadRestore(text, start);
+    const run = text[run_start..run_end];
+    if (std.mem.startsWith(u8, text[run_end..], MarkerRestores.reset)) {
+        var drawn: ?usize = null;
+        var len: usize = 0;
+        while (sgrEnd(rest, len)) |end| : (len = end) {
+            if (end <= run.len and std.mem.endsWith(u8, run, rest[0..end])) drawn = end;
+        }
+        if (drawn) |end| return .{ .end = run_end, .rest = rest[end..] };
+    }
     var close_start: ?usize = null;
-    var i = start;
-    while (i < run_end) {
-        if (std.mem.startsWith(u8, text[i..], close)) {
+    var i: usize = 0;
+    while (i < run.len) {
+        if (std.mem.startsWith(u8, run[i..], rest)) {
             close_start = i;
-            i += close.len;
+            i += rest.len;
             continue;
         }
-        i = @max(display_width.ansiSequenceEnd(text, i), i + 1);
+        i = @max(display_width.ansiSequenceEnd(run, i), i + 1);
     }
-    return close_start orelse run_end;
+    const at = close_start orelse return null;
+    var marker_on: assistant_pacer.SgrState = .{};
+    applySgrs(&marker_on, style.open);
+    applySgrs(&marker_on, style.close[0 .. style.close.len - rest.len]);
+    var restored: assistant_pacer.SgrState = .{};
+    applySgrs(&restored, run[0..at]);
+    if (!restored.holds(marker_on)) return null;
+    return .{ .end = run_start + at + rest.len, .rest = "" };
+}
+
+fn applySgrs(state: *assistant_pacer.SgrState, bytes: []const u8) void {
+    var index: usize = 0;
+    while (nextSgr(bytes, index)) |sgr| : (index = sgr.end) state.apply(bytes[sgr.start..sgr.end]);
 }
 
 const SgrSpan = struct { start: usize, end: usize };
