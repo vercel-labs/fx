@@ -527,7 +527,14 @@ fn startV2Session(
         credential.deinit(alloc);
         staged_credential = null;
     };
-    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    // The wait asks for the server provider's catalog, so it carries the
+    // credential this session takes for that provider, not the one that
+    // another provider's saved chat or a switch left the server.
+    const session_credential: ?*const credentials.Credential = if (staged_credential) |*credential|
+        if (plan.provider.same_authority(state.provider)) credential else null
+    else
+        null;
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam(), session_credential);
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
