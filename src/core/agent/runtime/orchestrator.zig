@@ -8328,6 +8328,22 @@ fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool 
     return content.len > 0 and types.allToolCallsProviderExecuted(completion.tool_calls);
 }
 
+/// The replay that goes with `reply`, the text a turn keeps for a reply the
+/// provider finished. Its text parts index `provider_content`. When the
+/// stream changed the text, such as with a paragraph break after a tool with
+/// no row, those parts would put the provider's options on other text, so
+/// only the replay's other parts stay.
+fn replayForProviderReply(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    replay: ?types.ProviderReplay,
+    reply: []const u8,
+    provider_content: []const u8,
+) !?types.ProviderReplay {
+    if (std.mem.eql(u8, reply, provider_content)) return replay;
+    return try deps.agent_stream_provider.projectReplay(arena, replay, &.{}, false, true);
+}
+
 fn hasProviderExecutedCall(tool_calls: []const types.ToolCall) bool {
     for (tool_calls) |call| {
         if (call.provenance == .provider_executed) return true;
@@ -18111,14 +18127,21 @@ fn processQueuedPromptLoop(
             pending_image_ids = transition.pending_ids;
         }
         // The streamed text, as on the other paths: it holds the paragraph
-        // break after a tool with no row that the provider's content lacks,
-        // and it matches the reply that keeps the provider's replay. The
-        // arena holds it, since the step's stream frees its text when the
-        // step ends and the turn can go on with it.
+        // break after a tool with no row that the provider's content lacks.
+        // The arena holds it, since the step's stream frees its text when the
+        // step ends and the turn can go on with it. Its replay keeps text
+        // parts only while it is the provider's content
+        // (`src/core/agent/runtime/tests/gateway_flow.zig` "a paragraph break
+        // after a tool with no row never moves the provider's signature onto
+        // other text").
         const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
             null
         else
             try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
+        const terminal_replay = if (terminal_reply) |reply|
+            try replayForProviderReply(deps, arena, final_provider_replay, reply, completion.content.?)
+        else
+            null;
         // The step's last call can also return normally while a cancel waits
         // in a one-thread host's pulse, and the step's end must not take the
         // turn on to a hook, a retry, or a failure past it (RULES.md R2.4).
@@ -18138,7 +18161,7 @@ fn processQueuedPromptLoop(
                     finalization,
                     turn_id,
                     terminal_reply orelse "",
-                    if (terminal_reply != null) final_provider_replay else null,
+                    terminal_replay,
                     .cancelled,
                 ))
             {
@@ -18299,7 +18322,7 @@ fn processQueuedPromptLoop(
             }
 
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -18341,7 +18364,7 @@ fn processQueuedPromptLoop(
                     null,
                     &finish_trace,
                     "assistant",
-                    .{ .role = .assistant, .content = partial_assistant, .provider_replay = final_provider_replay },
+                    .{ .role = .assistant, .content = history_text, .provider_replay = terminal_replay },
                 );
                 return;
             }
@@ -18350,7 +18373,7 @@ fn processQueuedPromptLoop(
             try within_turn_suffix.append(arena, .{
                 .role = .assistant,
                 .content = retained_final,
-                .provider_replay = final_provider_replay,
+                .provider_replay = terminal_replay,
                 .standalone_response = true,
             });
             stop_state.retained_candidate = retained_final;
