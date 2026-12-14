@@ -10475,6 +10475,11 @@ pub const TranscriptRuntime = struct {
         debug_trace.logf("scroll", "footer_close_reset footer_bottom={d} terminal_rows={d} source_visual_rows={d} committed_footer_rows={d} footer_picker_rows={d} footer_banner_rows={d} footer_surface_opening={any}", .{ plan.layout.footer_area.bottom, self.layout.rows, source_rows, self.committed_frame_layout.footer_area.height(), input.footer.picker_rows, input.footer.banner_rows, footer_surface_opening });
         // Pinned by resize_tests.zig "a footer surface closed after transcript growth leaves the composer on the bottom row".
         try self.requestTerminalReset(metrics);
+        // This frame paints the reset from the viewport it just anchored, so
+        // that anchor's invalidation belongs to this frame. Left pending, it
+        // would refuse the next frame's append and force a full repaint
+        // (FXC-4207). Every other pending invalidation stays.
+        self.render_requests.dropPendingInvalidation(.{ .reason = .viewport_reanchor, .top = self.owned_top_row, .bottom = self.layout.rows });
         var reset_input = input;
         reset_input.owned_top = self.owned_top_row;
         return render_engine.frame_fixed_point.solve(Context, ctx, reset_input, prepare_candidate, resolve_candidate);
@@ -13239,7 +13244,6 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
         scroll_facts: TranscriptScrollFacts,
-        destructive_invalidation: bool,
         target_flow: []const u8,
         target_history_visual_offset: u32,
         proof: FrameProof,
@@ -13258,54 +13262,52 @@ pub const TranscriptRuntime = struct {
                     target_history_visual_offset,
                 );
                 // A history replay writes its rows from the transcript top
-                // and needs nothing from the screen a destructive
-                // invalidation spoiled. The plan grants those rows without
-                // knowing about the invalidation, so the replay cannot wait
-                // on it either; only a continuation of the retained screen
-                // does.
-                if (!destructive_invalidation or replay_from_history) {
-                    if (replay_from_history) {
-                        const replay = self.compatibleCommittedHistoryReplayRange(
-                            prepared,
-                            anchor,
-                            target_flow,
-                            target_history_visual_offset,
-                        );
-                        if (replay) |history_replay| {
-                            return .{
-                                .flow_len = history_replay.flow_start,
-                                .history_replay = history_replay,
-                                .visual_offset = anchor.history_visual_offset,
-                                .visual_rows = projectionVisualRowsInArea(
-                                    anchor.total_visual_rows,
-                                    anchor.history_visual_offset,
-                                    self.committed_frame_layout.transcript_area,
-                                ),
-                                .cursor_row = self.committed_frame_layout.transcript_area.top,
-                                .cursor_col = 1,
-                            };
-                        }
-                    }
-                    if (!destructive_invalidation and
-                        proof.view_shown and self.committedLayoutMatches(anchor) and
-                        target_flow.len >= anchor.flow.len and
-                        std.mem.startsWith(u8, target_flow, anchor.flow))
-                    {
-                        // The append starts where the cursor stands in the
-                        // flow: before a line end the cursor still owes.
-                        const flow_len = anchorCursorFlowOffset(anchor) orelse return null;
+                // and needs nothing from the screen.
+                if (replay_from_history) {
+                    const replay = self.compatibleCommittedHistoryReplayRange(
+                        prepared,
+                        anchor,
+                        target_flow,
+                        target_history_visual_offset,
+                    );
+                    if (replay) |history_replay| {
                         return .{
-                            .flow_len = flow_len,
-                            .visual_offset = committedProjectionVisualOffset(anchor),
+                            .flow_len = history_replay.flow_start,
+                            .history_replay = history_replay,
+                            .visual_offset = anchor.history_visual_offset,
                             .visual_rows = projectionVisualRowsInArea(
                                 anchor.total_visual_rows,
-                                committedProjectionVisualOffset(anchor),
+                                anchor.history_visual_offset,
                                 self.committed_frame_layout.transcript_area,
                             ),
-                            .cursor_row = anchor.cursor_row,
-                            .cursor_col = anchor.cursor_col,
+                            .cursor_row = self.committed_frame_layout.transcript_area.top,
+                            .cursor_col = 1,
                         };
                     }
+                }
+                // The screen proof says whether the screen still holds the
+                // anchor's view; it already stops at rows the shadow does
+                // not follow (`screen_proof.run`, `shadowStaleFrom`), so no
+                // pending invalidation decides it a second time: the plan
+                // has granted the rows this append writes (FXC-4207).
+                if (proof.view_shown and self.committedLayoutMatches(anchor) and
+                    target_flow.len >= anchor.flow.len and
+                    std.mem.startsWith(u8, target_flow, anchor.flow))
+                {
+                    // The append starts where the cursor stands in the
+                    // flow: before a line end the cursor still owes.
+                    const flow_len = anchorCursorFlowOffset(anchor) orelse return null;
+                    return .{
+                        .flow_len = flow_len,
+                        .visual_offset = committedProjectionVisualOffset(anchor),
+                        .visual_rows = projectionVisualRowsInArea(
+                            anchor.total_visual_rows,
+                            committedProjectionVisualOffset(anchor),
+                            self.committed_frame_layout.transcript_area,
+                        ),
+                        .cursor_row = anchor.cursor_row,
+                        .cursor_col = anchor.cursor_col,
+                    };
                 }
             },
             .recovering => |receipt| {
@@ -13823,7 +13825,6 @@ pub const TranscriptRuntime = struct {
         const append_base = try self.resolveTransitionAppendBase(
             prepared,
             scroll_facts,
-            destructive_invalidation,
             target_flow,
             target.history_visual_offset,
             proof,
@@ -18772,7 +18773,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
     try std.testing.expect(!transition.document_append.isEmpty());
     try std.testing.expect(!transition.document_append.start_pending_wrap);
     try std.testing.expectEqual(@as(u16, 1), transition.document_append.start_col);
-    const base = (try runtime.resolveTransitionAppendBase(&prepared, facts, false, transition.target_flow, facts.target_visual_offset, .{})).?;
+    const base = (try runtime.resolveTransitionAppendBase(&prepared, facts, transition.target_flow, facts.target_visual_offset, .{})).?;
     var boundary = try transcript_painter.prepareTranscriptDocumentAppend(alloc, transition.target_flow, layout.cols, base.flow_len, base.flow_len, false);
     defer boundary.deinit(alloc);
     try std.testing.expectEqual(source_pending_wrap, boundary.start_pending_wrap);
@@ -18881,7 +18882,7 @@ fn expectResetGetsNoAppendBase(runtime: *TranscriptRuntime, alloc: Allocator) !v
         var proof_save: ?FlowBoundary = null;
         defer if (proof_save) |*boundary| boundary.deinit(alloc);
         const proof = try runtime.frameProof(alloc, &prepared, source.bytes, prepared.projectionArea(), &proof_save);
-        const base = try runtime.resolveTransitionAppendBase(&prepared, facts, false, source.bytes, facts.target_visual_offset, proof);
+        const base = try runtime.resolveTransitionAppendBase(&prepared, facts, source.bytes, facts.target_visual_offset, proof);
         if (reset) {
             try std.testing.expect(base == null);
         } else {
@@ -19003,7 +19004,6 @@ test "history replay starts at committed source top and follows resize eligibili
     const append_base = (try runtime.resolveTransitionAppendBase(
         &prepared,
         facts,
-        false,
         source.bytes,
         facts.target_visual_offset,
         proof,
@@ -19029,7 +19029,6 @@ test "history replay starts at committed source top and follows resize eligibili
     const resize_append_base = (try runtime.resolveTransitionAppendBase(
         &prepared,
         resize_facts,
-        false,
         source.bytes,
         resize_facts.target_visual_offset,
         proof,
@@ -19290,7 +19289,7 @@ fn recoveringAppendBaseForShownWith(
     var save: ?FlowBoundary = null;
     defer if (save) |*boundary| boundary.deinit(alloc);
     const proof = try runtime.frameProof(alloc, &prepared, source.bytes, area, &save);
-    const base = try runtime.resolveTransitionAppendBase(&prepared, facts, false, source.bytes, facts.target_visual_offset, proof);
+    const base = try runtime.resolveTransitionAppendBase(&prepared, facts, source.bytes, facts.target_visual_offset, proof);
     if (rewritten) |row| if (base) |resolved| {
         const shadow = runtime.shadow_vt orelse return error.TestExpectedShadowVt;
         try shadow.rowTextTrimmed(resolved.cursor_row, &row.shown);
