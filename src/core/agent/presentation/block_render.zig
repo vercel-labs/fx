@@ -155,12 +155,16 @@ pub fn writeListLine(
 /// gutter moves, so the reply wrap reads a list marker after spaces only
 /// (`assistant_wrap.zig` `listContinuationIndentWidth`, FXC-4308).
 fn writeListIndent(alloc: Allocator, out: *std.ArrayList(u8), indent: []const u8) !void {
+    try out.appendNTimes(alloc, ' ', listIndentColumns(indent));
+}
+
+/// The columns that `indent`, spaces and tabs before a line's text, takes in
+/// a list: each tab to the next stop of 4 columns from the indent's start,
+/// as `writeListIndent` draws it.
+pub fn listIndentColumns(indent: []const u8) usize {
     var column: usize = 0;
-    for (indent) |byte| {
-        const width: usize = if (byte == '\t') 4 - column % 4 else 1;
-        try out.appendNTimes(alloc, ' ', width);
-        column += width;
-    }
+    for (indent) |byte| column += if (byte == '\t') 4 - column % 4 else 1;
+    return column;
 }
 
 /// Ordered list numbers are right-aligned in this many columns, so the
