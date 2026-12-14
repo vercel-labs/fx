@@ -27,6 +27,11 @@ pub const project_file = project_folder ++ "/" ++ project_file_name;
 pub const project_folder = ".fx";
 pub const project_file_name = "mcp.json";
 
+/// Claude Code's project MCP file. fx never opens it; a project that has it and no `.fx/mcp.json` is told where fx
+/// reads project servers (`workspace_config.claudeProjectFileNotice`).
+pub const claude_project_file = ".mcp.json";
+pub const claude_project_file_notice = "This project has a .mcp.json, which is Claude Code's file, and fx doesn't read it. To use its MCP servers in fx, move them to .fx/mcp.json.";
+
 pub const enabled_servers_key = "enabledMcpjsonServers";
 pub const disabled_servers_key = "disabledMcpjsonServers";
 pub const enable_all_key = "enableAllProjectMcpServers";

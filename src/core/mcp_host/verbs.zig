@@ -12,6 +12,7 @@ const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
 const config_file = @import("config_file.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
@@ -839,6 +840,7 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
     if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
     if (host) |h| try writeNotes(c, arena, h);
+    if (workspace_config.claudeProjectFileNotice(c.workspace_root)) |notice| try fmt_rt.print(c.err, "note: {s}\n", .{notice});
     const p = try paths(c, arena);
     if (json) {
         try writeListJson(c.out, arena, statuses, p);

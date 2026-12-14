@@ -176,6 +176,23 @@ describe("fx mcp", () => {
     expect(readFileSync(profileTarget, "utf8")).toBe("{}");
   });
 
+  test("a project with Claude Code's .mcp.json and no .fx/mcp.json gets a note, and none of its servers loads", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/bin/true" } } }));
+    const note = "note: This project has a .mcp.json, which is Claude Code's file, and fx doesn't read it. To use its MCP servers in fx, move them to .fx/mcp.json.\n";
+    const before = await mcp(root, "list", "--json");
+    expect(before.code).toBe(0);
+    expect(before.stderr).toBe(note);
+    expect(JSON.parse(before.stdout)).toEqual({ servers: [] });
+
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx", "mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/bin/true" } } }));
+    const after = await mcp(root, "list", "--json");
+    expect(after.code).toBe(0);
+    expect(after.stderr).toBe("");
+    expect(JSON.parse(after.stdout).servers.map((server: { name: string }) => server.name)).toEqual(["docs"]);
+  });
+
   test("list shows each server's file, transport, and status without connecting", async () => {
     const root = createRoot(
       {

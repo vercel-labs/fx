@@ -1502,19 +1502,23 @@ pub const State = struct {
         self.* = .{};
     }
 
-    /// Returns the one-time startup notice when the first loaded config holds
-    /// at least one project server for approval in a trustable folder; null on
-    /// every later check or in a special folder.
-    pub fn takeStartupTrustNotice(self: *State, alloc: Allocator, workspace_root: []const u8) Allocator.Error!?[]const u8 {
+    /// Returns the one-time startup notice of the first loaded config: that a
+    /// project server waits for approval in a trustable folder, or else that
+    /// the project keeps its servers in Claude Code's `.mcp.json`, which fx
+    /// doesn't read. Null on every later check, in a special folder, or with
+    /// nothing to say.
+    pub fn takeStartupMcpNotice(self: *State, alloc: Allocator, workspace_root: []const u8) Allocator.Error!?[]const u8 {
         if (self.trust_line_checked) return null;
         const lease = self.leaseHost() orelse {
-            if (self.host_load != null) self.trust_line_checked = true;
-            return null;
+            // No load yet, or a load that found no server, so none waits for approval.
+            if (self.host_load == null) return null;
+            self.trust_line_checked = true;
+            return workspace_config.claudeProjectFileNotice(workspace_root);
         };
         defer lease.deinit();
         self.trust_line_checked = true;
         const servers = lease.host.runtime.servers();
-        if (!needsTrustLine(servers)) return null;
+        if (!needsTrustLine(servers)) return workspace_config.claudeProjectFileNotice(workspace_root);
         if (try hooks_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
         return startup_trust_notice;
     }

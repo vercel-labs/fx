@@ -57,6 +57,24 @@ fn isLink(path: []const u8) !bool {
     return stat.kind == .sym_link;
 }
 
+/// The notice for a project that has Claude Code's `.mcp.json` and no
+/// `.fx/mcp.json`, or null. It looks only for the two names and never opens
+/// either file (`RULES.md` R4.10).
+pub fn claudeProjectFileNotice(workspace_root: []const u8) ?[]const u8 {
+    var root = std.Io.Dir.openDirAbsolute(io_mod.getIo(), workspace_root, .{}) catch return null;
+    defer root.close(io_mod.getIo());
+    if (nameExists(root, project_config.project_file)) return null;
+    if (!nameExists(root, project_config.claude_project_file)) return null;
+    return project_config.claude_project_file_notice;
+}
+
+/// Whether `sub_path` names anything in `dir`. Only a notice depends on it, so a
+/// stat that fails for any reason counts as no name.
+fn nameExists(dir: std.Io.Dir, sub_path: []const u8) bool {
+    _ = io_mod.statFile(dir, sub_path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
 pub fn load(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
@@ -136,6 +154,27 @@ test "project servers come from .fx/mcp.json, and a Claude Code .mcp.json beside
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("fx-server", result.configs.items[0].name);
     try std.testing.expectEqual(@as(usize, 0), result.diagnostics.items.len);
+}
+
+test "a project with only Claude Code's .mcp.json gets the notice, by its name alone, and a project with .fx/mcp.json gets none" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try std.testing.expectEqual(@as(?[]const u8, null), claudeProjectFileNotice(root));
+
+    // A FIFO with no writer: a read would wait, so the notice can only come from its name.
+    const fifo_path = try std.Io.Dir.path.joinZ(alloc, &.{ root, ".mcp.json" });
+    defer alloc.free(fifo_path);
+    try @import("../shared/testing_fifo.zig").makeFifo(fifo_path.ptr);
+    try std.testing.expectEqualStrings(project_config.claude_project_file_notice, claudeProjectFileNotice(root).?);
+
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/mcp.json", .data = "{}" });
+    try std.testing.expectEqual(@as(?[]const u8, null), claudeProjectFileNotice(root));
 }
 
 test "a linked .fx folder is refused, so a repo cannot point fx's project servers outside it" {

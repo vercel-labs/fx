@@ -504,8 +504,8 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
             // A reload that fails leaves its warning among the notices.
             app.applyMcpHostReload(agent);
-            if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupTrustNotice")) {
-                if (try app.takeStartupTrustNotice()) |notice| {
+            if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupMcpNotice")) {
+                if (try app.takeStartupMcpNotice()) |notice| {
                     try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = notice }, true);
                 }
             }
@@ -4068,7 +4068,7 @@ test "collectMcpHostFacts emits startup trust notice once with empty topic when 
 
         pub fn applyMcpHostReload(_: *@This(), _: anytype) void {}
 
-        pub fn takeStartupTrustNotice(self: *@This()) std.mem.Allocator.Error!?[]const u8 {
+        pub fn takeStartupMcpNotice(self: *@This()) std.mem.Allocator.Error!?[]const u8 {
             const out = self.pending_trust;
             self.pending_trust = null;
             return out;
@@ -4229,7 +4229,7 @@ test "needsTrustLine returns true only when a workspace server is waiting for ap
     try std.testing.expect(app_mcp_runtime.needsTrustLine(&one_pending));
 }
 
-test "takeStartupTrustNotice emits once on first load and never repeats on reloads" {
+test "takeStartupMcpNotice emits once on first load and never repeats on reloads" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4266,21 +4266,54 @@ test "takeStartupTrustNotice emits once on first load and never repeats on reloa
     defer state.deinit();
 
     try state.loadHost(Loader.load, alloc, home, root, registry, .{});
-    const first = (try state.takeStartupTrustNotice(alloc, root)) orelse return error.TestExpectedEqual;
+    const first = (try state.takeStartupMcpNotice(alloc, root)) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings(
         "This repo contains .fx/mcp.json – it's ignored until you trust this folder. Run /trust.",
         first,
     );
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupMcpNotice(alloc, root));
 
     state.host_reload_requested.store(true, .release);
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
     state.host_reload.awaitForTest();
     try std.testing.expect(state.takeReload());
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupMcpNotice(alloc, root));
 }
 
-test "takeStartupTrustNotice stays silent in a special folder" {
+test "takeStartupMcpNotice says once that fx doesn't read a project's .mcp.json, when the project has no .fx/mcp.json" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"node\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+
+    const Loader = struct {
+        // A config with no server loads no host.
+        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
+            _ = .{ a, ws, builtins, extras };
+            return null;
+        }
+    };
+
+    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: app_mcp_runtime.State = .{};
+    defer state.deinit();
+
+    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
+    const first = (try state.takeStartupMcpNotice(alloc, root)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(
+        "This project has a .mcp.json, which is Claude Code's file, and fx doesn't read it. To use its MCP servers in fx, move them to .fx/mcp.json.",
+        first,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupMcpNotice(alloc, root));
+}
+
+test "takeStartupMcpNotice stays silent in a special folder" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4317,7 +4350,7 @@ test "takeStartupTrustNotice stays silent in a special folder" {
     defer state.deinit();
 
     try state.loadHost(Loader.load, alloc, home, root, registry, .{});
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, "/"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupMcpNotice(alloc, "/"));
 }
 
 test "sandbox setup command builds prompt with live settings, last remote destination, and fx binary path" {
