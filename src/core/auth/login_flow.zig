@@ -1255,7 +1255,8 @@ pub const SignInRuntime = struct {
     }
 
     /// Waits for a save that passed its gate, which a cancel leaves running,
-    /// to publish its end and for its worker to return, until the awake-clock
+    /// or the current attempt that already published its end, until its
+    /// worker returns and `pollTransition` can report that end, or the awake-clock
     /// time `deadline_ms` when one is given. The save already holds its
     /// store's lock, so only its write is left. Off the input loop: for the
     /// owner's end, the process's exit, and a CLI that reports the end of a
@@ -1263,9 +1264,15 @@ pub const SignInRuntime = struct {
     pub fn awaitSave(self: *Self, deadline_ms: ?i64) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
-        const saving = if (self.state == .saving) self.attempt else null;
+        // A save may publish its end before this wait begins, while its
+        // worker still tells `deps.finish`; `pollTransition` reports that end
+        // only once the worker returns, so the wait still covers it.
+        const ending = switch (self.state) {
+            .saving, .succeeded, .failed => self.attempt,
+            .idle, .polling, .cancelled => null,
+        };
         self.mutex.unlock(io);
-        const attempt = saving orelse return;
+        const attempt = ending orelse return;
         // Only the owner frees the current attempt, so it stays valid here.
         if (deadline_ms) |limit| {
             while (!attempt.done.isSet()) {
@@ -5344,6 +5351,11 @@ const LockWaitSave = struct {
     entered: std.Io.Event = .unset,
     wait_after_gate: bool = false,
     gate_let_in: ?bool = null,
+    /// Holds the worker in `deps.finish`, after it published its end and
+    /// before it returns, until `finish_release`.
+    hold_finish: bool = false,
+    finish_entered: std.Io.Event = .unset,
+    finish_release: std.Io.Event = .unset,
 
     fn of(raw: ?*anyopaque) *LockWaitSave {
         return @ptrCast(@alignCast(raw.?));
@@ -5369,12 +5381,20 @@ const LockWaitSave = struct {
         if (self.wait_after_gate and !testing_event.setInTime(&self.release)) return error.TimedOut;
     }
 
+    fn finish(raw: ?*anyopaque, _: Allocator, _: bool) void {
+        const self = of(raw);
+        if (!self.hold_finish) return;
+        self.finish_entered.set(io_mod.getIo());
+        _ = testing_event.setInTime(&self.finish_release);
+    }
+
     fn start(self: *LockWaitSave, runtime: *SignInRuntime, alloc: Allocator) !void {
         try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
             .ctx = self,
             .poll = .{ .ctx = self, .poll_device_token = poll },
             .complete = complete,
             .save = save,
+            .finish = finish,
         }));
     }
 };
@@ -5434,6 +5454,54 @@ test "a cancel after the save passed its gate is too late, leaves the attempt to
     }
     try std.testing.expect(runtime.takeDiscarded() == null);
     try std.testing.expect(runtime.takeLate() == null);
+}
+
+test "a cancel that came too late reports the saved login even when the save published its end before the wait began" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var lock_wait: LockWaitSave = .{ .wait_after_gate = true, .hold_finish = true };
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    // Lets the worker go on every way out, before `runtime.deinit` awaits it.
+    defer lock_wait.finish_release.set(io);
+    defer lock_wait.release.set(io);
+    try lock_wait.start(&runtime, alloc);
+    try std.testing.expect(testing_event.setInTime(&lock_wait.entered));
+    try std.testing.expect(!runtime.cancel(alloc));
+
+    // The save lands and publishes its end; the worker then stops in
+    // `deps.finish`, before it returns.
+    lock_wait.release.set(io);
+    try std.testing.expect(testing_event.setInTime(&lock_wait.finish_entered));
+    try std.testing.expectEqual(SignInState.succeeded, runtime.snapshot().state);
+
+    // Only now does the CLI's wait begin, as `endOnInterrupt` runs it.
+    const Reporter = struct {
+        runtime: *SignInRuntime,
+        alloc: Allocator,
+        returned: std.Io.Event = .unset,
+        end: ?std.meta.Tag(SignInTransition) = null,
+
+        fn run(self: *@This()) void {
+            self.runtime.awaitSave(null);
+            var transition = self.runtime.pollTransition(self.alloc);
+            self.end = std.meta.activeTag(transition);
+            switch (transition) {
+                .succeeded => |*completion| completion.deinit(self.alloc),
+                .none, .failed, .cancelled => {},
+            }
+            self.returned.set(io_mod.getIo());
+        }
+    };
+    var reporter: Reporter = .{ .runtime = &runtime, .alloc = alloc };
+    const thread = try std.Thread.spawn(.{}, Reporter.run, .{&reporter});
+    // A wait that ends before the worker returns reports while the worker
+    // is still held here; a correct one is still waiting when this gives up.
+    _ = testing_event.setWithin(&reporter.returned, 200);
+    lock_wait.finish_release.set(io);
+    thread.join();
+    try std.testing.expectEqual(@as(?std.meta.Tag(SignInTransition), .succeeded), reporter.end);
 }
 
 test "a save writes only while the sign-in runs, and a failed save after a cancel ends as the cancel" {
