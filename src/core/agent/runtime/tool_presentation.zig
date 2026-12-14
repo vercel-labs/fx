@@ -10,7 +10,6 @@ const types = @import("../../shared/types.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const url_reader = @import("../../shared/url_reader.zig");
-const execution_memory = @import("../execution_memory.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
@@ -190,7 +189,7 @@ pub const ProvisionalToolStatuses = struct {
         var shown_tool_name = tool_name;
         const argument_label: ?[]const u8 = if (is_toolbox) resource: {
             const json = arguments_json orelse break :resource null;
-            if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, json, &buf)) |row| {
+            if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, hooks.label_door, json, &buf)) |row| {
                 observed_label = row.label_value;
                 observed_kind = row.activity_kind;
                 shown_tool_name = row.tool_name;
@@ -205,7 +204,8 @@ pub const ProvisionalToolStatuses = struct {
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
             const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
+            const named = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
+            const value = try tooling_presentation.doorLabelValue(scratch.allocator(), hooks.label_door, presentation.label_arg_kind, named);
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
             if (encoded.truncated) break :resource null;
             const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
@@ -224,8 +224,8 @@ pub const ProvisionalToolStatuses = struct {
         // read opens, once that value streams in.
         const builtin = hooks.tool_registry.lookup(tool_name);
         const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
-            if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")) |value|
-                try tooling_presentation.shownLabelValue(scratch.allocator(), spec.label_arg_kind, value)
+            if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")) |named|
+                try tooling_presentation.doorLabelValue(scratch.allocator(), hooks.label_door, spec.label_arg_kind, named)
             else
                 null
         else
@@ -993,6 +993,7 @@ const BuiltinRunRow = struct {
 fn toolboxBuiltinRunRow(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
+    door: tool_dispatch.LabelDoor,
     arguments_json: []const u8,
     buf: []u8,
 ) !?BuiltinRunRow {
@@ -1022,11 +1023,8 @@ fn toolboxBuiltinRunRow(
         action_label = presentation.action_label;
         activity_kind = presentation.activity_kind;
         break :parsed try tooling_presentation.statusLabelValue(scratch, presentation, args);
-    } else if (tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json)) |value|
-        try tooling_presentation.shownLabelValue(scratch, spec.label_arg_kind, value)
-    else
-        null;
-    const value = target orelse "";
+    } else tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json);
+    const value = try tooling_presentation.doorLabelValue(scratch, door, spec.label_arg_kind, target orelse "");
     if (value.len == 0) return .{ .tool_name = shown.name, .activity_kind = activity_kind, .label = null, .label_value = null };
     const encoded = try text_utils.encodeTerminalSafe(scratch, value, 240);
     return .{
@@ -1290,9 +1288,6 @@ pub noinline fn startToolVisibleLifecycle(
 ) !bool {
     const activity_kind = activityKindForCall(hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
-    // Masked by its JSON strings, so a host can still read it: masked as
-    // text, a cut at the `\` of a `\"` closed the string early.
-    const redacted_arguments = try execution_memory.redactToolArgumentsJson(arena, call.name, call.arguments_json);
     const activity_line = if (call.argument_integrity == .valid) try hooks.describe_tool_action(
         hooks.ctx,
         arena,
@@ -1314,9 +1309,8 @@ pub noinline fn startToolVisibleLifecycle(
         .reconciles_provisional_call_id = call.provisional_id,
         .tool_name = call.name,
         .activity_kind = activity_kind,
-        .arguments_json = redacted_arguments,
+        .arguments_json = call.arguments_json,
         .argument_integrity = call.argument_integrity,
-        .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
@@ -1799,7 +1793,7 @@ test "a started call carries the words its cancelled end writes" {
     }
 }
 
-test "a started call's masked arguments stay JSON, and its own come along only when the mask changed them" {
+test "a started call carries its own arguments, secrets and all: the screens show them, and each exit door masks at its writer" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1807,27 +1801,13 @@ test "a started call's masked arguments stay JSON, and its own come along only w
     var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
     defer capture.deinit();
     const hooks = capture.hooks();
-    // A message with escaped quotes after a key name that the mask reads as
-    // a secret's. Masked as text, the arguments closed their string at the
-    // escape and no longer read as JSON, so no host could name the command.
-    const message =
-        \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"Reviewer: fix it (for example API_KEY=\\\"...\\\") now\" | tail -1;"}
+    const arguments_json =
+        \\{"action":"run","command":"API_KEY=tok_test_start_secret ./run.sh https://user:tok_test_pass@example.com/"}
     ;
-    const plain =
-        \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"hi there\""}
-    ;
-    for ([_][]const u8{ message, plain }, [_][]const u8{ "masked", "plain" }) |arguments_json, id| {
-        const call = ToolCall{ .id = id, .name = "shell", .arguments_json = arguments_json };
-        try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
-    }
-    const masked = capture.events.items[0].authoritative_started;
-    errdefer std.debug.print("masked arguments: {s}\n", .{masked.arguments_json.?});
-    try std.testing.expect(try std.json.validate(arena, masked.arguments_json.?));
-    try std.testing.expect(!std.mem.eql(u8, message, masked.arguments_json.?));
-    try std.testing.expectEqualStrings(message, masked.own_arguments_json orelse return error.TestExpectedOwnArguments);
-    const unmasked = capture.events.items[2].authoritative_started;
-    try std.testing.expectEqualStrings(plain, unmasked.arguments_json.?);
-    try std.testing.expect(unmasked.own_arguments_json == null);
+    const call = ToolCall{ .id = "run", .name = "shell", .arguments_json = arguments_json };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+    const started = capture.events.items[0].authoritative_started;
+    try std.testing.expectEqualStrings(arguments_json, started.arguments_json.?);
 }
 
 fn presentedToolResult(
@@ -2327,9 +2307,9 @@ fn failureStatusDetail(
         }
 
         if (safe_result.len == 0) return detail;
-        // A URL the result already names as `url_reader.writeDisplay` shows
-        // it keeps its tail; the rest of the result keeps its mask.
-        const masked = try url_reader.maskSecretsKeepingShownUrls(arena, safe_result);
+        // The free text door shows each URL by the one URL rule, and a URL
+        // already shown that way reads again the same.
+        const masked = try text_utils.maskSecrets(arena, safe_result);
         const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
         return if (encoded.bytes.len == 0) detail else encoded.bytes;
     }
@@ -2989,6 +2969,45 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
     }
 }
 
+test "a provisional row that leaves the screen hides a fetch URL the URL rule cannot read, and the screen's row shows it" {
+    const alloc = std.testing.allocator;
+    const url_arguments = "{\"url\":\"user:tok_test_pw@example.com/p\"}";
+    const Case = struct { name: []const u8, arguments_json: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "web_fetch", .arguments_json = url_arguments },
+        .{ .name = toolbox.tool_name, .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":" ++ url_arguments ++ "}" },
+    };
+    for (cases) |case| {
+        for ([_]tool_dispatch.LabelDoor{ .screen, .exit }) |door| {
+            var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+            defer capture.deinit();
+            var hooks = capture.hooks();
+            hooks.tool_registry = test_builtin_tools.advertisement_set.registry;
+            hooks.label_door = door;
+            var statuses = ProvisionalToolStatuses{};
+            defer statuses.deinit(alloc);
+            const action_label = ProvisionalToolStatuses.preflight(hooks.tool_registry, case.name).?.eligible.action_label;
+            try statuses.publish(&hooks, alloc, 7, "fetch_1", case.name, .read, action_label, null, case.arguments_json);
+            var texts: usize = 0;
+            for (capture.events.items) |event| {
+                const text = switch (event) {
+                    .progress => |progress| progress.text,
+                    .provisional => |provisional| provisional.cancelled_summary orelse continue,
+                    else => continue,
+                };
+                texts += 1;
+                const shows_url = std.mem.find(u8, text, "user:tok_test_pw@example.com/p") != null;
+                try std.testing.expectEqual(door == .screen, shows_url);
+                if (door == .exit) {
+                    try std.testing.expect(std.mem.find(u8, text, "tok_test_pw") == null);
+                    try std.testing.expect(std.mem.find(u8, text, "[redacted URL]") != null);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), texts);
+        }
+    }
+}
+
 test "a provisional row carries its call's arguments once all of them have arrived" {
     const alloc = std.testing.allocator;
     var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
@@ -3207,13 +3226,13 @@ test "a streaming builtin call's row names its target once that value arrives, a
     }
 }
 
-test "a streaming fetch's row names its URL as url_reader.writeDisplay shows it, never a credential" {
+test "a streaming fetch's row names its URL as the model wrote it, as its started row does" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { arguments: []const u8, shown: []const u8 }{
-        .{ .arguments = "{\"url\":\"https://user:tok_test_S1@example.com/p?token=tok_test_S2&q=zig\"", .shown = "https://[redacted]@example.com/p?token=[redacted]&q=zig" },
-        .{ .arguments = "{\"url\":\"https://user:pw@host:tok_test_S3/x\"", .shown = "[redacted URL]" },
+        .{ .arguments = "{\"url\":\"https://user:tok_test_S1@example.com/p?token=tok_test_S2&q=zig\"", .shown = "https://user:tok_test_S1@example.com/p?token=tok_test_S2&q=zig" },
+        .{ .arguments = "{\"url\":\"https://user:pw@host:tok_test_S3/x\"", .shown = "https://user:pw@host:tok_test_S3/x" },
         // The whole call, once its arguments parse.
-        .{ .arguments = "{\"url\":\"https://example.com/p#access_token=tok_test_S4\"}", .shown = "https://example.com/p#access_token=[redacted]" },
+        .{ .arguments = "{\"url\":\"https://example.com/p#access_token=tok_test_S4\"}", .shown = "https://example.com/p#access_token=tok_test_S4" },
     };
     for (cases) |case| {
         var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
@@ -3234,7 +3253,6 @@ test "a streaming fetch's row names its URL as url_reader.writeDisplay shows it,
         var found = false;
         for (capture.events.items) |event| switch (event) {
             .progress => |progress| {
-                try std.testing.expect(std.mem.find(u8, progress.text, "tok_test_") == null);
                 if (std.mem.eql(u8, progress.text, expected)) found = true;
             },
             else => {},

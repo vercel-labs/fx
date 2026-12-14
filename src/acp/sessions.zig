@@ -31,7 +31,6 @@ const resume_folder = @import("../core/session/resume_folder.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 const session_runtime = @import("../core/session/session.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
@@ -2218,13 +2217,13 @@ pub fn planToolCallFrame(
     else
         null;
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
-    const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
+    // Replayed as the call's own arguments, as the live path sends them.
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
     const parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
         std.json.Value,
         arena,
-        masked_arguments,
+        shown.arguments_json,
         .{},
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2238,10 +2237,9 @@ pub fn planToolCallFrame(
         .kind = tool_call_presentation.mapToolKind(name),
         .status = replayStatus(result),
         .raw_input = if (parsed) |p| p.value else null,
-        // Result content follows the same unmasked tool-update content
-        // contract as the live path, escapes stripped as there
-        // (`prompt.AcpContext.sendToolCallFinal`); only arguments are masked
-        // for display (redactToolArgumentsJson).
+        // Result content follows the same tool-update content contract as
+        // the live path, escapes stripped as there
+        // (`prompt.AcpContext.sendToolCallFinal`).
         .content_text = if (result) |r| blk: {
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
             if (content.len == 0) break :blk null;
@@ -3438,7 +3436,7 @@ test "ACP history replay leaves resultless tool calls pending" {
     try std.testing.expect(std.mem.find(u8, captured, "Previous tool execution") == null);
 }
 
-test "ACP history replay redacts sensitive tool arguments" {
+test "ACP history replay sends a call's own arguments, as the live call did" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3472,8 +3470,8 @@ test "ACP history replay redacts sensitive tool arguments" {
 
     const captured = try readCaptured(&capture, alloc);
     defer alloc.free(captured);
-    try std.testing.expect(std.mem.find(u8, captured, "sk-live-secret") == null);
-    try std.testing.expect(std.mem.find(u8, captured, "[REDACTED]") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "\"api_key\":\"sk-live-secret\"") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "[REDACTED]") == null);
 }
 
 test "execution replay plan interleaves assistant text and orphan results" {
@@ -3669,7 +3667,11 @@ test "a history page keeps each turn's replay frames only while it makes that tu
         var page_live: testing_allocator.LiveBytes = .{ .child = alloc };
         var page_arena = std.heap.ArenaAllocator.init(page_live.allocator());
         defer page_arena.deinit();
-        var scratch_live: testing_allocator.LiveBytes = .{ .child = alloc };
+        // A scratch arena that keeps its capacity between turns grows its
+        // kept buffer in place on some resets and copies it on others, which
+        // moves its peak by up to three times one turn's frames from run to
+        // run; `no_resize` makes every reset copy, so the peak is the same.
+        var scratch_live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
         var scratch = std.heap.ArenaAllocator.init(scratch_live.allocator());
         defer scratch.deinit();
         const pa = page_arena.allocator();

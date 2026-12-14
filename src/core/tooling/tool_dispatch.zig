@@ -471,6 +471,13 @@ pub const LabelArgKind = enum {
     search,
 };
 
+/// Where a call's label is written. A person's own screen (the TUI, a
+/// permission prompt, an ACP client) shows the target as the call wrote it.
+/// An exit door (`fx ask` output, a log) shows a URL target as the URL rule
+/// does, hiding one it cannot read whole, so it fails closed
+/// (`tool_presentation.doorLabelValue`).
+pub const LabelDoor = enum { screen, exit };
+
 pub const PermissionTargetKind = core_permissions.PermissionTargetKind;
 
 pub const ExecutorKind = enum {

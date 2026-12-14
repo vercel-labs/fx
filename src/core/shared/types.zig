@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
+const url_reader = @import("url_reader.zig");
 const durable_model = @import("durable_model.zig");
 const provider_order = @import("provider_order.zig");
 const agent_steps = @import("../config/agent_steps.zig");
@@ -365,20 +366,13 @@ pub const ToolLifecycleEvent = union(enum) {
         reconciles_provisional_call_id: ?[]const u8,
         tool_name: []const u8,
         activity_kind: ToolActivityKind,
-        /// The call's arguments with secrets masked
-        /// (`execution_memory.redactToolArgumentsJson`): what a host sends
-        /// or shows.
+        /// The call's own arguments, as the model wrote them: screens show
+        /// them, and each exit door masks them at its writer.
         arguments_json: ?[]const u8 = null,
         /// Whether the call's own arguments read as a JSON object. When they
         /// do not, `arguments_json` holds the `{}` the runtime stood in for
         /// them, which no host shows as the call's arguments.
         argument_integrity: ToolArgumentIntegrity = .valid,
-        /// The call's own arguments when the masked copy differs from them,
-        /// else null. Only the terminal's transcript reads it, and keeps it
-        /// as the call's arguments, as its provisional row and a resumed
-        /// session do, so its rows name the command core's status line
-        /// names. Hosts never send it out of fx.
-        own_arguments_json: ?[]const u8 = null,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that
         /// title a call when it starts. Borrowed for this push only; copies
@@ -1444,9 +1438,17 @@ pub const WebFetchArtifactState = enum {
 
 pub const WebFetchCompletion = struct {
     pub const max_url_len: usize = 192;
+    /// The longest URL display `setUrl` masks; a longer one reads
+    /// `[redacted URL]` in `exitUrl`.
+    const max_exit_display_bytes: usize = 4096;
 
+    /// The final URL as written, cut to fit, for the person's own screen.
     url_buf: [max_url_len]u8 = @splat(0),
     url_len: u8 = 0,
+    /// The final URL as the URL rule shows it, for output that leaves the
+    /// screen, such as `fx ask --json`.
+    exit_url_buf: [max_url_len]u8 = @splat(0),
+    exit_url_len: u8 = 0,
     bytes: u64 = 0,
     status: u16 = 0,
     duration_ms: u64 = 0,
@@ -1457,10 +1459,23 @@ pub const WebFetchCompletion = struct {
         const n = @min(url_value.len, max_url_len);
         if (n > 0) @memcpy(self.url_buf[0..n], url_value[0..n]);
         self.url_len = @intCast(n);
+        // The whole URL is masked before the cut: a cut can drop the `@host`
+        // that makes the bytes before it a password, and a mask of the cut
+        // copy would then show them.
+        var display_buf: [max_exit_display_bytes]u8 = undefined;
+        var display: std.Io.Writer = .fixed(&display_buf);
+        const shown = if (url_reader.writeDisplay(&display, url_value)) display.buffered() else |_| url_reader.unreadable_text;
+        const kept = text_utils.utf8PrefixByBytes(shown, max_url_len);
+        @memcpy(self.exit_url_buf[0..kept.len], kept);
+        self.exit_url_len = @intCast(kept.len);
     }
 
     pub fn url(self: *const WebFetchCompletion) []const u8 {
         return self.url_buf[0..self.url_len];
+    }
+
+    pub fn exitUrl(self: *const WebFetchCompletion) []const u8 {
+        return self.exit_url_buf[0..self.exit_url_len];
     }
 };
 

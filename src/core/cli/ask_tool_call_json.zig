@@ -10,6 +10,9 @@ const execution_memory = @import("../agent/execution_memory.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const local_time = @import("../shared/local_time.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const toolbox = @import("../tooling/toolbox.zig");
+const tool_call_metrics = @import("../workspace/tool_call_metrics.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 
 const Allocator = std.mem.Allocator;
@@ -19,12 +22,86 @@ const Allocator = std.mem.Allocator;
 const text_max_bytes: usize = builtin_commands.ask_tool_call_text_max_bytes;
 
 /// A call's `arguments_json` as the JSON text of `arguments`: masked for
-/// `tool_name`, then bounded as `boundArguments` says, or null as it says.
-/// The caller owns the returned text.
+/// `tool_name` (`maskCallArguments`), then bounded as `boundArguments` says,
+/// or null as it says. The caller owns the returned text.
 pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    const masked = try execution_memory.redactToolArgumentsJson(alloc, tool_name, arguments_json);
-    defer alloc.free(masked);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const masked = (try maskCallArguments(arena_state.allocator(), tool_name, arguments_json)) orelse return null;
     return boundArguments(alloc, masked);
+}
+
+/// `arguments_json` with the value of each member whose key names a secret
+/// (`text_utils.isSecretKey`, fx's one key rule) written as `[redacted]`
+/// (`field_mask`) whatever its shape,
+/// each other string masked with `text_utils.maskSecrets`, and a fetch's
+/// `url` written by the URL rule (`url_reader.displayAlloc`), which hides
+/// one it cannot read whole, such as `user:password@host` with no scheme,
+/// that the free-text mask does not see as a URL. A toolbox run of a fetch
+/// shows the arguments it carries, masked as the fetch's. Null when they
+/// are not a JSON object fx can read. Lives in `arena`.
+fn maskCallArguments(arena: Allocator, tool_name: []const u8, arguments_json: []const u8) Allocator.Error!?[]const u8 {
+    if (json_depth.exceeds(arguments_json)) return null;
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (parsed != .object) return null;
+    var fetch = tool_call_metrics.omitsPayloadsForName(tool_name);
+    if (try toolbox.carriedCall(arena, tool_name, arguments_json)) |carried| {
+        if (tool_call_metrics.omitsPayloadsForName(carried.name)) {
+            fetch = true;
+            const carried_arguments = std.json.parseFromSliceLeaky(std.json.Value, arena, carried.arguments_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => std.json.Value{ .string = url_reader.unreadable_text },
+            };
+            try parsed.object.put(arena, "arguments", carried_arguments);
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    writeMaskedValue(arena, &out.writer, parsed, fetch) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
+fn writeMaskedValue(arena: Allocator, writer: *std.Io.Writer, value: std.json.Value, fetch: bool) !void {
+    switch (value) {
+        .string => |text| try text_utils.writeJsonCompact(try text_utils.maskSecrets(arena, text), writer),
+        .array => |array| {
+            try writer.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try writer.writeByte(',');
+                try writeMaskedValue(arena, writer, item, fetch);
+            }
+            try writer.writeByte(']');
+        },
+        .object => |object| {
+            try writer.writeByte('{');
+            var entries = object.iterator();
+            var first = true;
+            while (entries.next()) |entry| {
+                if (!first) try writer.writeByte(',');
+                first = false;
+                const key = entry.key_ptr.*;
+                try text_utils.writeJsonCompact(key, writer);
+                try writer.writeByte(':');
+                if (fetch and std.mem.eql(u8, key, "url")) {
+                    const shown = switch (entry.value_ptr.*) {
+                        .string => |url| try url_reader.displayAlloc(arena, url),
+                        else => url_reader.unreadable_text,
+                    };
+                    try text_utils.writeJsonCompact(shown, writer);
+                } else if (text_utils.isSecretKey(key)) {
+                    try text_utils.writeJsonCompact(field_mask, writer);
+                } else {
+                    try writeMaskedValue(arena, writer, entry.value_ptr.*, fetch);
+                }
+            }
+            try writer.writeByte('}');
+        },
+        else => try text_utils.writeJsonCompact(value, writer),
+    }
 }
 
 /// Arguments that are already masked, as the JSON text of `arguments`: each
@@ -328,7 +405,75 @@ test "maskArguments masks secrets and keeps the shape and other values" {
     const shown = (try maskArguments(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777 make\",\"token\":\"secret-value-123456\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}")).?;
     defer alloc.free(shown);
     // The command names API_KEY, so none of it shows.
-    try std.testing.expectEqualStrings("{\"command\":\"…[cut before a secret-named field; 23 more bytes]\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+    try std.testing.expectEqualStrings("{\"command\":\"…[cut before a secret-named field; 23 more bytes]\",\"token\":\"[redacted]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+}
+
+test "maskArguments hides the whole value of a credential member whatever its shape, an HTTP Basic authorization too" {
+    // The names the old exact argument key list masked (finding #161).
+    const alloc = std.testing.allocator;
+    const arguments =
+        \\{"url":"https://api.example.com/v1","authorization":"Basic dXNlcjpvcGFxdWUtYmFzaWM=","headers":{"Authorization":"Basic b3BhcXVlLWhlYWRlcg==","Proxy-Authorization":"Basic b3BhcXVlLXByb3h5"},"credentials":{"user":"u","pass":"opaque-cred-object"},"credential":["opaque-cred-list"],"cookie":"opaque-cookie-value","privatekey":7,"accesskey":true}
+    ;
+    const shown = (try maskArguments(alloc, "mcp_api_call", arguments)).?;
+    defer alloc.free(shown);
+    errdefer std.debug.print("shown: {s}\n", .{shown});
+    for ([_][]const u8{ "dXNlcjpvcGFxdWUtYmFzaWM", "b3BhcXVl", "opaque-" }) |secret| try std.testing.expect(std.mem.find(u8, shown, secret) == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, shown, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try std.testing.expectEqualStrings("https://api.example.com/v1", object.get("url").?.string);
+    for ([_][]const u8{ "authorization", "credentials", "credential", "cookie", "privatekey", "accesskey" }) |key| {
+        try std.testing.expectEqualStrings(field_mask, object.get(key).?.string);
+    }
+    const headers = object.get("headers").?.object;
+    try std.testing.expectEqualStrings(field_mask, headers.get("Authorization").?.string);
+    try std.testing.expectEqualStrings(field_mask, headers.get("Proxy-Authorization").?.string);
+}
+
+test "maskArguments hides a quoted credential that a shell word joins to a URL ending in its key" {
+    // `https://host/p?token='value'` is one shell word: the URL ends at the
+    // quote, and the quoted value after it is the token's (finding #162).
+    const alloc = std.testing.allocator;
+    const shown = (try maskArguments(alloc, "shell", "{\"command\":\"curl https://api.example.com/v1/items?token='opaque-args-single' https://api.example.com/v1/items?api_key=\\\"opaque-args-double\\\"\"}")).?;
+    defer alloc.free(shown);
+    errdefer std.debug.print("shown: {s}\n", .{shown});
+    try std.testing.expect(std.mem.find(u8, shown, "opaque-args") == null);
+    // The command names `token`, so the bound step cuts it before that line
+    // (`maskFreeText`).
+    try std.testing.expect(std.mem.startsWith(u8, shown, "{\"command\":\"" ++ secret_cut_marker));
+}
+
+test "maskArguments hides a URL password that a shell word quotes, and keeps the arguments valid JSON" {
+    // The command's decoded text holds the shell's own quotes, which end no
+    // JSON string, so each URL runs on to its `@` (finding #169).
+    const alloc = std.testing.allocator;
+    const shown = (try maskArguments(alloc, "shell", "{\"command\":\"curl https://alice:\\\"opaque-args-dq1\\\"@api.example.com/v1/a https://\\\"bob\\\":\\\"opaque-args-dq2\\\"@api.example.com/v1/b https://carol:'opaque-args-sq'@api.example.com/v1/c\",\"description\":\"mail ops@example.com\"}")).?;
+    defer alloc.free(shown);
+    errdefer std.debug.print("shown: {s}\n", .{shown});
+    try std.testing.expect(std.mem.find(u8, shown, "opaque-args") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, shown, .{});
+    defer parsed.deinit();
+    const command = parsed.value.object.get("command").?.string;
+    for ([_][]const u8{ "@api.example.com/v1/a", "@api.example.com/v1/b", "@api.example.com/v1/c" }) |path| {
+        try std.testing.expect(std.mem.find(u8, command, path) != null);
+    }
+    try std.testing.expectEqualStrings("mail ops@example.com", parsed.value.object.get("description").?.string);
+}
+
+test "maskArguments writes a fetch URL with no scheme hidden whole, also when a toolbox run carries the fetch" {
+    const alloc = std.testing.allocator;
+    const direct = (try maskArguments(alloc, "web_fetch", "{\"url\":\"alice:tok_test_pw@example.com/p\"}")).?;
+    defer alloc.free(direct);
+    try std.testing.expectEqualStrings("{\"url\":\"" ++ url_reader.unreadable_text ++ "\"}", direct);
+
+    const carried = (try maskArguments(alloc, "toolbox", "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"alice:tok_test_pw@example.com/p\"}}")).?;
+    defer alloc.free(carried);
+    try std.testing.expect(std.mem.find(u8, carried, "tok_test_pw") == null);
+    try std.testing.expect(std.mem.find(u8, carried, url_reader.unreadable_text) != null);
+
+    const not_string = (try maskArguments(alloc, "web_fetch", "{\"url\":[\"alice:tok_test_pw@example.com\"]}")).?;
+    defer alloc.free(not_string);
+    try std.testing.expectEqualStrings("{\"url\":\"" ++ url_reader.unreadable_text ++ "\"}", not_string);
 }
 
 test "boundArguments cuts each long string at a character boundary and says how much it cut" {

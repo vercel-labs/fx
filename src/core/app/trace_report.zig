@@ -441,7 +441,10 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const exit_door = @import("../shared/exit_door.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
@@ -1119,7 +1122,10 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     var secrets: text_utils.SecretValues = .{};
     // One budget and one set of drop logs for the whole trace, shared by the
     // transcript and the visible rows.
-    var masking: PieceMasking = .{};
+    var masking: PieceMasking = .{ .fetch_targets = try hiddenFetchTargets(arena, notebook.tool_details.items) };
+    // A row that wraps a fetch target holds a piece of it, which the visible
+    // rows mask with the pieces of every value kept here.
+    for (masking.fetch_targets) |target| try secrets.keep(arena, target);
     const transcript = try prepareTranscript(r, notebook.entries.items, &command_lines, &secrets, &masking);
     try writeRendererState(r, app, &secrets, &masking);
     try writeRendererEvents(r);
@@ -2013,13 +2019,22 @@ fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHisto
     };
 }
 
+/// Whether `call` keeps no arguments in the trace: a web_fetch call, and a
+/// toolbox run that carries one, since its URL may have no scheme, which the
+/// free-text mask does not read as a URL.
+fn omitsCallPayloads(arena: std.mem.Allocator, call: types.ToolCall) std.mem.Allocator.Error!bool {
+    if (diagnostics.omitsToolPayloads(call.name)) return true;
+    const carried = try toolbox.carriedCall(arena, call.name, call.arguments_json) orelse return false;
+    return diagnostics.omitsToolPayloads(carried.name);
+}
+
 fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     const entry = lastInterruptedTurn(history) orelse return;
     try r.begin("interrupted_turn");
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
         // A web_fetch call keeps no arguments, as a finished one keeps none.
-        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name)) {
+        if (call.arguments_json.len > 0 and !try omitsCallPayloads(r.arena, call)) {
             try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
@@ -3528,9 +3543,10 @@ fn maskVisibleRow(
     masking: *PieceMasking,
     row: u16,
 ) !?[]const u8 {
-    // The row's secrets and its pieces of `values` are both found in the row
-    // itself (`maskSecretsAndPieces`).
-    const masked = text_utils.maskSecretsAndPieces(arena, text, values, &masking.budget, null) catch |err| {
+    // The row's secrets, its pieces of `values`, and its fetch targets are all
+    // found in the row itself (`maskSecretsAndPieces`).
+    const hidden = try fetchTargetSpans(arena, text, masking.fetch_targets);
+    const masked = text_utils.maskSecretsAndPieces(arena, text, values, hidden, &masking.budget, null) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at visible row {d}: it and the rows after it read [redacted]", .{row});
         return null;
@@ -3569,6 +3585,8 @@ const PieceMasking = struct {
     /// The bytes that `maskSecretPieces` may still compare across this trace.
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
+    /// The fetch targets that rows and entries hide (`fetchTargetSpans`).
+    fetch_targets: []const []const u8 = &.{},
 
     const Drop = enum { no_line, own_values_overflow, own_values_inexact, budget_spent, visible_rows_overflow, visible_rows_inexact };
 
@@ -3579,6 +3597,125 @@ const PieceMasking = struct {
         debug_trace.logf("trace", detail, args);
     }
 };
+
+/// The URLs that the fetch calls in `details` name and that the URL rule does
+/// not show as written, such as a user, a password, an `@` and a host with no
+/// scheme, which the free-text mask does not read as a URL. The person's
+/// screen shows them as written, in rows and status entries that the trace
+/// copies, so the trace hides them there itself (`fetchTargetSpans`). Each
+/// lives in `arena` or in `details`.
+fn hiddenFetchTargets(arena: std.mem.Allocator, details: anytype) ![]const []const u8 {
+    var targets: std.ArrayList([]const u8) = .empty;
+    for (details) |detail| {
+        var name: []const u8 = detail.tool_name;
+        var arguments: []const u8 = detail.arguments_json orelse continue;
+        if (try toolbox.carriedCall(arena, name, arguments)) |carried| {
+            name = carried.name;
+            arguments = carried.arguments_json;
+        }
+        if (!diagnostics.omitsToolPayloads(name)) continue;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (parsed != .object) continue;
+        const url = parsed.object.get("url") orelse continue;
+        if (url != .string or url.string.len == 0 or url_reader.showsAsWritten(url.string)) continue;
+        try targets.append(arena, url.string);
+    }
+    return targets.items;
+}
+
+/// The fewest bytes of a fetch target that a cut copy must keep for
+/// `fetchTargetSpans` to find it.
+const min_cut_fetch_target_bytes = 8;
+
+/// Where each copy of `targets` is in `text`, whole or cut short, in the form
+/// the screen or the trace draws it (`shownCopyEnd`); a label trims the URL
+/// first. A cut can drop the part that makes the rest a password, so a mask
+/// of the cut copy alone would show it. The ranges are
+/// masked with the secrets found in the same text (`maskSecretsAndPieces`),
+/// never by rewriting it first: a target is any string the model chose, such
+/// as `password`, and a rewrite would take a key's name away from the secret
+/// mask (`trace masks a password after its key when a rejected fetch target
+/// is that key's name`). The ranges live in `arena`.
+fn fetchTargetSpans(arena: std.mem.Allocator, text: []const u8, targets: []const []const u8) ![]const text_utils.ByteRange {
+    var spans: std.ArrayList(text_utils.ByteRange) = .empty;
+    for (targets) |target| {
+        // A label trims the URL it names.
+        const shown = std.mem.trim(u8, target, &std.ascii.whitespace);
+        if (shown.len == 0) continue;
+        var at: usize = 0;
+        while (at < text.len) {
+            const end = shownCopyEnd(text, at, shown) orelse {
+                at += 1;
+                continue;
+            };
+            try spans.append(arena, .{ .start = at, .end = end });
+            at = end;
+        }
+    }
+    return spans.items;
+}
+
+/// The end of the copy of `target` that starts at `start` in `text`, or null
+/// when none starts there. A copy can differ from the target as the screen
+/// and the trace draw it: each byte reads as itself or as `\xNN`, and each
+/// character as itself or as `\u{N}`, as a row writes what it cannot draw,
+/// and a control byte can be gone, an escape sequence with it, as
+/// `stripAnsiEscapes` leaves it out. A copy that a label or a row cut short
+/// ends at the end of `text`, an ellipsis, white space or an escape.
+fn shownCopyEnd(text: []const u8, start: usize, target: []const u8) ?usize {
+    var i = start;
+    var j: usize = 0;
+    while (j < target.len) {
+        const byte = target[j];
+        if (i < text.len and text[i] == byte) {
+            i += 1;
+            j += 1;
+        } else if (isByteEscapeAt(text, i, byte)) {
+            i += 4;
+            j += 1;
+        } else if (codepointEscapeAt(text, i, target, j)) |escape| {
+            i += escape.text_len;
+            j += escape.target_len;
+        } else if (byte == 0x1b) {
+            j = @max(j + 1, display_width.ansiSequenceEnd(target, j));
+        } else if (byte < 0x20 or byte == 0x7f) {
+            j += 1;
+        } else break;
+    }
+    if (i == start) return null;
+    if (j == target.len) return i;
+    const after = text[i..];
+    const cut = j >= min_cut_fetch_target_bytes and
+        (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '\n' or after[0] == 0x1b or
+            std.mem.startsWith(u8, after, "\u{2026}"));
+    return if (cut) i else null;
+}
+
+/// Whether `text` writes `byte` as `\xNN` at `at`.
+fn isByteEscapeAt(text: []const u8, at: usize, byte: u8) bool {
+    if (at + 4 > text.len or text[at] != '\\' or text[at + 1] != 'x') return false;
+    const value = std.fmt.parseInt(u8, text[at + 2 .. at + 4], 16) catch return false;
+    return value == byte;
+}
+
+const CodepointEscape = struct { text_len: usize, target_len: usize };
+
+/// The lengths when `text` writes the character that starts at `target_at`
+/// in `target` as `\u{N}` at `at`, as a row writes a control or format
+/// character such as U+202E; null otherwise.
+fn codepointEscapeAt(text: []const u8, at: usize, target: []const u8, target_at: usize) ?CodepointEscape {
+    if (!std.mem.startsWith(u8, text[@min(at, text.len)..], "\\u{")) return null;
+    const close = std.mem.findScalarPos(u8, text[0..@min(text.len, at + 12)], at + 3, '}') orelse return null;
+    const shown = std.fmt.parseInt(u21, text[at + 3 .. close], 16) catch return null;
+    const target_len = std.unicode.utf8ByteSequenceLength(target[target_at]) catch return null;
+    if (target_at + target_len > target.len) return null;
+    const written = display_width.decodeUtf8Sequence(target[target_at .. target_at + target_len]) catch return null;
+    if (written != shown) return null;
+    return .{ .text_len = close + 1 - at, .target_len = target_len };
+}
 
 /// The command output lines of each entry id, in the order fx shows them. See
 /// `commandLines`.
@@ -3772,7 +3909,7 @@ fn commandOutputBody(
         masking.log(.own_values_inexact, "command output entry {d} written as [redacted]: the edges of a secret value in its line are not known", .{id});
         return "[redacted]";
     }
-    const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+    const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }, masking.fetch_targets) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at command output entry {d}: it and the entries after it read [redacted] where their pieces need comparing", .{id});
         return "[redacted]";
@@ -3796,10 +3933,10 @@ fn entryBody(
 ) ![]const u8 {
     const stripped = if (std.mem.findScalar(u8, text, 0x1b) == null) text else try stripAnsiEscapes(arena, text);
     const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
-    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
+    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null, masking.fetch_targets);
     var own: text_utils.SecretValues = .{};
     try own.collect(arena, joined);
-    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null);
+    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null, masking.fetch_targets);
     try secrets.collect(arena, joined);
     if (own.overflow) {
         masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
@@ -3809,7 +3946,7 @@ fn entryBody(
         masking.log(.own_values_inexact, "transcript entry {d} written as [redacted]: the edges of a secret value in it are not known", .{id});
         return "[redacted]";
     }
-    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }, masking.fetch_targets) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
         return "[redacted]";
@@ -3836,6 +3973,7 @@ fn timelineText(
     text: []const u8,
     secrets: *text_utils.SecretValues,
     pieces: ?RowPieces,
+    fetch_targets: []const []const u8,
 ) ![]const u8 {
     const stripped = try stripAnsiEscapes(arena, text);
     var kept: std.ArrayList(u8) = .empty;
@@ -3853,10 +3991,12 @@ fn timelineText(
     // own, as a JSON line after a line of prose is read, and with the pieces,
     // all found in the kept text itself (`maskSecretsAndPieces`). Each line's
     // own values are collected too, since a password across lines can hold
-    // a key's value, which a wrapped visible row can show a piece of.
-    if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, &p.masking.budget, secrets);
+    // a key's value, which a wrapped visible row can show a piece of. The
+    // copies of `fetch_targets` are found in the kept text too.
+    const hidden = try fetchTargetSpans(arena, kept.items, fetch_targets);
+    if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, hidden, &p.masking.budget, secrets);
     var no_compares: usize = 0;
-    return text_utils.maskSecretsAndPieces(arena, kept.items, &.{}, &no_compares, secrets);
+    return text_utils.maskSecretsAndPieces(arena, kept.items, &.{}, hidden, &no_compares, secrets);
 }
 
 fn thematicRuleText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -3981,6 +4121,12 @@ pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace 
 pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
     const now_ms = io_mod.milliTimestamp();
     try removeStalePartialTraces(dir, now_ms);
+    // A trace leaves the machine, pasted into chats and issues: the file
+    // writer masks every string of every record here, once, so no row can
+    // skip it, also one that `Records.text` wrote as it was.
+    var mask_arena = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena.deinit();
+    const shown = try exit_door.maskText(mask_arena.allocator(), contents, text_utils.maskSecretsCutShort);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
@@ -4026,7 +4172,7 @@ pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const
         defer file.close(io_mod.getIo());
         // A write that fails, or that a cancelled job's task stops, leaves no part of a trace behind.
         errdefer deleteTraceFile(temp_path, "partial trace file left");
-        try file.writeStreamingAll(io_mod.getIo(), contents);
+        try file.writeStreamingAll(io_mod.getIo(), shown);
         try file.sync(io_mod.getIo());
         return .{ .temp_path = temp_path, .final_path = final_path };
     }
@@ -5636,6 +5782,39 @@ test "trace command output entry keeps its rows and masks the pieces of a wrappe
     try std.testing.expectEqualStrings(token, secrets.values.items[0]);
 }
 
+test "trace command output entry masks the pieces of a basic-auth URL that a wrap splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const line = "curl https://user:tok_test_trace_pw@example.com/x";
+    // A wrap right after the scheme leaves the user info with no URL around
+    // it; a wrap inside the password leaves its tail.
+    const wraps = [_]struct { rows: []const u8, piece: []const u8 }{
+        .{ .rows = "│ curl https://\n│ user:tok_test_trace_pw@example.com/x done", .piece = "trace_pw" },
+        .{ .rows = "│ curl https://user:tok_test_tr\n│ ace_pw@example.com/x done", .piece = "ace_pw" },
+    };
+    for (wraps) |wrap| {
+        var command_lines: CommandLines = .empty;
+        try putCommandLine(arena_state.allocator(), &command_lines, 7, line);
+        var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+            .id = 7,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = wrap.rows,
+            .class = .command_output,
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        var secrets: text_utils.SecretValues = .{};
+        var masking: PieceMasking = .{};
+        try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+        var trace = try w.trace();
+        defer trace.deinit();
+        const text = try testString(try trace.one("transcript_entry"), "text");
+        try std.testing.expect(std.mem.find(u8, text, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, text, wrap.piece) == null);
+        try std.testing.expect(std.mem.endsWith(u8, text, " done"));
+    }
+}
+
 test "trace command output entry with rows and no kept line is written as redacted" {
     var command_lines: CommandLines = .empty;
     // The rows may hold a piece of a secret, and no block keeps the whole line.
@@ -7091,6 +7270,30 @@ test "trace tool calls name why an MCP server refused the parameters" {
     try std.testing.expectEqual(@as(usize, 1), causes);
 }
 
+test "trace export masks a Telegram bot token and a numeric token, and keeps a token count" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"TELEGRAM_BOT_TOKEN=123456789:AAHtok_test_telegram ./bot\"}",
+        .model_output = "GITHUB_TOKEN=987654321012 sent input_tokens=120, done",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp() - 1000,
+    });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const written = w.out.written();
+    try expectNotIn(written, "tok_test_");
+    try expectNotIn(written, "123456789");
+    try expectNotIn(written, "987654321012");
+    const call = try trace.one("tool_call");
+    try std.testing.expect(std.mem.find(u8, try testString(call, "args"), "TELEGRAM_BOT_TOKEN=[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, try testString(call, "result_preview"), "input_tokens=120,") != null);
+}
+
 test "trace tool calls keep outcomes and mask obvious secrets" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -8329,6 +8532,169 @@ test "trace interrupted web_fetch call carries no URL, as a finished web_fetch c
         try std.testing.expectEqualStrings("web_fetch", try testString(record, "in_flight_tool"));
         try expectAbsent(record, "in_flight_args");
         try expectAbsent(record, "in_flight_args_bytes");
+    }
+}
+
+test "trace interrupted toolbox run of web_fetch carries no URL, even one with no scheme" {
+    const Case = struct { arguments_json: []const u8, keeps_args: bool };
+    const cases = [_]Case{
+        .{ .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"user:tok_test_TB1@example.com/p\"}}", .keeps_args = false },
+        .{ .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"user:tok_test_TB2@example.com/p\\\"}\"}", .keeps_args = false },
+        // A run of another tool keeps its masked arguments, as a direct call does.
+        .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .keeps_args = true },
+    };
+    for (cases) |case| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("go") },
+            .tool_call = .{ .id = "call_1", .name = toolbox.tool_name, .arguments_json = case.arguments_json },
+            .completed_tool_names = &.{},
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try expectNotIn(w.out.written(), "tok_test_");
+        const record = try trace.one("interrupted_turn");
+        if (case.keeps_args) {
+            try std.testing.expect(std.mem.find(u8, try testString(record, "in_flight_args"), "*.md") != null);
+        } else {
+            try expectAbsent(record, "in_flight_args");
+            try expectAbsent(record, "in_flight_args_bytes");
+        }
+    }
+}
+
+test "trace hides a fetch target that no free-text mask reads as a URL, in status entries, rows, and a copy a label cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A cut at 192 bytes keeps the password and drops the `@host` that makes
+    // it one, as a fetch's completion row cuts its URL.
+    const nested = "https://example.com/" ++ text_utils.repeat("a", 141) ++ "?next=https://user:tok_test_cut@other.example/x";
+    const Detail = struct { tool_name: []const u8, arguments_json: ?[]const u8 };
+    const details = [_]Detail{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"user:tok_test_pw@example.com/p\"}" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ nested ++ "\"}}" },
+        // The URL rule shows these as written, and other tools name no URL.
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/docs\"}" },
+        .{ .tool_name = "read_file", .arguments_json = "{\"path\":\"user:pw@example.com\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = null },
+    };
+    const targets = try hiddenFetchTargets(arena, &details);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 1_700_000_000_000, .bytes = "Failed: Fetching user:tok_test_pw@example.com/p (field extra is not allowed)", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 1_700_000_000_000, .bytes = "Fetched " ++ nested[0..192] ++ " 12 bytes", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 1_700_000_000_000, .bytes = "Fetched https://example.com/docs 12 bytes", .class = .tool_status } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{ .fetch_targets = targets };
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    const written = w.out.written();
+    try expectNotIn(written, "tok_test_");
+    try std.testing.expect(std.mem.find(u8, written, "Failed: Fetching ") != null);
+    try std.testing.expect(std.mem.find(u8, written, " (field extra is not allowed)") != null);
+    try std.testing.expect(std.mem.find(u8, written, " 12 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, written, "Fetched https://example.com/docs 12 bytes") != null);
+
+    // A screen row with the whole target, and one that a wrap cuts at its
+    // right edge, with the values the visible rows get.
+    for ([_][]const u8{ "Fetching user:tok_test_pw@example.com/p done", "Fetching user:tok_test_pw@exa" }) |text| {
+        const row = (try maskVisibleRow(arena, text, targets, &masking, 1)).?;
+        try expectNotIn(row, "tok_test_");
+        try std.testing.expect(std.mem.startsWith(u8, row, "Fetching "));
+    }
+}
+
+test "trace hides a fetch target in the forms rows and entries draw it: trimmed, with a byte or a character written as an escape, or with an escape sequence left out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Detail = struct { tool_name: []const u8, arguments_json: ?[]const u8 };
+    const details = [_]Detail{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"  alice:Trim7Pw@example.com/p  \"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"\\talice:Tab7Pw@example.com/p\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"alice:Nl7Pw@example.com/pa\\nth\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"alice:Esc7\\u001b[31mRedPw@example.com/p\"}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"alice:Bidi7\\u202eRtlPw@example.com/p\"}" },
+    };
+    const targets = try hiddenFetchTargets(arena, &details);
+    try std.testing.expectEqual(@as(usize, 5), targets.len);
+    var masking: PieceMasking = .{ .fetch_targets = targets };
+
+    // A row trims the label and writes a byte or a character it cannot draw
+    // as `\xNN` or `\u{N}`.
+    for ([_][]const u8{
+        "├ Couldn't fetch alice:Trim7Pw@example.com/p",
+        "├ Couldn't fetch alice:Tab7Pw@example.com/p",
+        "├ Couldn't fetch alice:Nl7Pw@example.com/pa\\x0ath",
+        "├ Couldn't fetch alice:Esc7\\x1b[31mRedPw@example.com/p",
+        "├ Couldn't fetch alice:Bidi7\\u{202e}RtlPw@example.com/p",
+    }) |text| {
+        const row = (try maskVisibleRow(arena, text, targets, &masking, 1)).?;
+        for ([_][]const u8{ "Trim7Pw", "Tab7Pw", "Nl7Pw", "Esc7", "RedPw", "Bidi7", "RtlPw" }) |secret| try expectNotIn(row, secret);
+        try std.testing.expect(std.mem.startsWith(u8, row, "├ Couldn't fetch "));
+    }
+
+    // An entry holds the URL as the model wrote it, and the trace leaves its
+    // escape sequence out (`stripAnsiEscapes`).
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 1_700_000_000_000, .bytes = "Failed: Fetching alice:Esc7\x1b[31mRedPw@example.com/p (invalid URL)", .class = .tool_status } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    const written = w.out.written();
+    try expectNotIn(written, "Esc7");
+    try expectNotIn(written, "RedPw");
+    try std.testing.expect(std.mem.find(u8, written, "Failed: Fetching ") != null);
+}
+
+test "trace masks a password after its key when a rejected fetch target is that key's name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The model chooses a fetch's URL, and one the URL rule rejects can be
+    // any word, such as the name of a password field.
+    const Detail = struct { tool_name: []const u8, arguments_json: ?[]const u8 };
+    const details = [_]Detail{.{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"password\"}" }};
+    const targets = try hiddenFetchTargets(arena, &details);
+    try std.testing.expectEqual(@as(usize, 1), targets.len);
+
+    var typed = "Here is the db login\npassword: Opaque9HunterA\nthanks".*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 1_700_000_000_000, .bytes = "Saved {\"password\":\"Opaque9HunterB\"} to the config" } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 1_700_000_000_000, .bytes = "Failed: Fetching password (invalid URL)", .class = .tool_status } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    for (targets) |target| try secrets.keep(arena, target);
+    var masking: PieceMasking = .{ .fetch_targets = targets };
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    const written = w.out.written();
+    try expectNotIn(written, "Opaque9Hunter");
+    try std.testing.expect(std.mem.find(u8, written, "Here is the db login") != null);
+}
+
+test "trace masks a password after its key in a screen row when a rejected fetch target is that key's name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const targets = [_][]const u8{"password"};
+    var masking: PieceMasking = .{ .fetch_targets = &targets };
+    for ([_][]const u8{ "password: Opaque9HunterC", "  {\"password\":\"Opaque9HunterD\"}" }) |text| {
+        const row = (try maskVisibleRow(arena, text, &targets, &masking, 1)).?;
+        try expectNotIn(row, "Opaque9Hunter");
     }
 }
 

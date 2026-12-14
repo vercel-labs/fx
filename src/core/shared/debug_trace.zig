@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
+const text_utils = @import("text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -810,9 +811,17 @@ const TraceLine = struct {
     noinline fn end(line: *TraceLine) void {
         defer line.out.deinit();
         if (line.failed) return;
+        // A trace leaves the machine in bug reports, so every line goes
+        // through the free text door here, once, whatever wrote it. The
+        // door allocates nothing and logs nothing, so it never writes a
+        // trace line of its own. A line it cannot mask is dropped.
+        const raw = line.out.written();
+        const masked_buffer = std.heap.c_allocator.alloc(u8, @min(raw.len * 2 + 64, max_trace_line_bytes)) catch return;
+        defer std.heap.c_allocator.free(masked_buffer);
+        const masked = text_utils.maskSecretsInto(masked_buffer, raw);
         var safe: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
         defer safe.deinit();
-        writeTerminalSafeTraceLine(&safe.writer, line.out.written()) catch return;
+        writeTerminalSafeTraceLine(&safe.writer, masked) catch return;
         safe.writer.writeByte('\n') catch return;
         writeLine(safe.written());
     }
@@ -1203,6 +1212,36 @@ test "trace logger writes configured file" {
     const trace = try readFileForTest(alloc, path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "[test] hello 42") != null);
+}
+
+test "a trace line that a caller wrote with a raw secret is written masked" {
+    // The caller masks nothing: the line's own write is the door (`TraceLine.end`).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+    logf("test", "fetch url={s} env={s} input_tokens={d}", .{
+        "https://tok_test_user:tok_test_pass@example.com/path",
+        "GITHUB_TOKEN=tok_test_github_value",
+        120,
+    });
+    eventf("test", "sent", .{}, "header={s}", .{"Authorization: Bearer tok_test_bearer_value"});
+
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] fetch url=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "[test] event=sent header=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "tok_test_") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "GITHUB_TOKEN=[redacted]") != null);
+    // A count is no secret, so it stays.
+    try std.testing.expect(std.mem.find(u8, trace, "input_tokens=120") != null);
 }
 
 test "trace logger filters scopes and writes structured events" {

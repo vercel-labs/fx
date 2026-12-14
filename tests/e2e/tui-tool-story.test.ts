@@ -3,7 +3,7 @@
 // repeat one task, a reason line under a failed call, and a recap on the turn
 // summary.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -31,6 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { writtenBytesHolding } from "./tape-writes";
+import { latestTraceReportPath, readTraceReport } from "./trace-report";
 
 const TIMEOUT = 90_000;
 
@@ -3485,7 +3486,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-3024: a fetch's row and Ctrl+O lines show its URL as the one URL reader shows it, live and after a resume",
+  "a fetch's row and Ctrl+O lines show its URL as the model wrote it, live and after a resume: only the exit doors mask",
   async () => {
     const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
     roots.push(root);
@@ -3538,55 +3539,53 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
+    // A row names a page and its host; a URL it cannot read shows as written.
     const rows = [
       "Denied p · example.com",
       "Denied cb · example.com",
-      "Denied [redacted] · example.com",
+      `Denied ghp_tok_test_${"A".repeat(27)} · example.com`,
       "Couldn't fetch p · docs.example.org",
-      "Couldn't fetch [redacted URL]",
+      `Couldn't fetch ${unreadableUrl}`,
       "Denied n · example.com",
       "Denied s · example.com",
       "Denied q · example.com",
     ];
-    // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
+    // The person's own screen: each Ctrl+O line shows the whole URL as the model wrote it.
     const fullLines = [
-      "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
-      "Denied https://example.com/cb#access_token=[redacted]&state=x",
-      "Denied https://example.com/v1/[redacted]",
-      "Couldn't fetch https://[redacted]@docs.example.org/p",
-      "Couldn't fetch [redacted URL]",
-      "Denied https://example.com/n?next=https://[redacted]@other.com/x",
-      "Denied https://example.com/s?a=[redacted]",
-      "Denied https://example.com/q?next=https://[redacted]@other.com/x",
-      "Denied https://example.com/r/[redacted]",
+      `Denied ${deniedUrl}`,
+      `Denied ${fragmentUrl}`,
+      `Denied ${pathTokenUrl}`,
+      `Couldn't fetch ${failedUrl}`,
+      `Couldn't fetch ${unreadableUrl}`,
+      `Denied ${nestedUrl}`,
+      `Denied ${semicolonUrl}`,
+      `Denied ${ampersandUrl}`,
+      `Denied ${pathCommaUrl}`,
+      'url: ["https://user:pw@host:tok_test_NONSTR1/x"]',
+      'url: {"u":"https://user:pw@host:tok_test_NONSTR2/x"}',
     ];
-    const expectNoToken = (screen: string, lines: string[]) => {
-      if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
+    const expectShown = (screen: string, lines: string[]) => {
+      if (screen.includes("[redacted")) throw new Error(`the screen masks a URL:\n${screen}`);
       for (const line of lines) expect(screen).toContain(line);
     };
-    // Both calls whose url is not a string show that url as unreadable in Ctrl+O.
-    const expectFull = (screen: string) => {
-      expectNoToken(screen, fullLines);
-      expect(screen.split("url: [redacted URL]").length - 1).toBe(2);
-    };
-    expectNoToken(await session.captureFullScrollback(), rows);
+    expectShown(await session.captureFullScrollback(), rows);
     await session.sendKeys("C-o");
-    expectFull(await session.waitForText("esc close", TIMEOUT));
+    expectShown(await session.waitForText("esc close", TIMEOUT), fullLines);
     // The model gets its own calls back as it sent them.
     expect(gateway.requests[1]!.body).toContain(deniedUrl);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
     const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
-    expectNoToken(lines.join("\n"), rows);
+    expectShown(lines.join("\n"), rows);
     await resumed.sendKeys("C-o");
-    expectFull(await resumed.waitForText("esc close", TIMEOUT));
+    expectShown(await resumed.waitForText("esc close", TIMEOUT), fullLines);
   },
   TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-3556: Ctrl+O hides a url nested in a fetch's other arguments, its own or a toolbox run's, as ACP does, live and after a resume",
+  "Ctrl+O shows a url nested in a fetch's other arguments, its own or a toolbox run's, as the model wrote it, live and after a resume",
   async () => {
     const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
     roots.push(root);
@@ -3618,26 +3617,148 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
-    const expectHidden = (screen: string) => {
-      if (screen.includes("tok_test_") || screen.includes("user:pw")) throw new Error(`the screen shows a nested URL's secret:\n${screen}`);
-    };
-    // Every call's top-level URL stays readable, and each nested url shows as ACP shows it.
+    // The person's own screen: every nested url shows as the model wrote it, as ACP sends it.
     // A toolbox run of web_fetch reads as a direct call of it (`toolbox.shownBuiltinRun`).
     const expectFull = (screen: string) => {
-      expectHidden(screen);
+      if (screen.includes("[redacted")) throw new Error(`the screen masks a nested URL:\n${screen}`);
       expect(screen).toContain(`Couldn't fetch ${url}`);
-      expect(screen.split(`extra: {"url":"[redacted URL]"}`).length - 1).toBe(5);
+      for (const marker of ["tok_test_E1", "tok_test_E2", "tok_test_E4"]) expect(screen).toContain(marker);
+      // The escaped one, its own and a toolbox run's.
+      expect(screen.split("https://user:pw@host:tok_test_E3/x").length - 1).toBe(2);
     };
-    expectHidden(await session.captureFullScrollback());
     await session.sendKeys("C-o");
     expectFull(await session.waitForText("esc close", TIMEOUT));
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
-    expectHidden(lines.join("\n"));
+    const { resumed } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the screen and Ctrl+O show a fetch URL with no scheme as the model wrote it, valid or refused by validation",
+  async () => {
+    // fx ask's output hides such a URL whole (ask-presentation.test.ts); the person's own screen shows it.
+    const root = createStoryRoot();
+    roots.push(root);
+    const finalText = "SCHEMELESS_SCREEN_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "sl_valid", toolName: "web_fetch", input: { url: "user:tok_test_SL1@example.com/p" } },
+        { type: "tool-call", toolCallId: "sl_rejected", toolName: "web_fetch", input: { url: "user:tok_test_SL2@example.com/p", extra: 1 } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width: 160, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    const screen = await session.captureFullScrollback();
+    if (screen.includes("[redacted")) throw new Error(`the screen masks a fetch URL:\n${screen}`);
+    expect(screen).toContain("user:tok_test_SL1@example.com/p");
+    await session.sendKeys("C-o");
+    const full = await session.waitForText("esc close", TIMEOUT);
+    if (full.includes("[redacted")) throw new Error(`Ctrl+O masks a fetch URL:\n${full}`);
+    expect(full).toContain("user:tok_test_SL1@example.com/p");
+    expect(full).toContain("user:tok_test_SL2@example.com/p");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trace keeps no password of a refused fetch URL with no scheme, also one with space around it or a control byte in it",
+  async () => {
+    // The rows draw such a target trimmed, with a control byte written as \xNN, and /trace strips an escape
+    // sequence from an entry, so /trace finds each target in the form the row or entry holds (finding #137).
+    const root = createStoryRoot();
+    roots.push(root);
+    const clipboardBin = join(root.root, "clipboard-bin");
+    mkdirSync(clipboardBin);
+    writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(clipboardBin, "osascript"), 0o755);
+    const finalText = "SCHEMELESS_TRACE_FORMS_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "tf_spaced", toolName: "web_fetch", input: { url: "  user:tok_test_TF1@example.com/p  ", extra: 1 } },
+        { type: "tool-call", toolCallId: "tf_bell", toolName: "web_fetch", input: { url: "user:tok_test_TF2\u0007tok_test_TF2B@example.com/p" } },
+        { type: "tool-call", toolCallId: "tf_escape", toolName: "web_fetch", input: { url: "user:tok_test_TF3\u001b[31mtok_test_TF3B@example.com/p" } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const env = { ...storyEnv(root, gateway), PATH: `${clipboardBin}:${process.env.PATH}`, TMPDIR: root.root };
+    const session = await TmuxSession.create({ cwd: root.workspace, env, width: 160, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // The person's own screen shows the targets as the model wrote them.
+    expect(await session.captureFullScrollback()).toContain("user:tok_test_TF1@example.com/p");
+    await session.sendText("/trace");
+    await session.waitForText("Trace saved at", TIMEOUT);
+    const report = readTraceReport(latestTraceReportPath(root.root));
+    expect(report.records.at(-1)?.type).toBe("end");
+    if (report.text.includes("tok_test_TF")) {
+      const leaks = report.text.split("\n").filter((line) => line.includes("tok_test_TF"));
+      throw new Error(`the trace keeps a fetch password:\n${leaks.join("\n")}`);
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test(
+  "/trace keeps no password of a refused fetch target with no scheme that a status entry holds, with a path, with none, or unreadable",
+  async () => {
+    // A refused fetch's status entry keeps the target as written, and /trace writes entries through the free-text
+    // mask, which reads no URL without a scheme. Opaque passwords, since a password shaped like a token hides by
+    // its shape alone (finding #137).
+    const root = createStoryRoot();
+    roots.push(root);
+    const clipboardBin = join(root.root, "clipboard-bin");
+    mkdirSync(clipboardBin);
+    writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(clipboardBin, "osascript"), 0o755);
+    const passwords = ["plainpassalpha", "plainpassbravo", "plainpasscharlie"];
+    const finalText = "SCHEMELESS_STATUS_ENTRY_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "tf_path", toolName: "web_fetch", input: { url: "alice:plainpassalpha@example.com/p" } },
+        { type: "tool-call", toolCallId: "tf_nopath", toolName: "web_fetch", input: { url: "bob:plainpassbravo@example.com" } },
+        { type: "tool-call", toolCallId: "tf_unreadable", toolName: "web_fetch", input: { url: "carol:plainpasscharlie@[example.com/p" } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const env = { ...storyEnv(root, gateway), PATH: `${clipboardBin}:${process.env.PATH}`, TMPDIR: root.root };
+    const session = await TmuxSession.create({ cwd: root.workspace, env, width: 160, height: 60 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // The person's own screen shows the targets as the model wrote them.
+    expect(await session.captureFullScrollback()).toContain("alice:plainpassalpha@example.com/p");
+    await session.sendText("/trace");
+    await session.waitForText("Trace saved at", TIMEOUT);
+    const report = readTraceReport(latestTraceReportPath(root.root));
+    expect(report.records.at(-1)?.type).toBe("end");
+    // Each refused fetch's status entry reaches the trace, with its target hidden.
+    const hiddenTargets = report.records.filter(
+      (record) => record.type === "transcript_entry" && typeof record.text === "string" && record.text.includes("Failed [redacted]"),
+    );
+    expect(hiddenTargets).toHaveLength(3);
+    const leaks = report.text.split("\n").filter((line) => passwords.some((password) => line.includes(password)));
+    if (leaks.length > 0) throw new Error(`the trace keeps a fetch password:\n${leaks.join("\n")}`);
   },
   TIMEOUT * 2,
 );

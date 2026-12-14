@@ -91,6 +91,7 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_usage = @import("../subagent/usage_ledger.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const exit_door = @import("../shared/exit_door.zig");
 const local_time = @import("../shared/local_time.zig");
 const ask_tool_call_json = @import("ask_tool_call_json.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -966,6 +967,12 @@ const AskContext = struct {
     /// line of its own then. Atomic: tool progress, command output, and the
     /// MCP bridge write stderr from other tasks while the answer streams.
     answer_line_open: std.atomic.Value(bool) = .init(false),
+    /// The raw answer's text since its last line break. stdout masks each
+    /// write (`writeRealStdout`), and a model streams a URL in many pieces,
+    /// so the answer goes out a whole line at a time, and the rest at the
+    /// turn's end (`flushAnswer`). Guarded by `answer_mutex`.
+    answer_pending: std.ArrayList(u8) = .empty,
+    answer_mutex: std.Io.Mutex = .init,
     /// fx's own text on stderr left its line open. Atomic for the same
     /// writers as `answer_line_open`.
     stderr_line_open: std.atomic.Value(bool) = .init(false),
@@ -975,6 +982,12 @@ const AskContext = struct {
     /// the command's worker task writes its output while the agent thread
     /// ends commands.
     command_output_line_open: bool = false,
+    /// A command's output since its last line break, not yet written.
+    /// stderr masks each write (`writeRealStderr`), and a command can write
+    /// a URL in two pieces, so its output goes out a whole line at a time,
+    /// all of it at `max_held_command_output_bytes`, and the rest when the
+    /// command ends (`flushCommandOutput`). Guarded by `command_output_mutex`.
+    command_output_held: std.ArrayList(u8) = .empty,
     command_output_mutex: std.Io.Mutex = .init,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
@@ -1057,6 +1070,12 @@ const AskContext = struct {
     }
 
     fn deinit(self: *AskContext) void {
+        defer self.answer_pending.deinit(self.alloc);
+        defer self.command_output_held.deinit(self.alloc);
+        const pending_bytes = self.answer_pending.items.len;
+        self.flushAnswer() catch |err| debug_trace.logf("ask", "dropped the answer's last {d} bytes: write failed err={s}", .{ pending_bytes, @errorName(err) });
+        const held_bytes = self.command_output_held.items.len;
+        flushCommandOutput(self) catch |err| debug_trace.logf("ask", "dropped a command's last {d} output bytes: write failed err={s}", .{ held_bytes, @errorName(err) });
         // The subagents joined below push tool events to the presenter, so it must still be alive here.
         if (self.presenter) |presenter| {
             if (presenter.freed) debug_trace.logf("ask", "the presentation was freed before the ask's subagents were joined", .{});
@@ -1533,7 +1552,14 @@ const AskContext = struct {
         return self.output_terminal_hung_up.load(.acquire) or self.mcp_terminal_hung_up.load(.acquire);
     }
 
+    /// Writes `text` after the raw answer's open line (`flushAnswer`), so
+    /// stdout keeps the order fx wrote it in.
     fn writeStdout(self: *AskContext, text: []const u8) !void {
+        try self.flushAnswer();
+        try self.writeStdoutNow(text);
+    }
+
+    fn writeStdoutNow(self: *AskContext, text: []const u8) !void {
         self.deps.write_stdout(self.deps.stdout_ctx, text) catch |err| {
             if (err == error.OutputReaderGone or err == error.BrokenPipe) {
                 self.output_reader_gone = true;
@@ -1544,6 +1570,33 @@ const AskContext = struct {
             }
             return err;
         };
+    }
+
+    /// Writes the raw answer's whole lines and keeps the rest of `text` for
+    /// the next write (`flushAnswer`).
+    fn writeAnswer(self: *AskContext, text: []const u8) !void {
+        const io = io_mod.getIo();
+        self.answer_mutex.lockUncancelable(io);
+        defer self.answer_mutex.unlock(io);
+        try self.answer_pending.appendSlice(self.alloc, text);
+        const last_break = std.mem.findScalarLast(u8, self.answer_pending.items, '\n') orelse return;
+        const lines = self.answer_pending.items[0 .. last_break + 1];
+        defer self.answer_pending.replaceRangeAssumeCapacity(0, lines.len, &.{});
+        try self.writeStdoutNow(lines);
+        self.answer_line_open.store(false, .release);
+    }
+
+    /// Writes the raw answer's open last line: before any other write to
+    /// stdout or stderr, and at a turn's end.
+    fn flushAnswer(self: *AskContext) !void {
+        const io = io_mod.getIo();
+        self.answer_mutex.lockUncancelable(io);
+        defer self.answer_mutex.unlock(io);
+        if (self.answer_pending.items.len == 0) return;
+        defer self.answer_pending.clearRetainingCapacity();
+        try self.writeStdoutNow(self.answer_pending.items);
+        // A tail of lone `\r` leaves the line as it was (`trailingLineBreaks`).
+        if (std.mem.trimStart(u8, self.answer_pending.items, "\r").len > 0) self.answer_line_open.store(true, .release);
     }
 
     fn emitStreamEventLine(self: *AskContext, line: []const u8) !void {
@@ -1557,6 +1610,7 @@ const AskContext = struct {
     /// an answer line left open starts a line of its own. The swap lets
     /// only one writer add that break.
     fn writeStderr(self: *AskContext, text: []const u8) !void {
+        if (text.len > 0) try self.flushAnswer();
         if (text.len > 0 and self.answer_line_open.swap(false, .acq_rel) and text[0] != '\n') {
             try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
         }
@@ -3109,6 +3163,11 @@ fn writeShellRunNotice(ctx: *AskContext, memory: types.ToolResultMemory) void {
 }
 
 fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
+    // A write that fails sets the output flags this result reports, so the
+    // error itself is dropped here.
+    flushCommandOutput(ctx) catch {};
+    // The same holds for the answer's held last line (`writeStdoutNow`).
+    ctx.flushAnswer() catch {};
     writeShellSnapshotNotice(ctx);
     const assistant_output = try alloc.dupe(u8, ctx.assistant_output.items);
     errdefer alloc.free(assistant_output);
@@ -3279,6 +3338,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .observer = if (ctx.output_mode.capturesJson()) toolResultObserver(ctx) else null,
         .render_assistant_text = ctx.output_mode.isTerminal(),
         .tool_registry = ctx.toolRegistry(),
+        .label_door = labelDoor(ctx),
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .image_folder_rules = true,
@@ -3535,6 +3595,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentati
     std.debug.assert(turn_id != 0);
     _ = disposition;
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    try ctx.flushAnswer();
     if (outcome == .failed or outcome == .paused) {
         ctx.failed = true;
     }
@@ -3730,6 +3791,7 @@ fn finishCliPermissionOutcome(
         .tool_registry = tool_ctx.tool_registry,
         .call = try tool_runtime.withMcpToolName(tool_ctx, arena, call),
         .workspace_root = tool_ctx.workspace_root,
+        .door = labelDoor(ctx),
     });
     switch (outcome.requirement orelse .approval_required) {
         .configured_rule => try writeBlockedActionGuidance(
@@ -3905,6 +3967,14 @@ fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
     );
 }
 
+/// Where this run's tool rows are written. On a terminal fx ask draws its own
+/// screen, which shows a target as the call wrote it, as the TUI does. Any
+/// other output (text, JSON, the event stream, stderr) leaves the screen, so
+/// a URL target there fails closed (`tool_dispatch.LabelDoor`).
+fn labelDoor(ctx: *const AskContext) tool_presentation.LabelDoor {
+    return if (ctx.output_mode.isTerminal()) .screen else .exit;
+}
+
 fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
@@ -3913,6 +3983,7 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
         .command_placement = call.command_placement,
+        .door = labelDoor(ctx),
     });
 }
 
@@ -3944,6 +4015,7 @@ fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: Tool
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
         .command_placement = call.command_placement,
+        .door = labelDoor(ctx),
     });
 }
 
@@ -3958,6 +4030,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .workspace_root = ctx.workspace_root,
         .display_target = display_target,
         .command_placement = call.command_placement,
+        .door = labelDoor(ctx),
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -4681,7 +4754,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
         try ctx.assistant_output.appendSlice(ctx.alloc, text);
         if (hasNonWhitespaceByte(text)) ctx.has_model_output = true;
     }
-    if (ctx.output_mode == .raw) try ctx.writeStdout(text);
+    if (ctx.output_mode == .raw) try ctx.writeAnswer(text);
     if (text.len == 0) return;
     ctx.raw_has_output = true;
     // Line breaks alone, such as a `\r\n` in a chunk of its own, add to the
@@ -4842,6 +4915,7 @@ fn formatStreamStartTarget(
         .call = resolved_call,
         .workspace_root = workspace_root,
         .display_target = resolved orelse display_target,
+        .door = .exit,
     });
 }
 
@@ -4849,12 +4923,13 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
     defer target_arena.deinit();
-    // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
-    // and a call whose arguments did not read shows none, as its record does.
+    // The lifecycle carries the arguments as the model wrote them, as a
+    // screen shows them; this line leaves fx, so they are masked here. A
+    // call whose arguments did not read shows none, as its record does.
     const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
         null
-    else if (started.arguments_json) |masked|
-        try ask_tool_call_json.boundArguments(target_arena.allocator(), masked)
+    else if (started.arguments_json) |raw|
+        try ask_tool_call_json.maskArguments(target_arena.allocator(), started.tool_name, raw)
     else
         null;
     // The target is free text, such as a shell command, so it is masked and
@@ -5226,6 +5301,7 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId) !vo
     if (ctx.output_mode.isTerminal()) return;
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
+    try writeHeldCommandOutput(ctx, ctx.command_output_held.items.len);
     if (!ctx.command_output_line_open) return;
     try ctx.writeStderr("\n");
     ctx.command_output_line_open = false;
@@ -5274,13 +5350,36 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
     return tool_result_errors.formatToolExecutionErrorJson(arena, tool_name, err);
 }
 
+/// The most bytes of a command's open output line that `fx ask` holds before
+/// it writes them (`onCommandOutputChunk`).
+const max_held_command_output_bytes = 64 * 1024;
+
 fn onCommandOutputChunk(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, chunk: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
-    try ctx.writeStderr(chunk);
-    if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
+    try ctx.command_output_held.appendSlice(ctx.alloc, chunk);
+    const held = ctx.command_output_held.items;
+    const lines_end = if (std.mem.findScalarLast(u8, held, '\n')) |at| at + 1 else 0;
+    try writeHeldCommandOutput(ctx, if (held.len >= max_held_command_output_bytes) held.len else lines_end);
+}
+
+/// Writes the first `len` held bytes of a command's output to stderr and
+/// keeps the rest. The caller holds `command_output_mutex`.
+fn writeHeldCommandOutput(ctx: *AskContext, len: usize) !void {
+    if (len == 0) return;
+    const held = ctx.command_output_held.items;
+    defer ctx.command_output_held.replaceRangeAssumeCapacity(0, len, &.{});
+    try ctx.writeStderr(held[0..len]);
+    ctx.command_output_line_open = held[len - 1] != '\n';
+}
+
+/// Writes the held part of a command's output at the run's end.
+fn flushCommandOutput(ctx: *AskContext) !void {
+    ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.command_output_mutex.unlock(io_mod.getIo());
+    try writeHeldCommandOutput(ctx, ctx.command_output_held.items.len);
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -6143,7 +6242,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
-            try text_utils.writeJsonCompact(completion.url(), writer);
+            try text_utils.writeJsonCompact(completion.exitUrl(), writer);
             try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
@@ -6548,16 +6647,30 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
 /// went away, as `head` does, gives `error.OutputReaderGone`, which ends the
 /// run quietly; a hung-up terminal gives `error.TerminalHungUp`.
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
-    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const shown = try exitDoorText(arena_state.allocator(), text);
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), shown) catch |err| {
         debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
         return classifyRealOutputError(std.posix.STDOUT_FILENO, err, error.OutputWriteFailed);
     };
 }
 
 fn writeRealStderr(_: ?*anyopaque, text: []const u8) !void {
-    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const shown = try exitDoorText(arena_state.allocator(), text);
+    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), shown) catch |err| {
         return classifyRealOutputError(std.posix.STDERR_FILENO, err, err);
     };
+}
+
+/// What `fx ask` writes for `text`: its stdout and stderr leave the person's
+/// screen, to CI logs and pipes, so both go through the free text door, with
+/// JSON kept valid (`exit_door.maskText`). It fails closed: when the mask
+/// cannot run, nothing is written. Lives in `arena`, or is `text` itself.
+fn exitDoorText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return exit_door.maskText(arena, text, text_utils.maskSecrets);
 }
 
 const TestCapture = struct {
@@ -11062,6 +11175,46 @@ test "cli json records built in web_search completion" {
     try std.testing.expectEqual(@as(i64, 42), web_search.get("duration_ms").?.integer);
 }
 
+test "fx ask --json writes a fetch's final URL masked whole before it is cut, so the cut keeps no secret" {
+    const alloc = std.testing.allocator;
+    // The cut at 192 bytes keeps the password and drops the `@host` after it,
+    // which makes it one.
+    const across_cut = "https://example.com/" ++ text_utils.repeat("a", 141) ++ "?next=https://user:tok_test_cut@other.example/x";
+    // The cut ends inside a token, whose shape the cut copy no longer has.
+    const token_cut = "https://example.com/" ++ text_utils.repeat("b", 150) ++ "/ghp_" ++ text_utils.repeat("Z", 36) ++ "/x";
+    for ([_][]const u8{ across_cut, token_cut }) |url| {
+        var completion: types.WebFetchCompletion = .{ .bytes = 12, .status = 200 };
+        completion.setUrl(url);
+        // The person's own screen gets the URL as written, cut to fit.
+        try std.testing.expect(std.mem.startsWith(u8, url, completion.url()));
+        const records = try alloc.alloc(ToolCallRecord, 1);
+        records[0] = .{
+            .name = try alloc.dupe(u8, "web_fetch"),
+            .status = try alloc.dupe(u8, "success"),
+            .web_fetch_completion = completion,
+        };
+        const result = PromptRunResult{
+            .exit_code = 0,
+            .assistant_output = try alloc.dupe(u8, ""),
+            .tool_calls = records,
+        };
+        defer result.deinit(alloc);
+        const rendered = try renderFinalJsonResult(alloc, result);
+        defer alloc.free(rendered);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        // What fx ask writes: the JSON through its exit door.
+        const written = try exitDoorText(arena_state.allocator(), rendered);
+        try std.testing.expect(std.mem.find(u8, written, "tok_test_cut") == null);
+        try std.testing.expect(std.mem.find(u8, written, "ZZZZZZZZZZ") == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, written, .{});
+        defer parsed.deinit();
+        const web_fetch = parsed.value.object.get("tool_calls").?.array.items[0].object.get("web_fetch").?.object;
+        try std.testing.expect(web_fetch.get("url").?.string.len > 0);
+        try std.testing.expectEqual(@as(i64, 200), web_fetch.get("status").?.integer);
+    }
+}
+
 test "fx ask JSON captures HTTP 413 prompt-too-long blocker" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
@@ -11635,7 +11788,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     const arguments = (call.get("arguments") orelse return error.MissingArguments).object;
     // The command and the result name API_KEY, so each is cut before that line.
     try std.testing.expect(std.mem.startsWith(u8, arguments.get("command").?.string, ask_tool_call_json.secret_cut_marker));
-    try std.testing.expectEqualStrings("[REDACTED]", arguments.get("token").?.string);
+    try std.testing.expectEqualStrings("[redacted]", arguments.get("token").?.string);
     try std.testing.expectEqual(@as(i64, 5000), arguments.get("timeout_ms").?.integer);
     const started_at = (call.get("started_at") orelse return error.MissingStartedAt).string;
     const ended_at = (call.get("ended_at") orelse return error.MissingEndedAt).string;
@@ -12277,10 +12430,12 @@ test "fx ask keeps a command's open output line safe for the command's worker ta
     output.join();
     ends.join();
 
-    // The command's last chunk left its line open; its end closes it once.
+    // The command's last chunk left its line open, so fx holds it; its end
+    // writes it and closes the line once.
     try onCommandOutputChunk(&ctx, null, .stdout, "tail");
-    try std.testing.expect(ctx.command_output_line_open);
+    try std.testing.expect(std.mem.endsWith(u8, ctx.command_output_held.items, "tail"));
     try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expectEqual(@as(usize, 0), ctx.command_output_held.items.len);
     try std.testing.expect(!ctx.command_output_line_open);
     try pushCommandOutputComplete(&ctx, null);
     try std.testing.expect(!ctx.command_output_line_open);
@@ -12470,6 +12625,8 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
         try deps.push_text(deps.ctx, .assistant_started);
         for (case.firsts) |first| try deps.push_text(deps.ctx, .{ .assistant_source = first });
         try deps.push_text(deps.ctx, .{ .assistant_source = case.next });
+        // The answer's open last line goes out at the turn's end.
+        try ctx.flushAnswer();
 
         const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
         try std.testing.expectEqualStrings(case.answer, answer);
@@ -12708,6 +12865,8 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
                 .agent_settings = .{ .max_tool_result_bytes = 4096 },
             });
             try deps.push_text(deps.ctx, .{ .assistant_source = "Done after the question." });
+            // The answer's open last line goes out at the turn's end.
+            try ctx.flushAnswer();
 
             const written = if (mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
             try std.testing.expectEqualStrings("One question first.\n\nDone after the question.", written);
@@ -12746,6 +12905,8 @@ test "CLI response restart preserves completed output and removes only the faile
     try deps.push_text(deps.ctx, .{ .assistant_source = "partial" });
     try deps.push_text(deps.ctx, .{ .assistant_restarted = "\n\nRestart notice\n\n" });
     try deps.push_text(deps.ctx, .{ .assistant_source = "Replacement." });
+    // The answer's open last line goes out at the turn's end.
+    try ctx.flushAnswer();
     try std.testing.expectEqualStrings("partial\n\nRestart notice\n\nReplacement.", stdout_capture.bytes.items);
 }
 
@@ -12942,6 +13103,55 @@ test "CLI command output completion terminates only an open display line" {
         "no-final\nwith-final\n",
         stderr_capture.bytes.items,
     );
+}
+
+test "fx ask writes a command's output a whole line at a time, so its writer masks a secret split across two reads" {
+    const alloc = std.testing.allocator;
+    // stderr as the real one writes it: each write masked on its own
+    // (`writeRealStderr`).
+    const MaskedStderr = struct {
+        bytes: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            try self.bytes.appendSlice(std.testing.allocator, try exitDoorText(arena_state.allocator(), text));
+        }
+    };
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var masked: MaskedStderr = .{};
+    defer masked.bytes.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    ctx.deps.stderr_ctx = &masked;
+    ctx.deps.write_stderr = MaskedStderr.write;
+
+    try onCommandOutputChunk(&ctx, null, .stdout, "https://user:tok_te");
+    try std.testing.expectEqualStrings("", masked.bytes.items);
+    try onCommandOutputChunk(&ctx, null, .stdout, "st_SPLIT@h.com/\nnext ");
+    try std.testing.expect(std.mem.find(u8, masked.bytes.items, "tok_te") == null);
+    try std.testing.expect(std.mem.endsWith(u8, masked.bytes.items, "@h.com/\n"));
+    // The open rest goes out when the command ends.
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expect(std.mem.endsWith(u8, masked.bytes.items, "@h.com/\nnext \n"));
+
+    // A line that never ends goes out at the cap, and nothing is lost.
+    const long = try alloc.alloc(u8, max_held_command_output_bytes);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    try onCommandOutputChunk(&ctx, null, .stdout, long);
+    try std.testing.expect(std.mem.endsWith(u8, masked.bytes.items, long));
+    try std.testing.expectEqual(@as(usize, 0), ctx.command_output_held.items.len);
 }
 
 test "CLI nonterminal progress preserves distinct not-run labels without duplicates" {
@@ -13221,6 +13431,8 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var ctx: AskContext = undefined;
+    ctx.answer_pending = .empty;
+    ctx.answer_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.write_stdout = HungUpStdout.write;
     ctx.output_write_failed = false;
@@ -13360,6 +13572,8 @@ test "an MCP question with the terminal already hung up asks nothing and returns
     defer stdout.deinit(std.testing.allocator);
     var stderr: RefusedStderr = .{};
     var ctx: AskContext = undefined;
+    ctx.answer_pending = .empty;
+    ctx.answer_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.stderr_ctx = &stderr;
     ctx.deps.write_stderr = RefusedStderr.write;
@@ -13393,6 +13607,8 @@ test "an MCP question that waited while the terminal hung up writes nothing and 
     defer stdout.deinit(std.testing.allocator);
     var stderr: RefusedStderr = .{};
     var ctx: AskContext = undefined;
+    ctx.answer_pending = .empty;
+    ctx.answer_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.stderr_ctx = &stderr;
     ctx.deps.write_stderr = RefusedStderr.write;
@@ -13539,6 +13755,8 @@ test "an MCP question that waits for the presentation lock after a hang-up write
 
     var race: OutsideLockRace = .{};
     var ctx: AskContext = undefined;
+    ctx.answer_pending = .empty;
+    ctx.answer_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.stderr_ctx = &race;
     ctx.deps.write_stderr = OutsideLockRace.writeStderr;
@@ -14323,6 +14541,65 @@ test "fx ask tool call clocks keep the first start and end, start over for a reu
     try std.testing.expectEqual(ask_tool_call_json.CallTimes{ .started_ms = 5_000, .ended_ms = 5_000 }, try toolCallEnded(&ctx, "unseen"));
 }
 
+test "fx ask writes a fetch URL with no scheme hidden whole, in its stream-events start lines and its action lines" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .stream_events;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The free-text mask sees no URL here, so only the URL rule hides it.
+    // The second call names an argument the schema refuses, as a call that
+    // validation rejects does.
+    const calls = [_]ToolCall{
+        .{ .id = "valid", .name = "web_fetch", .arguments_json = "{\"url\":\"user:tok_test_pw@example.com/p\"}" },
+        .{ .id = "refused", .name = "web_fetch", .arguments_json = "{\"url\":\"user:tok_test_pw@example.com/p\",\"extra\":1}" },
+    };
+    for (calls) |call| {
+        try pushToolLifecycle(&ctx, .{ .authoritative_started = .{
+            .id = .{ .turn_id = 1, .call_id = call.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.name,
+            .activity_kind = .read,
+            .arguments_json = call.arguments_json,
+        } });
+        const lines = [_][]const u8{
+            try describeToolAction(&ctx, arena, call, null, &.{}),
+            try describeToolActionCompleted(&ctx, arena, call, null, &.{}),
+            try describeToolActionDenied(&ctx, arena, call, null, "Refused", &.{}),
+        };
+        for (lines) |line| {
+            try std.testing.expect(std.mem.find(u8, line, "tok_test_pw") == null);
+            try std.testing.expect(std.mem.find(u8, line, "[redacted URL]") != null);
+        }
+    }
+
+    try std.testing.expect(std.mem.find(u8, stdout_capture.bytes.items, "tok_test_pw") == null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "tok_test_pw") == null);
+    var events = std.mem.splitScalar(u8, std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n"), '\n');
+    var starts: usize = 0;
+    while (events.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("tool_start", parsed.value.object.get("type").?.string);
+        try std.testing.expectEqualStrings("[redacted URL]", parsed.value.object.get("target").?.string);
+        starts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), starts);
+
+    // On a terminal fx ask draws its own screen, which shows the target as
+    // the call wrote it, as the TUI does.
+    ctx.output_mode = .terminal;
+    const shown = try describeToolAction(&ctx, arena, calls[0], null, &.{});
+    try std.testing.expect(std.mem.find(u8, shown, "user:tok_test_pw@example.com/p") != null);
+}
+
 fn testFailStartupAccessDenied(
     _: Allocator,
     _: oauth_transport.Provider,
@@ -14877,6 +15154,8 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
     var ctx: AskContext = undefined;
+    ctx.answer_pending = .empty;
+    ctx.answer_mutex = .init;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
     ctx.worker = .{};
