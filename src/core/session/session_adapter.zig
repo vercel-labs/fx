@@ -5832,14 +5832,24 @@ pub const Session = struct {
         /// The session as it stands: every turn, and every line after the
         /// last one, up to a turn that still runs (D119).
         now,
+        /// The session as it stood when `pinNow` read `.now`: the line it
+        /// named stays the end while the session grows, so the subagents,
+        /// the preferences, and the lines a fork takes come from one point.
+        pinned: u64,
 
         fn point(at: ForkAt) error{InvalidForkPoint}!sm.ForkPoint {
             return switch (at) {
                 .before_turn => |turn| if (turn == 0) error.InvalidForkPoint else .{ .turn = turn - 1 },
                 .now => .now,
+                .pinned => |line| .{ .line = line },
             };
         }
     };
+
+    /// `.now` fixed to the line it names at this moment (D119).
+    pub fn pinNow(self: *Session) !ForkAt {
+        return .{ .pinned = try self.store.manager.forkPointLine(self.id(), .now) };
+    }
 
     pub const Fork = struct {
         at: ForkAt,

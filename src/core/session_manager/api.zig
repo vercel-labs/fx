@@ -386,9 +386,22 @@ pub const Manager = struct {
     /// then, and how each one's newest work stood (D97). The caller frees
     /// it with `deinit`.
     pub fn stateAt(m: *Manager, source: []const u8, at: ForkPoint) OpenError!State {
+        return m.readAtPoint(State, session_mod.stateAt, source, at);
+    }
+
+    /// The seq of the line where fork point `at` of `source` ends now, which
+    /// `ForkPoint.line` names: a fork chosen at `.now` keeps that end while
+    /// the source grows (D119).
+    pub fn forkPointLine(m: *Manager, source: []const u8, at: ForkPoint) OpenError!u64 {
+        return m.readAtPoint(u64, session_mod.forkPointLine, source, at);
+    }
+
+    /// `read_at`, one of the session module's reads at a fork point, with the
+    /// checks and errors every such read shares.
+    fn readAtPoint(m: *Manager, comptime T: type, comptime read_at: anytype, source: []const u8, at: ForkPoint) OpenError!T {
         try checkId(source);
         if (!try readyToRead(m)) return error.NotFound;
-        return session_mod.stateAt(&m.env, source, at) catch |err| switch (err) {
+        return read_at(&m.env, source, at) catch |err| switch (err) {
             error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.InvalidForkPoint, error.OutOfMemory => |e| e,
             else => |io_err| storage.ioFault(io_err),
         };
