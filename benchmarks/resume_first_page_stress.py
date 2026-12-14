@@ -17,9 +17,13 @@ again in the first folder while chaos runs beside it:
 
 Every open is timed from Enter to the first row on the terminal. Every
 --check-every opens the chaos pauses, the open's rows are compared with the
-rows a full listing gives at that moment, and the chaos goes on. The run
+rows a full listing gives at that moment, and the chaos goes on. A fork killed
+before its index line leaves a session folder that only a full listing finds.
+The recent file holds the orphans the last full listing saw, so the check
+reads the index before fx starts: every listed session it names must show, in
+order, and an orphan may show or not; each one left out is counted. The run
 fails when a first page read from the recent file takes more than the limit,
-or when any checked first page differs from the full listing.
+or when any checked first page differs from the full listing in any other way.
 
 Usage:
   python3 benchmarks/resume_first_page_stress.py --binary ./zig-out/bin/fx --sessions 200000 --seconds 120
@@ -28,6 +32,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
+import gc
 import importlib.util
 import json
 import os
@@ -194,14 +200,62 @@ def page_rows(screen: bytes) -> list[str]:
     return [match.group(0).decode() for match in ROW_RE.finditer(screen)]
 
 
-def listed_rows(binary: str, chaos: Chaos, folder: Path) -> list[str]:
-    """The titles a full listing shows first, in the picker's order."""
+def indexed_ids(store: Path) -> set[str]:
+    """The sessions index.jsonl names now: each put, less each tombstone."""
+    ids: set[str] = set()
+    gone: set[str] = set()
+    for line in (store / "index.jsonl").read_bytes().split(b"\n"):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if record.get("op") == "put" and record.get("id") not in gone:
+            ids.add(record["id"])
+        elif record.get("op") == "del":
+            ids.discard(record.get("id"))
+            gone.add(record.get("id"))
+    return ids
+
+
+def expected_rows(page: list[str], listed: list[tuple[str, str]], before: set[str]) -> tuple[list[str], int]:
+    """The rows the page must show, given the full listing and the sessions
+    the index named before the open, and how many listed orphans it left out.
+
+    A listed session the index did not name may show or not: the recent file
+    holds the orphans the last full listing saw, and the open's own fx may add
+    one to the index before its page. Every other listed session must show,
+    in order. Titles repeat ("Untitled session"), so the match tries every
+    way to leave orphans out."""
+    @functools.cache
+    def fits(i: int, j: int) -> int | None:
+        # The orphans left out to make page[j:] from listed[i:], or None.
+        if j == len(page):
+            return 0
+        if i == len(listed):
+            return None
+        title, sid = listed[i]
+        taken = fits(i + 1, j + 1) if title == page[j] else None
+        if sid in before:
+            return taken
+        skipped = fits(i + 1, j)
+        options = [n for n in (taken, None if skipped is None else skipped + 1) if n is not None]
+        return min(options) if options else None
+
+    left_out = fits(0, 0)
+    if left_out is not None:
+        return page, left_out
+    # No way fits: show what a page of only the named sessions would be.
+    return [title for title, sid in listed if sid in before][: len(page)], 0
+
+
+def listed_rows(binary: str, chaos: Chaos, folder: Path) -> list[tuple[str, str]]:
+    """The titles and ids a full listing shows first, in the picker's order."""
     out = subprocess.run([binary, "sessions", "--json", "--limit", str(LIST_LIMIT)], cwd=folder, env=chaos.env(),
                          capture_output=True, check=True).stdout
     sessions = json.loads(out)["sessions"]
     # The picker breaks equal times by the larger id.
     sessions.sort(key=lambda s: (-s["updated_at_ms"], [-ord(c) for c in s["id"]]))
-    return [s["title"] for s in sessions]
+    return [(s["title"], s["id"]) for s in sessions]
 
 
 def main() -> int:
@@ -227,6 +281,7 @@ def main() -> int:
     shows_rows = lambda screen: ROW_RE.search(screen) is not None
     opens = []
     mismatches = []
+    orphans = 0
     chaos.start()
     deadline = time.time() + args.seconds
     run = 0
@@ -235,15 +290,22 @@ def main() -> int:
             checking = run % args.check_every == args.check_every - 1
             if checking:
                 chaos.pause()
+                indexed = indexed_ids(chaos.store)
+                # Free the parse before the timed open, so the harness's own
+                # collection does not land inside it.
+                gc.collect()
             trace = work / "trace.log"
             trace.unlink(missing_ok=True)
             sample = bench.time_resume(binary, folders[0], root / "home", b"", args.settle_ms, trace, shown=shows_rows, linger_ms=LINGER_MS)
             if checking:
                 # The first page's own frame, before the whole listing redraws it.
                 rows = page_rows(sample["screen"])
-                truth = listed_rows(binary, chaos, folders[0])[: len(rows)]
+                listed = listed_rows(binary, chaos, folders[0])
+                truth, left_out = expected_rows(rows, listed, indexed)
+                orphans += left_out
                 if rows != truth:
-                    mismatches.append({"run": run, "page": rows, "listing": truth})
+                    mismatches.append({"run": run, "page": rows, "listing": truth,
+                                       "listed": [[title, sid, sid in indexed] for title, sid in listed[: len(rows) + 5]]})
                 chaos.resume()
             opens.append({"ms": sample["ms"], "read_ms": sample.get("read_ms"), "source": sample["source"], "checked": checking})
             run += 1
@@ -264,6 +326,7 @@ def main() -> int:
         },
         "checked": sum(o["checked"] for o in opens),
         "mismatches": mismatches,
+        "orphans_left_out": orphans,
         "chaos": chaos.counts,
     }
     print(json.dumps(summary, indent=2))
