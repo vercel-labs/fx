@@ -140,7 +140,7 @@ class GitDoorTests(unittest.TestCase):
 # runs the next one (with its options), or after variable assignments; as
 # git, \\git, "git", or a path to it.
 SHELL_DOOR = "scripts/clean-git.sh"
-RUNNER = r"(?:then|do|else|if|elif|while|until|exec|command|eval|nohup|time(?:\s+-p)?|nice(?:\s+-n\s*\S+)?|sudo(?:\s+-u\s+\S+|\s+-\S+)*|xargs(?:\s+-\S+)*|env(?:\s+-u\s+\S+|\s+-\S+|\s+\w+=\S*)*|(?:ba)?sh\s+-c)"
+RUNNER = r"(?:then|do|else|if|elif|while|until|exec|command(?:\s+-p)?|eval|nohup|timeout(?:\s+-[ks]\s+\S+|\s+-\S+)*\s+\S+|stdbuf(?:\s+-\S+)*|time(?:\s+-p)?|nice(?:\s+-n\s*\S+)?|sudo(?:\s+-u\s+\S+|\s+-\S+)*|xargs(?:\s+-\S+)*|env(?:\s+-u\s+\S+|\s+-\S+|\s+\w+=\S*)*|(?:ba)?sh\s+-c)"
 ASSIGNMENTS = r"(?:\w+=(?:'[^']*'|\"[^\"]*\"|\S*)\s+)*"
 SHELL_GIT = re.compile(rf"(?:^|[;&|({{!`]|\$\(|\b{RUNNER}\s)\s*{ASSIGNMENTS}[\"']?\\?(?:[^\s\"';&|()]*/)?git[\"']?(?=\s|$)")
 # The scripts that may fetch with fetch_git, which keeps the shell's
@@ -185,6 +185,22 @@ class ShellGitDoorTests(unittest.TestCase):
                     fetches[name] = fetches.get(name, 0) + 1
         self.assertEqual(FETCH_ALLOWED, fetches)
 
+    def test_a_workflow_that_runs_a_copy_of_a_script_copies_what_it_sources(self) -> None:
+        # A step that runs a script from the workflow's own commit in
+        # $RUNNER_TEMP must put each file the script sources beside it
+        # (#6347's gate: dev-channel-forward.sh ran without clean-git.sh).
+        copy = re.compile(r'git show "\$\{GITHUB_SHA\}:scripts/([\w.-]+)" > "\$RUNNER_TEMP/\1"')
+        sources = re.compile(r'\nsource "\$\{[a-z_]+%/\*\}/([\w.-]+)"\n')
+        checked = 0
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            copied = set(copy.findall(workflow.read_text(encoding="utf-8")))
+            for script in sorted(copied):
+                for needed in sources.findall((ROOT / "scripts" / script).read_text(encoding="utf-8")):
+                    checked += 1
+                    with self.subTest(workflow.name, script=script):
+                        self.assertIn(needed, copied)
+        self.assertGreater(checked, 0)
+
     def test_a_script_that_runs_git_sources_the_helper(self) -> None:
         for name in self.shell_scripts():
             text = (ROOT / name).read_text(encoding="utf-8", errors="surrogateescape")
@@ -198,7 +214,8 @@ class ShellGitDoorTests(unittest.TestCase):
             "command git log", "exec git log", "y=`git log`", '"git" status', "\\git status", "/usr/bin/git status",
             "env -i git status", "env -u GIT_DIR git status", "FOO=1 git status", "GIT_TERMINAL_PROMPT=0 git fetch x",
             "nice git status", "nohup git status", "sudo git status", "time -p git log", "xargs -0 git rm",
-            'eval "git status"', "bash -c 'git status'",
+            'eval "git status"', "bash -c 'git status'", "timeout 60 git ls-remote origin", "timeout -k 5 60 git log",
+            "command -p git status", "stdbuf -oL git log",
         )
         for line in runs:
             with self.subTest(line):
