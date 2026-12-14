@@ -5554,6 +5554,20 @@ test "an answer to a waiting request stays unread until the next recovery status
     try std.testing.expect(runtime.recoveryAnswerUnread());
 }
 
+test "a copied tool start keeps whether its arguments read" {
+    const alloc = std.testing.allocator;
+    const copy = try dupeToolLifecycleEvent(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    } });
+    defer freeToolLifecycleEvent(alloc, copy);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, copy.authoritative_started.argument_integrity);
+}
+
 test "a queued worker event takes at most 64 bytes, whatever its kind" {
     // A turn can queue tens of thousands of text and output events, and each
     // takes the size of the largest kind, so large payloads stay boxed.
@@ -7874,6 +7888,7 @@ pub fn dupeToolLifecycleEvent(
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
+                .argument_integrity = started.argument_integrity,
                 .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
