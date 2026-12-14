@@ -3538,9 +3538,9 @@ const App = struct {
         self.model_cache.markHeldModelQueryStale();
     }
 
-    /// Cancels a provider switch still preparing when the screen moves from
-    /// `leaving` to another agent, as the held `/model <name>` below is
-    /// dropped. Never fails.
+    /// Ends a provider switch or team change still preparing when the screen
+    /// moves from `leaving` to another agent, as the held `/model <name>`
+    /// below is dropped. Never fails.
     pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
         AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
     }
@@ -21521,7 +21521,7 @@ test "a clipboard image read that ends while a key field takes keys is dropped w
         try App.InputAppRuntime.collectClipboardImageFacts(&app);
 
         try std.testing.expect(app.clipboard_read.phase == .idle);
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -21551,7 +21551,7 @@ test "a terminal clipboard image that arrives while a key field takes keys is dr
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -21587,7 +21587,7 @@ test "a terminal paste event's text that arrives while a key field takes keys is
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while a sign-in field is open; paste again");
     }
 }
 
@@ -21615,7 +21615,7 @@ test "a bracketed paste into the composer that ends after a worker's Gemini key 
     try std.testing.expect(app.input_runtime.paste.owner == .none);
 
     try sendTerminalBytes(&app, "sk-test");
-    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while the key field is open; paste again");
+    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while a sign-in field is open; paste again");
 }
 
 test "a terminal paste event's text for the composer that lands while a bracketed paste into a key field is still arriving leaves that paste alone, and the key arrives whole" {
@@ -21657,8 +21657,8 @@ test "a terminal paste event's text for the composer that lands while a brackete
 
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
-            try std.testing.expectEqualStrings("paste not added while the key field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
-            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while the key field is open; paste again") == null);
+            try std.testing.expectEqualStrings("paste not added while a sign-in field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while a sign-in field is open; paste again") == null);
 
             try sendTerminalBytes(&app, tail);
             try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
@@ -21766,8 +21766,8 @@ test "a clipboard image or text that arrives while the sign-in picker's staged k
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expect(app.clipboard_read.phase == .idle);
             try expectStagedKeyFieldKeptOverClipboard(&app, switch (arrival) {
-                .terminal_image, .clipboard_read_image => "image not attached while the key field is open; paste again",
-                .paste_event_text => "paste not added while the key field is open; paste again",
+                .terminal_image, .clipboard_read_image => "image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "paste not added while a sign-in field is open; paste again",
             });
         }
     }
@@ -21843,8 +21843,8 @@ test "a paste event or Ctrl+V the person makes while a turn hides the sign-in pi
                     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
                     const notice = switch (arrival) {
-                        .terminal_image => "image not attached because a key field opened during it; paste again",
-                        .paste_event_text => "paste not added because a key field opened during it; paste again",
+                        .terminal_image => "image not attached because a sign-in field opened during it; paste again",
+                        .paste_event_text => "paste not added because a sign-in field opened during it; paste again",
                     };
                     try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
                     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
@@ -21903,8 +21903,8 @@ test "a clipboard image or text that arrives while a /provider key saves is drop
             try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
             const notice = switch (arrival) {
-                .terminal_image => "image not attached while the key field is open; paste again",
-                .paste_event_text => "paste not added while the key field is open; paste again",
+                .terminal_image => "image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "paste not added while a sign-in field is open; paste again",
             };
             try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
             try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);

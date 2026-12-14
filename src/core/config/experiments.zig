@@ -34,6 +34,9 @@ pub const Experiment = enum {
     /// like a secret's, but the ones `env_allow` names
     /// (`src/core/config/env_secrets.zig`).
     remove_env_secrets,
+    /// Each provider's share of a session's usage, saved beside the session's
+    /// token totals (`src/core/session_usage/session_usage.zig`, D121).
+    provider_usage,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;

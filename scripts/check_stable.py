@@ -18,6 +18,7 @@ MARKERS = (
     b"Run the matching hooks for an event",
     b"Watch CI, PRs, logs, or deploys",
     b"__fx_runner__",
+    b"provider_usage_unattributed",
     b"Record the repository's state at each turn's start",
 )
 
@@ -51,7 +52,7 @@ def check_commands(binary: Path, home: Path) -> None:
         if any(word in text for word in ("experimental.", "Install and manage fx mods", "hook <command>")):
             raise SystemExit(f"fx {' '.join(args)} exposes experiments")
     for name in ("hooks", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
-                 "child_cooperation", "remove_env_secrets"):
+                 "child_cooperation", "remove_env_secrets", "provider_usage"):
         run("config", "set", f"experimental.{name}", "true", status=2)
     run("config", "set", "fast_mode", "true")
     if json.loads(settings.read_text()).get("experimental") != saved["experimental"]:

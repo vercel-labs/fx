@@ -2958,6 +2958,46 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // A paste that stalled over the composer, before an approval opened, can
+  // pause again in its next block. That block's markers frame its bytes as
+  // pasted, so with the approval open no quiet gap ends its hold, and a
+  // digit it sends after the pause approves nothing (vercel-labs/fx/224).
+  test(
+    "a digit after a pause in the next block of a composer paste that stalled before an approval opened runs nothing",
+    async () => {
+      const held = controlledGatewayResponse(outerCommandCall());
+      const ctx = await launchScenario([held.next, outerText("composer block rest handled")], "input");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await held.requested;
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "composer paste dropped bytes=5 reason=stalled");
+      held.release();
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await ctx.session.sendHexBytes(PASTE_END);
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "composer paste late input dropped bytes=7 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("composer paste late input dropped bytes=6 reason=stalled");
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("composer block rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause

@@ -6295,8 +6295,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText(prompt);
         await waitForCondition(() => stream !== null, "held reasoning stream");
-        // The provider took the request, and its model has done nothing yet.
-        const working = await session.waitForText("Working", TIMEOUT);
+        // The provider took the request, and its model has done nothing yet. The running turn's own row carries
+        // its token counts; the starting wait's row, which can still show just after the request left, has none.
+        const working = await session.waitForPane((pane) => /\(\d+s\) \(↑\d+/.test(pane), TIMEOUT);
+        expect(working).toMatch(/Working \(\d+s\) \(↑\d+/);
         expect(working).not.toMatch(/Thinking|Generating/);
 
         // Redacted reasoning: a start with no text.

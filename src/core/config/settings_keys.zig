@@ -242,7 +242,7 @@ const experimental_child_descriptions = [_][]const u8{
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
-const experimental_secret_children = [_][]const u8{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets" };
+const experimental_secret_children = [_][]const u8{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage" };
 const retired_description = "No longer used; fx ignores it";
 
 pub fn isExperimentalOnlyKey(name: []const u8) bool {
