@@ -1,0 +1,28 @@
+%% experimental.intercom (IntercomSwitch.tla): the profile's value, and what
+%% a start reads from it in design a, the code.
+stateDiagram-v2
+    [*] --> absent
+    absent --> on_true: fx config set on | true
+    absent --> off_false: fx config set off | false
+    on_true --> off_false: fx config set off | false
+    off_false --> on_true: fx config set on | true
+    on_true --> absent: fx config unset
+    off_false --> absent: fx config unset
+    wrongType --> on_true: fx config set on | true
+    wrongType --> off_false: fx config set off | false
+    wrongType --> absent: fx config unset
+    absent --> wrongType: hand edit
+    absent --> broken: hand edit
+    broken --> absent: hand edit
+    note right of broken
+        malformed or unreadable:
+        fx config set and unset refuse, and write nothing
+    end note
+    note right of on_true
+        a start reads on; .fx.json and the
+        workspaces entry are never read
+    end note
+    note right of wrongType
+        design a: a start refuses (invalid profile)
+        design b: a start reads off, with a notice
+    end note

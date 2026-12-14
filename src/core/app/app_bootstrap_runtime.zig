@@ -667,6 +667,10 @@ pub fn Runtime(comptime App: type) type {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
             if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
+            // A process reads experimental.intercom once, here, so a change takes
+            // effect at its next launch (`tests/tla/intercom/IntercomSwitch.tla`
+            // RunningKeepsLaunchValue); the model's driver reads this line.
+            debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;

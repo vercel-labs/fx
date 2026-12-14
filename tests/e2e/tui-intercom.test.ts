@@ -47,9 +47,11 @@ test("experimental.intercom is on only when the profile's own settings.json hold
   expect(await resolved('{"experimental":{"intercom":false}}')).toEqual(off);
   expect(await resolved('{"experimental":{"intercom":true}}')).toEqual(on);
 
-  // A value that is not a boolean makes fx ignore the file, so the switch
-  // stays off, and fx says why. A file that is not JSON at all is covered by
-  // the loader's own test, since `fx config` refuses to read it.
+  // A value that is not a boolean makes the profile invalid: `fx config get`
+  // ignores the file, reports off, and says why, and an interactive start
+  // refuses, as for every typed switch (tests/tla/intercom/IntercomSwitch.tla
+  // design-a-starts). A file that is not JSON at all is covered by the
+  // loader's own test, since `fx config` refuses to read it.
   for (const bad of ['{"experimental":{"intercom":"true"}}', '{"experimental":{"intercom":1}}', '{"experimental":true}']) {
     expect(await resolved(bad)).toEqual({ ...off, stderr: "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" });
   }
