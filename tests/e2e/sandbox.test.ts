@@ -707,6 +707,20 @@ describe("fx sandbox run (PR 3)", () => {
     expect(creates.length).toBe(1);
   }, TIMEOUT);
 
+  test("security regression (fx/212): relinking after admission refuses run before any CLI call", () => {
+    const env = createSandboxEnv();
+    // Env was linked to team_test/prj_test; simulate admission pinned to a different destination.
+    const res = spawnFxSync(["sandbox", "run", "--", "echo should-not-run"], {
+      cwd: env.workspace,
+      env: buildEnv(env, { FX_SANDBOX_EXPECTED_DESTINATION: "team_approved/prj_approved" }),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(res.status).toBe(125);
+    expect(res.stderr).toContain("destination changed after approval");
+    expect(readCalls(env).length).toBe(0);
+  }, TIMEOUT);
+
   test("PR4 A1-A2: copies git worktree (uncommitted + untracked, excludes ignored) in <=3 calls, warm run <=1 call", () => {
     const env = createSandboxEnv();
     writeFileSync(join(env.workspace, "tracked.txt"), "base-line-1\nedited-on-mac\n");

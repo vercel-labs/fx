@@ -989,8 +989,9 @@ pub fn executeDiff(
 }
 
 /// Sanitizes sandbox-controlled diff output against terminal control/escape
-/// injection (`vercel-labs/fx/196`, e.g. OSC52 clipboard overwrite or ANSI CSI)
-/// while keeping ordinary diff lines (`\n`, `\t`, `\r\n`, printable UTF-8) intact.
+/// injection (`vercel-labs/fx/196`, e.g. OSC52 clipboard overwrite, ANSI CSI,
+/// C1 8-bit/UTF-8 controls, bare CR, and Unicode Bidi overrides) while keeping
+/// ordinary printable UTF-8 diff lines (`\n`, `\t`) intact.
 pub fn sanitizeDiffForDisplay(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var i: usize = 0;
@@ -999,24 +1000,31 @@ pub fn sanitizeDiffForDisplay(arena: Allocator, raw: []const u8) Allocator.Error
         if (b == '\n' or b == '\t') {
             out.writer.writeByte(b) catch return error.OutOfMemory;
             i += 1;
-        } else if (b == '\r') {
-            if (i + 1 < raw.len and raw[i + 1] == '\n') {
-                out.writer.writeAll("\r\n") catch return error.OutOfMemory;
-                i += 2;
-            } else {
-                out.writer.writeAll("\\x0d") catch return error.OutOfMemory;
-                i += 1;
-            }
         } else if (b < 0x20 or b == 0x7f) {
             out.writer.print("\\x{x:0>2}", .{b}) catch return error.OutOfMemory;
             i += 1;
-        } else if (b == 0xc2 and i + 1 < raw.len and raw[i + 1] >= 0x80 and raw[i + 1] <= 0x9f) {
-            // UTF-8 C1 control code (U+0080..U+009F, including 8-bit CSI U+009B / OSC U+009D).
-            out.writer.print("\\x{x:0>2}\\x{x:0>2}", .{ b, raw[i + 1] }) catch return error.OutOfMemory;
-            i += 2;
-        } else {
+        } else if (b < 0x80) {
             out.writer.writeByte(b) catch return error.OutOfMemory;
             i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (seq_len >= 2 and i + seq_len <= raw.len) {
+                const cp = std.unicode.utf8Decode(raw[i .. i + seq_len]) catch 0;
+                const is_c1 = cp >= 0x80 and cp <= 0x9f;
+                const is_bidi = (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
+                if (cp >= 0x80 and !is_c1 and !is_bidi) {
+                    out.writer.writeAll(raw[i .. i + seq_len]) catch return error.OutOfMemory;
+                    i += seq_len;
+                    continue;
+                }
+                for (raw[i .. i + seq_len]) |esc_b| {
+                    out.writer.print("\\x{x:0>2}", .{esc_b}) catch return error.OutOfMemory;
+                }
+                i += seq_len;
+            } else {
+                out.writer.print("\\x{x:0>2}", .{b}) catch return error.OutOfMemory;
+                i += 1;
+            }
         }
     }
     return out.written();
@@ -1398,19 +1406,20 @@ fn pullArchivePaths(
     return true;
 }
 
-test "sanitizeDiffForDisplay escapes ANSI, OSC52, C1, and bare CR while keeping normal diffs intact (fx/196)" {
+test "sanitizeDiffForDisplay escapes ANSI, OSC52, C1, raw 8-bit C1, Bidi, and CR while keeping normal diffs intact (fx/196)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const normal = "diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-old\tval\n+new\tval\r\n";
+    const normal = "diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-old\tval\n+new\tval\n";
     try std.testing.expectEqualStrings(normal, try sanitizeDiffForDisplay(arena, normal));
 
-    const malicious = "+hello \x1b]52;c;cHduZWQ=\x07 \x1b[31mred\x1b[0m \xc2\x9b31m \rFAKE\n";
+    const malicious = "+hello \x1b]52;c;cHduZWQ=\x07 \x1b[31mred\x1b[0m \xc2\x9b31m \x9d52;c;x\x9c \rFAKE\n";
     const sanitized = try sanitizeDiffForDisplay(arena, malicious);
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, 0x1b));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, 0x07));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, '\r'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, 0x9d));
     try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, sanitized, "\xc2\x9b"));
     try std.testing.expect(std.mem.find(u8, sanitized, "\\x1b]52;c;cHduZWQ=\\x07") != null);
     try std.testing.expect(std.mem.find(u8, sanitized, "\\x0dFAKE\n") != null);
