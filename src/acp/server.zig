@@ -3906,7 +3906,7 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
 pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
-    return awaitTokenPassForSessionStart(state, launchStartModel(state));
+    return awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 }
 
 /// Whether `initialize` found that nothing chose the model for the launch
@@ -3932,7 +3932,10 @@ pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: 
 
 /// `awaitTokenPassForNewSession` for a session whose own pair says whether
 /// nothing chose its model (`PairPlan.waitsForTeam`), in any workspace.
-pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool) !void {
+/// `credential` is the server provider's credential that the session takes
+/// once it starts, when the server holds another provider's, as after
+/// opening that provider's saved chat; null for the server's own.
+pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, credential: ?*const credentials.Credential) !void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
     // A start model that nothing chose follows the check, which needs the
@@ -3944,7 +3947,7 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool) !vo
     // A chosen model's session answers with what fx holds, and its options
     // follow the catalog (`catalog_update`).
     if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
-    try awaitFirstCatalogLoad(state);
+    try awaitFirstCatalogLoad(state, credential);
     settleTokenPassAnswer(state, if (start_model) .wait else .take);
 }
 
@@ -5416,13 +5419,20 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// did before it stopped waiting. Bounded, and ended by EOF or a cancel, as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
-fn awaitFirstCatalogLoad(state: *ServerState) !void {
+/// no catalog at start. `credential`, when set, asks in place of the
+/// server's (`awaitTokenPassForSessionStart`).
+fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Credential) !void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     try settleStartupCredential(state);
     const provider = catalogProviderFor(state, state.provider) orelse return;
     var watch = inputWatch(state);
-    const input = serverCatalogInput(state, &watch.cancelled);
+    var input = serverCatalogInput(state, &watch.cancelled);
+    if (credential) |own| input.access = credentials.catalogAccessForCredentialAndAccount(
+        own.source,
+        own.token,
+        own.team_id orelse own.team_slug,
+        own.account_id,
+    );
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
