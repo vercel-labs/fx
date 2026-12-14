@@ -770,8 +770,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
 
     def test_ceiling_breach_and_near_ceiling_warning(self) -> None:
         ceiling = 16 * MIB
-        # Within 2% of ceiling with 0 delta: warns, does NOT trigger symbol attribution
-        near = judge_budget(
+        # Within 2% of ceiling on a 0-delta PR: stays ok (no alert fatigue on untouched binary)
+        zero_near = judge_budget(
             target="aarch64-linux",
             head_bytes=ceiling - 200 * KIB,
             base_bytes=ceiling - 200 * KIB,
@@ -779,10 +779,24 @@ class BinarySizeBudgetTests(unittest.TestCase):
             event="pull_request",
             growth_label=False,
         )
-        self.assertEqual([], near["failures"])
-        self.assertEqual(1, len(near["warnings"]))
-        self.assertIn("within 2%", near["warnings"][0])
-        self.assertFalse(near["needs_attribution"])
+        self.assertEqual([], zero_near["failures"])
+        self.assertEqual([], zero_near["warnings"])
+        self.assertFalse(zero_near["needs_attribution"])
+
+        # Within 2% of ceiling on a growing PR (or main push): warns, does NOT trigger attribution below +16 KiB
+        for event, base_b in (("pull_request", ceiling - 201 * KIB), ("push", ceiling - 200 * KIB)):
+            near = judge_budget(
+                target="aarch64-linux",
+                head_bytes=ceiling - 200 * KIB,
+                base_bytes=base_b,
+                ceiling_bytes=ceiling,
+                event=event,
+                growth_label=False,
+            )
+            self.assertEqual([], near["failures"], event)
+            self.assertEqual(1, len(near["warnings"]), event)
+            self.assertIn("within 2%", near["warnings"][0])
+            self.assertFalse(near["needs_attribution"])
 
         # Over ceiling: fails on PR even with ci:size-growth label, and fails on push
         for event, label in (("pull_request", True), ("push", False)):
@@ -966,15 +980,128 @@ class BinarySizeBudgetTests(unittest.TestCase):
 
     def test_unstripped_build_argv_rewrites_verbose_zig_command(self) -> None:
         verbose = (
+            "info(verbose): /opt/zig/zig build-exe -ODebug --name configurer /tmp/build.zig\n"
+            "info(verbose): /bin/echo \" build-exe \"\n"
             "\x1b[32minfo(verbose): \x1b[0m"
             "/opt/zig/zig build-exe -fstrip -Osafe -target aarch64-linux "
-            "--listen=- -femit-bin=/tmp/out/fx src/main.zig\n"
+            "--name fx --listen=- -femit-bin=/tmp/out/fx src/main.zig\n"
         )
         argv = unstripped_build_argv(verbose, pathlib.Path("/tmp/unstripped/fx"))
         self.assertIn("-fno-strip", argv)
         self.assertNotIn("-fstrip", argv)
         self.assertNotIn("--listen=-", argv)
         self.assertIn("-femit-bin=/tmp/unstripped/fx", argv)
+
+        with self.assertRaises(BinarySizeError):
+            unstripped_build_argv('info(verbose): /opt/zig/zig build-exe "unterminated\n', pathlib.Path("/tmp/x"))
+
+    def test_changed_files_preserves_spaces_quotes_and_nul_format(self) -> None:
+        # Trailing space on second file must NOT collapse into CEILINGS_FILE
+        spaced = parse_changed_files(f"M\t{CEILINGS_FILE}\nA\t{CEILINGS_FILE} \n")
+        verdict = judge_budget(
+            target="aarch64-linux",
+            head_bytes=16 * MIB,
+            base_bytes=16 * MIB,
+            ceiling_bytes=20 * MIB,
+            event="pull_request",
+            changed_files=spaced,
+        )
+        self.assertEqual(1, len(verdict["failures"]))
+
+        # Whitespace-only filename must not crash
+        ws = parse_changed_files("A\t   \n")
+        self.assertEqual((("A", "   "),), ws)
+
+        # Git C-quoted path is unquoted
+        quoted = parse_changed_files(f'M\t"{CEILINGS_FILE}"\nM\t" leading.txt"\n')
+        self.assertEqual((("M", CEILINGS_FILE), ("M", " leading.txt")), quoted)
+
+        # NUL-delimited (-z) including rename
+        nul = parse_changed_files(f"R100\x00{CEILINGS_FILE}\x00other.json\x00M\x00src/main.zig\x00")
+        self.assertEqual(
+            (("R100", CEILINGS_FILE), ("R100", "other.json"), ("M", "src/main.zig")),
+            nul,
+        )
+
+    def test_zero_delta_warning_does_not_claim_growth_threshold_and_missing_changed_files_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-edge-") as tmp:
+            root = pathlib.Path(tmp)
+            base_bin = root / "base-fx"
+            head_bin = root / "head-fx"
+            base_bin.write_bytes(b"b" * 100_000)
+            head_bin.write_bytes(b"h" * 100_000)
+            sec = root / "sec.txt"
+            sec.write_text(".text 70000 16384\n", encoding="utf-8")
+
+            report = build_report(
+                base_binary=base_bin,
+                head_binary=head_bin,
+                base_sections=sec,
+                head_sections=sec,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                target="aarch64-linux",
+                ceiling_bytes=101_000,
+                event="push",
+            )
+            md = markdown_report(report)
+            self.assertNotIn("meets the warning threshold", md)
+
+            # Missing explicit --changed-files path fails cleanly
+            missing_res = subprocess.run(
+                [
+                    sys.executable, "-m", "scripts.binary_size",
+                    "--base-binary", str(base_bin),
+                    "--head-binary", str(head_bin),
+                    "--base-sections", str(sec),
+                    "--head-sections", str(sec),
+                    "--base-sha", "a" * 40,
+                    "--head-sha", "b" * 40,
+                    "--target", "aarch64-linux",
+                    "--changed-files", str(root / "does-not-exist.txt"),
+                    "--output-json", str(root / "r.json"),
+                    "--output-markdown", str(root / "r.md"),
+                ],
+                cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(0, missing_res.returncode)
+
+    def test_attribute_cli_supports_nm_inputs_and_rejects_bad_pgso_ratio(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-nm-") as tmp:
+            root = pathlib.Path(tmp)
+            base_nm = root / "base.nm"
+            head_nm = root / "head.nm"
+            base_nm.write_text("00001000 00000100 T core.agent.run\n", encoding="utf-8")
+            head_nm.write_text("00001000 00000500 T core.agent.run\n", encoding="utf-8")
+            bad_pgso = root / "pgso.json"
+            bad_pgso.write_text('{"nightly_sha":"' + "a" * 40 + '","targets":{"aarch64-linux":{"ratio":true}}}', encoding="utf-8")
+            res = subprocess.run(
+                [
+                    sys.executable, "-m", "scripts.binary_size", "attribute",
+                    "--target", "aarch64-linux",
+                    "--total-delta-bytes", "16384",
+                    "--base-nm", str(base_nm),
+                    "--head-nm", str(head_nm),
+                    "--pgso-estimate-json", str(bad_pgso),
+                    "--output-json", str(root / "attr.json"),
+                    "--output-markdown", str(root / "attr.md"),
+                ],
+                cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(0, res.returncode, res.stdout + res.stderr)
+            md = (root / "attr.md").read_text(encoding="utf-8")
+            self.assertIn("`core.agent.run`", md)
+            self.assertIn("unavailable", md)
+
+    def test_enforced_failure_still_runs_attribution_and_uploads(self) -> None:
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
+        for step_name in ("Estimate the PGSO size", "Attribute Linux size growth", "Upload size growth attribution"):
+            step = workflow_step(workflow, f"      - name: {step_name}\n")
+            self.assertIn("!cancelled()", step, step_name)
+        for step_name in ("Annotate notable growth", "Upload binaries for investigation"):
+            step = action_step(action, step_name)
+            self.assertIn("!cancelled()", step, step_name)
 
 
 if __name__ == "__main__":

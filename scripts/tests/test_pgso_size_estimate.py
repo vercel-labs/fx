@@ -467,7 +467,12 @@ class WorkflowTests(unittest.TestCase):
         self.step = estimate_step(self.workflow)
 
     def test_the_estimate_runs_on_pull_requests_and_never_fails_the_job(self) -> None:
-        self.assertTrue(has_line(self.step, "if: matrix.os == 'linux' && github.event_name == 'pull_request'"))
+        self.assertTrue(
+            has_line(
+                self.step,
+                "if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'pull_request' }}",
+            )
+        )
         self.assertTrue(has_line(self.step, "continue-on-error: true"))
         self.assertTrue(has_line(self.step, "GH_TOKEN: ${{ github.token }}"))
         self.assertIn('--release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"', self.step)

@@ -105,7 +105,7 @@ runs:
         if [ "$GROWTH_LABEL" = "true" ]; then
           extra_args+=(--growth-label)
         fi
-        if [ -n "$CHANGED_FILES" ] && [ -f "$CHANGED_FILES" ]; then
+        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$CHANGED_FILES" ]; then
           extra_args+=(--changed-files "$CHANGED_FILES")
         fi
         set +e
@@ -133,13 +133,13 @@ runs:
         exit "$rc"
 
     - name: Annotate notable growth
-      if: steps.size.outputs.needs_attribution == 'true'
+      if: ${{ !cancelled() && steps.size.outputs.needs_attribution == 'true' }}
       shell: bash
       env:
         DELTA_BYTES: ${{ steps.size.outputs.delta_bytes }}
       run: |
         printf '%s\n' \
-          "::warning title=Binary size increase::${TARGET} ReleaseSafe grew by ${DELTA_BYTES} bytes; inspect the retained section and symbol attribution report."
+          "::warning title=Binary size increase::${TARGET} ReleaseSafe triggered a size budget alert (delta ${DELTA_BYTES} bytes); inspect the retained section and symbol attribution report."
 
     - name: Upload size evidence
       if: always()
@@ -157,7 +157,7 @@ runs:
         retention-days: 30
 
     - name: Upload binaries for investigation
-      if: steps.size.outputs.needs_attribution == 'true'
+      if: ${{ !cancelled() && steps.size.outputs.needs_attribution == 'true' }}
       uses: actions/upload-artifact@v4
       with:
         name: binary-size-binaries-${{ env.EVIDENCE_NAME }}

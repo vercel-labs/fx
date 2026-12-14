@@ -3,17 +3,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
 import shlex
 import struct
-import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 
-from scripts import zig_verbose
+from scripts import child_process, zig_verbose
 from scripts.zig_imports import display
 
 
@@ -27,6 +27,8 @@ DEFAULT_WARNING_BYTES = WARN_GROWTH_BYTES
 NEAR_CEILING_RATIO = 0.02
 # Warn-only for the first week; flip to True in a one-line PR to fail CI.
 ENFORCE_BUDGET = False
+ZIG_BUILD_TIMEOUT_S = 900.0
+GIT_WORKTREE_TIMEOUT_S = 120.0
 
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 TARGET_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
@@ -90,25 +92,74 @@ def load_ceilings(path: pathlib.Path) -> dict[str, int]:
     return ceilings
 
 
-def parse_changed_files(text: str) -> tuple[tuple[str, str], ...]:
-    """Parse `git diff --name-status` output into `(status, path)` pairs.
+def _unquote_git_path(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        out = bytearray()
+        index = 0
+        escapes = {
+            "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A,
+            "r": 0x0D, "t": 0x09, "v": 0x0B, "\\": 0x5C, '"': 0x22,
+        }
+        while index < len(inner):
+            ch = inner[index]
+            if ch == "\\" and index + 1 < len(inner):
+                nxt = inner[index + 1]
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    index += 2
+                    continue
+                if "0" <= nxt <= "7":
+                    octal = inner[index + 1 : index + 4]
+                    if len(octal) == 3 and all("0" <= c <= "7" for c in octal):
+                        out.append(int(octal, 8))
+                        index += 4
+                        continue
+            out.extend(ch.encode("utf-8"))
+            index += 1
+        return out.decode("utf-8", "replace")
+    return raw
 
-    For renames/copies (`R100\told\tnew`), records both paths so moving or
-    renaming the ceilings file alongside another change is still caught.
+
+def parse_changed_files(text: str) -> tuple[tuple[str, str], ...]:
+    """Parse `git diff --name-status` (normal or `-z` NUL-delimited) into
+    `(status, path)` pairs without stripping spaces from filenames.
+
+    For renames/copies (`R100` / `C100`), records both old and new paths so
+    moving or renaming the ceilings file alongside another change is caught.
     """
-    entries: list[tuple[str, str]] = []
+    if "\x00" in text:
+        tokens = text.split("\x00")
+        if tokens and tokens[-1] == "":
+            tokens.pop()
+        entries: list[tuple[str, str]] = []
+        index = 0
+        while index < len(tokens):
+            status = tokens[index]
+            if not status:
+                raise BinarySizeError("malformed NUL-delimited name-status output")
+            needs_two = status[0] in ("R", "C")
+            needed = 2 if needs_two else 1
+            if index + needed >= len(tokens):
+                raise BinarySizeError(f"truncated NUL-delimited name-status entry: {status!r}")
+            for offset in range(1, needed + 1):
+                entries.append((status, tokens[index + offset]))
+            index += needed + 1
+        return tuple(entries)
+
+    entries = []
     for raw_line in text.splitlines():
-        line = raw_line.strip()
+        line = raw_line.rstrip("\r\n")
         if not line:
             continue
         parts = line.split("\t")
         if len(parts) < 2:
             raise BinarySizeError(f"malformed name-status line: {line!r}")
         status = parts[0].strip()
-        for path in parts[1:]:
-            cleaned = path.strip()
-            if cleaned:
-                entries.append((status, cleaned))
+        for raw_path in parts[1:]:
+            if not raw_path:
+                raise BinarySizeError(f"empty path in name-status line: {line!r}")
+            entries.append((status, _unquote_git_path(raw_path)))
     return tuple(entries)
 
 
@@ -288,13 +339,17 @@ def judge_budget(
                 f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)})."
             )
         elif headroom_bytes <= near_ceiling_ratio * ceiling_bytes:
-            warnings.append(
-                f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)}), "
-                f"within {near_ceiling_ratio * 100:.0f}% of its ceiling of "
-                f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}; "
-                f"{format_kib(headroom_bytes)} left). Raise the ceiling in a pull request "
-                "of its own before it blocks."
-            )
+            # On a pull request that did not add bytes, avoid raising a warning
+            # on every untouched PR while ceilings sit within 2% of main.
+            grew = base_bytes is None or head_bytes > base_bytes
+            if event != "pull_request" or grew:
+                warnings.append(
+                    f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)}), "
+                    f"within {near_ceiling_ratio * 100:.0f}% of its ceiling of "
+                    f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}; "
+                    f"{format_kib(headroom_bytes)} left). Raise the ceiling in a pull request "
+                    "of its own before it blocks."
+                )
 
     if event == "pull_request" and changed_files is not None:
         ceiling_failure = _ceiling_change_failure(changed_files)
@@ -431,19 +486,25 @@ def markdown_report(report: dict[str, object]) -> str:
     assert isinstance(delta, dict)
     status = str(report["status"])
     direction = str(delta["direction"])
+    delta_bytes = int(delta["size_bytes"])
     warning_bytes = int(report["warning_threshold_bytes"])
     fail_bytes = int(report.get("fail_threshold_bytes", FAIL_GROWTH_BYTES))
+    budget_failures = budget.get("failures", []) if isinstance(budget, dict) else []
     if status == "fail":
         signal = (
             "Budget failed: see the budget findings below "
             f"(warn +{warning_bytes // KIB} KiB, limit +{fail_bytes // KIB} KiB)."
         )
-    elif status == "warning":
+    elif status == "warning" and delta_bytes >= warning_bytes:
         signal = (
             "Review recommended: the increase meets the warning threshold of "
             f"{warning_bytes:,} bytes ({warning_bytes / MIB:.6f} MiB, "
             f"{warning_bytes / KIB:.2f} KiB)."
         )
+    elif status == "warning" and budget_failures:
+        signal = "Budget warning (warn-only): see the budget failures below."
+    elif status == "warning":
+        signal = "Budget warning: see the budget warnings below."
     elif direction == "decrease":
         signal = "The PR binary is smaller than the base binary."
     elif direction == "unchanged":
@@ -767,17 +828,31 @@ def format_attribution_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _is_fx_build_exe(argv: Sequence[str]) -> bool:
+    if len(argv) < 2 or argv[1] != "build-exe":
+        return False
+    for index, token in enumerate(argv):
+        if token == "--name" and index + 1 < len(argv) and argv[index + 1] == "fx":
+            return True
+        if token == "--name=fx":
+            return True
+    return False
+
+
 def unstripped_build_argv(verbose_output: str, output_binary: pathlib.Path) -> tuple[str, ...]:
-    """Rewrite the `zig build --verbose` `build-exe` command to keep `.symtab`
-    (`-fno-strip`) and write the unstripped binary to `output_binary`."""
-    candidates = [
-        shlex.split(command)
-        for command in zig_verbose.commands(verbose_output)
-        if " build-exe " in command
-    ]
+    """Rewrite the `zig build --verbose` `fx` `build-exe` command to keep
+    `.symtab` (`-fno-strip`) and write the unstripped binary to `output_binary`."""
+    candidates: list[list[str]] = []
+    for command in zig_verbose.commands(verbose_output):
+        try:
+            argv = shlex.split(command)
+        except ValueError as error:
+            raise BinarySizeError(f"could not parse zig verbose command: {error}") from error
+        if _is_fx_build_exe(argv):
+            candidates.append(argv)
     if len(candidates) != 1:
         raise BinarySizeError(
-            f"expected one zig build-exe command in verbose output, found {len(candidates)}"
+            f"expected one zig build-exe command for fx in verbose output, found {len(candidates)}"
         )
     argv = candidates[0]
     if "-fstrip" not in argv:
@@ -803,7 +878,7 @@ def _build_unstripped_binary(
     output_binary: pathlib.Path,
 ) -> pathlib.Path:
     env = zig_verbose.without_color({**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(global_cache_dir)})
-    probe = subprocess.run(
+    probe = child_process.run(
         [
             "zig",
             "build",
@@ -813,19 +888,24 @@ def _build_unstripped_binary(
             str(cache_dir),
             "--verbose",
         ],
+        timeout_s=ZIG_BUILD_TIMEOUT_S,
         cwd=repo_root,
         env=env,
-        capture_output=True,
         text=True,
-        check=False,
     )
     if probe.returncode != 0:
         raise BinarySizeError(
             f"zig build --verbose failed in {repo_root} (exit {probe.returncode})"
         )
-    argv = unstripped_build_argv(probe.stdout + "\n" + probe.stderr, output_binary)
+    argv = unstripped_build_argv((probe.stdout or "") + "\n" + (probe.stderr or ""), output_binary)
     output_binary.parent.mkdir(parents=True, exist_ok=True)
-    built = subprocess.run(argv, cwd=repo_root, env=env, capture_output=True, text=True, check=False)
+    built = child_process.run(
+        argv,
+        timeout_s=ZIG_BUILD_TIMEOUT_S,
+        cwd=repo_root,
+        env=env,
+        text=True,
+    )
     if built.returncode != 0 or not output_binary.is_file():
         raise BinarySizeError(
             f"unstripped zig build-exe failed in {repo_root} (exit {built.returncode})"
@@ -838,13 +918,17 @@ def _read_pgso_ratio(path: pathlib.Path | None, target: str) -> tuple[float | No
         return None, None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None, None
         targets = payload.get("targets", {})
+        if not isinstance(targets, dict):
+            return None, None
         entry = targets.get(target)
         if not isinstance(entry, dict):
             return None, None
         ratio = entry.get("ratio")
         sha = payload.get("nightly_sha")
-        if isinstance(ratio, (int, float)) and ratio > 0:
+        if type(ratio) in (int, float) and math.isfinite(ratio) and ratio > 0:
             return float(ratio), str(sha) if isinstance(sha, str) else None
     except (OSError, ValueError):
         return None, None
@@ -886,6 +970,8 @@ def parse_attribute_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--total-delta-bytes", type=int, required=True)
     parser.add_argument("--base-elf", type=pathlib.Path, default=None)
     parser.add_argument("--head-elf", type=pathlib.Path, default=None)
+    parser.add_argument("--base-nm", type=pathlib.Path, default=None)
+    parser.add_argument("--head-nm", type=pathlib.Path, default=None)
     parser.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path("."))
     parser.add_argument("--base-sha", default=None)
     parser.add_argument("--head-cache-dir", type=pathlib.Path, default=None)
@@ -903,12 +989,21 @@ def main_attribute(argv: Sequence[str]) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="fx-binary-size-attr-") as tmp:
             work = pathlib.Path(tmp)
-            if args.base_elf is not None and args.head_elf is not None:
-                base_elf = args.base_elf
-                head_elf = args.head_elf
+            if args.base_nm is not None or args.head_nm is not None:
+                if args.base_nm is None or args.head_nm is None:
+                    raise BinarySizeError("attribute requires both --base-nm and --head-nm")
+                base_syms = parse_nm_symbols(args.base_nm.read_text(encoding="utf-8"))
+                head_syms = parse_nm_symbols(args.head_nm.read_text(encoding="utf-8"))
+            elif args.base_elf is not None or args.head_elf is not None:
+                if args.base_elf is None or args.head_elf is None:
+                    raise BinarySizeError("attribute requires both --base-elf and --head-elf")
+                base_syms = read_elf64_function_symbols(args.base_elf)
+                head_syms = read_elf64_function_symbols(args.head_elf)
             else:
                 if not args.base_sha or not SHA_PATTERN.fullmatch(args.base_sha):
-                    raise BinarySizeError("attribute requires --base-elf/--head-elf or a 40-hex --base-sha")
+                    raise BinarySizeError(
+                        "attribute requires --base-elf/--head-elf, --base-nm/--head-nm, or a 40-hex --base-sha"
+                    )
                 repo_root = args.repo_root.resolve()
                 global_cache = args.global_cache_dir or (work / "global-cache")
                 head_elf = _build_unstripped_binary(
@@ -919,12 +1014,13 @@ def main_attribute(argv: Sequence[str]) -> int:
                     output_binary=work / "head-unstripped",
                 )
                 base_wt = work / "base-wt"
-                subprocess.run(
+                add_wt = child_process.run(
                     ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(base_wt), args.base_sha],
-                    check=True,
-                    capture_output=True,
+                    timeout_s=GIT_WORKTREE_TIMEOUT_S,
                     text=True,
                 )
+                if add_wt.returncode != 0:
+                    raise BinarySizeError(f"git worktree add failed for {args.base_sha} (exit {add_wt.returncode})")
                 try:
                     base_elf = _build_unstripped_binary(
                         repo_root=base_wt,
@@ -934,14 +1030,12 @@ def main_attribute(argv: Sequence[str]) -> int:
                         output_binary=work / "base-unstripped",
                     )
                 finally:
-                    subprocess.run(
+                    child_process.run(
                         ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(base_wt)],
-                        check=False,
-                        capture_output=True,
+                        timeout_s=GIT_WORKTREE_TIMEOUT_S,
                     )
-
-            base_syms = read_elf64_function_symbols(base_elf)
-            head_syms = read_elf64_function_symbols(head_elf)
+                base_syms = read_elf64_function_symbols(base_elf)
+                head_syms = read_elf64_function_symbols(head_elf)
             diff = diff_symbol_sizes(base_syms, head_syms)
             pgso_ratio, pgso_sha = _read_pgso_ratio(args.pgso_estimate_json, args.target)
             md = format_attribution_markdown(
@@ -967,7 +1061,7 @@ def main_attribute(argv: Sequence[str]) -> int:
             if args.step_summary is not None:
                 with args.step_summary.open("a", encoding="utf-8") as stream:
                     stream.write(md)
-    except (BinarySizeError, OSError, subprocess.CalledProcessError) as error:
+    except (BinarySizeError, OSError) as error:
         raise SystemExit(display(str(error))) from error
     return 0
 
@@ -982,7 +1076,9 @@ def main_compare(argv: Sequence[str] | None) -> int:
                 raise BinarySizeError(f"{args.ceilings} has no ceiling for {args.target}")
             ceiling_bytes = ceilings[args.target]
         changed_files: tuple[tuple[str, str], ...] | None = None
-        if args.changed_files is not None and args.changed_files.is_file():
+        if args.changed_files is not None:
+            if not args.changed_files.is_file():
+                raise BinarySizeError(f"changed-files list does not exist: {args.changed_files}")
             changed_files = parse_changed_files(args.changed_files.read_text(encoding="utf-8"))
         report = build_report(
             base_binary=args.base_binary,

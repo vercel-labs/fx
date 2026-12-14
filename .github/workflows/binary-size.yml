@@ -166,7 +166,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff --name-status "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
+          git diff --name-status -z "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
 
       - name: Report Linux binary size
         id: linux-report
@@ -184,7 +184,7 @@ jobs:
       # when one would lack PGSO's preferred headroom
       # (scripts/pgso_size_estimate.py). It never fails the job.
       - name: Estimate the PGSO size
-        if: matrix.os == 'linux' && github.event_name == 'pull_request'
+        if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'pull_request' }}
         continue-on-error: true
         timeout-minutes: 5
         env:
@@ -200,7 +200,7 @@ jobs:
       # unstripped ELF .symtab symbols to print top 10 growing namespaces and
       # top 15 growing functions in the step summary. Best-effort only.
       - name: Attribute Linux size growth
-        if: matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true'
+        if: ${{ !cancelled() && matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true' }}
         continue-on-error: true
         timeout-minutes: 20
         env:
@@ -222,7 +222,7 @@ jobs:
             --step-summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload size growth attribution
-        if: matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true'
+        if: ${{ !cancelled() && matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
