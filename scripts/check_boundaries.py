@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts import child_process, zig_facts, zig_text
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
@@ -1183,14 +1184,16 @@ class Tree:
     def listing(self, *pathspecs: str) -> list[str]:
         """Every name git lists for `pathspecs`, tracked or untracked but not
         ignored, as git writes it, and nothing read from the disk. The check
-        runs git only here."""
+        runs git only here, on this tree alone (`clean_git`): a variable such
+        as GIT_LITERAL_PATHSPECS or GIT_DIR, or a personal ignore file, would
+        make git list other files or none, and the check pass on them."""
         if pathspecs in self.listings:
             return self.listings[pathspecs]
         try:
             result = child_process.run(
-                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
+                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs),
                 timeout_s=GIT_SECONDS,
-                cwd=self.root,
+                env=clean_git_environment(),
             )
         except subprocess.TimeoutExpired:
             raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None

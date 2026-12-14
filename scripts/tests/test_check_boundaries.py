@@ -192,7 +192,7 @@ class Repo:
         self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
-        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
+        for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
             shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
         for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
             shutil.copy(check, self.path / "scripts" / check.name)
@@ -4282,6 +4282,41 @@ class GitFirstTests(unittest.TestCase):
         os.symlink("a.zig", repo.path / "src/loop/a.zig")
         rule = check_boundaries.OwnImports(("src/mod/a.zig",), "only its own files")
         self.assertEqual([], check_boundaries.own_imports(check_boundaries.Tree(repo.path), rule))
+
+
+class CleanGitTests(unittest.TestCase):
+    """The check's git lists this tree alone, whatever the shell set
+    (#6286's review): GIT_LITERAL_PATHSPECS made git read `:(literal)` as
+    part of a name and list nothing, so a rule passed on no files, and
+    GIT_DIR or a personal ignore file would list other files than the
+    tree's."""
+
+    def test_git_literal_pathspecs_lists_a_folder_s_files(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a*/inner.zig": "", "src/ab/other.zig": ""})
+        with mock.patch.dict(os.environ, {"GIT_LITERAL_PATHSPECS": "1"}):
+            self.assertEqual(["src/a*/inner.zig"], check_boundaries.Tree(repo.path).sources("src/a*"))
+
+    def test_git_dir_at_another_repository_lists_this_tree(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/mine.zig": ""})
+        other = repo.path.parent / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        (other / "src" / "probe").mkdir(parents=True)
+        (other / "src" / "probe" / "theirs.zig").write_text("")
+        git(other, "add", "-A")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
+            self.assertEqual(["src/probe/mine.zig"], check_boundaries.Tree(repo.path).listing(check_boundaries.pathspec("src/probe")))
+
+    def test_a_personal_ignore_file_hides_no_file(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/mine.zig": ""})
+        config = repo.path.parent / "config"
+        (config / "git").mkdir(parents=True)
+        (config / "git" / "ignore").write_text("mine.zig\n")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.assertEqual(["src/probe/mine.zig"], check_boundaries.Tree(repo.path).files(check_boundaries.pathspec("src/probe")))
 
 
 if __name__ == "__main__":
