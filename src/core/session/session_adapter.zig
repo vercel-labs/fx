@@ -2835,6 +2835,23 @@ pub const Session = struct {
         return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir, self.id() });
     }
 
+    /// Where the input box's unsent text for this session is kept: the
+    /// session's own folder once it is on disk, and before that a folder for
+    /// the next session of `workspace`, `~/.fx/drafts/<hash>`, which only
+    /// this profile's owner can enter. Caller owns it.
+    pub fn draftFolder(self: *const Session, alloc: Allocator, workspace: []const u8) ![]u8 {
+        if (self.saved()) return self.folderPath(alloc);
+        var name_buf: [16]u8 = undefined;
+        const name = std.mem.print(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
+        return profile_paths.rootPath(alloc, self.store.home, &.{ "drafts", name });
+    }
+
+    /// Which folder `draftFolder` names: it changes with the session, and
+    /// once the session reaches the disk.
+    pub fn draftKey(self: *const Session) u64 {
+        return std.hash.Wyhash.hash(@intFromBool(self.saved()), self.id());
+    }
+
     /// Closes the session and frees the adapter. Every child thread of this
     /// session must have joined (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
     /// A copy of its capability that a background reader still holds keeps

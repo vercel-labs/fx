@@ -32,6 +32,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const paste_blocks = @import("../input/pasted_blocks.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -3300,6 +3301,90 @@ pub fn Runtime(comptime App: type) type {
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
+        }
+
+        /// Keeps the main conversation's unsent box text in its session's
+        /// draft file, off the input path (`draft_saver.zig`), and puts a
+        /// kept draft back in an empty box once its session opens. Only the
+        /// window that writes the session has `v2`, so only it writes or
+        /// removes the draft. A box that a menu borrows or that shows a
+        /// history entry is not the person's draft, so it is left alone.
+        pub fn collectDraft(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "input_runtime") or !@hasField(App, "workspace_root") or !@hasDecl(App, "input_limits")) return;
+            if (agent != &app.main_agent) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            const saver = &agent.session_persistence.draft;
+            const key = v2.draftKey();
+            const max_bytes = App.input_limits.composer_bytes;
+            const now_ms = io_mod.milliTimestamp();
+            if (saver.bindsAnother(key)) {
+                const folder = v2.draftFolder(app.alloc, app.workspace_root) catch |err| {
+                    debug_trace.logf("draft", "event=folder_unknown err={s}", .{@errorName(err)});
+                    return;
+                };
+                defer app.alloc.free(folder);
+                // A new session's folder is the workspace's, which another
+                // window starting a new session there shares.
+                saver.bind(key, folder, !v2.saved(), max_bytes, now_ms) catch |err| {
+                    debug_trace.logf("draft", "event=bind_failed err={s}", .{@errorName(err)});
+                    return;
+                };
+            }
+            const input = &app.input_runtime;
+            if (input.composer_history.activeIndex() != null or input.modelPickerHoldingDraft() != null) return;
+            const folder = saver.folder.?;
+            if (saver.takeOffered()) |text| {
+                defer std.heap.c_allocator.free(text);
+                restoreDraft(app, text) catch |err| {
+                    debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                };
+            }
+            const expanded = paste_blocks.expand(app.alloc, input.edit_state.input.items, input.entities.pasted_blocks.items) catch |err| {
+                debug_trace.logf("draft", "event=expand_failed err={s}", .{@errorName(err)});
+                return;
+            };
+            defer if (expanded.owned) app.alloc.free(expanded.text);
+            saver.note(expanded.text, now_ms);
+            saver.poll(folder, expanded.text, max_bytes, now_ms);
+        }
+
+        /// Puts a kept draft back in the box: in place of an empty box, or
+        /// after what the person typed meanwhile, so neither is lost.
+        fn restoreDraft(app: *App, text: []const u8) !void {
+            const input = &app.input_runtime;
+            const existing_len = input.edit_state.input.items.len;
+            if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
+                try input.textReplacementState().replace(app.alloc, text);
+            } else {
+                _ = input.edit_state.setCursor(existing_len);
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ "\n\n", text });
+                defer app.alloc.free(suffix);
+                try input.insertionState().insertSlice(app.alloc, suffix);
+            }
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
+        }
+
+        /// The exit keeps the box's last text itself, after any write that
+        /// runs, so the words typed just before a quit survive it.
+        pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "input_runtime") or !@hasDecl(App, "input_limits")) return;
+            const saver = &agent.session_persistence.draft;
+            const folder = saver.folder orelse return;
+            if (agent.session_persistence.v2 == null) return;
+            const input = &app.input_runtime;
+            if (input.composer_history.activeIndex() != null or input.modelPickerHoldingDraft() != null) {
+                saver.deinit();
+                return;
+            }
+            const expanded = paste_blocks.expand(app.alloc, input.edit_state.input.items, input.entities.pasted_blocks.items) catch |err| {
+                debug_trace.logf("draft", "event=exit_expand_failed err={s}", .{@errorName(err)});
+                saver.deinit();
+                return;
+            };
+            defer if (expanded.owned) app.alloc.free(expanded.text);
+            saver.flushForExit(folder, expanded.text, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.deinit();
         }
 
         fn applyPendingInputRestore(
