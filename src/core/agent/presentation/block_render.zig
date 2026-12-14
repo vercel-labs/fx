@@ -703,6 +703,27 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
     }
 }
 
+test "a link with a code span in its label closes each span it opens, so a live switch keeps none open after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var boldlink = geist;
+    boldlink.name = "boldlink";
+    boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
+    shared_theme.activate(geist);
+
+    var drawn: std.ArrayList(u8) = .empty;
+    var link_id: u32 = 1;
+    try inline_render.writeInline(alloc, "before [`code` docs](https://example.com) after", &drawn, false, null, &link_id, .committed);
+    var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+    var retint: theme_retint.Retint = .{};
+    var retinted: std.Io.Writer.Allocating = .init(alloc);
+    _ = try retint.feed(&retinted.writer, drawn.items, theme_retint.tokens(geist, boldlink, &buf));
+    try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
+}
+
 /// `text` drawn in `theme` as a heading of `level`, or as a paragraph for
 /// level 0, then a next paragraph, "DONE", on the row below. Test helper.
 fn renderLineThenDone(alloc: Allocator, theme: shared_theme.Theme, level: usize, text: []const u8) ![]u8 {
