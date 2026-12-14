@@ -21,6 +21,7 @@ const provider_resolve_mod = @import("provider_resolve.zig");
 const provider_serve_mod = @import("provider_serve.zig");
 const provider_test_mod = @import("provider_test.zig");
 const run_mod = @import("run.zig");
+const snapshot_mod = @import("snapshot.zig");
 const state_mod = @import("state.zig");
 const sweep_mod = @import("sweep.zig");
 const sync_mod = @import("sync.zig");
@@ -75,12 +76,14 @@ fn resolveFxExecutable() []const u8 {
 const usage_text =
     "usage: fx sandbox [list|ls] [--all] [--json]\n" ++
     "       fx sandbox status [--json]\n" ++
-    "       fx sandbox run [--force] [--no-copy] -- <command>\n" ++
+    "       fx sandbox run [--force] [--no-copy] [--no-snapshot] -- <command>\n" ++
     "       fx sandbox push [--force]\n" ++
     "       fx sandbox diff\n" ++
     "       fx sandbox pull [--force] [--to <dir>] [<path>...]\n" ++
     "       fx sandbox shell\n" ++
     "       fx sandbox remove|rm [<name>...] [--gone] [--all]\n" ++
+    "       fx sandbox snapshot save [--root <dir>]\n" ++
+    "       fx sandbox snapshot remove|rm\n" ++
     "       fx sandbox provider test <program> [--json]\n" ++
     "       fx sandbox provider serve <name>\n";
 
@@ -123,16 +126,53 @@ pub fn runCli(
     if (std.mem.eql(u8, sub, "pull")) {
         return sync_mod.executePull(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
+    if (std.mem.eql(u8, sub, "snapshot")) {
+        return dispatchSnapshot(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
     if (std.mem.eql(u8, sub, "provider")) {
         return dispatchProvider(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
 
-    var buf: [768]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox: unknown subcommand '{s}' (available: list, status, run, push, diff, pull, shell, remove, provider)\n" ++ usage_text,
+        "fx sandbox: unknown subcommand '{s}' (available: list, status, run, push, diff, pull, shell, remove, snapshot, provider)\n" ++ usage_text,
         .{sub},
     ) catch "fx sandbox: unknown subcommand\n";
+    // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
+    cb.write_stderr(cb.ctx, msg) catch {};
+    return 2;
+}
+
+fn dispatchSnapshot(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    if (rest.len == 0) {
+        // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
+        cb.write_stderr(
+            cb.ctx,
+            "usage: fx sandbox snapshot save [--root <dir>]\n       fx sandbox snapshot remove|rm\n",
+        ) catch {};
+        return 2;
+    }
+    const verb: []const u8 = rest[0];
+    if (std.mem.eql(u8, verb, "save")) {
+        return snapshot_mod.executeSave(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, verb, "remove") or std.mem.eql(u8, verb, "rm")) {
+        return snapshot_mod.executeRemove(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    var buf: [256]u8 = undefined;
+    const msg = std.mem.print(
+        &buf,
+        "fx sandbox snapshot: unknown subcommand '{s}' (available: save, remove)\nusage: fx sandbox snapshot save [--root <dir>]\n       fx sandbox snapshot remove|rm\n",
+        .{verb},
+    ) catch "fx sandbox snapshot: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
     cb.write_stderr(cb.ctx, msg) catch {};
     return 2;
@@ -218,6 +258,7 @@ test {
     _ = provider_serve_mod;
     _ = provider_test_mod;
     _ = run_mod;
+    _ = snapshot_mod;
     _ = state_mod;
     _ = sweep_mod;
     _ = sync_mod;

@@ -505,17 +505,25 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sandbox,
         .token = "sandbox",
-        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove|provider] ...",
+        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove|snapshot|provider] ...",
         .summary = "Run commands in a cloud sandbox through any sandbox provider (experimental)",
         .subcommands = &.{
             .{ .usage = "list [--all] [--json]", .description = "List this machine's sandboxes (alias: ls, or bare `fx sandbox`)" },
             .{ .usage = "status [--json]", .description = "Show provider, sign-in, team/project, copy config, and base snapshot" },
-            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
+            .{ .usage = "run [--force] [--no-copy] [--no-snapshot] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
             .{ .usage = "push [--force]", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox without running a command" },
             .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
             .{ .usage = "pull [--force] [--to <dir>] [<path>...]", .description = "Apply sandbox changes to this worktree (and copy bring_back paths), or copy named paths back" },
             .{ .usage = "shell", .description = "Open an interactive shell in this worktree's sandbox (opens even when the sandbox copy has changes)" },
             .{ .usage = "remove [<name>...] [--gone] [--all]", .description = "Remove this worktree's sandbox, named own sandboxes, gone/stopped ones, or all own ones (alias: rm)" },
+            .{
+                .usage = "snapshot <save|remove>",
+                .description = "Save this worktree's sandbox as the base snapshot, or remove the saved base snapshot",
+                .subcommands = &.{
+                    .{ .usage = "save [--root <dir>]", .description = "Save this worktree's sandbox as the base snapshot (replaces and removes any previous own base)" },
+                    .{ .usage = "remove", .description = "Remove the saved base snapshot from this profile and provider (alias: rm)" },
+                },
+            },
             .{
                 .usage = "provider <test|serve> ...",
                 .description = "Check a sandbox provider against the fx sandbox protocol, or run a built-in provider over stdio",
@@ -915,6 +923,7 @@ const top_level_resources_src = [_]TopLevelResource{
 const sandbox_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--force", .description = "Overwrite a changed sandbox copy" },
     .{ .flag = "--no-copy", .description = "Run on the sandbox as it is without copying files" },
+    .{ .flag = "--no-snapshot", .description = "Start a fresh sandbox from the default image instead of the saved base snapshot" },
     .{ .flag = "--root <dir>", .description = "Worktree root directory" },
     .{ .flag = "--cwd <dir>", .description = "Working directory inside the sandbox" },
     .{ .flag = "--env <name>", .description = "Forward an environment variable by name" },

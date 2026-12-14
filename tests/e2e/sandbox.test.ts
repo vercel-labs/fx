@@ -3273,4 +3273,307 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(wtRes.status).toBe(0);
     expect(wtRes.stdout).toContain("TOP-SECRET-HISTORY-TOKEN");
   }, TIMEOUT);
+
+  test("PR9: snapshot save, create from base, replace removes old own base, gone base stops before copy, and snapshot remove (fake protocol provider)", () => {
+    const env = createProtocolEnv({ providerMode: "named", providerName: "demo" });
+    const cfgPath = join(env.fxHome, "sandbox", "config.json");
+
+    // A13: `fx sandbox base --script` does not exist (exit 2).
+    const cutBase = spawnFxSync(["sandbox", "base", "--script", "foo.sh"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(cutBase.status).toBe(2);
+
+    // 1. Setup a tool marker in a clean builder sandbox (`--no-copy --no-snapshot`) and save it as base.
+    const setup1 = spawnFxSync(
+      ["sandbox", "run", "--no-copy", "--no-snapshot", "--", "mkdir -p /tmp/base-tools && printf 'zig-0.17.1\\n' > /tmp/base-tools/ver"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(setup1.status).toBe(0);
+
+    const save1 = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(save1.status).toBe(0);
+    expect(save1.stdout).toContain("fx: base saved: snap_");
+    expect(save1.stdout).toContain("(demo, 1.5 GiB)");
+
+    const cfg1 = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      provider: string;
+      copy: unknown;
+      snapshot?: { id: string; host_id: string; provider: string; destination: string; size_bytes?: number };
+    };
+    expect(cfg1.provider).toBe("demo");
+    expect(cfg1.snapshot).toBeDefined();
+    const snap1 = cfg1.snapshot!.id;
+    expect(snap1.startsWith("snap_")).toBe(true);
+    expect(cfg1.snapshot!.host_id.length).toBe(16);
+    expect(cfg1.snapshot!.provider).toBe("demo");
+    expect(cfg1.snapshot!.destination).toBe("team_example_1/prj_example_1");
+    expect(cfg1.snapshot!.size_bytes).toBe(1610612736);
+    // Builder sandbox was removed with deleteOrphanSnapshots=false so snap1 still exists remotely.
+    expect(existsSync(join(env.providerState, "snapshots", snap1, "fs"))).toBe(true);
+
+    // A11: status --json shows saved base from config.json.
+    const st1 = spawnFxSync(["sandbox", "status", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(st1.status).toBe(0);
+    const st1Json = JSON.parse(st1.stdout) as Record<string, unknown>;
+    expect(st1Json.base_snapshot).toBe(snap1);
+    expect(st1Json.base_size_bytes).toBe(1610612736);
+
+    // A2: A fresh worktree sandbox starts from snap1 and sees `/tmp/base-tools/ver`.
+    const wt2 = join(env.root, "wt-from-base");
+    mkdirSync(wt2, { recursive: true });
+    writeFileSync(join(wt2, "hello.txt"), "hi\n");
+    const runFromBase = spawnFxSync(["sandbox", "run", "--", "cat /tmp/base-tools/ver"], {
+      cwd: wt2,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runFromBase.status).toBe(0);
+    expect(runFromBase.stdout.trim()).toBe("zig-0.17.1");
+
+    // A7: Failed snapshot/create keeps old base untouched.
+    const setupFail = spawnFxSync(
+      ["sandbox", "run", "--no-copy", "--no-snapshot", "--", "printf 'v2\\n' > /tmp/base-tools/ver"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(setupFail.status).toBe(0);
+    writeFileSync(env.providerFaults, JSON.stringify({ snapshot_create_fail: true }));
+    const saveFail = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(saveFail.status).toBe(125);
+    const cfgAfterFail = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: { id: string } };
+    expect(cfgAfterFail.snapshot?.id).toBe(snap1);
+    expect(existsSync(join(env.providerState, "snapshots", snap1, "fs"))).toBe(true);
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+
+    // A3: Replace saves snap2 and removes old own base snap1.
+    const save2 = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(save2.status).toBe(0);
+    const cfg2 = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: { id: string } };
+    const snap2 = cfg2.snapshot!.id;
+    expect(snap2).not.toBe(snap1);
+    expect(existsSync(join(env.providerState, "snapshots", snap2, "fs"))).toBe(true);
+    expect(existsSync(join(env.providerState, "snapshots", snap1, "fs"))).toBe(false);
+
+    // A5: Gone base stops BEFORE any copy with exit 125 and exact wording.
+    rmSync(join(env.providerState, "snapshots", snap2), { recursive: true, force: true });
+    const wt3 = join(env.root, "wt-gone-base");
+    mkdirSync(wt3, { recursive: true });
+    writeFileSync(join(wt3, "secret.txt"), "should-not-upload\n");
+    const eventsBeforeGone = env.readProviderEvents().length;
+    const goneRes = spawnFxSync(["sandbox", "run", "--", "echo nope"], {
+      cwd: wt3,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(goneRes.status).toBe(125);
+    expect(goneRes.stderr).toContain(`your base ${snap2} is gone. Ask the agent to make a new one.`);
+    const eventsAfterGone = env.readProviderEvents().slice(eventsBeforeGone);
+    expect(eventsAfterGone.some((e) => e.method === "fs/upload")).toBe(false);
+
+    // A9: `fx sandbox snapshot rm` clears gone own base cleanly.
+    const rmRes = spawnFxSync(["sandbox", "snapshot", "rm"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmRes.status).toBe(0);
+    expect(rmRes.stdout).toContain(`Removed base snapshot ${snap2}`);
+    const cfgAfterRm = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
+    expect(cfgAfterRm.snapshot).toBeUndefined();
+
+    // A8: Provider without `snapshot` feature refuses plainly with zero snapshot/* RPCs.
+    writeFileSync(env.providerFaults, JSON.stringify({ no_snapshot: true }));
+    const eventsBeforeNoSnap = env.readProviderEvents().length;
+    const noSnapRes = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noSnapRes.status).toBe(125);
+    expect(noSnapRes.stderr).toContain("demo has no snapshots, so it cannot save a base");
+    const eventsAfterNoSnap = env.readProviderEvents().slice(eventsBeforeNoSnap);
+    expect(eventsAfterNoSnap.some((e) => e.method === "snapshot/create")).toBe(false);
+  }, TIMEOUT);
+
+  test("PR9: foreign host or project snapshot is never used for create and never removed, and Vercel provider matches Snapshot not found before 404", () => {
+    const env = createSandboxEnv({ copyConfig: "all" });
+    const cfgPath = join(env.fxHome, "sandbox", "config.json");
+
+    // 1. Through built-in `fx sandbox provider serve vercel` + fake-vercel-cli: save base & verify orphan snapshot survives builder removal.
+    const setupV = spawnFxSync(
+      ["sandbox", "run", "--no-copy", "--no-snapshot", "--", "printf 'vercel-base-ok\\n' > /tmp/vbase.txt"],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(setupV.status).toBe(0);
+
+    const saveV = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(saveV.status).toBe(0);
+    expect(saveV.stdout).toContain("fx: base saved: snap_");
+    expect(saveV.stdout).toContain("(vercel)");
+
+    const cfgV = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      snapshot?: { id: string; host_id: string; provider: string; destination: string; org_id?: string; project_id?: string };
+    };
+    expect(cfgV.snapshot).toBeDefined();
+    const vSnap = cfgV.snapshot!.id;
+    expect(cfgV.snapshot!.org_id).toBe("team_example_1");
+    expect(cfgV.snapshot!.project_id).toBe("prj_example_1");
+    // Builder sandbox was deleted WITHOUT --delete-orphan-snapshots, so vSnap survives!
+    expect(existsSync(join(env.fakeState, "snapshots", vSnap, "fs"))).toBe(true);
+
+    // 2. Fresh worktree through Vercel provider boots from vSnap.
+    const wtV = join(env.root, "wt-vercel-base");
+    mkdirSync(wtV, { recursive: true });
+    writeFileSync(join(wtV, "a.txt"), "a\n");
+    const runV = spawnFxSync(["sandbox", "run", "--", "cat /tmp/vbase.txt"], {
+      cwd: wtV,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runV.status).toBe(0);
+    expect(runV.stdout.trim()).toBe("vercel-base-ok");
+
+    // 3. Delete vSnap remotely -> fake-vercel-cli emits `Error: Snapshot '<id>' not found.\nstatus code: 404 Not Found`
+    //    -> provider_serve.zig MUST match SNAPSHOT_NOT_FOUND before generic 404 -> exit 125 with exact message.
+    rmSync(join(env.fakeState, "snapshots", vSnap), { recursive: true, force: true });
+    const wtVGone = join(env.root, "wt-vercel-gone");
+    mkdirSync(wtVGone, { recursive: true });
+    writeFileSync(join(wtVGone, "b.txt"), "b\n");
+    const goneV = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: wtVGone,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(goneV.status).toBe(125);
+    expect(goneV.stderr).toContain(`your base ${vSnap} is gone. Ask the agent to make a new one.`);
+
+    // 3b. Removing an already-deleted Vercel snapshot (`status "deleted" and cannot be deleted`) still clears config cleanly.
+    const rmGoneV = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: wtVGone,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmGoneV.status).toBe(0);
+    expect(rmGoneV.stdout).toContain(`Removed base snapshot ${vSnap}.`);
+    const cfgAfterGoneRm = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
+    expect(cfgAfterGoneRm.snapshot).toBeUndefined();
+
+    // 4. Foreign host_id / project_id snapshot is NEVER passed to create and NEVER deleted by save or remove.
+    const foreignSnapId = "snap_foreign9999";
+    mkdirSync(join(env.fakeState, "snapshots", foreignSnapId, "fs"), { recursive: true });
+    writeFileSync(join(env.fakeState, "snapshots", foreignSnapId, "fs", "foreign.txt"), "do-not-use\n");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        copy: "all",
+        snapshot: {
+          id: foreignSnapId,
+          host_id: "ffffffffffffffff",
+          provider: "vercel",
+          destination: "team_other/prj_other",
+          org_id: "team_other",
+          project_id: "prj_other",
+        },
+      }),
+    );
+
+    const wtForeign = join(env.root, "wt-foreign-check");
+    mkdirSync(wtForeign, { recursive: true });
+    writeFileSync(join(wtForeign, "c.txt"), "c\n");
+    const runForeign = spawnFxSync(["sandbox", "run", "--", "test ! -f /foreign.txt && echo clean-image"], {
+      cwd: wtForeign,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runForeign.status).toBe(0);
+    expect(runForeign.stdout).toContain("clean-image");
+    expect(runForeign.stderr).toContain("belongs to another");
+
+    // Saving a new base MUST NOT delete foreignSnapId remotely.
+    const saveOverForeign = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: wtForeign,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(saveOverForeign.status).toBe(0);
+    expect(existsSync(join(env.fakeState, "snapshots", foreignSnapId, "fs"))).toBe(true);
+
+    // Removing a foreign snapshot clears config.json ONLY and leaves remote snapshot untouched.
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        copy: "all",
+        snapshot: {
+          id: foreignSnapId,
+          host_id: "ffffffffffffffff",
+          provider: "vercel",
+          destination: "team_other/prj_other",
+          org_id: "team_other",
+          project_id: "prj_other",
+        },
+      }),
+    );
+    const rmForeign = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: wtForeign,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmForeign.status).toBe(0);
+    expect(existsSync(join(env.fakeState, "snapshots", foreignSnapId, "fs"))).toBe(true);
+    const cfgCleared = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
+    expect(cfgCleared.snapshot).toBeUndefined();
+  }, TIMEOUT);
 });

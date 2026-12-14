@@ -198,6 +198,36 @@ pub const Session = struct {
         return self.client.connect(arena, box_name, workdir);
     }
 
+    pub noinline fn snapshotCreate(
+        self: *Session,
+        arena: Allocator,
+        box_name: []const u8,
+        stop: bool,
+        expiration: []const u8,
+    ) Allocator.Error!CallResult(wire.SnapshotCreateResult) {
+        if (!self.features().snapshot) {
+            return .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "provider does not support snapshots (missing 'snapshot' feature)",
+            } } };
+        }
+        return self.client.snapshotCreate(arena, box_name, stop, expiration);
+    }
+
+    pub noinline fn snapshotRemove(
+        self: *Session,
+        arena: Allocator,
+        snap_id: []const u8,
+    ) Allocator.Error!CallResult(bool) {
+        if (!self.features().snapshot) {
+            return .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "provider does not support snapshots (missing 'snapshot' feature)",
+            } } };
+        }
+        return self.client.snapshotRemove(arena, snap_id);
+    }
+
     /// Runs a short remote command and captures bounded stdout and stderr.
     pub noinline fn execCaptured(
         self: *Session,

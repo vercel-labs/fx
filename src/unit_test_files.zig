@@ -461,6 +461,7 @@ test {
     _ = @import("core/sandbox/provider_test.zig");
     _ = @import("core/sandbox/run.zig");
     _ = @import("core/sandbox/sandbox.zig");
+    _ = @import("core/sandbox/snapshot.zig");
     _ = @import("core/sandbox/state.zig");
     _ = @import("core/sandbox/vercel.zig");
     _ = @import("core/session/artifact_digest.zig");
