@@ -40,7 +40,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import dataclasses
+import fcntl
 import fnmatch
 import json
 import pathlib
@@ -152,6 +154,8 @@ def expand(pairs: list[tuple[str, str]], tracked: set[str]) -> Moves:
         for old_path, new_path in found:
             if not all(SAFE_SEGMENT.fullmatch(part) for part in new_path.split("/")):
                 raise MoveError(f"{old_path}: its name may hold only letters, digits, `_`, `.`, `-` and `/`; move it by hand")
+            if old_path in (*DETECTORS, DETECTOR_HELPER):
+                raise MoveError(f"{old_path}: the move check runs it from where it is, so move it by hand")
             if old_path in files:
                 raise MoveError(f"{old_path} moves twice")
             files[old_path] = new_path
@@ -170,7 +174,9 @@ class PathRewriter:
 
     def __init__(self, names: dict[str, str]) -> None:
         self.names = names
-        alternatives = "|".join(re.escape(old) for old in sorted(names, key=len, reverse=True))
+        # A top folder's bare name, such as `benchmarks`, is also a word, so
+        # it counts as a path only with the `/` after it.
+        alternatives = "|".join(re.escape(old) + ("" if "/" in old else "(?=/)") for old in sorted(names, key=len, reverse=True))
         # A name ends where a path cannot go on: `src/a.zig.` at the end of a
         # sentence counts, `src/a.zig.bak` and `src/ab` do not.
         self.pattern = re.compile(rf"(?<![\w.-])(?:{alternatives})(?![\w-]|\.\w)")
@@ -538,9 +544,15 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
     modes = tracked_modes(repo)
     tracked = set(modes)
     moves = expand(pairs, tracked)
-    for new_path in moves.files.values():
+    targets = set(moves.files.values())
+    for new_path in sorted(targets):
         if (repo / new_path).exists():
             raise MoveError(f"{new_path} exists already")
+        parts = new_path.split("/")
+        for end in range(1, len(parts)):
+            folder = "/".join(parts[:end])
+            if folder in tracked or folder in targets or (repo / folder).is_file():
+                raise MoveError(f"{new_path}: its folder {folder} is a file")
     rewriter = PathRewriter(moves.names)
     frozen = frozen_patterns(repo)
     symbols_re = symbol_pattern(moves)
@@ -616,10 +628,25 @@ def apply(repo: pathlib.Path, plan: Plan, zig: str | None) -> None:
         run([zig, "build"], repo, "zig build", ZIG_BUILD_SECONDS)
 
 
+@contextlib.contextmanager
+def move_lock(repo: pathlib.Path):
+    """Holds this tree's move lock for the block, so two runs never write the
+    same files. The system lets it go when the process ends, however it ends."""
+    git_dir = pathlib.Path(git_text(repo, "rev-parse", "--absolute-git-dir").strip())
+    with open(git_dir / "arch-move.lock", "w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise MoveError("another arch-move run holds this tree; wait for it to end") from None
+        yield
+
+
 def report(plan: Plan) -> str:
     count = len(plan.files)
+    moved_rewritten = len(set(plan.texts) & set(plan.files.values()))
+    others = len(plan.texts) - moved_rewritten
     lines = [
-        f"moved {count} file{'s' * (count != 1)}, rewrote {len(plan.texts)} other file{'s' * (len(plan.texts) != 1)}",
+        f"moved {count} file{'s' * (count != 1)} ({moved_rewritten} with new paths in it), rewrote {others} other file{'s' * (others != 1)}",
         f"CI starts the same jobs for each moved file; {plan.arms_added} case arm{'s' * (plan.arms_added != 1)} got a new path",
     ]
     if plan.kept:
@@ -640,11 +667,12 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     repo = pathlib.Path(args.repo).resolve()
     try:
-        if git_text(repo, "status", "--porcelain", "--untracked-files=no").strip():
-            raise MoveError("the tree has changes: commit or stash them first, so the move is the only change")
-        pairs = parse_map(pathlib.Path(args.map).read_text(encoding="utf-8"))
-        plan = make_plan(repo, pairs)
-        apply(repo, plan, None if args.no_zig else args.zig)
+        with move_lock(repo):
+            if git_text(repo, "status", "--porcelain", "--untracked-files=no").strip():
+                raise MoveError("the tree has changes: commit or stash them first, so the move is the only change")
+            pairs = parse_map(pathlib.Path(args.map).read_text(encoding="utf-8"))
+            plan = make_plan(repo, pairs)
+            apply(repo, plan, None if args.no_zig else args.zig)
     except (MoveError, OSError, subprocess.TimeoutExpired) as error:
         show_error("arch-move", error)
         return 1

@@ -104,8 +104,9 @@ class ZigPathsTest(unittest.TestCase):
                     "build.zig": 'const v = @import("src/a/x.zig");\nconst root = b.path("src/a/x.zig");\n',
                 },
             )
-            status, _, err = move(repo, "src/a/x.zig -> src/d/e/x.zig\n")
+            status, out, err = move(repo, "src/a/x.zig -> src/d/e/x.zig\n")
             self.assertEqual(status, 0, err)
+            self.assertIn("moved 1 file (1 with new paths in it), rewrote 3 other files\n", out)
             self.assertEqual(
                 read(repo, "src/d/e/x.zig"),
                 'const y = @import("../../b/y.zig");\nconst z = @import("../../a/z.zig");\nconst std = @import("std");\nconst data = @embedFile("../../a/data.txt");\n',
@@ -140,6 +141,13 @@ class RootPathsTest(unittest.TestCase):
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(rewriter.rewrite(text), expected)
+
+    def test_a_top_folder_name_is_a_path_only_with_its_slash(self) -> None:
+        rewriter = arch_move.PathRewriter({"benchmarks": "perf"})
+        self.assertEqual(
+            rewriter.rewrite("The benchmarks folder holds `benchmarks/check_budgets.py` and benchmarks/*."),
+            "The benchmarks folder holds `perf/check_budgets.py` and perf/*.",
+        )
 
     def test_baselines_checks_and_docs_are_rewritten_and_frozen_files_listed(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -320,6 +328,41 @@ class MapTest(unittest.TestCase):
         for name in ("src/w/$(id).zig", "src/w/a b.zig", "src/w/-x.zig"):
             with self.subTest(name=name), self.assertRaisesRegex(arch_move.MoveError, "may hold only letters"):
                 arch_move.expand([("src/w/", "src/v/")], {name})
+
+    def test_the_detectors_and_their_helper_stay_where_they_are(self) -> None:
+        # Each detector sources clean-git.sh from its own folder, and the
+        # move check runs them from a scratch folder, so it cannot see a
+        # move of either break them.
+        tracked = set(REAL_FILES) | {"scripts/other.py"}
+        for pairs in ([("scripts/clean-git.sh", "scripts/ci/clean-git.sh")], [("scripts/detect-ci-need.sh", "ci/detect-ci-need.sh")], [("scripts/", "tools/")]):
+            with self.subTest(pairs=pairs), self.assertRaisesRegex(arch_move.MoveError, "move it by hand"):
+                arch_move.expand(pairs, tracked)
+
+    def test_a_target_inside_a_file_stops_the_move_before_the_tree_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": "", "src/b.zig": "", "src/c.zig": ""})
+            for map_text, folder_file in (
+                ("src/a.zig -> lib/a.zig\nsrc/b.zig -> src/b.zig/x.zig\n", "src/b.zig"),
+                ("src/a.zig -> src/c.zig/a.zig\n", "src/c.zig"),
+                ("src/a.zig -> lib/a.zig\nsrc/b.zig -> lib/a.zig/b.zig\n", "lib/a.zig"),
+            ):
+                with self.subTest(map_text=map_text):
+                    status, _, err = move(repo, map_text)
+                    self.assertEqual(status, 1)
+                    self.assertIn(f"its folder {folder_file} is a file", err)
+                    self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_a_second_run_in_the_same_tree_waits_for_none(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": ""})
+            with arch_move.move_lock(repo):
+                status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
+            self.assertEqual(status, 1)
+            self.assertIn("another arch-move run holds", err)
+            self.assertTrue((repo / "src/a.zig").exists())
+            # The lock goes with the run that held it.
+            status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
+            self.assertEqual(status, 0, err)
 
     def test_a_tree_with_changes_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
