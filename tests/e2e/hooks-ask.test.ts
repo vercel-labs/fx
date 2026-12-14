@@ -961,7 +961,7 @@ describe("fx ask with hooks", () => {
       { name: "bad id", inherited: { FX_SESSION_ID: "bad/id", FX_PARENT_SESSION_ID: "stale-parent" }, parent: "unset" },
     ];
     for (const { name, inherited, parent } of cases) {
-      const root = createRoot({ experimental: { hooks: true } });
+      const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
       const report = join(root.workspace, "hook-env");
       writeProjectHooks(root, {
         hooks: {
@@ -994,7 +994,7 @@ describe("fx ask with hooks", () => {
   });
 
   test("a hook gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
+    const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
     const report = join(root.workspace, "hook-fx-bin");
     writeProjectHooks(root, {
       hooks: {
@@ -1297,7 +1297,7 @@ describe("fx ask with hooks in a subagent", () => {
   test(
     "a subagent's hook names the chat in FX_SESSION_ID and the subagent in FX_AGENT, and main's names only the chat",
     async () => {
-      const root = createRoot({ experimental: { hooks: true } });
+      const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
       const report = join(root.workspace, "hook-ids");
       // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
       writeProjectHooks(root, {

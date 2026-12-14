@@ -386,9 +386,22 @@ pub const Manager = struct {
     /// then, and how each one's newest work stood (D97). The caller frees
     /// it with `deinit`.
     pub fn stateAt(m: *Manager, source: []const u8, at: ForkPoint) OpenError!State {
+        return m.readAtPoint(State, session_mod.stateAt, source, at);
+    }
+
+    /// The seq of the line where fork point `at` of `source` ends now, which
+    /// `ForkPoint.line` names: a fork chosen at `.now` keeps that end while
+    /// the source grows (D119).
+    pub fn forkPointLine(m: *Manager, source: []const u8, at: ForkPoint) OpenError!u64 {
+        return m.readAtPoint(u64, session_mod.forkPointLine, source, at);
+    }
+
+    /// `read_at`, one of the session module's reads at a fork point, with the
+    /// checks and errors every such read shares.
+    fn readAtPoint(m: *Manager, comptime T: type, comptime read_at: anytype, source: []const u8, at: ForkPoint) OpenError!T {
         try checkId(source);
         if (!try readyToRead(m)) return error.NotFound;
-        return session_mod.stateAt(&m.env, source, at) catch |err| switch (err) {
+        return read_at(&m.env, source, at) catch |err| switch (err) {
             error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.InvalidForkPoint, error.OutOfMemory => |e| e,
             else => |io_err| storage.ioFault(io_err),
         };
@@ -470,9 +483,9 @@ pub const Manager = struct {
         };
     }
 
-    /// The session `host` last worked in, in `workspace`, from the index
-    /// alone, as `openResume` picks it for `.last_opened` (D104). The caller
-    /// frees it.
+    /// The session `host` last worked in, as `openResume` picks it for
+    /// `.last_opened` after checking the index against the logs (D104, D107).
+    /// The caller frees the id.
     pub fn lastOpened(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
         try checkText(workspace);
         if (!try readyToRead(m)) return null;
@@ -515,7 +528,7 @@ pub const Manager = struct {
         return std.Io.Dir.path.join(gpa, &.{ m.root_path, id, "blobs", hash });
     }
 
-    /// Root sessions, newest first, from the index alone.
+    /// Root sessions, newest first. Missing or stale entries come from the logs (D107).
     pub fn list(m: *Manager, gpa: std.mem.Allocator, filter: Filter, cursor: ?ListCursor, limit: usize) ListError!ListPage {
         if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
         return m.catalog().list(gpa, filter, cursor, @max(limit, 1));
@@ -1728,6 +1741,76 @@ const api_tests = struct {
         defer freeIds(ids);
         try expectIdSet(ids, &.{id});
         try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
+        try dir.deleteFile(io, "index.jsonl");
+        _ = try m.rebuild();
+        try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
+    }
+
+    test "a direct rebuild restores the creating host when the index is missing" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.deleteFile(io, "index.jsonl");
+        _ = try m.rebuild();
+        const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingSession;
+        defer gpa.free(found);
+        try testing.expectEqualStrings(s.id(), found);
+        try testing.expect(try m.lastOpened(gpa, "/w", .ask) == null);
+    }
+
+    test "listing and rebuilding skip a folder whose name differs from its log id" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.rename(id, dir, "other", io);
+        try dir.writeFile(io, .{ .sub_path = "index.jsonl", .data = "" });
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 0), ids.len);
+        try testing.expectEqual(@as(usize, 0), try indexLines(&f));
+        try testing.expectEqual(@as(u64, 0), (try m.rebuild()).sessions);
+        try testing.expectEqual(@as(usize, 0), try indexLines(&f));
+    }
+
+    test "a fork of a conversion counts as app work after index loss, but the conversion does not" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-source";
+        const source = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer source.release();
+        _ = try source.appendAt(&.{ .turn_started, piece, .turn_committed, .{ .set = .{ .key = .v1_source, .value = "{}" } } }, 2000);
+        try source.publishImport();
+        _ = try source.append(&.{ .turn_started, piece, .turn_committed });
+        const fork = try m.openFork(.{ .source = id, .workspace = "/w", .host = .app, .at = .{ .turn = 2 } });
+        defer fork.release();
+        var state = try fork.state(gpa);
+        defer state.deinit(gpa);
+        try testing.expect(state.v1_source != null);
+        var dir = try f.dir();
+        defer dir.close(io);
+        for ([_]bool{ false, true }) |rebuild| {
+            try dir.deleteFile(io, "index.jsonl");
+            if (rebuild) _ = try m.rebuild();
+            const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingFork;
+            defer gpa.free(found);
+            try testing.expectEqualStrings(fork.id(), found);
+        }
     }
 
     test "lastOpened names the app's session from the index, and isBusy sees its writer" {

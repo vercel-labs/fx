@@ -33,6 +33,7 @@ const source_preparation = @import("source_preparation.zig");
 const screen_proof = @import("screen_proof.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
+const replaceable_line = @import("replaceable_line.zig");
 const full_transcript_worker = @import("full_transcript_worker.zig");
 const tool_group_projection = @import("tool_group_projection.zig");
 const transcript_store = @import("store.zig");
@@ -9039,6 +9040,7 @@ pub const TranscriptRuntime = struct {
         std.debug.assert(self.notebook.next_entry_id == pending.entry_id);
         self.notebook.next_entry_id +%= 1;
         self.clearAssistantTail(alloc);
+        replaceable_line.end(&self.notebook);
         const entry: TranscriptEntry = .{ .raw_bytes = .{
             .id = pending.entry_id,
             .created_at_ms = io_mod.milliTimestamp(),

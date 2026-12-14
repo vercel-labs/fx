@@ -860,7 +860,7 @@ pub fn Runtime(comptime App: type) type {
                     .remapped_byte => |byte| byte == ctrl_c_byte,
                     .paste_end => {
                         late.keepEvent();
-                        try endLatePaste(app, .late_end_marker);
+                        if (late.noteEndMarker()) try endLatePaste(app, .late_end_marker);
                         return true;
                     },
                     .paste_start => {
@@ -877,6 +877,15 @@ pub fn Runtime(comptime App: type) type {
             }
             late.dropEvent();
             return true;
+        }
+
+        /// Ends a decision's late drop at the end of the delivery that carried
+        /// its paste's end marker: every byte in that delivery came with the
+        /// paste, and only a later delivery holds the person's key
+        /// (`paste_framing.LateRest`, vercel-labs/fx/164).
+        pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
+            if (!app.input_runtime.late_paste.endsAtDelivery()) return;
+            try endLatePaste(app, .late_end_marker);
         }
 
         /// Ends the drop of a stalled paste's late bytes once none came for
@@ -934,7 +943,12 @@ pub fn Runtime(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
-                .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.droppedPasteNotice(owner),
+                .body = if (takes_text)
+                    "The paste stopped before it finished, so fx dropped it. Paste again."
+                else if (owner == .decision_prompt)
+                    input_paste_runtime.decision_paste_open_notice
+                else
+                    input_paste_runtime.droppedPasteNotice(owner),
             });
         }
 
@@ -1268,6 +1282,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             input_limits: paste_framing.InputLimits,
         ) !void {
+            try settleLatePasteAtDeliveryEnd(app);
             const paste_was_active = terminalPasteActive(app);
             if (!paste_was_active) return;
             defer if (!terminalPasteActive(app)) {
@@ -2226,7 +2241,7 @@ pub fn Runtime(comptime App: type) type {
                                 app.slashRegistry(),
                                 items,
                             ) orelse return;
-                            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+                            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
                             if (try bindSelectedSlashSkill(app, idx)) {
                                 app.shell.render_requests.request(.footer);
                             } else if (command_specs.nthSlashCompletion(app.slashRegistry(), prefix, idx)) |completion| {
@@ -2363,9 +2378,12 @@ pub fn Runtime(comptime App: type) type {
                     }
                     // Enter on a composer that sends nothing answers a request
                     // that waits for the user, which resends it. Its blanks and
-                    // a stray image leave, as when no request waits.
+                    // a stray image leave, as when no request waits. A wait that
+                    // takes no resend, such as a daily limit, gets no answer:
+                    // the module would drop it, and the answer it waits for
+                    // would hold a provider switch back for the rest of the wait.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        if (recoveryWaitsForUser(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
+                        if (recoveryTakesContinue(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
@@ -3006,7 +3024,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// While `/fork` asks whether the fork takes copies of the session's
         /// subagents (D97), Enter or y answers yes and n answers no; Esc
-        /// also answers no (`answerForkQuestionOnEscape`). Typed text, Ctrl+V,
+        /// also answers no (`answerForkQuestionOnEscape`), except while a
+        /// paste over the question is open, when Esc only closes it. Typed text, Ctrl+V,
         /// Ctrl+D, Tab, Ctrl+J, and Ctrl+K are dropped with a trace line so they
         /// never edit the hidden composer, quit fx, or move a hidden picker;
         /// other control bytes pass so Ctrl+C still works.
@@ -3038,6 +3057,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (!agent.session_persistence.fork_menu.asking()) return false;
+            // The question is a decision, so a paste over it can stall and
+            // send an Esc byte of its own. While that paste is open, Esc only
+            // closes the question and never forks (vercel-labs/fx/181).
+            if (app.input_runtime.late_paste.holdsDecisionPaste()) {
+                debug_trace.logf("input", "fork question closed reason=decision_paste_open", .{});
+                return cancelForkMenu(app, agent);
+            }
             return submitForkMenuSelection(app, agent, false, forkPromptLimit());
         }
 
@@ -3975,7 +4001,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             if (count == 0) return false;
-            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
             if (!picker_presentation.mixedSlashCompletionIsSkill(
                 app.slashRegistry(),
                 prefix,
@@ -4743,6 +4769,11 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        fn recoveryTakesContinue(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().takesContinue();
         }
 
         fn cancelCompactCommandMenu(app: *App) bool {
@@ -20931,7 +20962,7 @@ test "a bracketed paste that stalls over a compact command menu ends, says so on
     }
 }
 
-test "a bracketed paste that stalls over an approval ends, says the prompt takes no paste, traces its bytes, and gives the keys back" {
+test "a bracketed paste that stalls over an approval ends, says the paste is still open, traces its bytes, and gives the keys back after its end marker" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20955,7 +20986,15 @@ test "a bracketed paste that stalls over an approval ends, says the prompt takes
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
-    try std.testing.expectEqualStrings(input_paste_runtime.no_text_notice, app.notice_body.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
+
+    // Until its end marker, the paste may only have paused: an arrow and an
+    // Enter are dropped, however long the gap (vercel-labs/fx/163).
+    try feedRoutingBytes(&app, "\x1b[C\r");
+    try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try feedRoutingBytes(&app, "\x1b[201~");
+    try std.testing.expect(!app.input_runtime.late_paste.active());
 
     // An arrow moves the choice, and Enter answers the prompt.
     try feedRoutingBytes(&app, "\x1b[C");
@@ -21005,7 +21044,7 @@ fn stallRoutingPasteAt(app: *RoutingFakeApp, at: i64) !i64 {
 /// and without text before its Enter, and an Enter whose end marker never comes.
 const late_paste_tails = [_][]const u8{ "part2\rpart3\x1b[201~", "\r\x1b[201~", "\r" };
 
-test "the late rest of a stalled paste never answers an approval, and keys after a quiet gap do" {
+test "the late rest of a stalled paste never answers an approval, and keys after its end marker's delivery do, however long the gap" {
     const alloc = std.testing.allocator;
     for (late_paste_tails) |tail| {
         errdefer std.log.err("tail={f}", .{std.ascii.hexEscape(tail, .lower)});
@@ -21019,8 +21058,16 @@ test "the late rest of a stalled paste never answers an approval, and keys after
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
 
-        // A quiet gap ends whatever the paste left.
+        // A quiet gap ends nothing: only the paste's end marker does, with
+        // its delivery (vercel-labs/fx/163).
         at = try stallRoutingPasteAt(&app, at + 1);
+        if (std.mem.find(u8, tail, "\x1b[201~") == null) {
+            try feedRoutingBytes(&app, "\x1b[C\r");
+            try std.testing.expect(app.agent().worker.submitted_permission == null);
+            try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+            try feedRoutingBytes(&app, "\x1b[201~");
+        }
+        try std.testing.expect(!app.input_runtime.late_paste.active());
         try std.testing.expect(!app.input_runtime.paste.active());
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -21058,7 +21105,7 @@ test "the late rest of a stalled paste never sends an approval's amendment, and 
     }
 }
 
-test "the late rest of a stalled paste never answers a question, and keys after a quiet gap do" {
+test "the late rest of a stalled paste never answers a question, and keys after a quiet gap, or a choice's end marker, do" {
     const alloc = std.testing.allocator;
     const opts = [_]types.QuestionOption{
         .{ .label = "Alpha", .description = null },
@@ -21081,7 +21128,16 @@ test "the late rest of a stalled paste never answers a question, and keys after 
             var at = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
             try feedRoutingBytes(&app, tail);
             at = try stallRoutingPasteAt(&app, at + 1);
+            // A choice is a decision: only its paste's end marker ends the
+            // drop (vercel-labs/fx/163). A free-form answer takes text, and
+            // a quiet gap ends its drop.
+            if (!freeform and std.mem.find(u8, tail, "\x1b[201~") == null) {
+                try feedRoutingBytes(&app, "2");
+                try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
+                try feedRoutingBytes(&app, "\x1b[201~");
+            }
 
+            try std.testing.expect(!app.input_runtime.late_paste.active());
             try std.testing.expect(!app.input_runtime.paste.active());
             try std.testing.expect(app.agent().question_prompt.isActive());
             try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);

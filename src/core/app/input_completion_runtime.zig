@@ -18,6 +18,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const themes = @import("../themes/themes.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_commands = @import("../session/session_commands.zig");
@@ -59,7 +60,7 @@ const render_request = @import("../../ui/render_request.zig");
 pub const FilePickerReceipt = file_completion_state.Receipt;
 pub const file_picker_completion_cap: usize = file_completion_state.capacity;
 const file_picker_match_span_cap = file_picker_completion_cap * file_index.max_path_len;
-pub const file_picker_path_storage_cap = file_picker_completion_cap * file_index.max_path_len;
+const file_picker_path_storage_cap = file_picker_completion_cap * file_index.max_path_len;
 
 pub const InlineSkillCompletion = struct {
     skill: skill_runtime.Skill,
@@ -201,8 +202,33 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
             const rows = try slashCompletionVisibleRows(app, agent, count);
-            list_window.advanceSelectionWithin(&app.input_runtime.picker.draft.slash_completion_index, &app.input_runtime.picker.draft.slash_completion_window_start, count, delta, rows);
-            app.input_runtime.picker.draft.slash_completion_moved = true;
+            const draft = &app.input_runtime.picker.draft;
+            // The arrows move on from the row the list shows, which the
+            // `/theme` list starts on before any frame drew it.
+            draft.slash_completion_index = slashCompletionIndex(app, agent);
+            list_window.advanceSelectionWithin(&draft.slash_completion_index, &draft.slash_completion_window_start, count, delta, rows);
+            draft.slash_completion_moved = true;
+        }
+
+        /// The row the slash list highlights, which Tab, Enter, the arrows,
+        /// and the `/theme` preview all act on: the row the arrows moved to,
+        /// or, until they move, the theme in use in an unfiltered `/theme`
+        /// list, as `/model` starts on the model in use. A theme in use with
+        /// no row, a name whose file does not load or a `light` or `dark`
+        /// pin, shows fx's own colors, so the list starts on `fx`. It needs
+        /// no frame, so keys that arrive before one act on the same row.
+        pub fn slashCompletionIndex(app: *App, agent: *AppAgent) usize {
+            const draft = &app.input_runtime.picker.draft;
+            const count = visibleSlashCompletionCount(app, agent);
+            if (count == 0) return draft.slash_completion_index;
+            if (!draft.slash_completion_moved) {
+                if (themeListRows(app, count)) |list| {
+                    if (list.query.len == 0) {
+                        if (list.rowOf(themes.markedValue()) orelse list.rowOf("fx")) |row| return row;
+                    }
+                }
+            }
+            return draft.slash_completion_index % count;
         }
 
         /// The `/theme` list the composer shows: its rows, the one it
@@ -211,9 +237,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             registry: command_specs.SlashRegistry,
             prefix: []const u8,
             count: usize,
-            index: usize,
+            index: usize = 0,
             /// The arrows moved the highlight since the text last changed.
-            moved: bool,
+            moved: bool = false,
             query: []const u8,
 
             /// The theme the highlighted row names. Borrows the registry.
@@ -239,18 +265,19 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn themeList(app: *App, agent: *AppAgent) ?ThemeList {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return null;
+            var list = themeListRows(app, count) orelse return null;
+            list.index = slashCompletionIndex(app, agent);
+            list.moved = app.input_runtime.picker.draft.slash_completion_moved;
+            return list;
+        }
+
+        /// The `/theme` list's rows, when the composer shows one of `count`
+        /// rows, without its highlight.
+        fn themeListRows(app: *App, count: usize) ?ThemeList {
             const registry = app.slashRegistry();
             const prefix = command_specs.slashCompletionPrefix(registry, app.input_runtime.edit_state.input.items) orelse return null;
             const query = command_specs.themeArgCompletionPrefix(prefix) orelse return null;
-            const draft = &app.input_runtime.picker.draft;
-            return .{
-                .registry = registry,
-                .prefix = prefix,
-                .count = count,
-                .index = draft.slash_completion_index % count,
-                .moved = draft.slash_completion_moved,
-                .query = query,
-            };
+            return .{ .registry = registry, .prefix = prefix, .count = count, .query = query };
         }
 
         /// Highlights slash list row `row` and scrolls the list to show it,
@@ -996,7 +1023,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             };
         }
 
-        pub fn autocompleteInlineSkillCompletion(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
+        fn autocompleteInlineSkillCompletion(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
             const completion = visibleInlineSkillCompletion(app, agent) orelse return .inactive;
             return bindInlineSkillCompletion(app, completion, max_input_len);
         }
@@ -1483,7 +1510,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// The models `query` matches. With no query, the list also holds the
         /// model in use, so the column can start on it.
-        pub fn modelPickerCompletions(app: *App, query: []const u8, out: *[32][]const u8) usize {
+        fn modelPickerCompletions(app: *App, query: []const u8, out: *[32][]const u8) usize {
             const count = app.modelCompletions(query, out);
             if (comptime !provider_runtime.supported(App)) return count;
             if (!isBlank(query)) return count;
@@ -2109,7 +2136,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         };
 
         /// The speed labels the picked model offers, from `capabilities`, the model's read by the caller.
-        pub fn speedPickerLabelsFrom(capabilities: model_capabilities.Capabilities, query: []const u8, out: *[3][]const u8) usize {
+        fn speedPickerLabelsFrom(capabilities: model_capabilities.Capabilities, query: []const u8, out: *[3][]const u8) usize {
             var options: [3][]const u8 = .{ picker_state.model_picker_speed_options[0], undefined, undefined };
             var option_count: usize = 1;
             if (capabilities.supports_fast_mode) {

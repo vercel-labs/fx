@@ -24,6 +24,7 @@ const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const derived = @import("derived/derived.zig");
+const replaceable_line = @import("replaceable_line.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -863,6 +864,7 @@ fn applyCanonicalCommandOutputBatch(
 
     setCommandOutputRenderPolicy(shell, styles);
     noteBlock(shell, batch.block_index);
+    replaceable_line.end(&shell.notebook);
     derived.noteAppend(&shell.notebook, .command_output);
     var block = &shell.notebook.command_output_blocks.items[batch.block_index];
     var first_entry_id: ?u32 = null;
@@ -1752,8 +1754,7 @@ fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) voi
             derived.noteMoved(&shell.notebook, i);
             var removed = shell.notebook.entries.orderedRemove(i);
             removed.deinit(alloc);
-            shell.notebook.replaceable_last_line = false;
-            shell.notebook.replaceable_start = 0;
+            replaceable_line.end(&shell.notebook);
             continue;
         }
         i += 1;
