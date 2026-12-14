@@ -7571,7 +7571,8 @@ test "an AI Gateway 402 for a balance that is not positive waits as out of credi
     }
 }
 
-/// The provider's HTTP error detail, clipped, as fx shows it.
+/// The provider's HTTP error detail, clipped, as fx shows it. The clip
+/// keeps no start of a key that it cuts, which no mask could find (R4.8).
 fn httpFailureDetail(
     arena: Allocator,
     failure: agent_stream_provider.Failure,
@@ -7581,7 +7582,7 @@ fn httpFailureDetail(
 ) ![]const u8 {
     const raw = if (prefer_interactive) (failure.interactive_detail orelse failure.detail) else failure.detail;
     const detail = if (raw) |body| std.mem.trim(u8, body, " \r\n\t") else "";
-    const clipped = detail[0..@min(detail.len, http_error_detail_max_bytes)];
+    const clipped = detail[0..text_utils.secretSafePrefixLen(detail, http_error_detail_max_bytes)];
     return runtime_gateway_step.gatewayHttpErrorDetail(
         arena,
         failureStatus(failure),
@@ -7589,6 +7590,43 @@ fn httpFailureDetail(
         job.model,
         request_capabilities,
     );
+}
+
+test "an HTTP error detail clipped inside a key leaves out the key's start, for the transcript and the StopFailure hooks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each key starts 14 bytes before the clip: too few for a mask to find
+    // it whole, and the clip adds no cut marker. The second is a key the
+    // provider cut short itself, whose marker the clip splits.
+    const key_start = http_error_detail_max_bytes - 14;
+    const filler = try arena.alloc(u8, key_start - 1);
+    @memset(filler, 'a');
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .prompt = @constCast("hello"),
+        .images = &.{},
+        .model = @constCast("gateway/model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    for ([_][]const u8{ "vck_Leak4096Straddle1234567890", "vck_LeakStrad..." }) |key| {
+        const body = try std.mem.concat(arena, u8, &.{ filler, " ", key, " and more of the provider's text" });
+        const failure = agent_stream_provider.Failure{
+            .kind = agent_stream_provider.FailureKind.fromHttpStatus(.forbidden),
+            .http_status = .forbidden,
+            .detail = body,
+        };
+        for ([_]bool{ false, true }) |prefer_interactive| {
+            const detail = try httpFailureDetail(arena, failure, job, .{}, prefer_interactive);
+            const masked = try text_utils.maskSecretsCutShort(arena, detail);
+            try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+            try std.testing.expect(std.mem.startsWith(u8, detail, filler));
+            try std.testing.expect(detail.len <= http_error_detail_max_bytes);
+        }
+    }
 }
 
 /// Shows the provider's reason in the transcript while a request waits for

@@ -43,7 +43,7 @@ import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLines
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import { processAlive } from "./process-alive";
-import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
+import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import {
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
@@ -11531,6 +11531,31 @@ describe("acp: model-independent", () => {
         expect(JSON.stringify(refused).includes(PROVIDER_KEY_MARK)).toBe(false);
         expect(refused.notices).toEqual([]);
         expect(refused.messages.map((message) => message.text).join("").trim()).toBe(PROVIDER_KEY_ERROR_SHOWN);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an HTTP 413 that ends an ACP turn, shown as its raw JSON body, masks every key of fx's providers it quotes",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-provider-keys-413-");
+      const gateway = startFakeGateway([providerKeyTooLargeResponse]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const refused = await noticeTurn(client, "Fail on the quoted keys.");
+        const shown = refused.messages.map((message) => message.text).join("").trim();
+        expect(JSON.stringify(refused).includes(PROVIDER_KEY_MARK)).toBe(false);
+        expect(refused.notices).toEqual([]);
+        expect(shown).toStartWith("HTTP 413: {");
+        expect(shown).toContain("lines\\n[redacted] tab\\t[redacted] cut\\n[redacted]...;");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
