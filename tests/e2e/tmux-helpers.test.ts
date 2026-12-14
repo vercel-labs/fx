@@ -39,6 +39,7 @@ import { terminalModeWithoutPendin } from "./terminal-mode";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
+  droppedPath,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -908,6 +909,51 @@ tmuxTest("the launched process PID skips the wrapper shell when the temp folder'
     try {
       session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true, stderrPath });
     } finally {
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+    }
+    try {
+      // The watcher starts the command just after the pane starts.
+      let pid = 0;
+      const deadline = Date.now() + 5_000;
+      while (pid === 0) {
+        try {
+          pid = session.processPid();
+        } catch (err) {
+          if (Date.now() > deadline) throw err;
+          await Bun.sleep(25);
+        }
+      }
+      const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      expect(name.split("/").at(-1)).toBe("sleep");
+    } finally {
+      await session?.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("the launched process PID skips a child pane shell when the temp folder's name holds a single quote", async () => {
+  // The child pane shell's own child gets the wrapper as an argument, so it
+  // names the exit status file quoted twice, `'\''` inside `'\''`: neither the
+  // path nor its single quoting (FXC-4622).
+  const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
+  let session: TmuxSession | undefined;
+  // The folder goes on every path after it is made, also when the write or
+  // the create throws.
+  try {
+    const shell = join(dir, "child-shell");
+    writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
+    const savedShell = process.env.SHELL;
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.SHELL = shell;
+    process.env.TMPDIR = dir;
+    try {
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true });
+    } finally {
+      if (savedShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = savedShell;
       if (savedTmpdir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = savedTmpdir;
     }
@@ -2829,6 +2875,11 @@ test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", 
   const hostile = "/tmp/fx space 'quote' (1) [a] $HOME `id` $(id) *";
   const printed = execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(hostile)}`], { encoding: "utf8" });
   expect(printed).toBe(hostile);
+});
+
+test("droppedPath puts a backslash before each space, quote, and backslash, and leaves the rest", () => {
+  expect(droppedPath("/Users/example/shot.png")).toBe("/Users/example/shot.png");
+  expect(droppedPath(`/tmp/a\\b c'd"e/shot (1).png`)).toBe(`/tmp/a\\\\b\\ c\\'d\\"e/shot\\ (1).png`);
 });
 
 tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
