@@ -4344,8 +4344,9 @@ fn containsString(items: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// Removes the first copy of `item` from `list`, keeping the order.
-fn removeString(list: *std.ArrayList([]const u8), item: []const u8) void {
+/// Removes the first copy of `item` from `list`, a `*std.ArrayList` of
+/// strings, keeping the order. The removed string stays with its owner.
+fn removeString(list: anytype, item: []const u8) void {
     for (list.items, 0..) |candidate, index| {
         if (std.mem.eql(u8, candidate, item)) {
             _ = list.orderedRemove(index);
@@ -5046,6 +5047,37 @@ test "a saved note's file that the read policy refuses is not read, and one that
     try std.testing.expectEqualStrings(SeedHost.broken, state.delivered_sources.items[0]);
 }
 
+test "a saved deletion note ends what an older note delivered, also when the file cannot be stamped or came back the same" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const restored = "/workspace/sub/AGENTS.md";
+    const restored_stamp = SeedHost.files.sourceStamp(arena, restored);
+    var delivered = [_]types.ContextNoteSource{
+        .{ .path = SeedHost.broken, .stamp = 9 },
+        .{ .path = restored, .stamp = restored_stamp },
+    };
+    var deleted = [_]types.ContextNoteSource{
+        .{ .path = SeedHost.broken, .stamp = 0 },
+        .{ .path = restored, .stamp = 0 },
+    };
+    var notes = [_]types.PersistedContextNote{
+        .{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &delivered },
+        .{ .text = @constCast("deleted"), .after_tool_step_count = 1, .sources = &deleted },
+    };
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+
+    // The model last read that both files are gone, so neither counts as
+    // delivered and no reminder says their rules still apply.
+    try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+    try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
     for (note_stamps) |entry| {
         if (std.mem.eql(u8, entry.path, path)) return entry.stamp;
@@ -5062,8 +5094,9 @@ fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool 
 
 /// Counts each instruction file a saved note delivered as delivered when the
 /// file has not changed since, by its stamp from `instruction_files`, so the
-/// gate does not deliver it again (D93). A changed or missing file goes to
-/// `replaced` instead, and the next tool call that reaches it delivers its
+/// gate does not deliver it again (D93). A changed or missing file, or one
+/// whose newest note says it is gone, goes to `replaced` instead and stops
+/// counting as delivered, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
 /// either. Files an earlier turn's note delivered also go to `remindable`;
 /// the recovered turn's own notes do not.
@@ -5132,12 +5165,17 @@ fn seedNoteSources(
             error.OutOfMemory => return error.OutOfMemory,
             error.Unreadable => source.stamp,
         };
+        // Notes come oldest first, so the newest note on a file decides: one
+        // that said the file is gone, or that a change made stale, ends what
+        // an older note delivered.
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
-                if (current == 0) "missing" else "changed",
+                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else "changed",
                 source.path,
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
+            removeString(&state.delivered_sources, source.path);
+            if (remindable) |list| removeString(list, source.path);
             continue;
         }
         // A later note delivered this file again after it changed.
