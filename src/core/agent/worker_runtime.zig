@@ -8803,10 +8803,28 @@ test "a switch takes the steering its session owes, and a failed switch gives it
     const stranded = runtime.takeStrandedSteering();
     try std.testing.expectEqual(@as(usize, 1), stranded.unsent.unrecorded);
     try std.testing.expectEqual(@as(usize, 1), stranded.unconfirmed.unrecorded);
+    // The take leaves nothing behind: a second take finds none.
+    const again = runtime.takeStrandedSteering();
+    try std.testing.expectEqual(@as(usize, 0), again.unsent.total() + again.unconfirmed.total());
     // The next session's first request carries none of it, so its response byte confirms nothing of it.
     try std.testing.expect(runtime.deliverModelRequest(42));
     runtime.confirmModelRequest(42);
     try std.testing.expectEqual(@as(usize, 0), runtime.takeStrandedSteering().unsent.total());
+
+    // Nor does an exit right after a take count any of it.
+    var taken = WorkerRuntime{};
+    defer taken.deinit(alloc);
+    try std.testing.expect(taken.beginDirectProcessing(41));
+    try std.testing.expect(try taken.admitActiveSteering(alloc, try makePrompt(alloc, "carried", "model")));
+    _ = try taken.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(taken.deliverModelRequest(41));
+    try std.testing.expect(try taken.admitActiveSteering(alloc, try makePrompt(alloc, "not carried", "model")));
+    _ = try taken.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    taken.finishProcessing();
+    _ = taken.takeStrandedSteering();
+    const after_take = taken.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), after_take.total());
+    try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
 
     // A switch that failed leaves the person in the session that owes it: the exit counts it again.
     runtime.giveBackStrandedSteering(stranded);

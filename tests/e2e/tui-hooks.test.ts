@@ -3154,6 +3154,10 @@ for (const [stranded, quit, name, line] of [
   ["doubt", "after_notice", "/new names the steer whose request got no answer in an unsaved session, once", UNSAVED_DOUBT_EXIT_LINE],
   ["unsent", "burst", "/new and /quit in one burst name the steer no request carried once", UNSAVED_STEER_EXIT_LINE],
   ["doubt", "burst", "/new and /quit in one burst name the steer whose request got no answer once", UNSAVED_DOUBT_EXIT_LINE],
+  // A turn in the new session, then /quit: the new session's request carries none of the old steer, so only the
+  // switch can name it.
+  ["unsent", "after_turn", "a turn in the session /new opened does not drop the steer the switch stranded", UNSAVED_STEER_EXIT_LINE],
+  ["doubt", "after_turn", "a turn in the session /new opened does not drop the steer whose request got no answer", UNSAVED_DOUBT_EXIT_LINE],
 ] as const) test.skipIf(!tmuxAvailable())(
   name,
   async () => {
@@ -3201,6 +3205,7 @@ for (const [stranded, quit, name, line] of [
         steerRequestHeld = true;
         return new Promise<Response>(() => {});
       }
+      if (raw.includes("NEW_SESSION_PROMPT")) return fakeGatewayFinalText("NEW_SESSION_DONE");
       return fakeGatewayFinalText("UNEXPECTED_TURN");
     }, { models: () => autoCatalog });
     const session = await TmuxSession.create({
@@ -3232,11 +3237,22 @@ for (const [stranded, quit, name, line] of [
       const held = () => stranded === "unsent" ? hookRuns() === 1 : steerRequestHeld;
       expect(await waitForCondition(() => traced("prompt_steering_consumed") && held(), TIMEOUT)).toBe(true);
 
+      // The worker says when the switch took the steering from it.
+      const switchTook = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("steering taken for session switch");
       if (quit === "burst") {
         session.sendKeysImmediate(["/new", "Enter", "/quit", "Enter"]);
+        expect(await waitForCondition(switchTook, TIMEOUT)).toBe(true);
+      } else if (quit === "after_turn") {
+        // No wait for the switch's notice or its trace: the count below shows whether the steer was lost.
+        await session.sendText("/new");
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("NEW_SESSION_PROMPT");
+        await session.waitForReplyAndTurnEnd("NEW_SESSION_DONE", TIMEOUT);
+        await session.sendText("/quit");
       } else {
         await session.sendText("/new");
         await session.waitForPane((pane) => pane.includes(line), TIMEOUT);
+        expect(switchTook()).toBe(true);
         await session.waitForComposer(TIMEOUT);
         await session.sendText("/quit");
       }

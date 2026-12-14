@@ -19850,6 +19850,14 @@ fn strandedSteerPrompt(alloc: Allocator, input_id: ?u64) !worker_runtime.QueuedP
 /// Leaves in the worker what a cancelled turn strands: a steer whose request left with no response byte, and one no
 /// request carried, then runs the switch: its cancellation, its take once the worker is idle, and its notice.
 fn expectSwitchStrandedSteeringNotice(input_id: ?u64, expected: ?[]const u8) !void {
+    return expectStrandedSteeringSwitchEnd(input_id, .opened, expected);
+}
+
+const StrandedSwitchEnd = enum { opened, failed_in_place };
+
+/// As `expectSwitchStrandedSteeringNotice`, ending the switch as it opened a session or as it failed while the
+/// person stayed in the session that owes the steering.
+fn expectStrandedSteeringSwitchEnd(input_id: ?u64, end: StrandedSwitchEnd, expected: ?[]const u8) !void {
     const App = QueuedNoticeApp(runtime_profile.native);
     const alloc = std.heap.c_allocator;
     var app: App = .{};
@@ -19873,7 +19881,10 @@ fn expectSwitchStrandedSteeringNotice(input_id: ?u64, expected: ?[]const u8) !vo
 
     Runtime(App).beginLiveSessionCancellation(&app, app.agent());
     Runtime(App).keepSwitchStrandedSteering(app.agent());
-    Runtime(App).noteSwitchDroppedPrompts(&app, app.agent());
+    switch (end) {
+        .opened => Runtime(App).noteSwitchDroppedPrompts(&app, app.agent()),
+        .failed_in_place => Runtime(App).noteSwitchLosses(&app, app.agent()),
+    }
 
     if (expected) |text| {
         try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
@@ -19881,10 +19892,24 @@ fn expectSwitchStrandedSteeringNotice(input_id: ?u64, expected: ?[]const u8) !vo
     } else {
         try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
     }
-    // Nothing of the left session's steering stays for the next session's requests to drop, or its exit to name.
     const left = worker.closeQueueForExit();
-    try std.testing.expectEqual(@as(usize, 0), left.total());
-    try std.testing.expectEqual(@as(usize, 0), left.unconfirmed.total());
+    switch (end) {
+        // Nothing of the left session's steering stays for the next session's requests to drop, or its exit to
+        // name.
+        .opened => {
+            try std.testing.expectEqual(@as(usize, 0), left.total());
+            try std.testing.expectEqual(@as(usize, 0), left.unconfirmed.total());
+        },
+        // The person stays in the session that owes it, whose exit names it.
+        .failed_in_place => {
+            try std.testing.expectEqual(@as(usize, 1), left.unrecorded);
+            try std.testing.expectEqual(@as(usize, 1), left.unconfirmed.unrecorded);
+        },
+    }
+}
+
+test "a switch that fails while the person stays gives the steering back, unnamed, for that session's exit" {
+    try expectStrandedSteeringSwitchEnd(null, .failed_in_place, null);
 }
 
 test "a switch names the steering an unsaved session's cancelled turn left, and leaves none for the next session" {
