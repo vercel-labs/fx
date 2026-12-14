@@ -45,9 +45,25 @@ def starts_a_program(node: ast.AST) -> str | None:
     if isinstance(node, ast.keyword) and node.arg == "shell" and not (isinstance(node.value, ast.Constant) and node.value.value is False):
         return "runs a shell"
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
-        if node.attr.startswith(("system", "popen", "exec", "spawn", "posix_spawn")):
+        if node.attr.startswith(OS_STARTS):
             return f"calls os.{node.attr}"
+    if isinstance(node, ast.ImportFrom) and node.module == "os" and any(alias.name.startswith(OS_STARTS) for alias in node.names):
+        return "imports a program start from os"
+    if isinstance(node, ast.Attribute) and node.attr in SHELL_CALLS:
+        return f"runs a shell with {node.attr}"
     return None
+
+
+# The os functions that start a program, and the calls that run a command
+# line in a shell with no shell= keyword.
+OS_STARTS = ("system", "popen", "exec", "spawn", "posix_spawn")
+SHELL_CALLS = ("getoutput", "getstatusoutput", "create_subprocess_shell")
+
+
+def sites(name: str, source: str) -> list[str]:
+    """Each place in the file `name`, with the text `source`, that can start
+    git outside the door, by its line and why."""
+    return [f"{name}:{node.lineno}: {why}" for node in ast.walk(ast.parse(source)) if (why := starts_a_program(node))]
 
 
 def repository(folder: pathlib.Path, files: dict[str, str]) -> str:
@@ -74,30 +90,29 @@ class GitDoorTests(unittest.TestCase):
         listed = run_git(ROOT, "ls-files", "-z", "--", "scripts/*.py", "benchmarks/*.py").split("\0")
         names = [name for name in listed if name and not is_test(name) and name != DOOR]
         self.assertIn("scripts/check_boundaries.py", names)
-        found = []
-        for name in names:
-            for node in ast.walk(ast.parse((ROOT / name).read_text(encoding="utf-8"))):
-                why = starts_a_program(node)
-                if why is not None:
-                    found.append(f"{name}:{getattr(node, 'lineno', getattr(node, 'value', node).lineno)}: {why}")
+        found = [site for name in names for site in sites(name, (ROOT / name).read_text(encoding="utf-8"))]
         self.assertEqual([], found)
 
 
     def test_the_guard_reads_each_way_to_start_a_program(self) -> None:
+        # Each case on line 2, so the line a site names is checked too.
         cases = {
-            '["git", "status"]': "names git",
+            'subprocess.run(["git", "status"])': "names git",
             'GIT = b"git"': "names git",
-            '["/usr/bin/git", "status"]': "names a path to git",
+            'subprocess.run(["/usr/bin/git", "status"])': "names a path to git",
             'subprocess.run("git status", shell=True)': "runs a shell",
             'os.system("git status")': "calls os.system",
             'os.execvp(program, argv)': "calls os.execvp",
+            "from os import system": "imports a program start from os",
+            'subprocess.getoutput("git status")': "runs a shell with getoutput",
+            'asyncio.create_subprocess_shell("git status")': "runs a shell with create_subprocess_shell",
         }
         for source, why in cases.items():
             with self.subTest(source):
-                self.assertIn(why, [starts_a_program(node) for node in ast.walk(ast.parse(source))])
-        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])'):
+                self.assertIn(f"x.py:2: {why}", sites("x.py", "import os\n" + source + "\n"))
+        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path"):
             with self.subTest(source):
-                self.assertEqual([], [why for node in ast.walk(ast.parse(source)) if (why := starts_a_program(node))])
+                self.assertEqual([], sites("x.py", source))
 
     def test_a_test_is_known_by_its_folder_s_own_rule(self) -> None:
         for name, test in {
