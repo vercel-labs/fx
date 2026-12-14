@@ -358,6 +358,164 @@ tmuxTest("killLiveTmuxSessions goes on past a tmux kill-session that blocks", as
   }
 }, 30_000);
 
+// A test's own kill() whose kill-session blocks throws past its limit without
+// ending the session, so the session stays live: the same kill() again ends
+// it, and so does the end-of-run hook, each with its launch script (FXC-4602).
+tmuxTest("a direct kill whose tmux kill-session blocks leaves the session to a later kill and the end-of-run hook", async () => {
+  const socketName = `fx-direct-block-${process.pid}-${Date.now().toString(36)}`;
+  let retried: TmuxSession | undefined;
+  let hooked: TmuxSession | undefined;
+  const realRuns = new Map<TmuxSession, TmuxSession["run"]>();
+  const blockFirstKillSession = (session: TmuxSession) => {
+    const run = session["run"].bind(session);
+    realRuns.set(session, run);
+    let blocked = false;
+    session["run"] = ((args: string[], options: ExecFileSyncOptions) => {
+      if (args[0] === "kill-session" && !blocked) {
+        blocked = true;
+        return execFileSync("sleep", ["8"], { ...options, stdio: "pipe" });
+      }
+      return run(args, options);
+    }) as typeof run;
+  };
+  try {
+    retried = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    hooked = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    for (const session of [retried, hooked]) {
+      blockFirstKillSession(session);
+      const failed = await session.kill().then(() => "resolved", (error: unknown) => String(error));
+      expect(failed).toContain(`tmux kill-session for ${session.name} did not end within`);
+      expect(session.isAlive()).toBe(true);
+      expect(existsSync(session["launchScriptPath"])).toBe(true);
+    }
+
+    await retried.kill();
+    expect(retried.isAlive()).toBe(false);
+    expect(existsSync(retried["launchScriptPath"])).toBe(false);
+
+    await killLiveTmuxSessions();
+    expect(hooked.isAlive()).toBe(false);
+    expect(existsSync(hooked["launchScriptPath"])).toBe(false);
+  } finally {
+    for (const [session, run] of realRuns) session["run"] = run;
+    await stopSessionsAndServer(socketName, retried, hooked);
+  }
+}, 30_000);
+
+// The end-of-run hook's fallback for a kill that failed removes every file the
+// session made, its exit status too, as kill() does (FXC-4602).
+tmuxTest("killLiveTmuxSessions removes the exit status file of a session whose kill failed", async () => {
+  const socketName = `fx-run-end-status-${process.pid}-${Date.now().toString(36)}`;
+  let ended: TmuxSession | undefined;
+  try {
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    const files = [ended["launchScriptPath"], ended["exitStatusPath"]];
+    expect(files.filter((path) => !existsSync(path))).toEqual([]);
+    ended.killAtRunEnd = async () => {
+      throw new Error("planted run-end kill failure");
+    };
+    const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
+    expect(String((stopped as AggregateError).errors)).toContain("planted run-end kill failure");
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    if (ended) Reflect.deleteProperty(ended, "killAtRunEnd");
+    await stopSessionsAndServer(socketName, ended);
+  }
+});
+
+// The end-of-run hook lists each server once, and a list-sessions that blocks
+// is killed past its own limit and says nothing about the server's sessions,
+// so the hook still kills each of them, in about one limit (FXC-4602).
+tmuxTest("killLiveTmuxSessions still kills every session of a server whose list-sessions blocks", async () => {
+  const socketName = `fx-run-end-list-block-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let realRun: TmuxSession["run"] | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const scripts = [first["launchScriptPath"], second["launchScriptPath"]];
+    const run = (realRun = first["run"].bind(first));
+    let lists = 0;
+    first["run"] = ((args: string[], options: ExecFileSyncOptions) => {
+      if (args[0] === "list-sessions") {
+        lists += 1;
+        return execFileSync("sleep", ["8"], { ...options, stdio: "pipe" });
+      }
+      return run(args, options);
+    }) as typeof run;
+    const started = Date.now();
+    await killLiveTmuxSessions();
+    const elapsed = Date.now() - started;
+    expect(lists).toBe(1);
+    expect(elapsed).toBeLessThan(6_000);
+    expect(first.isAlive()).toBe(false);
+    expect(second.isAlive()).toBe(false);
+    expect(scripts.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    if (first && realRun) first["run"] = realRun;
+    await stopSessionsAndServer(socketName, first, second);
+  }
+}, 30_000);
+
+// When TmuxSession.create fails to start the session, its cleanup kill-session
+// calls have the same time limit as a kill's, so a tmux that blocks cannot hang
+// the test process (FXC-4602). Bun's execFileSync keeps the PATH it started
+// with, so a child Bun process starts with a fake tmux first on its PATH: it
+// fails the session's start, blocks on every kill-session, and runs the rest
+// with the real tmux.
+tmuxTest("TmuxSession.create's cleanup goes on past a tmux kill-session that blocks", async () => {
+  const realTmux = Bun.which("tmux");
+  expect(realTmux).not.toBeNull();
+  const dir = mkdtempSync(join(tmpdir(), "fx-create-block-"));
+  const socketName = `fx-create-block-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    const fakeTmux = join(dir, "tmux");
+    writeFileSync(
+      fakeTmux,
+      [
+        "#!/bin/sh",
+        'for arg in "$@"; do',
+        '  case "$arg" in',
+        "    kill-session) exec sleep 30 ;;",
+        "    -x) exit 1 ;;",
+        "  esac",
+        "done",
+        `exec ${shellQuote(realTmux!)} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const script = join(dir, "create.ts");
+    writeFileSync(
+      script,
+      [
+        `import { TmuxSession } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href)};`,
+        "const started = Date.now();",
+        `const failed = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, minimumHistoryLines: 100, socketName: ${JSON.stringify(socketName)} }).then(() => false, () => true);`,
+        "console.log(JSON.stringify({ failed, elapsed: Date.now() - started }));",
+        "",
+      ].join("\n"),
+    );
+    const child = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      timeout: 20_000,
+      killSignal: "SIGKILL",
+    });
+    expect(child.error, child.stderr).toBeUndefined();
+    const result = JSON.parse(child.stdout.trim().split("\n").at(-1) ?? "null");
+    expect(result.failed).toBe(true);
+    expect(result.elapsed).toBeLessThan(10_000);
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
 // A tmux error from list-sessions other than "no server" says nothing about the
 // server's sessions, so the end-of-run hook closes each one as kill() does.
 // Bun's execFileSync keeps the PATH it started with, so the fake tmux is the
