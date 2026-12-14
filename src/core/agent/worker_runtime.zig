@@ -4159,7 +4159,8 @@ pub const WorkerRuntime = struct {
     /// Ends the tools phase. Steering that waited for it, typed after the
     /// turn last took its steering, stops the turn now, as it would have on
     /// arrival with no tool call, unless a running tool or a compaction
-    /// still holds the turn, as libfx's `notePhase` does
+    /// still holds the turn, or a session switch holds the worker and takes
+    /// none of its queue into the turn, as libfx's `notePhase` does
     /// (`tests/tla/sdk/DurableSteer.tla` NoSteerWaitsOnReply).
     fn endToolPhaseLocked(self: *WorkerRuntime) void {
         if (self.tool_phase_step_id == null) return;
@@ -4168,7 +4169,7 @@ pub const WorkerRuntime = struct {
         var waiting = false;
         var hand_off_turn_id: ?u64 = null;
         for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() != self.active_turn_id or !prompt.waits_for_tools) continue;
+            if (!prompt.waits_for_tools or !self.joinsActiveTurnLocked(prompt)) continue;
             waiting = true;
             if (hand_off_turn_id == null and !sameTurnSteeringEligible(prompt)) hand_off_turn_id = prompt.turn_id;
         }
@@ -9491,6 +9492,23 @@ test "an image steer that waited for a step's tools ends the turn to run next on
     try std.testing.expect(runtime.isCancelRequested());
     try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
     try std.testing.expectEqual(SteeringBoundaryResult.interrupt, try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+test "steering that waited for a step's tools leaves a turn that a session switch holds going once the tools phase ends" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "queued while the switch waits", "model"));
+
+    // The switch counts the held worker's queued prompts later, so none joins or stops the running turn.
+    runtime.session_transition_held = true;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+    try std.testing.expect(!runtime.isCancelRequested());
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
