@@ -2886,6 +2886,44 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // After a stall, a start marker in the late end marker's delivery opens the
+  // paste's next block. Its markers frame it, so the Ctrl+C bytes inside it
+  // are pasted: they deny nothing.
+  test(
+    "Ctrl+C bytes inside the next block of a paste that stalled over an approval deny nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late block rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(
+        textHex("tail1"),
+        PASTE_END,
+        PASTE_START,
+        textHex("X"),
+        ["03", "03", "03"],
+        textHex("Y"),
+        PASTE_END,
+      ));
+      await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=10 reason=late_end_marker",
+      );
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late block rest handled", TIMEOUT);
+      expect(ctx.gateway.requests).toHaveLength(2);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause

@@ -1508,6 +1508,7 @@ const App = struct {
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
         dropped_prompts.unsent = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
+        InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,

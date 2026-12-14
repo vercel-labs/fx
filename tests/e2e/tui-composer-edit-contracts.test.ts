@@ -77,6 +77,8 @@ async function startFx(
   traceScopes?: string,
   tapePath?: (root: string) => string,
   extraEnv: Record<string, string> = {},
+  /// Words that run fx, such as a wrapper that blocks a signal.
+  launchPrefix = "",
 ): Promise<TmuxSession> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
   const home = join(root, "home");
@@ -158,7 +160,7 @@ async function startFx(
   }
 
   session = await TmuxSession.create({
-    cmd: shellQuote(FX_BIN),
+    cmd: launchPrefix ? `${launchPrefix} ${shellQuote(FX_BIN)}` : shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -494,6 +496,42 @@ tmuxTest(
   },
   TIMEOUT,
 );
+
+// fx can end while it drops what a stalled paste still sends. Its exit says
+// how many bytes the drop took, never what they were (R3.8). For the hang-up,
+// fx starts with SIGHUP blocked, so it sees its terminal close first, as it
+// often does when a window closes.
+const BLOCK_SIGHUP =
+  `python3 -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); os.execvp(sys.argv[1], sys.argv[1:])'`;
+for (const quit of ["ctrl_c", "hang_up"] as const) {
+  test.skipIf(!HAS_TMUX || !Bun.which("python3"))(
+    `fx's exit by ${quit} traces the late rest of a stalled paste that it was dropping`,
+    async () => {
+      const active = await startFx(true, 1, false, "input", undefined, {}, quit === "hang_up" ? BLOCK_SIGHUP : "");
+      const tracePath = join(root!, "trace.log");
+      await active.sendHexBytes([...PASTE_START, ...textHex("hello")]);
+      await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+      // The late rest, and the exit within a stall of it, so the drop goes on.
+      await active.sendHexBytes(textHex("LATE"));
+      if (quit === "ctrl_c") {
+        await active.sendHexBytes(["03"]);
+        await active.sendHexBytes(["03"]);
+      } else {
+        active.killPane();
+      }
+      const expected = "composer paste late input dropped bytes=4 reason=shutdown";
+      // The exit ends within its own deadline, well inside this one.
+      const deadline = Date.now() + 15_000;
+      while (!readFileSync(tracePath, "utf8").includes(expected) && Date.now() < deadline) await Bun.sleep(25);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain(expected);
+      expect(trace).not.toContain("LATE");
+      expect(trace).not.toContain("late input dropped bytes=4 reason=stalled");
+      expect(gateway!.requests).toHaveLength(0);
+    },
+    TIMEOUT,
+  );
+}
 
 tmuxTest(
   "a paste whose rest waits unread while fx is stopped lands whole and sends nothing",

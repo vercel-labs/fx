@@ -44,8 +44,10 @@ fn holdsSecret(owner: Owner) bool {
 /// own, or the terminal's next block of it (vercel-labs/fx/164). A new
 /// paste, or `paste_stall_ms` with no bytes, ends the drop too, so a key
 /// after a quiet gap is the person's. The caller still lets Esc and Ctrl+C
-/// act as keys while it drops, so a person can always get out. Its trace
-/// has the count and the reason, never the text.
+/// act as keys while it drops, so a person can always get out, but not in
+/// the paste's next block, whose markers frame them as pasted
+/// (`inNextBlock`); a quiet gap ends that block's drop on every owner. Its
+/// trace has the count and the reason, never the text.
 ///
 /// A decision's paste is the exception: a paste can pause in transit for any
 /// length of time, so no quiet gap tells that it ended, and a digit or an
@@ -63,6 +65,10 @@ pub const LateRest = struct {
     until_end_marker: bool = false,
     /// The end marker came: the drop ends with the delivery that carried it.
     end_marker_seen: bool = false,
+    /// A start marker in the end marker's delivery opened the paste's next
+    /// block. Its own markers frame it, so every byte up to its end marker
+    /// is pasted, Esc and Ctrl+C included, on every owner.
+    in_next_block: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
@@ -91,17 +97,26 @@ pub const LateRest = struct {
     /// delivery (`endsAtDelivery`).
     pub fn noteEndMarker(self: *LateRest) void {
         self.end_marker_seen = true;
+        self.in_next_block = false;
     }
 
     /// A start marker came. Returns whether it starts a new paste, which
     /// ends the drop. After the end marker, in its delivery, it is the
     /// terminal's next block of the same paste instead
     /// (`State.continueAfterEndMarker`), so the drop goes on to that
-    /// block's own end marker.
+    /// block's own end marker. Inside that block, it is pasted text.
     pub fn noteStartMarker(self: *LateRest) bool {
+        if (self.in_next_block) return false;
         if (!self.end_marker_seen) return true;
         self.end_marker_seen = false;
+        self.in_next_block = true;
         return false;
+    }
+
+    /// Whether the bytes come inside the paste's next block, whose markers
+    /// frame them: none of them is a key.
+    pub fn inNextBlock(self: *const LateRest) bool {
+        return self.active() and self.in_next_block;
     }
 
     /// Whether the drop ends where the current delivery ends.
@@ -145,9 +160,13 @@ pub const LateRest = struct {
     }
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
-    /// drop is never quiet: only its end marker's delivery ends it.
+    /// drop is never quiet: only its end marker's delivery ends it. Inside
+    /// the next block, where Esc and Ctrl+C are pasted too, every drop is,
+    /// so a block whose end marker never comes cannot hold the keys (R2.1).
     pub fn quiet(self: *const LateRest, now_ms: i64) bool {
-        return self.active() and !self.until_end_marker and now_ms - self.last_byte_ms >= paste_stall_ms;
+        if (!self.active()) return false;
+        if (self.until_end_marker and !self.in_next_block) return false;
+        return now_ms - self.last_byte_ms >= paste_stall_ms;
     }
 
     /// Ends the drop for `reason`, traces it, and returns how many bytes it
@@ -1482,6 +1501,31 @@ test "every late rest ends only with its end marker's delivery, and a start mark
         late.noteEndMarker();
         try std.testing.expect(late.endsAtDelivery());
         _ = late.end(.late_end_marker);
+    }
+}
+
+test "a late rest's next block takes every key until its own end marker, and a quiet stall ends it on every owner" {
+    var late: LateRest = .{};
+    for (std.enums.values(Owner)) |owner| {
+        if (owner == .none) continue;
+        late.begin(owner, 0);
+        try std.testing.expect(!late.inNextBlock());
+        late.noteEndMarker();
+        try std.testing.expect(!late.noteStartMarker());
+        try std.testing.expect(late.inNextBlock());
+        // A start marker inside the block is pasted text.
+        try std.testing.expect(!late.noteStartMarker());
+        try std.testing.expect(late.inNextBlock());
+        // A lost end marker cannot hold the keys, a decision's included.
+        late.noteByte(10);
+        try std.testing.expect(!late.quiet(10 + paste_stall_ms - 1));
+        try std.testing.expect(late.quiet(10 + paste_stall_ms));
+        // Its end marker ends the block, and the drop with its delivery.
+        late.noteEndMarker();
+        try std.testing.expect(!late.inNextBlock());
+        try std.testing.expect(late.endsAtDelivery());
+        _ = late.end(.late_end_marker);
+        try std.testing.expect(!late.inNextBlock());
     }
 }
 

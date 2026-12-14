@@ -849,26 +849,16 @@ pub fn Runtime(comptime App: type) type {
         /// and then starts as usual. A lone Esc is told apart from the start
         /// of an end marker by the decoder's escape timeout: it comes here
         /// from `flushQuietTerminalAction` as `.escape`, a key. Returns
-        /// whether the event in `ingress` was dropped or was a marker.
+        /// whether the event in `ingress` was dropped or was a marker. In
+        /// the paste's next block, Esc and Ctrl+C are pasted bytes, which
+        /// its markers frame, so they are dropped too
+        /// (`paste_framing.LateRest.inNextBlock`).
         fn dropLatePasteEvent(app: *App, ingress: input_action.TerminalInputIngress) !bool {
             const late = &app.input_runtime.late_paste;
             if (!late.active()) return false;
             const event = ingress.event orelse return false;
-            const kept_key = switch (event) {
-                .paste_byte => false,
-                .raw => |raw| raw.byte == ctrl_c_byte,
+            switch (event) {
                 .action => |decoded| switch (decoded.action) {
-                    .escape => {
-                        // The byte after a bare Esc is replayed as an event
-                        // of its own, which counts it.
-                        if (ingress.replay_byte_after_routing != null) {
-                            late.keepEventBeforeLastByte();
-                        } else {
-                            late.keepEvent();
-                        }
-                        return false;
-                    },
-                    .remapped_byte => |byte| byte == ctrl_c_byte,
                     .paste_end => {
                         late.keepEvent();
                         late.noteEndMarker();
@@ -880,15 +870,42 @@ pub fn Runtime(comptime App: type) type {
                         try endLatePaste(app, .new_paste);
                         return false;
                     },
-                    else => false,
+                    else => {},
+                },
+                .paste_byte, .raw => {},
+            }
+            if (!late.inNextBlock()) switch (lateRestKey(ingress)) {
+                .none => {},
+                .escape_replaying => {
+                    // The byte after a bare Esc is replayed as an event of
+                    // its own, which counts it.
+                    late.keepEventBeforeLastByte();
+                    return false;
+                },
+                .key => {
+                    late.keepEvent();
+                    return false;
                 },
             };
-            if (kept_key) {
-                late.keepEvent();
-                return false;
-            }
             late.dropEvent();
             return true;
+        }
+
+        const LateRestKey = enum { none, key, escape_replaying };
+
+        /// Whether the event in `ingress` is Esc or Ctrl+C, the keys that
+        /// still act while a stalled paste's unframed late rest is dropped.
+        fn lateRestKey(ingress: input_action.TerminalInputIngress) LateRestKey {
+            const event = ingress.event orelse return .none;
+            return switch (event) {
+                .paste_byte => .none,
+                .raw => |raw| if (raw.byte == ctrl_c_byte) .key else .none,
+                .action => |decoded| switch (decoded.action) {
+                    .escape => if (ingress.replay_byte_after_routing != null) .escape_replaying else .key,
+                    .remapped_byte => |byte| if (byte == ctrl_c_byte) .key else .none,
+                    else => .none,
+                },
+            };
         }
 
         /// Counts the bytes the decoder dropped with no event in the late
@@ -921,6 +938,15 @@ pub fn Runtime(comptime App: type) type {
             if (!app.input_runtime.late_paste.quiet(now)) return;
             if (terminalInputWaiting(app)) return;
             try endLatePaste(app, .stalled);
+        }
+
+        /// fx's exit ends a drop that still goes on and traces how many
+        /// bytes it dropped, never what they were (R3.8). Nothing draws after
+        /// the exit, so it shows no notice. Native exit never reaches
+        /// `input.Runtime.deinit`, which traces the same for other hosts.
+        pub fn endLatePasteForExit(app: *App) void {
+            if (!app.input_runtime.late_paste.active()) return;
+            _ = app.input_runtime.late_paste.end(.shutdown);
         }
 
         /// Ends the drop, and says so once when it dropped any byte.
@@ -21470,6 +21496,112 @@ test "the late rest of a stalled paste counts the escape bytes the decoder disca
         defer alloc.free(trace);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, case.trace));
     }
+}
+
+test "fx's exit ends a stalled paste's late drop that still goes on, and traces only its count" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "late-exit.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    try feedRoutingBytes(&app, "LATE");
+    try std.testing.expect(app.input_runtime.late_paste.active());
+    Runtime(RoutingFakeApp).endLatePasteForExit(&app);
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    // A second exit step finds nothing to end.
+    Runtime(RoutingFakeApp).endLatePasteForExit(&app);
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste late input dropped bytes=4 reason=shutdown"));
+    try std.testing.expect(std.mem.find(u8, trace, "LATE") == null);
+}
+
+const RoutingLateBlockTarget = enum { composer, approval };
+
+test "an Esc or a Ctrl+C inside the next block of a stalled paste is pasted, so it clears no draft, arms no exit, and denies no approval" {
+    const alloc = std.testing.allocator;
+    // Each read is one delivery after the stall. Its markers frame the next
+    // block, so the keys inside it are pasted bytes: raw Ctrl+C, Kitty Ctrl+C
+    // and Esc, a bare Esc before Ctrl+C, and a start marker of its own.
+    const reads = [_][]const u8{
+        "tail1\x1b[201~\x1b[200~X\x03\x03\x03Y\x1b[201~",
+        "tail1\x1b[201~\x1b[200~X\x1b[99;5u\x1b[99;5uY\x1b[201~",
+        "tail1\x1b[201~\x1b[200~X\x1b[27uY\x1b[201~",
+        "tail1\x1b[201~\x1b[200~X\x1b\x03Y\x1b[201~",
+        "tail1\x1b[201~\x1b[200~X\x1b[200~Y\x03\x1b[201~",
+    };
+    for (std.enums.values(RoutingLateBlockTarget)) |target| {
+        for (reads) |read| {
+            errdefer std.log.err("target={t} read={f}", .{ target, std.ascii.hexEscape(read, .lower) });
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            switch (target) {
+                .composer => try feedRoutingBytes(&app, "keep"),
+                .approval => try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" })),
+            }
+
+            try feedRoutingBytes(&app, "\x1b[200~part1");
+            _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+            try feedRoutingBytes(&app, read);
+
+            try std.testing.expect(!app.input_runtime.late_paste.active());
+            try std.testing.expect(!app.input_runtime.paste.active());
+            try std.testing.expect(!app.should_exit);
+            try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+            try std.testing.expectEqualStrings(input_paste_runtime.suffix_dropped_notice, app.notice_body.items);
+            switch (target) {
+                .composer => {
+                    try std.testing.expectEqualStrings("keep", app.input_runtime.edit_state.input.items);
+                    try feedRoutingBytes(&app, "x");
+                    try std.testing.expectEqualStrings("keepx", app.input_runtime.edit_state.input.items);
+                },
+                .approval => {
+                    try std.testing.expect(app.agent().approval_prompt.isActive());
+                    try std.testing.expect(app.agent().worker.submitted_permission == null);
+                },
+            }
+        }
+    }
+}
+
+test "a stalled paste's next block whose end marker never comes stops dropping after a quiet stall, also over a decision" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    try feedRoutingBytes(&app, "tail1\x1b[201~\x1b[200~X");
+    try std.testing.expect(app.input_runtime.late_paste.active());
+    // Within the stall, the block still takes every byte, Ctrl+C included.
+    try feedRoutingBytes(&app, "\x1b[C\x03\r");
+    try std.testing.expect(app.input_runtime.late_paste.active());
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+
+    // `stallRoutingPasteAt` began the drop five seconds ahead.
+    try Runtime(RoutingFakeApp).expireTerminalInputGestures(&app, app.agent(), io_mod.milliTimestamp() + 60_000);
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try std.testing.expectEqualStrings(input_paste_runtime.suffix_dropped_notice, app.notice_body.items);
+
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
 }
 
 test "an empty or multi-block bracketed paste over a compact command menu reads no clipboard and says so once with every byte counted" {
