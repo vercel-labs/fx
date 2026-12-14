@@ -2,7 +2,7 @@ const std = @import("std");
 const activity_overlay = @import("activity_overlay.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const frame_layout = @import("frame_layout.zig");
-const frame_recolor = @import("frame_recolor.zig");
+const theme_retint = @import("../../core/shared/theme_retint.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const paint_plan = @import("paint_plan.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -153,6 +153,12 @@ pub const FrameSurface = struct {
     combining_suffixes: std.ArrayList([]u8) = .empty,
     plan: paint_plan.PaintPlan,
     cursor_target: ?paint_plan.FrameCursorTarget,
+    /// The escape map from the theme in use to the theme the screen shows,
+    /// as a theme switch's retint takes it (`theme_retint.tokens`), so every
+    /// band painted this frame shows in that theme. Rows kept from the
+    /// shadow are not painted, so they keep the colors the terminal shows.
+    /// Empty while the screen shows the theme in use.
+    shown_theme: []const theme_retint.Token = &.{},
 
     pub fn initFromShadow(alloc: Allocator, plan: paint_plan.PaintPlan, previous: vt_emulator.Grid) FrameSurfaceError!FrameSurface {
         if (plan.layout.rows == 0 or plan.layout.cols == 0) return error.InvalidGridSize;
@@ -336,13 +342,17 @@ pub const FrameSurface = struct {
         // the frame, which would end fx.
         temp.over_limit = .drop;
 
+        const retinted = try theme_retint.rewrite(self.alloc, bytes, self.shown_theme);
+        defer if (retinted) |text| self.alloc.free(text);
+        const shown = retinted orelse bytes;
+
         var stats: vt_emulator.FeedStats = .{};
-        temp.feedWithStats(bytes, &stats) catch |err| {
+        temp.feedWithStats(shown, &stats) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // Under `.drop` only bytes fx should never write are left, such
             // as a CSI with more parameters than the engine reads. They end
             // the frame under their own name, never as a failed allocation.
-            debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), bytes.len });
+            debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), shown.len });
             return error.AnsiBandUnreadable;
         };
         if (plan.overflowed(temp, stats)) return error.AnsiBandOverflow;
@@ -402,23 +412,6 @@ pub const FrameSurface = struct {
         for (self.cells) |*cell| {
             if (cell.owner == .preserved_shell) continue;
             cell.style = presentedStyle(.neutral, cell.style);
-        }
-    }
-
-    /// Shows fx-owned cells in `recolor`'s theme. `retained` rows came from
-    /// the terminal's shadow, which already shows them in the screen's
-    /// colors, so they stay.
-    pub fn recolorFxOwnedPresentation(self: *FrameSurface, recolor: *const frame_recolor.Recolor, retained: ?frame_layout.FrameRect) void {
-        var row: u16 = 1;
-        while (row <= self.rows) : (row += 1) {
-            if (retained) |area| {
-                if (!area.isEmpty() and row >= area.top and row <= area.bottom) continue;
-            }
-            const start = (@as(usize, row) - 1) * self.cols;
-            for (self.cells[start..][0..self.cols]) |*cell| {
-                if (cell.owner == .preserved_shell) continue;
-                cell.style = recolor.style(cell.style);
-            }
         }
     }
 
@@ -791,27 +784,32 @@ test "frame surface presentation neutralization preserves shell cells and fx geo
     try std.testing.expect(fx_after.style.eql(.{}));
 }
 
-test "a frame recolor changes fx's painted cells and leaves shell cells and retained rows" {
+test "a band painted while the screen shows another theme takes that theme's color for each slot" {
     const alloc = std.testing.allocator;
     var shadow = try shadowGrid(alloc, 8, 6);
     defer shadow.deinit();
-    try shadow.feed("\x1b[1;1H\x1b[31mS\x1b[0m");
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const dotmatrix = try shared_theme.parse(scratch.allocator(), shared_theme.namedTheme("dotmatrix").?.bytes(false), .{});
+    var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
     var surface = try FrameSurface.initFromShadow(alloc, testPlan(.transcript), shadow);
     defer surface.deinit();
-    _ = try surface.writeAnsiBand(2, 2, "\x1b[31mR\x1b[0m\r\n\x1b[31mP\x1b[0m", .transcript, .same_owner);
+    surface.shown_theme = theme_retint.tokens(shared_theme.fx_dark, dotmatrix, &buf);
 
-    var from = shared_theme.fx_dark;
-    from.name = "from";
-    from.red_style = "\x1b[31m";
-    var to = from;
-    to.name = "to";
-    to.red_style = "\x1b[38;5;99m";
-    const recolor = try frame_recolor.Recolor.between(alloc, from, to, null);
-    surface.recolorFxOwnedPresentation(&recolor, .{ .top = 2, .bottom = 2 });
-
-    try std.testing.expect(surface.cellAt(1, 1).?.style.fg.eql(.{ .indexed = 1 }));
-    try std.testing.expect(surface.cellAt(2, 1).?.style.fg.eql(.{ .indexed = 1 }));
-    try std.testing.expect(surface.cellAt(3, 1).?.style.fg.eql(.{ .indexed = 99 }));
+    // fx's status line and dim text share one color but not one escape, so
+    // each shows in its own dotmatrix color, as a theme switch shows them.
+    const text = try std.mem.concat(alloc, u8, &.{ shared_theme.fx_dark.statusline_style, "S", shared_theme.fx_dark.dim_style, "D\x1b[0m" });
+    defer alloc.free(text);
+    _ = try surface.writeAnsiBand(2, 1, text, .transcript, .same_owner);
+    var reader = try vt_emulator.Grid.init(alloc, 1, 1);
+    defer reader.deinit();
+    try reader.feed(dotmatrix.statusline_style);
+    try std.testing.expect(surface.cellAt(2, 1).?.style.fg.eql(reader.current_style.fg));
+    try reader.feed(dotmatrix.dim_style);
+    try std.testing.expect(surface.cellAt(2, 2).?.style.fg.eql(reader.current_style.fg));
+    try std.testing.expect(!surface.cellAt(2, 1).?.style.fg.eql(surface.cellAt(2, 2).?.style.fg));
+    // Shell rows are copied, not painted.
+    try std.testing.expectEqual(paint_plan.CellOwner.preserved_shell, surface.cellAt(1, 1).?.owner);
 }
 
 test "frame surface initializes transcript footer and activity owners" {
