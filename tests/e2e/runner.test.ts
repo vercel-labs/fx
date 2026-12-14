@@ -35,7 +35,7 @@ import {
   writeCliLoginAndTeam,
 } from "./remote-setup-fixture";
 import { bunSpawnFxSync, spawnFx } from "./fx-spawn";
-import { waitForFileState } from "./fixtures/shared-helpers";
+import { runEveryStep, waitForFileState } from "./fixtures/shared-helpers";
 
 // The `runner` field of `shell`. With the sandbox policy on, the shell schema
 // advertises it, and a run that names it goes to its placement. The sandbox
@@ -108,11 +108,13 @@ const sessions: TmuxSession[] = [];
 const children: ChildProcess[] = [];
 
 afterEach(async () => {
-  for (const session of sessions.splice(0)) await session.kill();
-  for (const gateway of gateways.splice(0)) gateway.stop();
-  // Only processes this file started: the fake sandbox daemon and the ACP server.
-  for (const child of children.splice(0)) child.kill("SIGKILL");
-  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+  await runEveryStep([
+    ...sessions.splice(0).map((session) => () => session.kill()),
+    ...gateways.splice(0).map((gateway) => () => gateway.stop()),
+    // Only processes this file started: the fake sandbox daemon and the ACP server.
+    ...children.splice(0).map((child) => () => child.kill("SIGKILL")),
+    ...homes.splice(0).map((home) => () => rmSync(home, { recursive: true, force: true })),
+  ]);
 });
 
 function createDir(): string {
