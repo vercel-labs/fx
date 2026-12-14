@@ -198,7 +198,7 @@ const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execut
 const experimental_child_descriptions = [_][]const u8{
     "Run hooks from hook files; fx runs only hooks you trust",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
-    "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
+    "Run shell commands in a sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
 const retired_description = "No longer used; fx ignores it";

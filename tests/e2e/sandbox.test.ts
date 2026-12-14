@@ -2847,13 +2847,31 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
   test("PR7: protocol kill stops remote command (143), crash/bad-JSON/oversized exit 255, and secrets never leak", async () => {
     const env = createProtocolEnv({ providerMode: "path", providerName: "sec" });
 
-    // 1. Secret isolation: model/gateway keys and FX_MCP_CALL_* MUST NOT reach provider env
+    // 1. Secret isolation: model/gateway keys, FX_API_KEY, custom provider auth.env / headers.*.env,
+    // and FX_MCP_CALL_* MUST NOT reach provider env
+    writeFileSync(
+      join(env.fxHome, "settings.json"),
+      JSON.stringify({
+        experimental: { sandbox_execution: true },
+        providers: {
+          "custom-llm": {
+            protocol: "openai-chat-completions",
+            base_url: "https://example.com/v1",
+            auth: { type: "bearer", env: "CUSTOM_LLM_AUTH_SECRET" },
+            headers: { "X-Api-Key": { env: "CUSTOM_LLM_HEADER_SECRET" } },
+          },
+        },
+      }),
+    );
     const secretRun = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
       cwd: env.workspace,
       env: env.buildProviderEnv({
         AI_GATEWAY_API_KEY: "secret-gateway-key",
         OPENAI_API_KEY: "secret-openai-key",
         ANTHROPIC_API_KEY: "secret-anthropic-key",
+        FX_API_KEY: "secret-fx-api-key",
+        CUSTOM_LLM_AUTH_SECRET: "secret-custom-auth",
+        CUSTOM_LLM_HEADER_SECRET: "secret-custom-header",
         FX_MCP_CALL_TOKEN: "secret-bridge-token",
       }),
       encoding: "utf8",
@@ -2865,7 +2883,27 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(startup.envKeys).not.toContain("AI_GATEWAY_API_KEY");
     expect(startup.envKeys).not.toContain("OPENAI_API_KEY");
     expect(startup.envKeys).not.toContain("ANTHROPIC_API_KEY");
+    expect(startup.envKeys).not.toContain("FX_API_KEY");
+    expect(startup.envKeys).not.toContain("CUSTOM_LLM_AUTH_SECRET");
+    expect(startup.envKeys).not.toContain("CUSTOM_LLM_HEADER_SECRET");
     expect(startup.envKeys).not.toContain("FX_MCP_CALL_TOKEN");
+
+    // 1b. Provider-neutral copy consent refusal names the configured provider (not Vercel)
+    const uncoveredDir = join(env.root, "uncovered-custom-provider");
+    mkdirSync(uncoveredDir, { recursive: true });
+    writeFileSync(
+      join(env.fxHome, "sandbox", "config.json"),
+      JSON.stringify({ provider: env.wrapperPath, copy: [env.workspace] }),
+    );
+    const refusalRes = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: uncoveredDir,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(refusalRes.status).toBe(125);
+    expect(refusalRes.stderr).toContain(`a sandbox on ${env.wrapperPath}`);
+    expect(refusalRes.stderr).not.toContain("Vercel Sandbox");
 
     // 2. SIGTERM during exec sends sandbox/kill, kills remote process group, and exits 143
     const pidFile = join(env.root, "remote-child.pid");

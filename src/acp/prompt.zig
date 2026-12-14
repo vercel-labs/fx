@@ -4130,8 +4130,6 @@ fn requestAcpPermission(
 }
 
 const copy_consent_timeout_ms: i64 = 15 * 60 * 1000;
-const copy_consent_schema_json =
-    "{\"type\":\"object\",\"properties\":{\"copy\":{\"type\":\"string\",\"title\":\"Copy this repository to a Vercel Sandbox?\",\"enum\":[\"Yes\",\"No\"]}},\"required\":[\"copy\"]}";
 
 fn acpCopyConsentAsker(self: *AcpContext) ?sandbox_policy.CopyConsent.Asker {
     if (comptime host_target.is_wasm) return null;
@@ -4158,9 +4156,9 @@ fn askAcpCopyConsent(raw_ctx: *anyopaque, question: sandbox_policy.CopyConsent.Q
     var raw_params: std.Io.Writer.Allocating = .init(arena);
     raw_params.writer.writeAll("{\"mode\":\"form\",\"message\":") catch return .unavailable;
     jsonrpc.writeJsonStr(message, &raw_params.writer) catch return .unavailable;
-    raw_params.writer.writeAll(",\"requestedSchema\":") catch return .unavailable;
-    raw_params.writer.writeAll(copy_consent_schema_json) catch return .unavailable;
-    raw_params.writer.writeByte('}') catch return .unavailable;
+    raw_params.writer.writeAll(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"copy\":{\"type\":\"string\",\"title\":") catch return .unavailable;
+    jsonrpc.writeJsonStr(question.prompt, &raw_params.writer) catch return .unavailable;
+    raw_params.writer.writeAll(",\"enum\":[\"Yes\",\"No\"]}},\"required\":[\"copy\"]}}") catch return .unavailable;
 
     const parsed_request = mcp_elicitation.parseRequest(
         arena,

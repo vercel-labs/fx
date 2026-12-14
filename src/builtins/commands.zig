@@ -528,9 +528,9 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &sandbox_option_docs,
         .details = &.{
             "Sandbox execution is experimental. Enable it with: fx config set experimental.sandbox_execution true.",
-            "Every Vercel step runs through the Vercel Sandbox CLI with --cwd ~/.fx/sandbox/vercel.",
+            "Each sandbox operation runs through the configured sandbox provider (default: vercel).",
             "In a git worktree, a changed sandbox copy blocks the next run or push until you run fx sandbox pull or fx sandbox run --force.",
-            "In a plain folder, sandbox changes stay unless a Mac edit or delete conflicts with a file changed in the sandbox (use fx sandbox pull <path> or --force).",
+            "In a plain folder, sandbox changes stay unless an edit or delete on this machine conflicts with a file changed in the sandbox (use fx sandbox pull <path> or --force).",
             "fx finds its own sandboxes only by their host-keyed name prefix (fxs-<host>-) and never touches other prefixes or users.",
         },
     },
@@ -919,7 +919,7 @@ const sandbox_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--cwd <dir>", .description = "Working directory inside the sandbox" },
     .{ .flag = "--env <name>", .description = "Forward an environment variable by name" },
     .{ .flag = "--to <dir>", .description = "Destination folder for pulled files" },
-    .{ .flag = "--all", .description = "Include all own-prefix sandboxes on Vercel" },
+    .{ .flag = "--all", .description = "Include all own-prefix sandboxes on the provider" },
     .{ .flag = "--gone", .description = "Remove own sandboxes whose owner or worktree is gone, or that stopped" },
     .{ .flag = "--json", .description = "Output machine-readable JSON" },
 };

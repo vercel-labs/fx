@@ -129,6 +129,8 @@ pub const Client = struct {
     next_id: i64 = 1,
     stdout_buf: std.ArrayList(u8) = .empty,
     stderr_buf: std.ArrayList(u8) = .empty,
+    /// Custom model provider secret env names stripped from provider & remote exec.
+    extra_stripped_envs: [][]u8 = &.{},
     /// Stashed response received out-of-order (e.g. `sandbox/exec` finishing
     /// while we wait for `sandbox/kill` or `sandbox/extend`).
     stashed_frames: std.ArrayList(u8) = .empty,
@@ -151,7 +153,8 @@ pub const Client = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => std.process.Environ.Map.init(arena),
         };
-        var env_map = try resolve_mod.buildProviderEnvironMap(arena, &inherited, forbidden_roots);
+        const custom_secret_envs = try resolve_mod.readCustomProviderSecretEnvNames(arena, fx_home);
+        var env_map = try resolve_mod.buildProviderEnvironMap(arena, &inherited, custom_secret_envs, forbidden_roots);
         const safe_cwd = resolve_mod.safeProviderCwd(arena, fx_home);
 
         const spawned = process_group.spawn(zio, .{
@@ -166,6 +169,15 @@ pub const Client = struct {
             return .{ .spawn_failed = try arena.print("could not start provider '{s}': {s}", .{ display_name, @errorName(err) }) };
         };
 
+        var owned_stripped: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (owned_stripped.items) |s| gpa.free(s);
+            owned_stripped.deinit(gpa);
+        }
+        for (custom_secret_envs) |env_name| {
+            try owned_stripped.append(gpa, try gpa.dupe(u8, env_name));
+        }
+
         const client = try gpa.create(Client);
         errdefer gpa.destroy(client);
         client.* = .{
@@ -177,6 +189,7 @@ pub const Client = struct {
             .child = spawned.child,
             .pid = spawned.child.id.?,
             .slot = spawned.slot,
+            .extra_stripped_envs = try owned_stripped.toOwnedSlice(gpa),
         };
         errdefer client.close();
 
@@ -255,6 +268,8 @@ pub const Client = struct {
             f.close(zio);
             self.child.stderr = null;
         }
+        for (self.extra_stripped_envs) |s| self.gpa.free(s);
+        if (self.extra_stripped_envs.len > 0) self.gpa.free(self.extra_stripped_envs);
         self.stdout_buf.deinit(self.gpa);
         self.stderr_buf.deinit(self.gpa);
         self.stashed_frames.deinit(self.gpa);
@@ -856,6 +871,7 @@ pub const Client = struct {
             var wrote_env_key = false;
             for (params.env_names) |ename| {
                 if (!resolve_mod.isValidEnvName(ename)) continue;
+                if (resolve_mod.isInNameList(self.extra_stripped_envs, ename)) continue;
                 const val = io_mod.getenv(ename) orelse continue;
                 if (!wrote_env_key) {
                     w.writeAll(",\"env\":{") catch return error.OutOfMemory;

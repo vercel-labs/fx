@@ -1351,9 +1351,11 @@ fn runInteractiveConnect(
     if (conn.argv.len > 1) @memcpy(argv[1..], conn.argv[1..]);
 
     var inherited = io_mod.cloneEnvironMap(arena) catch std.process.Environ.Map.init(arena);
-    var env_map = resolve_mod.buildProviderEnvironMap(arena, &inherited, forbidden) catch return 125;
+    const custom_secret_envs = resolve_mod.readCustomProviderSecretEnvNames(arena, fx_home) catch &.{};
+    var env_map = resolve_mod.buildProviderEnvironMap(arena, &inherited, custom_secret_envs, forbidden) catch return 125;
     for (conn.env) |pair| {
         if (resolve_mod.isStrippedProviderEnv(pair.key)) continue;
+        if (resolve_mod.isInNameList(custom_secret_envs, pair.key)) continue;
         env_map.put(pair.key, pair.value) catch return 125;
     }
 
