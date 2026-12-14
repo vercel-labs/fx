@@ -8729,7 +8729,7 @@ test "with experimental.child_cooperation off, current is a session id, and help
     try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
     try std.testing.expect(std.mem.find(u8, help, "info [--json]") == null);
     // Completion reads the same subcommand list (`completion.zig`'s test of
-    // `withoutSessionCurrent`).
+    // `withoutChildCooperation`).
 }
 
 test "session target flags keep the last --id and reject two targets" {
