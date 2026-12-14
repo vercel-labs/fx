@@ -600,7 +600,7 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
+        try self.routeTerminalInputIngress(try InputAppRuntime.flushQuietTerminalAction(
             self,
             input_now_ms,
             input_escape_timeout_ms,
@@ -1522,6 +1522,7 @@ const App = struct {
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
         dropped_prompts.unsent = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
+        InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
@@ -4268,6 +4269,8 @@ const App = struct {
         if (self.terminal_input_runtime.native_clear_probe.disabled() or
             self.terminal_input_runtime.native_clear_probe.active() or
             self.input_runtime.paste.active() or
+            // A stalled paste's late rest is dropped, so it types nothing.
+            self.input_runtime.late_paste.active() or
             self.terminal_input_runtime.hasPendingTerminalAction() or
             agent.question_prompt.isActive() or
             agent.approval_prompt.isActive() or
@@ -4775,7 +4778,7 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        const terminal_input = InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
+        const terminal_input = try InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
         try self.routeTerminalInputIngress(terminal_input);
         // Posts go first, before any agent's events, the shown one's too. A
         // message carries who started the turn that sent it

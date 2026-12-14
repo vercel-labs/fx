@@ -2133,8 +2133,9 @@ test "the agent's projection takes a replay in runs and makes the blocks it made
     }
     // Lines at and past the line limit, each after a line of the other
     // stream: one that fills the limit before its break, one that fills it
-    // before the other stream, and one past twice the limit with no break
-    // at the end. A frame holds at most half the limit.
+    // before the other stream, one whose page runs cross the limit, and one
+    // past twice the limit with no break at the end. A frame holds at most
+    // half the limit.
     const half = try arena.alloc(u8, max_agent_line_bytes / 2);
     @memset(half, 'y');
     try capture.appendAcceptedRequired(arena, .stderr, "first\n");
@@ -2142,6 +2143,12 @@ test "the agent's projection takes a replay in runs and makes the blocks it made
     try capture.appendAcceptedRequired(arena, .stdout, "\nafter\n");
     try capture.appendAcceptedRequired(arena, .stderr, "second\n");
     for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    // One byte before the halves moves each page run off the limit, so the
+    // run that reaches the limit holds more bytes than the line has room for.
+    try capture.appendAcceptedRequired(arena, .stderr, "third\n");
+    try capture.appendAcceptedRequired(arena, .stdout, "p");
+    for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, "\n");
     try capture.appendAcceptedRequired(arena, .stderr, "z\n");
     for (0..4) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
     try capture.appendAcceptedRequired(arena, .stdout, "tail");
@@ -2318,6 +2325,53 @@ test "command replay reader rejects descriptor and frame corruption" {
     var run_reader = try Reader.open(alloc, &capability, empty_descriptor);
     defer run_reader.deinit();
     try std.testing.expectError(error.EmptyReplayFrame, run_reader.validateToEnd());
+
+    // Each corruption comes after a whole frame, so a check finds it only if
+    // it reads past the first frame, as a read of the replay does.
+    const whole_frame = "\x00\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const corruptions = [_]struct { handle: []const u8, tail: []const u8, err: anyerror }{
+        .{
+            .handle = "fx-command-replay-short-header.bin",
+            .tail = "\x00\x01\x00\x00",
+            .err = error.TruncatedReplayFrame,
+        },
+        .{
+            .handle = "fx-command-replay-short-payload.bin",
+            .tail = "\x00\x0a\x00\x00\x00\x00\x00\x00\x00abc",
+            .err = error.TruncatedReplayFrame,
+        },
+        .{
+            .handle = "fx-command-replay-bad-stream.bin",
+            .tail = "\x02\x01\x00\x00\x00\x00\x00\x00\x00x",
+            .err = error.InvalidReplayStream,
+        },
+        .{
+            .handle = "fx-command-replay-oversized-frame.bin",
+            .tail = "\x00\x01\x00\x10\x00\x00\x00\x00\x00",
+            .err = error.ReplayFrameTooLarge,
+        },
+    };
+    inline for (corruptions) |corruption| {
+        const bytes = replay_magic ++ whole_frame ++ corruption.tail;
+        var file = try capability.createExclusiveFile(alloc, .command_artifacts, corruption.handle);
+        defer file.deinit();
+        try file.writeAll(bytes);
+        try file.sync();
+        const descriptor: types.CommandOutputReplayDescriptor = .{
+            .handle = corruption.handle,
+            .framed_bytes = bytes.len,
+        };
+
+        var frames = try Reader.open(alloc, &capability, descriptor);
+        defer frames.deinit();
+        const first = (try frames.next(alloc)) orelse return error.TestExpectedFrame;
+        alloc.free(first.payload);
+        try std.testing.expectError(corruption.err, frames.next(alloc));
+
+        var runs = try Reader.open(alloc, &capability, descriptor);
+        defer runs.deinit();
+        try std.testing.expectError(corruption.err, runs.validateToEnd());
+    }
 
     try std.testing.expectError(
         error.EmptyReplayFrame,

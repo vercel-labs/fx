@@ -14,6 +14,7 @@ scripts.tests.test_delete_older_caches
 scripts.tests.test_delete_stale_caches
 scripts.tests.test_detect_ci_need
 scripts.tests.test_detect_macos_need
+scripts.tests.test_detect_session_compat_need
 scripts.tests.test_dev_channel_forward
 scripts.tests.test_dev_release
 scripts.tests.test_e2e_apt_install

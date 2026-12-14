@@ -485,7 +485,7 @@ pub const Storage = struct {
     }
 
     fn alive(s: Storage) Error!void {
-        if (hooks) if (s.fault) |f| if (f.dead) return error.Io;
+        if (hooks) if (s.fault) |f| if (f.dead.load(.acquire)) return error.Io;
     }
 };
 

@@ -29,7 +29,6 @@ import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from
 import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
-  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
@@ -2731,7 +2730,7 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     expect(await session!.capturePane()).not.toContain("grok-code");
     await session!.sendKeys("Enter");
     await session!.waitForText("Switched to Grok subscription", TIMEOUT);
-    await session!.waitForPane((pane) => composerContains(pane, prompt), TIMEOUT);
+    await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("grok-code");
     expect(grok.tokenCalls()).toBe(1);
