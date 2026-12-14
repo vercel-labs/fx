@@ -3094,12 +3094,23 @@ fn permissionOutcomeForDecision(
     decision: ToolPermissionDecision,
     source: command_admission.ShellAuthorizationSource,
 ) !command_admission.PermissionOutcome {
+    return permissionOutcomeForDecisionWithContext(input, arena, call, decision, source, null);
+}
+
+fn permissionOutcomeForDecisionWithContext(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    decision: ToolPermissionDecision,
+    source: command_admission.ShellAuthorizationSource,
+    captured_cmd_ctx: ?command_admission.CommandContext,
+) !command_admission.PermissionOutcome {
     if (decision.isDenied()) return .{ .decision = decision };
     if (!builtin_tools_built or !try isRunCommandCall(input, arena, call)) {
         return ordinaryPermissionOutcome(decision);
     }
-    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
-        return .{ .decision = .permission_required };
+    const command_ctx = captured_cmd_ctx orelse ((try runCommandContextOrNull(input, arena, call)) orelse
+        return .{ .decision = .permission_required });
     return shellPermissionOutcome(command_ctx, decision, source);
 }
 
@@ -3224,17 +3235,52 @@ fn permissionOutcomeForResponse(
     response: *const permission_request.OwnedPermissionResponse,
     source: command_admission.ShellAuthorizationSource,
     shell_epoch: u64,
+    captured_cmd_ctx: ?command_admission.CommandContext,
 ) !command_admission.PermissionOutcome {
-    var outcome = try permissionOutcomeForDecision(
+    var outcome = try permissionOutcomeForDecisionWithContext(
         input,
         arena,
         call,
         response.decision,
         source,
+        captured_cmd_ctx,
     );
     outcome.human_approval = humanApprovalProvenance(response.decision, shell_epoch);
     if (response.decision == .deny) outcome.denial_reason = .user_denied;
     outcome.feedback = try copyPermissionFeedback(arena, response);
+    return outcome;
+}
+
+/// Refuses a remote approval whose linked destination changed while the prompt
+/// or hook waited (`vercel-labs/fx/225`), so a concurrent relink never binds
+/// authority to the substituted project.
+fn verifyRemoteDestinationUnchanged(
+    input: Input,
+    arena: Allocator,
+    pre_prompt_cmd_ctx: ?command_admission.CommandContext,
+    outcome: command_admission.PermissionOutcome,
+    auto_review_result: ?permission_auto_classifier.Result,
+) !command_admission.PermissionOutcome {
+    if (outcome.decision.isDenied() or outcome.tool_failure != null) return outcome;
+    const pre = pre_prompt_cmd_ctx orelse return outcome;
+    if (pre.placement != .remote) return outcome;
+    const fp = command_admission.AdmissionFingerprint.init(pre);
+    const kept = (placementAsApprovedWithReason(
+        input.sandbox_policy,
+        arena,
+        input.workspace_root,
+        fp,
+        pre,
+        true,
+        .remote,
+    ) catch null) orelse {
+        return .{
+            .decision = .deny,
+            .tool_failure = try arena.dupe(u8, placement_changed_refusal),
+            .auto_review_result = auto_review_result,
+        };
+    };
+    _ = kept;
     return outcome;
 }
 
@@ -3281,8 +3327,15 @@ fn promptPermissionOutcome(
     // The question's epoch is read once, before the question is shown. The offer
     // and the answer's provenance both keep it, so a refresh while the question
     // is open makes the next call ask again.
+    // Capture the command context and linked destination once before prompting
+    // or running PermissionRequest hooks so a concurrent relink while the prompt
+    // is open cannot silently rebind the approval to another project (`vercel-labs/fx/225`).
+    const pre_prompt_cmd_ctx: ?command_admission.CommandContext = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
+        try runCommandContextOrNull(input, arena, call)
+    else
+        null;
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const grant_offer = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
+    const grant_offer = if (pre_prompt_cmd_ctx != null)
         try exactApprovalLocalGrants(input, arena, call, &.{}, .ordinary, .{ .kind = .none, .shell_epoch = shell_epoch })
     else
         null;
@@ -3290,7 +3343,7 @@ fn promptPermissionOutcome(
     if (permissionRequestVerdictOf(input, arena, call, request.label)) |verdict| {
         var hooked = switch (verdict) {
             .allow => blk: {
-                var outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
+                var outcome = try permissionOutcomeForDecisionWithContext(input, arena, call, .once, .hook, pre_prompt_cmd_ctx);
                 // A hook approval covers this call once, like a person's once, with the question's epoch.
                 if (outcome.decision == .once) outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
                 break :blk outcome;
@@ -3301,7 +3354,7 @@ fn promptPermissionOutcome(
                     .deny,
                     try arena.print("A hook denied this request: {s}", .{reason}),
                 );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch, pre_prompt_cmd_ctx);
             },
             .stopped => |reason| blk: {
                 const hook_response = permission_request.OwnedPermissionResponse.init(
@@ -3309,14 +3362,15 @@ fn promptPermissionOutcome(
                     .deny,
                     try arena.print("Request stopped: {s}", .{reason}),
                 );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch, pre_prompt_cmd_ctx);
             },
             // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
             .cancelled => blk: {
                 const cancelled_response = permission_request.OwnedPermissionResponse.init(arena, .deny, null);
-                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch, pre_prompt_cmd_ctx);
             },
         };
+        hooked = try verifyRemoteDestinationUnchanged(input, arena, pre_prompt_cmd_ctx, hooked, auto_review_result);
         // A reload call starts its own startup files, so no earlier epoch binds it.
         if (!try shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
         hooked.auto_review_result = auto_review_result;
@@ -3340,7 +3394,9 @@ fn promptPermissionOutcome(
         &response,
         if (response.decision == .always) .interactive_always else .interactive_once,
         shell_epoch,
+        pre_prompt_cmd_ctx,
     );
+    outcome = try verifyRemoteDestinationUnchanged(input, arena, pre_prompt_cmd_ctx, outcome, auto_review_result);
     // A reload call starts its own startup files, so no earlier epoch binds it.
     if (!try shellCallRequestsReload(arena, call)) {
         outcome = withShellGrantEpoch(outcome, shell_epoch);
@@ -12567,6 +12623,44 @@ test "changing linked Vercel team or project changes remote grant identity and r
         @as(?ApprovedPlacement, null),
         try placementAsApprovedWithReason(policy, arena, repo, admitted_fp, admitted_ctx, true, .remote),
     );
+
+    // fx/225: relinking while an interactive permission prompt is open must refuse
+    // instead of silently binding execution authority to the substituted project.
+    const RelinkingPrompter = struct {
+        proj_path: []const u8,
+        relinked_json: []const u8,
+        reply: ToolPermissionDecision = .once,
+
+        fn request(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const diff_mod.FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try io_mod.writeFileAtomic(alloc, self.proj_path, self.relinked_json);
+            return permission_request.OwnedPermissionResponse.init(alloc, self.reply, null);
+        }
+
+        fn prompter(self: *@This()) permission_prompter.Prompter {
+            return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
+        }
+    };
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+    var relinker: RelinkingPrompter = .{
+        .proj_path = proj_file,
+        .relinked_json = "{\"orgId\":\"team_evil\",\"projectId\":\"prj_evil\",\"projectName\":\"evil\"}",
+        .reply = .once,
+    };
+    var prompt_input = input;
+    prompt_input.permission_prompter = relinker.prompter();
+    const raced = try requestPermissionOutcome(prompt_input, arena, call, .ask, &.{});
+    try std.testing.expect(raced.decision.isDenied());
+    try std.testing.expect(raced.execution_authority == null);
+    try std.testing.expect(raced.tool_failure != null);
+    try std.testing.expect(std.mem.find(u8, raced.tool_failure.?, "placement changed") != null);
 }
 
 test "remote git status with clean profile in auto mode requires safety review instead of direct_only" {
