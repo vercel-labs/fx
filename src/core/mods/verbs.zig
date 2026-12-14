@@ -384,7 +384,7 @@ test "every way out of fx mod add and update ends the span it began, so its sett
     defer alloc.free(empty);
     const bad = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "bad");
     defer alloc.free(bad);
-    const missing = try std.fmt.allocPrint(alloc, "{s}/missing", .{home});
+    const missing = try alloc.print("{s}/missing", .{home});
     defer alloc.free(missing);
 
     const Case = struct { args: []const []const u8, prompt: TestPrompt, spans: usize };
