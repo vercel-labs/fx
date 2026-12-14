@@ -364,11 +364,12 @@ test.skipIf(!canRun())("a window closed with no turn running takes the bounded e
       height: 32,
     });
     await session.waitForComposer(TIMEOUT);
-    await until(() => existsSync(mcpPid), "the MCP server to start");
-    const server = Number(readFileSync(mcpPid, "utf8").trim());
-    // One turn finishes first, so the exit has a committed turn to keep.
+    // One turn finishes first, so the exit has a committed turn to keep. A launch starts no MCP server; the first
+    // prompt starts the ones fx holds no tool names of.
     await session.sendText("A turn that finishes before the window closes.");
     await session.waitForText(reply, TIMEOUT);
+    await until(() => existsSync(mcpPid), "the MCP server to start");
+    const server = Number(readFileSync(mcpPid, "utf8").trim());
     await until(() => lastTurn(saved, home) === "committed", "the finished turn's end to be saved");
     const pid = session.processPid();
     const closedAt = Date.now();
