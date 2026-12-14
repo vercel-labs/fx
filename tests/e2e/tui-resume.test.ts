@@ -15297,9 +15297,10 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     const trace = readFileSync(join(root, "continue-a.trace"), "utf8");
     expect(trace).not.toContain("mode=workspace_writable_last");
     expect(trace).not.toContain("session picker catalog loaded");
+    // A second window on the session shows the picker's busy row on it (D120).
     other = await open(["--continue"], "busy");
-    expect(await exitStatus(other)).toBe(1);
-    expect(readFileSync(join(root, "busy.stderr"), "utf8")).toContain("another fx process");
+    await other.waitForText(BUSY_ROW, TIMEOUT);
+    expect(readFileSync(join(root, "busy.stderr"), "utf8")).toBe("");
     await other.kill(); other = null;
     await active.sendText("/resume");
     await active.waitForText("enter resume", TIMEOUT);
