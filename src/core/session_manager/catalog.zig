@@ -491,13 +491,41 @@ pub const Catalog = struct {
     /// from that log, as `list` does. `skip_id`, such as the open session,
     /// is left out without taking a place. Writes nothing.
     pub fn recentPage(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) Error!?Page {
+        // Most pages need their own rows and a few more; a page that rows
+        // past those would fill is read again from every row.
+        const first_rows = 2 * limit + recent_spare_rows;
+        const read = (try cat.recentPageFrom(gpa, filter, limit, skip_id, first_rows)) orelse return null;
+        return switch (read) {
+            .page => |page| page,
+            .cut => cat.recentPageAll(gpa, filter, limit, skip_id),
+        };
+    }
+
+    fn recentPageAll(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) Error!?Page {
+        const read = (try cat.recentPageFrom(gpa, filter, limit, skip_id, recent.rows_per_scope)) orelse return null;
+        return switch (read) {
+            .page => |page| page,
+            .cut => null,
+        };
+    }
+
+    const RecentRead = union(enum) {
+        page: Page,
+        /// The rows decoded did not fill the page, and more were left.
+        cut,
+    };
+
+    /// `recentPage` from the scope's first `max_rows` rows, or null when the
+    /// file cannot say.
+    fn recentPageFrom(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8, max_rows: usize) Error!?RecentRead {
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
         const arena = page.arena.allocator();
-        const scope = (try recent.read(cat.env, arena, filter)) orelse {
+        const read = (try recent.read(cat.env, arena, filter, max_rows)) orelse {
             page.deinit();
             return null;
         };
+        const scope = read.scope;
         var waiting: std.ArrayList(Summary) = .empty;
         try waiting.appendSlice(arena, scope.rows);
         var shown: std.ArrayList(Summary) = .empty;
@@ -524,11 +552,11 @@ pub const Catalog = struct {
         }
         const exhausted = next >= waiting.items.len;
         if (exhausted) if (scope.boundary) |boundary| {
-            // Rows past the boundary, which the file never knew, would fill
-            // the page or share its last row's time.
+            // Rows past the boundary, which the reader does not know, would
+            // fill the page or share its last row's time.
             if (shown.items.len < limit or boundary.updated_ms == shown.items[limit - 1].updated_ms) {
                 page.deinit();
-                return null;
+                return if (read.cut) .cut else null;
             }
         };
         page.items = shown.items;
@@ -538,7 +566,7 @@ pub const Catalog = struct {
             @memcpy(cursor.id_buffer[0..last.id.len], last.id);
             page.next = cursor;
         }
-        return page;
+        return .{ .page = page };
     }
 
     /// Whether `id`'s folder is there, as `healIfGone` sees it, without the
@@ -1017,6 +1045,10 @@ pub const Catalog = struct {
 };
 
 const Key = recent.Key;
+
+/// Rows a first page decodes past twice its size, for the open session, rows
+/// whose folder is gone, and rows that share the last one's time.
+const recent_spare_rows: usize = 16;
 
 /// Whether a first page of `limit` rows that holds `shown` still takes
 /// `row`, the next one: until it is full, and then while rows share the

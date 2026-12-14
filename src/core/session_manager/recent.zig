@@ -395,9 +395,22 @@ const Cursor = struct {
 /// the scope holds, newest first, or the whole file is refused: a writer
 /// only writes such rows. The rows borrow `bytes` and live in `arena`.
 pub fn decodeRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Entry) DecodeError![]const Summary {
+    return (try decodeFirstRows(arena, bytes, entry, rows_per_scope + 1)).rows;
+}
+
+pub const FirstRows = struct {
+    rows: []const Summary,
+    /// Rows past `max_rows` were left undecoded.
+    more: bool,
+};
+
+/// Pure: as `decodeRows`, but decodes no more than `max_rows` rows, so a
+/// first page parses what it can show and not the whole scope.
+pub fn decodeFirstRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Entry, max_rows: usize) DecodeError!FirstRows {
     var rows: std.ArrayList(Summary) = .empty;
     var at: usize = 0;
     while (at < bytes.len) {
+        if (rows.items.len == max_rows) return .{ .rows = rows.items, .more = true };
         const nl = std.mem.findScalarPos(u8, bytes, at, '\n') orelse return error.BadRecentFile;
         const record = (try catalog.decodeRecord(arena, bytes[at .. nl + 1])) orelse return error.BadRecentFile;
         at = nl + 1;
@@ -410,7 +423,7 @@ pub fn decodeRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Ent
         try rows.append(arena, row);
     }
     if (rows.items.len > rows_per_scope) return error.BadRecentFile;
-    return rows.items;
+    return .{ .rows = rows.items, .more = false };
 }
 
 /// Pure: `scope` after the index lines in `delta`, which follow what its rows
@@ -534,11 +547,18 @@ fn readDelta(s: storage.Storage, arena: std.mem.Allocator, index: storage.File, 
     return appended[0..whole];
 }
 
+pub const Read = struct {
+    scope: Scope,
+    /// The scope's rows were cut at `max_rows`: its boundary is the last row
+    /// decoded, and a read of every row may say more.
+    cut: bool,
+};
+
 /// The scope `filter` names as of the index's end now, newest first, or null
-/// when the file cannot say. Reads the file's header, one scope's rows, and
-/// the index lines appended since the file was written. Everything lives in
-/// `arena`.
-pub fn read(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filter) error{OutOfMemory}!?Scope {
+/// when the file cannot say. Reads the file's header, one scope's rows, of
+/// which it decodes at most `max_rows`, and the index lines appended since
+/// the file was written. Everything lives in `arena`.
+pub fn read(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filter, max_rows: usize) error{OutOfMemory}!?Read {
     const s = env.s;
     const file = s.openFile(env.root, file_name, .read_only) catch return null;
     defer s.closeFile(file);
@@ -546,6 +566,7 @@ pub fn read(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filte
     const index = s.openFile(env.root, catalog.index_name, .read_only) catch return null;
     defer s.closeFile(index);
     const delta = (try readDelta(s, arena, index, header.stamp, max_delta_bytes)) orelse return null;
+    var cut = false;
     const scope: Scope = switch (header.lookup(filter)) {
         .unknown => return null,
         .none => .{ .workspace = switch (filter) {
@@ -554,14 +575,18 @@ pub fn read(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filte
         }, .boundary = null, .rows = &.{} },
         .found => |entry| found: {
             const bytes = (try readExact(s, arena, file, entry.rows_offset, entry.rows_len)) orelse return null;
-            const rows = decodeRows(arena, bytes, entry) catch |err| switch (err) {
+            const first = decodeFirstRows(arena, bytes, entry, max_rows) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadRecentFile => return null,
             };
-            break :found .{ .workspace = entry.workspace, .boundary = entry.boundary, .rows = rows };
+            cut = first.more;
+            // Rows left undecoded are rows the reader does not know, as rows
+            // past a boundary are.
+            const boundary = if (first.more) Key.of(&first.rows[first.rows.len - 1]) else entry.boundary;
+            break :found .{ .workspace = entry.workspace, .boundary = boundary, .rows = first.rows };
         },
     };
-    return try foldDelta(arena, scope, delta);
+    return .{ .scope = try foldDelta(arena, scope, delta), .cut = cut };
 }
 
 /// Whether there is a file by that name, usable or not.
