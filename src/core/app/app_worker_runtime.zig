@@ -580,18 +580,16 @@ fn takeCancelNotice(agent: anytype, notice: CancelNotice) void {
 /// `takeCancelNotice` on the screen `app` shows: a notice that it keeps
 /// nowhere, as one the full list of earlier notices refuses, never settles,
 /// so its pinned line is released and keeps saying "Cancelling…". The slot
-/// keeps that notice until the release succeeds, so a release that fails
-/// leaves both notices as they were.
+/// keeps that notice until the release returns, so a release that fails
+/// leaves both notices as they were. A release that waits for another
+/// agent's screen, as an inbox answer's cancel on main can, gives the slot
+/// to the new notice all the same: the slot holds one notice, and the new
+/// one is the person's latest cancel.
 pub fn takeCancelNoticeOnScreen(app: anytype, agent: anytype, notice: CancelNotice) !void {
     if (agent.cancel_notice) |earlier| {
         const kept = earlier.turn != notice.turn and parkEarlierCancelNotice(agent, earlier, notice.turn.id());
         const same_line = earlier.turn == notice.turn and earlier.line == notice.line;
-        if (!kept and !same_line and !try releaseCancelLine(app, agent, earlier)) {
-            // The person cancels on the screen, so the release never waits
-            // for it; kept as it was, the earlier notice still settles.
-            debug_trace.logf("interrupt", "cancel notice not taken turn_id={d} reason=earlier_line_off_screen", .{notice.turn.id()});
-            return;
-        }
+        if (!kept and !same_line) _ = try releaseCancelLine(app, agent, earlier);
     }
     agent.cancel_notice = notice;
 }
