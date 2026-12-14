@@ -2907,11 +2907,48 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
-  // A paste whose end marker never comes is the one state the rule can
-  // leave a person in: its drop never ends by itself. Esc, which only
-  // cancels, is the way out, and the next approval takes a typed key.
+  // A paste can carry a Ctrl+C or an Esc byte of its own, which looks the
+  // same as the person's: no key ends a decision's paste quarantine, so the
+  // paste's rest never answers a later approval (vercel-labs/fx/177).
   test(
-    "Esc at an approval whose paste never ends cancels it, and the next approval takes a typed key",
+    "a Ctrl+C byte inside a paste that stalled over an approval does not let the paste's rest answer the next approval",
+    async () => {
+      const ctx = await launchScenario(
+        [outerCommandCall(), outerCommandCall(), outerText("paste ctrl-c handled")],
+        "input",
+        {},
+      );
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=1 reason=stalled");
+      // The paste's own Ctrl+C byte, in a delivery of its own: it denies the
+      // approval, and the model's next reply asks for a second one.
+      await ctx.session.sendHexBytes(["03"]);
+      expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
+      expect(existsSync(accepted)).toBe(false);
+      // The second approval's panel draws after its request.
+      await sleep(500);
+      // The paste's rest, in a later delivery.
+      await ctx.session.sendHexBytes(concatHex(textHex("1"), PASTE_END));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=1 reason=late_end_marker");
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paste ctrl-c handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste whose end marker never comes leaves its quarantine on. Esc only
+  // cancels the decision; the composer still types; a later approval drops
+  // typed keys until a new paste ends the quarantine.
+  test(
+    "Esc at an approval whose paste never ends cancels it, the composer types, and a new paste lets the next approval take a typed key",
     async () => {
       const ctx = await launchScenario(
         [outerCommandCall(), outerCommandCall(), outerText("stuck paste second approval handled")],
@@ -2924,15 +2961,25 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
       await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
       await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      // The footer may cut the note after its first words.
+      await ctx.session.waitForText("A paste is still open", TIMEOUT);
       await ctx.session.sendKeys("Escape");
       await ctx.session.waitForText(CANCELLED_NOTICE, TIMEOUT);
-      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=0 reason=person_key");
       expect(existsSync(accepted)).toBe(false);
       expect(ctx.gateway.requests).toHaveLength(1);
 
+      // The composer types while the quarantine holds only decisions.
       await ctx.session.sendText("Run it again.");
       expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
-      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT));
+      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT), TIMEOUT);
+      // A typed key at the approval is dropped while the paste is open: the
+      // quarantine's end counts it.
+      await ctx.session.sendLiteralText("1");
+      // A new paste ends the quarantine; the paste itself answers nothing.
+      await sendPaste(ctx.session, textHex("z"));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=1 reason=new_paste");
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(existsSync(accepted)).toBe(false);
       await ctx.session.sendLiteralText("1");
       await ctx.session.waitForText("stuck paste second approval handled", TIMEOUT);
       expect(existsSync(accepted)).toBe(true);

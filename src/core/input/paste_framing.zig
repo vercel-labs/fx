@@ -47,25 +47,26 @@ fn holdsSecret(owner: Owner) bool {
 /// length of time, so no quiet gap tells that it ended, and a digit or an
 /// Enter it sends late would decide (vercel-labs/fx/163). Its drop ends only
 /// at the end of the delivery that carried its end marker, since the bytes
-/// in that delivery came with the paste (vercel-labs/fx/164). A person who
-/// presses Esc or Ctrl+C, which only cancel or deny, also ends it, at the
-/// end of that key's delivery, so a paste whose end marker never comes
-/// cannot hold the screen: that is the way out of a stuck paste.
+/// in that delivery came with the paste (vercel-labs/fx/164). No key ends
+/// it: a paste can carry an Esc or a Ctrl+C byte of its own, which looks the
+/// same as the person's (vercel-labs/fx/177). Esc and Ctrl+C still cancel or
+/// deny, and the caller holds only decisions with it, so the composer and
+/// free text work while a paste whose end never comes stays open; a new
+/// paste ends it.
 pub const LateRest = struct {
     /// The owner of the paste that stalled, or `.none` when nothing is dropped.
     owner: Owner = .none,
     /// The drop ends only at its end marker's delivery, never by a quiet gap.
     until_end_marker: bool = false,
-    /// Why the drop ends with the current delivery: its end marker came, or
-    /// the person pressed Esc or Ctrl+C.
-    ends_at_delivery: ?End = null,
+    /// The end marker came: the drop ends with the delivery that carried it.
+    end_marker_seen: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
     undecided_bytes: usize = 0,
     dropped_bytes: usize = 0,
 
-    pub const End = enum { late_end_marker, new_paste, stalled, person_key };
+    pub const End = enum { late_end_marker, new_paste, stalled };
 
     pub fn active(self: *const LateRest) bool {
         return self.owner != .none;
@@ -81,20 +82,13 @@ pub const LateRest = struct {
     /// a decision's drop goes on to the end of this delivery (`endsAtDelivery`).
     pub fn noteEndMarker(self: *LateRest) bool {
         if (!self.until_end_marker) return true;
-        self.ends_at_delivery = .late_end_marker;
+        self.end_marker_seen = true;
         return false;
-    }
-
-    /// The person pressed Esc or Ctrl+C: a decision's drop ends with this
-    /// key's delivery. Other owners' drops end by a quiet gap as before.
-    pub fn notePersonKey(self: *LateRest) void {
-        if (!self.until_end_marker or self.ends_at_delivery != null) return;
-        self.ends_at_delivery = .person_key;
     }
 
     /// Whether the drop ends where the current delivery ends.
     pub fn endsAtDelivery(self: *const LateRest) bool {
-        return self.active() and self.ends_at_delivery != null;
+        return self.active() and self.end_marker_seen;
     }
 
     /// A byte came at `now_ms`, before the decoder makes it into an event.
@@ -1441,18 +1435,6 @@ test "a decision's late rest is never quiet, and its end marker ends it only wit
     late.begin(.composer, 0);
     try std.testing.expect(late.noteEndMarker());
     _ = late.end(.late_end_marker);
-
-    // A paste whose end marker never comes: the person's Esc or Ctrl+C ends
-    // the drop with its delivery.
-    late.begin(.decision_prompt, 0);
-    try std.testing.expect(!late.endsAtDelivery());
-    late.notePersonKey();
-    try std.testing.expectEqual(LateRest.End.person_key, late.ends_at_delivery.?);
-    _ = late.end(.person_key);
-    late.begin(.composer, 0);
-    late.notePersonKey();
-    try std.testing.expect(!late.endsAtDelivery());
-    _ = late.end(.stalled);
 }
 
 test "a sign-in paste that kept no bytes still traces every byte it brought when it is dropped" {

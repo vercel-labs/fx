@@ -159,6 +159,11 @@ pub const no_text_notice = "this prompt doesn't take pasted text";
 pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
 
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
+/// The notice for a paste over a decision that stopped before its end marker:
+/// its quarantine holds every decision until the marker comes, and a new
+/// paste brings one (vercel-labs/fx/163, vercel-labs/fx/177).
+pub const decision_paste_open_notice = "A paste is still open. Paste again to finish it.";
+
 pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
     return if (owner == .compact_menu) compact_menu_paste_notice else no_text_notice;
 }

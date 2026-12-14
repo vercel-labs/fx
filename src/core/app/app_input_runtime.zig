@@ -853,6 +853,10 @@ pub fn Runtime(comptime App: type) type {
         fn dropLatePasteEvent(app: *App, event: input_action.TerminalInputEvent) !bool {
             const late = &app.input_runtime.late_paste;
             if (!late.active()) return false;
+            // A decision's paste quarantine holds only decisions: while none
+            // shows, keys reach the composer and free text, and only the
+            // paste's end marker or a new paste ends it (vercel-labs/fx/177).
+            const holds = !late.until_end_marker or decisionShows(app);
             const kept_key = switch (event) {
                 .paste_byte => false,
                 .raw => |raw| raw.byte == ctrl_c_byte,
@@ -872,14 +876,18 @@ pub fn Runtime(comptime App: type) type {
                     else => false,
                 },
             };
-            if (kept_key) {
+            if (kept_key or !holds) {
                 late.keepEvent();
-                // The way out of a decision paste whose end never comes.
-                late.notePersonKey();
                 return false;
             }
             late.dropEvent();
             return true;
+        }
+
+        /// Whether a decision owns the input now, as a paste starting now
+        /// would find it (`pasteCaptureTarget`).
+        fn decisionShows(app: *App) bool {
+            return paste_rt.pasteCaptureTarget(app, agents.screenAgentOf(app), std.math.maxInt(usize)).owner == .decision_prompt;
         }
 
         /// Ends a decision's late drop at the end of the delivery that carried
@@ -887,9 +895,8 @@ pub fn Runtime(comptime App: type) type {
         /// paste, and only a later delivery holds the person's key
         /// (`paste_framing.LateRest`, vercel-labs/fx/164).
         pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
-            const late = &app.input_runtime.late_paste;
-            if (!late.endsAtDelivery()) return;
-            try endLatePaste(app, late.ends_at_delivery.?);
+            if (!app.input_runtime.late_paste.endsAtDelivery()) return;
+            try endLatePaste(app, .late_end_marker);
         }
 
         /// Ends the drop of a stalled paste's late bytes once none came for
@@ -947,7 +954,12 @@ pub fn Runtime(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
-                .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.droppedPasteNotice(owner),
+                .body = if (takes_text)
+                    "The paste stopped before it finished, so fx dropped it. Paste again."
+                else if (owner == .decision_prompt)
+                    input_paste_runtime.decision_paste_open_notice
+                else
+                    input_paste_runtime.droppedPasteNotice(owner),
             });
         }
 
@@ -1154,9 +1166,6 @@ pub fn Runtime(comptime App: type) type {
                         disarmCtrlCExit(app, "semantic_action");
                         defer settleModelPickerDraft(app);
                         try resolveEscape(app, agent, decoded.cancel_pending, now);
-                        // The way out of a decision paste whose end never
-                        // comes: this Esc's delivery is already over.
-                        if (app.input_runtime.late_paste.until_end_marker) try endLatePaste(app, .person_key);
                     },
                     .paste_byte, .raw => unreachable,
                 }
@@ -20803,7 +20812,7 @@ test "a bracketed paste that stalls over a compact command menu ends, says so on
     }
 }
 
-test "a bracketed paste that stalls over an approval ends, says the prompt takes no paste, traces its bytes, and gives the keys back after its end marker" {
+test "a bracketed paste that stalls over an approval ends, says the paste is still open, traces its bytes, and gives the keys back after its end marker" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20827,7 +20836,7 @@ test "a bracketed paste that stalls over an approval ends, says the prompt takes
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
-    try std.testing.expectEqualStrings(input_paste_runtime.no_text_notice, app.notice_body.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
 
     // Until its end marker, the paste may only have paused: an arrow and an
     // Enter are dropped, however long the gap (vercel-labs/fx/163).
