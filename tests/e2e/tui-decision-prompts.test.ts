@@ -2958,24 +2958,6 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
-  // A Ctrl+C after a stall denies the approval and carries the hold, since it
-  // cannot be told from the paste's own. The turn's end clears it.
-  test(
-    "the turn's end clears a decision paste's hold that a Ctrl+C carried",
-    async () => {
-      const ctx = await openApprovalPrompt("carried hold");
-
-      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
-      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=1 reason=stalled");
-      await ctx.session.sendHexBytes(["03"]);
-      await ctx.session.waitForText("carried hold handled", TIMEOUT);
-      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=0 reason=turn_ended");
-      expect(ctx.gateway.requests).toHaveLength(2);
-      await assertProcessAliveAndClean(ctx);
-    },
-    TIMEOUT,
-  );
-
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause

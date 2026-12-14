@@ -54,13 +54,15 @@ fn holdsSecret(owner: Owner) bool {
 /// quiet gap tells that it ended, and a digit or an Enter it sends late
 /// would approve or choose (vercel-labs/fx/163, vercel-labs/fx/204). Its hold
 /// never ends by a quiet gap, in any block. It ends at the end of the
-/// delivery that carried its end marker, with a new paste, when the decision
-/// it holds closes with no key from the hold, or when the turn ends
-/// (`noteDecisionState`). Esc and Ctrl+C still cancel, deny, or arm the exit,
-/// but a cancel key carries the hold to the turn's next decision, since one
-/// typed after a quiet gap cannot be told from the paste's own
-/// (vercel-labs/fx/177, vercel-labs/fx/181). A new paste's text goes to its
-/// owner as a paste.
+/// delivery that carried its end marker, with a new paste, or when the
+/// decision it holds closes with no cancel key from the hold, such as an
+/// answer from elsewhere (`noteDecisionState`). Esc and Ctrl+C still cancel,
+/// deny, or arm the exit, but a cancel key carries the hold on, to the next
+/// decision and past the turn's end into the composer: one typed after a
+/// quiet gap cannot be told from the paste's own, and the paste's rest must
+/// answer no later approval (vercel-labs/fx/177) and type no command into
+/// the composer (vercel-labs/fx/181). A new paste's text goes to its owner
+/// as a paste.
 pub const LateRest = struct {
     /// The owner of the paste that stalled, or `.none` when nothing is dropped.
     owner: Owner = .none,
@@ -76,20 +78,18 @@ pub const LateRest = struct {
     /// makes now: an Esc or a Ctrl+C in it is the person's.
     event_after_gap: bool = false,
     /// A cancel key acted while a decision's paste held the keys, so the
-    /// decision it closes passes the hold to the turn's next decision.
+    /// decision it closes passes the hold on.
     cancel_carries: bool = false,
     /// Whether a decision showed when the caller last said
     /// (`noteDecisionState`).
     decision_shown: bool = false,
-    /// A turn ran while the hold went on, so its end ends the hold.
-    turn_ran: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
     undecided_bytes: usize = 0,
     dropped_bytes: usize = 0,
 
-    pub const End = enum { late_end_marker, new_paste, stalled, shutdown, decision_closed, turn_ended };
+    pub const End = enum { late_end_marker, new_paste, stalled, shutdown, decision_closed };
 
     pub fn active(self: *const LateRest) bool {
         return self.owner != .none;
@@ -152,22 +152,17 @@ pub const LateRest = struct {
         if (self.until_end_marker) self.cancel_carries = true;
     }
 
-    /// What the caller sees now: whether a decision shows, and whether a
-    /// turn runs. Returns why a decision's hold ends, if it does: the
-    /// decision closed with no cancel key from the hold, such as an answer
-    /// from elsewhere, or no decision shows and the turn that ran during
-    /// the hold ended. A decision that a cancel key closed passes the hold
-    /// on. A decision with no turn, such as `/fork`'s question, keeps it
-    /// after a cancel until the paste's end marker or a new paste.
-    pub fn noteDecisionState(self: *LateRest, decision_shows: bool, turn_runs: bool) ?End {
+    /// Whether a decision shows now. Returns `.decision_closed` when the
+    /// decision the hold binds to closed with no cancel key from the hold,
+    /// such as an answer from elsewhere. A decision that a cancel key closed
+    /// passes the hold on, also past the turn's end, until the paste's end
+    /// marker or a new paste.
+    pub fn noteDecisionState(self: *LateRest, decision_shows: bool) ?End {
         if (!self.holdsDecisionPaste()) return null;
         defer self.decision_shown = decision_shows;
-        if (turn_runs) self.turn_ran = true;
-        if (self.decision_shown and !decision_shows) {
-            if (!self.cancel_carries) return .decision_closed;
-            self.cancel_carries = false;
-        }
-        if (!decision_shows and !turn_runs and self.turn_ran) return .turn_ended;
+        if (!self.decision_shown or decision_shows) return null;
+        if (!self.cancel_carries) return .decision_closed;
+        self.cancel_carries = false;
         return null;
     }
 
@@ -1587,42 +1582,30 @@ test "a late rest's next block takes every key until its own end marker or a can
     }
 }
 
-test "a decision's hold ends when its decision closes with no cancel from it, or the turn ends, and a cancel carries it to the next decision" {
+test "a decision's hold ends when its decision closes with no cancel from it, and a cancel carries it past the turn to the next decision" {
     var late: LateRest = .{};
     for ([_]Owner{ .decision_prompt, .approval_amendment }) |owner| {
         // An answer from elsewhere closes the decision.
         late.begin(owner, 0);
-        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true, true));
-        try std.testing.expectEqual(@as(?LateRest.End, .decision_closed), late.noteDecisionState(false, true));
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true));
+        try std.testing.expectEqual(@as(?LateRest.End, .decision_closed), late.noteDecisionState(false));
         _ = late.end(.decision_closed);
 
-        // A cancel closes it, and the hold waits for the next decision.
+        // A cancel closes it, and the hold waits for the next decision,
+        // however long no decision shows.
         late.begin(owner, 0);
         late.noteCancel();
-        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, true));
-        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true, true));
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false));
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false));
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true));
         // The next decision closing from elsewhere ends it.
-        try std.testing.expectEqual(@as(?LateRest.End, .decision_closed), late.noteDecisionState(false, true));
+        try std.testing.expectEqual(@as(?LateRest.End, .decision_closed), late.noteDecisionState(false));
         _ = late.end(.decision_closed);
-
-        // A cancel closes it, and the turn that ran ends.
-        late.begin(owner, 0);
-        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true, true));
-        late.noteCancel();
-        try std.testing.expectEqual(@as(?LateRest.End, .turn_ended), late.noteDecisionState(false, false));
-        _ = late.end(.turn_ended);
-
-        // A decision with no turn keeps the hold after a cancel.
-        late.begin(owner, 0);
-        late.noteCancel();
-        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, false));
-        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, false));
-        _ = late.end(.new_paste);
     }
     // Other owners' drops end by a quiet gap, never by a decision.
     late.begin(.composer, 0);
     late.noteCancel();
-    try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, false));
+    try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false));
     try std.testing.expect(!late.cancel_carries);
     _ = late.end(.stalled);
 }
