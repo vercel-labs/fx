@@ -5,10 +5,10 @@
 // through non-controlling PTYs (`os.setsid()` without TIOCSCTTY so SIGHUP is
 // not delivered) and fake servers, and checks that every state key in TLC's
 // graph is either observed by a run or explicitly listed in UNREACHED_STATES.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { constants, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
@@ -64,13 +64,20 @@ const UNREACHED_STATES: Record<string, string> = {
 // and its commands here exit at most about 120 ms after it, also on a fully
 // loaded machine, so only fx that never ends reaches this. A runner that
 // stalls fx for a few seconds must not, as the old 3 s did (FXC-3792). It
-// keeps each test, with its other work, inside its 30 s test timeout, so a
-// real hang fails here with fx killed and its wait printed.
+// keeps each test, with its other work, inside its test timeout, so a real
+// hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
+
+// How long the driver reads fx on its live terminal: until fx shows a case's
+// needle, on its terminal or in its stderr file, or in `open` mode until fx
+// ends. fx shows each needle here within about a second, so only fx that never
+// reaches the state the case hangs up in reaches this, and the case then fails
+// with fx killed.
+const NEEDLE_BOUND_S = 8;
 
 const PTY_DRIVER = [
   "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
-  "mode, fx_bin, cwd, stderr_path, needle_s, input_s, *argv = sys.argv[1:]",
+  "mode, fx_bin, cwd, stderr_path, needle_s, input_s, end_file, *argv = sys.argv[1:]",
   "needle = needle_s.encode('latin1')",
   "master, slave = pty.openpty()",
   "fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))",
@@ -118,12 +125,14 @@ const PTY_DRIVER = [
   "            chunks.append(d)",
   "        except OSError: break",
   "    return b''.join(chunks)",
+  "needle_ms = needle_in = None",
+  "needle_missing = needle_timed_out = False",
   "if mode.startswith('immediate'):",
   "    pass",
   "elif mode == 'open':",
   "    buf = bytearray()",
   "    sent_input = False",
-  "    deadline = time.monotonic() + 8.0",
+  `    deadline = time.monotonic() + ${NEEDLE_BOUND_S}`,
   "    while proc.poll() is None and time.monotonic() < deadline:",
   "        r, _, _ = select.select([master], [], [], 0.05)",
   "        if r:",
@@ -138,39 +147,62 @@ const PTY_DRIVER = [
   "    os.close(master)",
   "else:",
   "    watch_fd = err_master if err_master is not None else master",
+  "    # Here fx's stderr goes to a file unless it has a terminal of its own, so a needle fx writes there is read from that file.",
+  "    err_file = open(stderr_path, 'rb') if err_master is None else None",
   "    buf = bytearray()",
+  "    err_buf = bytearray()",
   "    sent_11 = False",
   "    sent_6n = False",
-  "    deadline = time.monotonic() + 8.0",
+  "    started_at = time.monotonic()",
+  `    deadline = started_at + ${NEEDLE_BOUND_S}`,
   "    while time.monotonic() < deadline:",
   "        r, _, _ = select.select([watch_fd], [], [], 0.1)",
+  "        ended = False",
   "        if r:",
   "            try: chunk = os.read(watch_fd, 4096)",
-  "            except OSError: break",
-  "            if not chunk: break",
-  "            buf.extend(chunk)",
-  "            if mode == 'ask_stream':",
-  "                if not sent_11 and b'\\x1b]11;?' in buf:",
-  "                    sent_11 = True",
-  "                    os.write(master, b'\\x1b]11;rgb:0000/0000/0000\\x1b\\\\\\x1b[?1;2c')",
-  "                if not sent_6n and b'\\x1b[6n' in buf:",
-  "                    sent_6n = True",
-  "                    os.write(master, b'\\x1b[1;1R')",
-  "            if needle:",
-  "                if needle in buf:",
-  "                    os.close(master)",
-  "                    if mode in ('ask_stream', 'wait_needle'):",
-  "                        sys.stdout.write('PTY_CLOSED\\n')",
-  "                        sys.stdout.flush()",
-  "                    break",
-  "            elif len(buf) > 0:",
-  "                os.close(master)",
+  "            except OSError: chunk = b''",
+  "            if chunk:",
+  "                buf.extend(chunk)",
+  "                if mode == 'ask_stream':",
+  "                    if not sent_11 and b'\\x1b]11;?' in buf:",
+  "                        sent_11 = True",
+  "                        os.write(master, b'\\x1b]11;rgb:0000/0000/0000\\x1b\\\\\\x1b[?1;2c')",
+  "                    if not sent_6n and b'\\x1b[6n' in buf:",
+  "                        sent_6n = True",
+  "                        os.write(master, b'\\x1b[1;1R')",
+  "            else: ended = True",
+  "        if err_file is not None: err_buf.extend(err_file.read())",
+  "        if needle:",
+  "            needle_in = 'on its terminal' if needle in buf else 'in its stderr file' if needle in err_buf else None",
+  "            if needle_in:",
+  "                needle_ms = round((time.monotonic() - started_at) * 1000)",
   "                break",
+  "        elif len(buf) > 0:",
+  "            break",
+  "        if ended: break",
   "    else:",
-  "        os.close(master)",
+  "        needle_timed_out = bool(needle)",
+  "    # Every way out of the wait closes the terminal, so fx that waits on it sees the hang-up.",
+  "    os.close(master)",
+  "    if needle_in and mode in ('ask_stream', 'wait_needle'):",
+  "        sys.stdout.write('PTY_CLOSED\\n')",
+  "        sys.stdout.flush()",
+  "    if err_file is not None: err_file.close()",
+  "    needle_missing = bool(needle) and needle_ms is None",
   "closed_at = time.monotonic()",
-  `try: rc = proc.wait(timeout=${CHILD_EXIT_BOUND_S})`,
+  "ended_at_file = False",
+  "if end_file:",
+  "    # fx keeps running in such a case, so it is ended once the file that shows the case's check exists.",
+  `    end_by = closed_at + ${CHILD_EXIT_BOUND_S}`,
+  "    while proc.poll() is None and not os.path.exists(end_file) and time.monotonic() < end_by:",
+  "        time.sleep(0.05)",
+  "    ended_at_file = proc.poll() is None and os.path.exists(end_file)",
+  "# fx that never showed its needle by the bound has failed the case already, and fx that",
+  "# keeps running has been waited for already: either is killed at once.",
+  "killed = False",
+  `try: rc = proc.wait(timeout=0 if needle_timed_out or end_file else ${CHILD_EXIT_BOUND_S})`,
   "except subprocess.TimeoutExpired:",
+  "    killed = True",
   "    try: os.killpg(proc.pid, signal.SIGKILL)",
   "    except (ProcessLookupError, PermissionError):",
   "        try: proc.kill()",
@@ -182,7 +214,7 @@ const PTY_DRIVER = [
   "    os.close(err_master)",
   "else:",
   "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
-  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms}))",
+  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms, 'needle_ms': needle_ms, 'needle_in': needle_in, 'needle_missing': needle_missing, 'needle_timed_out': needle_timed_out, 'ended_at_file': ended_at_file, 'killed': killed}))",
 ].join("\n");
 
 async function loadGraphKeys(): Promise<Set<string>> {
@@ -215,6 +247,20 @@ async function loadGraphKeys(): Promise<Set<string>> {
   return keys;
 }
 
+// What ended a command, for its log line. Only the helper knows when it killed
+// the command, so a signal from elsewhere, such as the command's own SIGKILL,
+// is never named as the driver's kill (FXC-3856).
+function endNote(status: number, killed: boolean, endedAtFile: boolean, waitedForFile: boolean): string {
+  if (endedAtFile) return ", ended by the driver once its check's file existed";
+  if (killed && waitedForFile) return `, killed: its check's file did not appear within ${CHILD_EXIT_BOUND_S} s`;
+  if (killed) return `, killed: no exit within ${CHILD_EXIT_BOUND_S} s`;
+  if (status < 0) {
+    const name = Object.entries(constants.signals).find(([, number]) => number === -status)?.[0] ?? "unknown";
+    return `, ended by signal ${-status} (${name}), which the driver did not send`;
+  }
+  return "";
+}
+
 async function runPty(opts: {
   mode:
     | "immediate"
@@ -235,11 +281,16 @@ async function runPty(opts: {
   input?: string;
   onPtyClosed?: () => void;
   captureStdout?: boolean;
+  /** For fx that keeps running in the case: the file that shows the case's check, such as a browser launch. fx is ended once it exists. */
+  endWhenFile?: string;
+  /** A planted program to run in fx's place, for the driver's own tests. */
+  bin?: string;
 }): Promise<{ status: number; stderr: string; stdout?: string }> {
+  const startedAt = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-")));
   const stderrPath = join(root, "stderr.log");
   const proc = Bun.spawn(
-    ["python3", "-c", PTY_DRIVER, opts.mode, binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", ...opts.argv],
+    ["python3", "-c", PTY_DRIVER, opts.mode, opts.bin ?? binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", opts.endWhenFile ?? "", ...opts.argv],
     { cwd: opts.cwd, env: testEnvironment(opts.env), stdout: "pipe", stderr: "pipe" },
   );
   const lines: string[] = [];
@@ -263,9 +314,28 @@ async function runPty(opts: {
     const exitCode = await proc.exited;
     const helperErr = await new Response(proc.stderr).text();
     if (exitCode !== 0) throw new Error(`pty driver failed (${exitCode}): ${helperErr}`);
-    const { wait_ms: waitMs, ...observed } = JSON.parse(lines[lines.length - 1]!);
-    const killed = observed.status === -9 ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
-    console.log(`cli_hangup: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
+    const {
+      wait_ms: waitMs,
+      needle_ms: needleMs,
+      needle_in: needleIn,
+      needle_missing: needleMissing,
+      needle_timed_out: needleTimedOut,
+      ended_at_file: endedAtFile,
+      killed,
+      ...observed
+    } = JSON.parse(lines[lines.length - 1]!);
+    const command = `${[opts.bin ? basename(opts.bin) : "fx", ...opts.argv].join(" ")} (${opts.mode})`;
+    if (needleMs !== null) console.log(`cli_hangup: ${command} showed ${JSON.stringify(opts.needle)} ${needleIn} after ${needleMs} ms`);
+    if (needleMissing) {
+      const why = needleTimedOut ? `within ${NEEDLE_BOUND_S} s, and was killed` : `before it ended ${observed.status}`;
+      throw new Error(
+        `${command} never showed ${JSON.stringify(opts.needle)} on its terminal or in its stderr file ${why}, ` +
+          `so it never reached the state this case hangs up in. Its stderr: ${JSON.stringify(observed.stderr.slice(-400))}`,
+      );
+    }
+    const totalMs = Math.round(performance.now() - startedAt);
+    const why = endNote(observed.status, killed, endedAtFile, Boolean(opts.endWhenFile));
+    console.log(`cli_hangup: ${command} ended ${observed.status} ${waitMs} ms after its terminal closed, ${totalMs} ms in all${why}`);
     if (opts.captureStdout) observed.stdout = existsSync(`${stderrPath}.stdout`) ? readFileSync(`${stderrPath}.stdout`, "utf8") : "";
     return observed;
   } finally {
@@ -452,8 +522,9 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     }
 
     // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
-    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr before
-    // the wait, so this case pins only the exit; slack-install.test.ts pins the lines.
+    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr, a file
+    // here, before the wait, so the driver reads the needle from that file, and this
+    // case pins only the exit; slack-install.test.ts pins the lines.
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-")));
       const home = join(root, "home");
@@ -705,7 +776,12 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     const stale = Object.keys(UNREACHED_STATES).filter((k) => !graphKeys.has(k) || covered.has(k));
     expect(unmapped).toEqual([]);
     expect(stale).toEqual([]);
-  }, 30_000);
+    // Each command's end is checked before the next one starts, so the test
+    // waits on at most one that hangs: up to the 8 s needle bound, then the
+    // 15 s exit bound, then 2 s to reap it after the kill, 25 s in all. TLC's
+    // graph and the other commands take about 2 s more, and 60 s is twice that
+    // sum, so the driver prints the wait even on a slow runner (FXC-3856).
+  }, 60_000);
 });
 
 // A tool call that needs permission, asked with --json --prompt-permissions.
@@ -796,7 +872,7 @@ describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", ()
         proc.exited,
       ]);
       expect(status).toBe(1);
-      expect(stderr).toContain("fx ask: permission required for tool execution in noninteractive mode");
+      expect(stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
       expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
     });
   }, 30_000);
@@ -1102,6 +1178,7 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
         argv: ["slack", "install"],
         cwd: root,
         env: browserFlowEnv(home, browser.dir, { FX_TEST_SLACK_ORIGIN: origin.origin }),
+        endWhenFile: browser.opened,
       });
       expect(existsSync(browser.opened)).toBe(true);
       expect(observed.status).not.toBe(129);
@@ -1186,7 +1263,7 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
     writeMcpConfig(home, server.url);
     const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
     try {
-      const observed = await runPty({ mode: "immediate_closed_pipe_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
+      const observed = await runPty({ mode: "immediate_closed_pipe_in", argv: ["mcp", "login", "fixture"], cwd: root, env, endWhenFile: browser.opened });
       expect(existsSync(browser.opened)).toBe(true);
       expect(observed.status).not.toBe(129);
     } finally {
@@ -1336,6 +1413,42 @@ describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
     } finally {
       releaseReply();
       gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe.skipIf(!PYTHON)("the driver's log line", () => {
+  test("names a child's own SIGKILL as its cause, not as a kill by the driver", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-planted-")));
+    const planted = join(root, "dies-of-its-own-sigkill");
+    writeFileSync(planted, "#!/bin/sh\nkill -9 $$\n", { mode: 0o700 });
+    const log = spyOn(console, "log");
+    try {
+      expect(await runPty({ mode: "immediate", bin: planted, argv: [], cwd: root, env: {} })).toEqual({ status: -9, stderr: "" });
+      const ends = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("cli_hangup: dies-of-its-own-sigkill (immediate) ended"));
+      expect(ends).toHaveLength(1);
+      expect(ends[0]).toEndWith(", ended by signal 9 (SIGKILL), which the driver did not send");
+    } finally {
+      log.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe.skipIf(!PYTHON)("the driver's needle wait", () => {
+  test("a child that closes its stderr before its needle and reads its terminal ends on the hang-up, not by the driver's kill", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-planted-")));
+    // Its stderr has a terminal of its own, so closing it ends the wait. Only the closed stdin terminal ends the read.
+    const planted = join(root, "closes-stderr-then-reads");
+    // macOS's /bin/sh, bash 3.2, takes the terminal as its controlling terminal, so the hang-up would end it
+    // with SIGHUP before its read ends. It ignores SIGHUP, so only the closed terminal ends its read.
+    writeFileSync(planted, "#!/bin/sh\ntrap '' HUP\nexec 2>&-\nwhile read -r _; do :; done\nexit 3\n", { mode: 0o700 });
+    try {
+      await expect(runPty({ mode: "separate_err", bin: planted, argv: [], cwd: root, env: {}, needle: "READY" })).rejects.toThrow(
+        'never showed "READY" on its terminal or in its stderr file before it ended 3,',
+      );
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);

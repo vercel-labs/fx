@@ -409,7 +409,7 @@ fn paintCommandApproval(
     const command = approvalCommand(request) orelse return error.MissingCommandApprovalRequest;
     if (layout.rows == 0 or layout.cols == 0) return error.InvalidApprovalScreenLayout;
 
-    var encoded = try approval_ui.projectCommandText(alloc, command);
+    var encoded = try approval_ui.projectApprovalCommand(alloc, command);
     defer encoded.deinit(alloc);
 
     var out: std.Io.Writer.Allocating = .init(alloc);

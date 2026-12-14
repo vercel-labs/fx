@@ -125,6 +125,8 @@ pub const Admission = struct {
 /// Core uses it to distinguish safe retries from potentially billed delivery.
 pub const DeliveryCertainty = struct {
     state: std.atomic.Value(State) = .init(.definitely_unsent),
+    /// Asked by `beginDelivery` each time the request is about to leave; false keeps it from leaving.
+    gate: ?DeliveryGate = null,
 
     pub const State = enum(u8) {
         definitely_unsent,
@@ -139,9 +141,41 @@ pub const DeliveryCertainty = struct {
         self.state.store(.possibly_sent, .seq_cst);
     }
 
+    /// The request is about to leave, right before its first byte: asks the gate, and when it lets the request
+    /// go, marks it as one that may have reached its provider. False when the gate refused; the caller then
+    /// sends nothing and ends the call as cancelled.
+    pub fn beginDelivery(self: *DeliveryCertainty) bool {
+        if (self.gate) |gate| {
+            if (!gate.may_send_fn(gate.context)) return false;
+        }
+        self.markPossiblySent();
+        return true;
+    }
+
+    /// The client judged that the attempt `beginDelivery` let go never reached the provider, and sends the
+    /// request again: tells the gate. The state stays `possibly_sent`, which a resend keeps.
+    pub fn withdrawDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.withdraw_fn) |withdraw| withdraw(gate.context);
+    }
+
+    /// A response byte came back: the provider has the request. Tells the gate.
+    pub fn confirmDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.confirm_fn) |confirm| confirm(gate.context);
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
+};
+
+/// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
+pub const DeliveryGate = struct {
+    context: *anyopaque,
+    may_send_fn: *const fn (context: *anyopaque) bool,
+    withdraw_fn: ?*const fn (context: *anyopaque) void = null,
+    confirm_fn: ?*const fn (context: *anyopaque) void = null,
 };
 
 /// Selects the layer that owns retries for a provider request.
@@ -191,6 +225,11 @@ pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
     expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,
@@ -263,8 +302,11 @@ pub const CooperativePulse = struct {
 /// as `abort()` only in its pulse, and a host call such as a workspace
 /// `shell.run` waits with no pulse. So every check that decides whether work
 /// goes on after such a wait, a request about to open or the next tool call,
-/// runs the pulse first.
+/// runs the pulse first. A turn already cancelled stays cancelled whatever a
+/// pulse does, so it gets no pulse: an error from a host's pulse after its
+/// cancel would fail a turn that is already cancelled.
 pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cancel_flag.load(.seq_cst)) return true;
     if (cooperative_pulse) |callback| try callback.pulse();
     return cancel_flag.load(.seq_cst);
 }
@@ -287,6 +329,22 @@ test "a cancel the pulse learns of counts, and a host with no pulse reads the fl
     try std.testing.expectEqual(@as(usize, 1), pulse.runs);
     // The Node addon's cancel comes from another thread, with no pulse.
     try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
+
+test "FXC-4370: a turn already cancelled counts as cancelled with no pulse" {
+    const FailingPulse = struct {
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            return error.TestPulseAfterCancel;
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var pulse: FailingPulse = .{};
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = FailingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 0), pulse.runs);
 }
 
 pub const VisionMode = enum {
@@ -420,7 +478,7 @@ pub fn carryContextNotes(arena: Allocator, messages: []const types.ChatMessage) 
                 }
                 const bytes = if (message.content) |content| content.len else 0;
                 debug_trace.logf("agent", "context_note_sent_alone reason=no_tool_result_or_user_message_before_it bytes={d}", .{bytes});
-                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content });
+                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content, .request_source = message.request_source });
                 continue;
             };
             const result = &carried.items[index];
@@ -764,7 +822,7 @@ pub const Result = union(enum) {
                 copy.completed.ownership = .owned;
                 const dst = &copy.completed.completion;
                 const src = completed.completion;
-                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "provider_failure_detail", "provider_state_json" };
+                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "routed_model", "provider_failure_detail", "provider_state_json" };
                 inline for (strings) |field| @field(dst, field) = null;
                 dst.tool_calls = &.{};
                 errdefer copy.deinit(alloc);
@@ -788,6 +846,7 @@ pub const Result = union(enum) {
                 if (completed.completion.generation_id) |id| alloc.free(@constCast(id));
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
                 if (completed.completion.served_model) |model| alloc.free(@constCast(model));
+                if (completed.completion.routed_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
                 if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));

@@ -4,6 +4,7 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -50,6 +51,7 @@ const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_commands = @import("../session/session_commands.zig");
 const render_engine = @import("../../ui/render_engine.zig");
+const app_theme_preview_runtime = @import("app_theme_preview_runtime.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
@@ -107,6 +109,7 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    frame_presentation: render_engine.frame_builder.FramePresentation,
     paste_events_enabled: bool,
 
     fn init(
@@ -121,6 +124,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .frame_presentation = output.frame_presentation,
             .paste_events_enabled = paste_events_enabled,
         };
     }
@@ -296,6 +300,15 @@ fn buildPendingCardProjection(
 }
 
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+/// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
+/// shows there whichever kind it is.
+fn statusNoteText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "status_note")) return "";
+    const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
+    return app.status_note.textBefore(io_mod.milliTimestamp(), mcp_said_ms);
+}
+
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "hook_job")) {
@@ -610,14 +623,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const now_ms = io_mod.milliTimestamp();
-            // As the loop asks nothing during a paste or the native clear
-            // probe (`main.zig` `collectThemeFacts`).
-            var may_ask = true;
-            if (comptime @hasField(App, "input_runtime")) may_ask = !app.input_runtime.paste.active();
-            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                const probe = &app.terminal_input_runtime.native_clear_probe;
-                if (probe.active() or probe.awaitingLateResponse()) may_ask = false;
-            }
+            const may_ask = !themeWritesHeld(app);
             // A frame since the loop last looked can hold fx's background,
             // and a query after it would read fx's color.
             if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
@@ -643,6 +649,10 @@ pub fn Runtime(comptime App: type) type {
                 monitor.holdSchemeRequest();
                 return null;
             }
+            // A request a switch held during an earlier hold goes out now,
+            // so the loop does not send it again, as it would once a pin
+            // that came back in the hold ends.
+            _ = monitor.takeHeldSchemeRequest();
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
             };
@@ -652,15 +662,40 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Whether the next frame keeps the terminal's background, since a read
-        /// of the terminal's own waits to ask: a frame that gave it fx's first
-        /// would make the read find fx's color, so fx would settle on a guess
-        /// (`theme_monitor.Monitor.keepsTerminalBackground`). Every frame asks
-        /// it, also the `/new` scrollback handoff's (`App.keepsTerminalBackground`).
+        /// Whether fx writes no theme byte now: a paste or the native clear
+        /// probe holds its input, and a reply would go into the held bytes
+        /// (R3.8), as would tmux's color-scheme report, which follows the
+        /// background a frame sets. The loop asks nothing then either
+        /// (`main.zig` `collectThemeFacts`).
+        pub fn themeWritesHeld(app: *const App) bool {
+            if (comptime @hasField(App, "input_runtime")) {
+                if (app.input_runtime.paste.active()) return true;
+            }
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                    const probe = &app.terminal_input_runtime.native_clear_probe;
+                    if (probe.active() or probe.awaitingLateResponse()) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether the next frame keeps the terminal's background: a read of
+        /// the terminal's own waits to ask, and a frame that gave it fx's
+        /// first would make the read find fx's color, so fx would settle on
+        /// a guess (`theme_monitor.Monitor.keepsTerminalBackground`); or a
+        /// hold keeps theme writes (`themeWritesHeld`). Once neither does, a
+        /// frame gives the terminal the theme's (`flushRequestedFrame`).
+        /// Every frame asks it, also the `/new` scrollback handoff's
+        /// (`App.keepsTerminalBackground`).
         pub fn keepsTerminalBackground(app: *App) bool {
             if (comptime !@hasField(App, "terminal_input_runtime")) return false;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
-            if (!monitor.keepsTerminalBackground()) return false;
+            // A frame since the loop last looked can have given the terminal
+            // its own background back, which owes a read, as when one loop
+            // pass draws a give-back and then a replayed switch.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
+            if (!monitor.keepsTerminalBackground() and !themeWritesHeld(app)) return false;
             monitor.noteBackgroundKept();
             return true;
         }
@@ -839,6 +874,8 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
+            // A switch ends a wait for the person's answer, so its pickers show during the turn.
+            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
             // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             // The model the open `/model` column picked in the text, which the
@@ -1038,6 +1075,12 @@ pub fn Runtime(comptime App: type) type {
 
             const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
+            if (comptime agents.hasAgentField(App, "routed_model")) {
+                if (pending_model == null) {
+                    const shown_provider = provider_runtime.providerOf(app, agent);
+                    statusline.routed_model = agent.routed_model.routedFor(shown_provider.label(), visible_model);
+                }
+            }
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
             else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
@@ -1053,11 +1096,15 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // Shares the buffer: the footer shows it only without a waiting note.
-            const working_note: []const u8 = if (comptime @hasDecl(App, "hiddenAgentWorkingNote"))
-                (if (waiting_note.len == 0) app.hiddenAgentWorkingNote(waiting_note_buf) else "")
-            else
-                "";
+            // A waiting note takes the subagents' count's place, and the
+            // monitors stay beside it.
+            const background: render_input.BackgroundWork = .{
+                .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
+                    (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
+                else
+                    0,
+                .monitors = monitorCount(app, agent),
+            };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
@@ -1114,9 +1161,10 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .auth_picker = app.auth.pickerView(),
                 .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn()
+                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
                 else
                     false,
+                .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
@@ -1130,6 +1178,10 @@ pub fn Runtime(comptime App: type) type {
                     .sign_in_url = app.mcp.hostMenuSignInUrl(),
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
+                } else .{},
+                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                    .state = app.monitor_menu,
+                    .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
@@ -1204,12 +1256,14 @@ pub fn Runtime(comptime App: type) type {
                 .upgrade_status = upgrade_label,
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
-                .working_note = working_note,
+                .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
+                .status_note = statusNoteText(app),
+                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1261,10 +1315,13 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
-            if (comptime @hasField(App, "monitor_enabled") and agents.hasAgentField(App, "monitors")) {
-                if (app.monitor_enabled) items.monitor_count = agent.monitors.count();
-            }
             return items;
+        }
+
+        /// The running monitors of the agent on screen.
+        fn monitorCount(app: *App, agent: *AppAgent) usize {
+            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
+            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would
@@ -1282,23 +1339,23 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
-            // A frame kept the terminal's background for a read that no
-            // longer needs it, so the theme's goes out now, also when the
-            // read's answer changes nothing.
+            // A frame kept the terminal's background for a read or a hold
+            // that no longer needs it, so the theme's goes out now, also when
+            // the read's answer changes nothing.
             if (comptime @hasField(App, "terminal_input_runtime")) {
-                if (app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
+                if (!themeWritesHeld(app) and app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
                     debug_trace.logf("theme", "theme_background_released", .{});
                     app.shell.render_requests.request(.footer);
                 }
             }
             // Owed bytes go out as soon as the terminal takes bytes, before
-            // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
-            // At most one frame is in flight: while an in-flight frame tail is
-            // still owed, plan no new frame; changes coalesce into the next
-            // frame once the tail lands.
-            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
-                if (app.shell.hasOwedFrameBytes()) return;
+            // and without any frame. At most one frame is in flight: while a
+            // frame's tail is still owed, or a busy terminal still cannot take
+            // bytes, plan no new frame; the requests stay, the loop keeps
+            // reading keys, and changes coalesce into the next frame
+            // (`transcript_io.frameMayGoOut`, which fx ask follows too).
+            if (comptime @hasDecl(@TypeOf(app.shell), "frameMayGoOut")) {
+                if (!try app.shell.frameMayGoOut(&app.metrics)) return;
             }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
@@ -1309,12 +1366,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
-            // A busy terminal that took only part of the last write gets no
-            // new frame until it can take bytes again; the requests stay, and
-            // the loop keeps reading keys.
-            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
-                if (!app.shell.terminalTakesBytes()) return;
-            }
+            // The `/theme` list's preview damages the screen before the
+            // frame reads its requests.
+            if (comptime @hasField(App, "theme_preview")) app_theme_preview_runtime.Runtime(App).sync(app, agent);
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
@@ -2157,17 +2211,14 @@ pub fn Runtime(comptime App: type) type {
             const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
-            if (footer_frame.paint.reset_terminal) {
-                if (comptime @hasField(App, "terminal")) {
-                    if (app.terminal.alternate_screen_owner == .none) {
-                        app.terminal.clearTmuxScreenAndHistory(app.alloc);
-                    }
-                }
-            }
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const screen_theme = if (comptime @hasField(App, "theme_preview"))
+                (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
+            else
+                null;
             var frame_shell = SurfaceFrameShell.init(
                 &app.shell,
                 presentation_shell,
@@ -2195,6 +2246,7 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
+                    .screen_theme = screen_theme,
                     .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
@@ -2207,6 +2259,11 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
+            if (comptime @hasField(App, "theme_preview")) {
+                if (screen_theme != null and scroll_commit.physical_terminal_scroll_rows > 0) {
+                    app_theme_preview_runtime.Runtime(App).noteScrolledIntoHistory(app);
+                }
+            }
             if (frame_diff_trace) {
                 debug_trace.logf(
                     "frame_diff",
@@ -2253,6 +2310,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
@@ -3498,6 +3557,9 @@ const ThemeQueryTerminal = struct {
     notification_enables: u8 = 0,
     scheme_queries: u8 = 0,
     background_queries: u8 = 0,
+    /// Whether writing the background query fails, as on a terminal that
+    /// went away.
+    background_query_fails: bool = false,
 
     pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
         self.notification_enables += 1;
@@ -3509,6 +3571,7 @@ const ThemeQueryTerminal = struct {
 
     pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
         self.background_queries += 1;
+        if (self.background_query_fails) return error.BrokenPipe;
     }
 };
 
@@ -3646,6 +3709,61 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
         for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
         try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
+    // From #5860's deep review: a switch during a paste held its scheme
+    // request, and after the paste a second switch's background query failed
+    // to write before that switch sent the held request. The failed read kept
+    // COLORFGBG's guess for the request's report but cleared the mark, so the
+    // loop never read the terminal again and nothing settled the guess
+    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+
+        app.input_runtime.paste.on = true;
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        app.input_runtime.paste.on = false;
+        // Before the loop's next pass, the theme is pinned and left again,
+        // and that switch cannot write its query.
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "off");
+        app.terminal.background_query_fails = true;
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist");
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+        // No report comes, so the loop reads the terminal for the guess.
+        app.terminal.background_query_fails = false;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?theme_monitor.QueryRequest, .response_fence), monitor.takeQueryRequest(now));
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, COLORFGBG's light guess settles at the read's
+            // deadline.
+            for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            monitor.poll(now + 10_000);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        }
     }
 }
 
@@ -7807,7 +7925,7 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.installed_flow_unwritten);
+        try std.testing.expect(app.shell.flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
@@ -7900,7 +8018,7 @@ const ResumeGrowth = enum {
 
 /// The resumed flow's first frame committed and no history row is owed.
 fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
-    return !app.shell.installed_flow_unwritten and
+    return !app.shell.flow_unwritten and
         !app.shell.historyCatchupPending() and
         app.shell.transcriptCommitDiagnostic().state == .stable;
 }

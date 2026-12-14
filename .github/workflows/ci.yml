@@ -46,8 +46,10 @@ env:
 
 jobs:
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
-  # by test name, and each shard compiles only its own tests. The first shard
-  # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
+  # by test name, and each shard compiles only its own tests. The "other
+  # builds" job runs the rest of `zig build test`, the session manager, fuzz
+  # seed, flight recorder lab, and benchmark tests (`zig build test-other`),
+  # so their compiles do not slow a shard.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -62,6 +64,8 @@ jobs:
             label: "2/3"
           - shard: 2
             label: "3/3"
+          - shard: other
+            label: "other builds"
     env:
       UNIT_SHARD: ${{ matrix.shard }}
       # The whole suite in one job took 940 to 1720 seconds, so this limit
@@ -85,12 +89,10 @@ jobs:
       # where Ubuntu's global zshrc runs compinit, and on this runner compinit
       # aborts and writes an error to stderr, so the job turns it off. The
       # shell parity tests in src/core/shell_command/command_effect.zig use
-      # zsh too. The tmux door's test in src/ui/tmux_command.zig starts a
-      # server of its own on a private socket, and skips without tmux.
+      # zsh too.
       - name: Install zsh
         run: |
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
-          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Test
@@ -101,6 +103,15 @@ jobs:
         run: |
           started_at=$SECONDS
           trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The builds of `zig build test` besides fx's own unit tests, which
+          # the shards run (build.zig `addTestOtherStep`).
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            # The same --test-timeout as the shards below, for the same reason
+            # (scripts/unit_test_shards.py `timeout_problems`).
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
+            exit 0
+          fi
           # The list of every test file, so each shard compiles all of its
           # tests; see scripts/unit_test_shards.py.
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
@@ -109,11 +120,12 @@ jobs:
           mapfile -t filters < "$filters_file"
           test "${#filters[@]}" -gt 0
           step="test-fx"
-          if [ "$UNIT_SHARD" = 0 ]; then
-            step="test"
-          fi
           printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all
+          # The test binary prints nothing until it ends, so --test-timeout
+          # names a test that hangs, stops it, and runs the rest, instead of
+          # leaving the job silent until TEST_TIMEOUT_SECONDS. The slowest test
+          # takes about a minute.
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -121,6 +133,43 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
+
+  # fx and every unit test binary, compiled for each macOS target and run on
+  # none (build.zig `test-compile`), so a macOS compile error fails the pull
+  # request here even when scripts/detect-macos-need.sh skips the macOS run.
+  # Nothing links, so this does not replace the macOS arm64 check's build.
+  macos-compile:
+    name: macOS compile (${{ matrix.target }})
+    if: ${{ !inputs.dev_gate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos, x86_64-macos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-macos-compile-${{ matrix.target }}
+
+      - name: Compile fx and its unit tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The list of every test file, as the unit test shards write it.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
   # Checks, script tests, and model checks that need no fx binary, in four jobs
   # that run side by side. They run beside the unit tests, and Build & Test
@@ -248,11 +297,20 @@ jobs:
       - name: Check that Zig tests sleep no more than before
         run: python3 -m scripts.check_test_sleeps
 
+      - name: Check that no new struct literal leaves an allocation on an error
+        run: python3 -m scripts.check_alloc_literals
+
       - name: Check that every required check runs in the merge queue
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
+      # One module per line in scripts/tests/ci_modules.txt, so two changes
+      # that each add a module do not touch the same line.
+      # scripts/tests/test_ci_modules.py checks the list.
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_green_main scripts.tests.test_pgso_concurrency scripts.tests.test_release_dry_run scripts.tests.test_macos_e2e scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_e2e_shard_weights scripts.tests.test_check_test_sleeps scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_process_state scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file
+        run: |
+          mapfile -t modules < scripts/tests/ci_modules.txt
+          test "${#modules[@]}" -gt 0
+          python3 -m unittest "${modules[@]}"
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
@@ -292,8 +350,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/recovery/check.sh
 
   checks-recovery-driver:
@@ -307,8 +364,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
 
       - name: Setup Zig
         id: zig
@@ -342,8 +398,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
 
       - name: Setup Zig
         id: zig
@@ -426,8 +481,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -461,6 +515,9 @@ jobs:
       - name: Walk the TUI's close paths along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
 
+      - name: Walk the TUI's paced reveal along its trace model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts
+
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
 
@@ -469,7 +526,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -478,7 +535,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 21 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 23 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -798,6 +855,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-tools.mjs
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
@@ -1084,8 +1142,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" scripts/sdk-model-check.sh "$PART"
 
   sdk-package-guards:
@@ -1319,8 +1376,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           python3 tests/tla/mcp/run.py check
           bun tests/tla/drivers/mcp/driver.ts
@@ -1367,8 +1423,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           file=./tests/tla/drivers/mcp_host/models.test.ts
           args=()
@@ -1431,8 +1486,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           dir=./tests/tla/drivers/mcp_host
           mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \) ! -name models.test.ts | sort)
@@ -1480,20 +1534,21 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
-  # The subagent steering, stop-then-message, main-mail and wait-nudge models, the
-  # session-write, live sessions, and accepted-input models, and the drivers
-  # that run a built fx along them. Only the design configs and the session
-  # witnesses run here; the planted bugs, simulations, and fx's old defects stay
-  # local (both check.sh scripts with no arguments): they measure the checks, not
-  # the code.
-  # The two check.sh scripts run only TLC and start no fx, so they do not wait
-  # for the build job; the drivers job does.
-  tla-subagent:
-    name: TLA+ subagent and session-write models
+  # The subagent steering, stop-then-message, main-mail and wait-nudge models,
+  # the turn cancel model, the session-write, live sessions, and accepted-input
+  # models, and the drivers that run a built fx along them. Only the design
+  # configs and the session witnesses run here; the planted bugs, simulations,
+  # and fx's old defects stay local (each check.sh with no arguments): they
+  # measure the checks, not the code.
+  # The check.sh scripts run only TLC and start no fx, so they do not wait for
+  # the build job; the drivers job does. The subagent configs are split across
+  # two jobs by their run time: the four deep ones take about 14 minutes on
+  # main, the rest with turn cancel and the session models about 10.
+  tla-subagent-deep:
+    name: TLA+ subagent deep models
     if: ${{ !inputs.dev_gate }}
     needs: ci-need
     runs-on: ubuntu-24.04
@@ -1504,15 +1559,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.subagent == 'true'
-      - name: Model-check subagent messages, session writes, live sessions, and accepted input
+      - name: Model-check the deep subagent configs
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
-          tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep
+          tests/tla/subagent/check.sh steer-queue-deep stop-message-deep quiet-relay-deep question-route-deep
+
+  tla-subagent:
+    name: TLA+ subagent, turn cancel, and session models
+    if: ${{ !inputs.dev_gate }}
+    needs: ci-need
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.subagent == 'true'
+      - name: Model-check subagent messages, turn cancel, session writes, live sessions, and accepted input
+        if: needs.ci-need.outputs.subagent == 'true'
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
+          tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
 
   tla-subagent-drivers:
@@ -1552,8 +1628,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           bun tests/tla/drivers/subagent/driver.ts
           bun test ./tests/tla/drivers/subagent/stop-message.test.ts
@@ -1564,6 +1639,7 @@ jobs:
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
+          bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
 
   # The shell quiet notice model, the Zig lab walk along quiet_notice.zig, and
   # the built fx driven along the model. Only the design configs and the code
@@ -1610,8 +1686,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           tests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep
           bun tests/tla/drivers/managed_execution/walk.ts
@@ -1659,8 +1734,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh --ci
 
   e2e_mode:
@@ -1950,9 +2024,11 @@ jobs:
             scripts/check-unused-imports.sh
             scripts/check-worker-wait-boundary.sh
             scripts/ci-diff-base.sh
+            scripts/delete-older-caches.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
             scripts/dev-channel-forward.sh
+            scripts/download-tla2tools.sh
             scripts/download-verified.sh
             scripts/pgso/collect-crash-reports.sh
             scripts/sdk-model-check.sh
@@ -1981,6 +2057,7 @@ jobs:
             tests/tla/terminal_hangup/check.sh
             tests/tla/transcript_window/check.sh
             tests/tla/tui_close/check.sh
+            tests/tla/turn_cancel/check.sh
             tests/tla/web_fetch_dns/check.sh
           )
           # bash -n parses only its first argument, so check each script.

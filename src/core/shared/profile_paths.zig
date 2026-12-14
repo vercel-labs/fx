@@ -24,6 +24,8 @@ pub const mcp_credentials_dir_name = "mcp-credentials";
 pub const mcp_credentials_file_name = "credentials.json";
 
 const settings_file_name = "settings.json";
+/// The lock a settings save holds, beside the settings file.
+pub const settings_lock_file_name = "settings.lock";
 const mcp_config_file_name = "mcp.json";
 const managed_skills_dir_name = "skills";
 const mods_dir_name = "mods";
@@ -147,6 +149,10 @@ pub fn activeRoot(alloc: Allocator, home: ?[]const u8) !?[]u8 {
 
 pub fn settingsPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{settings_file_name});
+}
+
+pub fn settingsLockPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{settings_lock_file_name});
 }
 
 pub fn mcpConfigPath(alloc: Allocator, home: []const u8) ![]u8 {
