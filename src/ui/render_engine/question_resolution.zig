@@ -12,6 +12,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
 const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,16 +74,34 @@ pub fn compose(
     answers: []const types.QuestionAnswer,
     cols: u16,
 ) ComposeError![]u8 {
+    return composeInterruptible(alloc, answers, cols, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `compose` that counts its work for `checkpoint`: each answer pair, the
+/// rows it draws, and the bytes its pass for the characters no row holds
+/// reads, so a pending key stops many answers or one long one in Ctrl+O
+/// (R2.1, FXC-4617).
+pub fn composeInterruptible(
+    alloc: Allocator,
+    answers: []const types.QuestionAnswer,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) (ComposeError || error{InputPending})![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
     for (answers, 0..) |answer, index| {
-        try writeQuestionAnswer(alloc, &out.writer, answer.question, answer.answer, index + 1, cols);
+        try build_checkpoint.tick(checkpoint);
+        try writeQuestionAnswer(alloc, &out.writer, answer.question, answer.answer, index + 1, cols, checkpoint);
     }
 
     // At one column the ordinal leaves no room, so each row goes out wider
     // than the terminal for its wrap to break.
-    if (try transcript_blocks.markUnfitCharacters(alloc, out.written(), cols)) |marked| return marked;
+    if (try transcript_blocks.markUnfitCharactersInterruptible(alloc, out.written(), cols, checkpoint)) |marked| return marked;
     return out.toOwnedSlice();
 }
 
@@ -93,6 +112,7 @@ fn writeQuestionAnswer(
     answer: []const u8,
     number: usize,
     cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
     // The question is numbered by its position in the batch; the muted
     // answer hangs beneath, aligned under the question text. Pure
@@ -105,10 +125,10 @@ fn writeQuestionAnswer(
         @memset(indent_buf[0..width], ' ');
         break :blk indent_buf[0..width];
     };
-    if (!try writeMarkdownQuestion(alloc, writer, question_prefix, indent, question, cols)) {
-        try writeField(writer, question_prefix, indent, question, cols, null);
+    if (!try writeMarkdownQuestion(alloc, writer, question_prefix, indent, question, cols, checkpoint)) {
+        try writeField(writer, question_prefix, indent, question, cols, null, checkpoint);
     }
-    try writeField(writer, indent, indent, answer, cols, ui_render.statusline_style);
+    try writeField(writer, indent, indent, answer, cols, ui_render.statusline_style, checkpoint);
 }
 
 /// Writes the question as Markdown, as the prompt showed it, with its rows
@@ -121,6 +141,7 @@ fn writeMarkdownQuestion(
     indent: []const u8,
     question: []const u8,
     cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !bool {
     // Rendered rows start after the transcript's gutter, which the ordinal
     // prefix takes the place of.
@@ -129,8 +150,9 @@ fn writeMarkdownQuestion(
     const render_cols: u16 = @intCast(cols - (indent.len - gutter));
     if (markdown_document.gutterWidth(render_cols) != gutter) return false;
 
-    const rendered = markdown_document.renderRows(alloc, question, render_cols, markdownStyles()) catch |err| {
+    const rendered = markdown_document.renderRowsInterruptible(alloc, question, render_cols, markdownStyles(), checkpoint) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.InputPending) return error.InputPending;
         // The question still shows, as plain text, as it does when the
         // terminal is too narrow for its Markdown.
         debug_trace.logf("question", "answered question markdown failed err={s}; drawn as plain text", .{@errorName(err)});
@@ -142,6 +164,7 @@ fn writeMarkdownQuestion(
     var rows = std.mem.splitScalar(u8, rendered, '\n');
     var first = true;
     while (rows.next()) |row| {
+        try build_checkpoint.consume(checkpoint, row.len + 1);
         if (!markdown_document.isBlankRow(row)) {
             try writer.writeAll(if (first) first_prefix else indent);
             try writeWithoutLeadingMarks(writer, if (std.mem.startsWith(u8, row, "  ")) row[gutter..] else row);
@@ -162,6 +185,7 @@ fn writeField(
     text: []const u8,
     cols: u16,
     style: ?[]const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
     var start: usize = 0;
     var first = true;
@@ -169,6 +193,8 @@ fn writeField(
         const prefix = if (first) first_prefix else continuation_prefix;
         const budget = @as(usize, cols) -| display_width.visibleWidth(prefix);
         const line = nextWrappedTextLine(text, start, budget);
+        // Each row measures and writes its prefix, then its text.
+        try build_checkpoint.consume(checkpoint, prefix.len + (line.next_start -| start) + 1);
 
         if (style) |row_style| try writer.writeAll(row_style);
         try writer.writeAll(prefix);

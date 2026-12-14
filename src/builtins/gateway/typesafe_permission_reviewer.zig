@@ -699,6 +699,34 @@ test "a jev answer one byte past its cap is a failed review, and one at the cap 
     };
 }
 
+test "a refused jev answer past its cap is refused by the cap, and one at the cap by its status" {
+    const alloc = std.testing.allocator;
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    // The length check runs before the status check, on both routes: an
+    // answer past the cap never reaches the gateway reason's reader.
+    for ([_]bool{ false, true }) |via_gateway| for ([_]FakeJevServer.Framing{ .content_length, .chunked, .close_delimited }) |framing| for ([_]usize{ jev_answer_max_bytes, jev_answer_max_bytes + 1 }) |len| {
+        errdefer std.debug.print("answer bytes: {d} framing: {s} via_gateway: {}\n", .{ len, @tagName(framing), via_gateway });
+        var server = try FakeJevServer.init(.padded_internal_error);
+        defer server.deinit();
+        server.padded_len = len;
+        server.framing = framing;
+        try server.start();
+        var config = Config{ .api_key = "test-key", .endpoint = server.url, .via_gateway = via_gateway };
+        const failure = switch (try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel)) {
+            .failed => |failure| failure,
+            else => return error.TestUnexpectedResult,
+        };
+        if (len > jev_answer_max_bytes) {
+            try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.dropped, failure.kind);
+            try std.testing.expectEqualStrings("jev_answer_too_large", failure.error_name);
+        } else {
+            try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.server, failure.kind);
+            try std.testing.expectEqual(@as(u16, 500), failure.http_status);
+        }
+    };
+}
+
 test "a request that fails on a proxy's 407 is not sent again; network failures are" {
     const Kind = permission_auto_classifier.TransportFailure.Kind;
     const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
@@ -799,9 +827,9 @@ test "the fake jev server stops when no client connects" {
 }
 
 const FakeJevServer = struct {
-    /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all,
-    /// framed as `framing` says.
-    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, budget_refused };
+    /// `padded_ok` and `padded_internal_error`: the mode's body and then
+    /// padding, `padded_len` bytes in all, framed as `framing` says.
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, padded_internal_error, budget_refused };
     /// How the answer says where its body ends: by its Content-Length, by its
     /// last chunk, or by the server closing the connection after it.
     const Framing = enum { content_length, chunked, close_delimited };
@@ -877,9 +905,13 @@ const FakeJevServer = struct {
             // The client stops reading an answer past its cap and closes the
             // connection, so a write after that can fail; the test checks
             // the client's refusal.
-            if (err == error.WriteFailed and self.mode == .padded_ok and self.padded_len > jev_answer_max_bytes) return;
+            if (err == error.WriteFailed and self.isPadded() and self.padded_len > jev_answer_max_bytes) return;
             self.failure = err;
         };
+    }
+
+    fn isPadded(self: *const FakeJevServer) bool {
+        return self.mode == .padded_ok or self.mode == .padded_internal_error;
     }
 
     /// The length the request head's Content-Length names, or 0 without one.
@@ -922,20 +954,20 @@ const FakeJevServer = struct {
         };
         const body: []const u8 = switch (self.mode) {
             .ok, .padded_ok => ok_body,
-            .internal_error => "internal error",
+            .internal_error, .padded_internal_error => "internal error",
             .echoing_unauthorized => echoing_body_head,
             .budget_refused => budget_body,
         };
         const status: []const u8 = switch (self.mode) {
             .ok, .padded_ok => "200 OK",
-            .internal_error => "500 Internal Server Error",
+            .internal_error, .padded_internal_error => "500 Internal Server Error",
             .echoing_unauthorized => "401 Unauthorized",
             .budget_refused => "402 Payment Required",
         };
         // The echoing body is long, so the client's buffer grows while it reads it.
         const pad: usize = switch (self.mode) {
             .echoing_unauthorized => echoing_body_pad,
-            .padded_ok => self.padded_len - ok_body.len,
+            .padded_ok, .padded_internal_error => self.padded_len - body.len,
             .ok, .internal_error, .budget_refused => 0,
         };
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";

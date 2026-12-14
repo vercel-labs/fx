@@ -409,9 +409,6 @@ pub const PendingUserPrompts = struct {
     }
 };
 
-/// What the exit counts of one worker (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued
-/// or taken as steering (`recorded`, `unrecorded`), and apart from them the steering a request carried that may not
-/// have reached the provider, since no response byte came back (`unconfirmed`). Each steer is in one group only.
 /// The steering a turn took that the session it was taken in still owes (`WorkerRuntime.takeStrandedSteering`):
 /// what no request carried, and what a request carried with no response byte back, by whether the session log
 /// keeps it.
@@ -425,6 +422,10 @@ pub const StrandedSteering = struct {
     }
 };
 
+/// What the exit, or a close or a switch that drops the agent, counts of one worker
+/// (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued or taken as steering (`recorded`,
+/// `unrecorded`), and apart from them the steering a request carried that may not have reached the provider, since
+/// no response byte came back (`unconfirmed`). Each steer is in one group only.
 pub const ExitQueueCount = struct {
     recorded: usize = 0,
     unrecorded: usize = 0,
@@ -1055,8 +1056,9 @@ pub const WorkerRuntime = struct {
     /// How far the drain that gave the head events back scanned their
     /// segment; the next take hands it over. Guarded by `worker_mutex`.
     head_segment: ?HeadSegmentProgress = null,
-    /// Set by a time-bounded put-back so the main loop runs its next
-    /// iteration without waiting; read once. Guarded by `worker_mutex`.
+    /// Set by a time-bounded put-back or a deferred drain so the main loop
+    /// runs its next iteration without waiting; read once. Guarded by
+    /// `worker_mutex`.
     drain_continuation_due: bool = false,
     worker_processing: bool = false,
     /// A count that `noteTurnBegins` adds one to, and wakes, each time a turn
@@ -1282,6 +1284,13 @@ pub const WorkerRuntime = struct {
     /// the worker is idle too (`requestPermissionAnyTime`). Guarded by
     /// `worker_mutex`.
     pending_permission_any_time: bool = false,
+    /// A permission request registered and the app loop has not looked since.
+    /// The request queues no event, so it sets this and wakes the loop's armed
+    /// sleep, and the loop's read after its arm takes it
+    /// (`takePermissionRequestPosted`, `tests/tla/loop_wake/LoopWake.tla`
+    /// EveryEventDrawn). Only that read clears it, so a host that never arms
+    /// leaves it set and loses nothing.
+    permission_request_posted: std.atomic.Value(bool) = .init(false),
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -3072,15 +3081,6 @@ pub const WorkerRuntime = struct {
         return stranded;
     }
 
-    /// Gives back what `takeStrandedSteering` took, when the switch failed and the person stays in the session
-    /// that owes it: that session's next request carries it again.
-    pub fn giveBackStrandedSteering(self: *WorkerRuntime, stranded: StrandedSteering) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.steering_unsent.add(stranded.unsent);
-        self.steering_unconfirmed.add(stranded.unconfirmed);
-    }
-
     /// A response byte of turn `turn_id`'s model request came back: the provider has the request, and with it
     /// every steer a request carried, so none is in doubt any more.
     pub fn confirmModelRequest(self: *WorkerRuntime, turn_id: u64) void {
@@ -4430,12 +4430,13 @@ pub const WorkerRuntime = struct {
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
     }
 
-    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering a turn took but no
-    /// model request carried (`steering_unsent`), also when a cancel already ended that turn, taken in the same
-    /// step that closes the queue: from here no queued prompt starts or joins the running turn, and no request
-    /// with that steering leaves (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it
-    /// counts the steering a request carried with no response byte back (`steering_in_flight`,
-    /// `steering_unconfirmed`), which the exit names as steering that may not have reached the model.
+    /// The last count of this worker, at fx's exit or as a close or a switch drops its agent: its queue
+    /// (`countPendingUserPrompts`) and the steering a turn took but no model request carried (`steering_unsent`),
+    /// also when a cancel already ended that turn, taken in the same step that closes the queue: from here no
+    /// queued prompt starts or joins the running turn, and no request with that steering leaves
+    /// (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it counts the steering a request
+    /// carried with no response byte back (`steering_in_flight`, `steering_unconfirmed`), which the caller names as
+    /// steering that may not have reached the model.
     pub fn closeQueueForExit(self: *WorkerRuntime) ExitQueueCount {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -5186,6 +5187,12 @@ pub const WorkerRuntime = struct {
         };
     }
 
+    /// Whether a permission request registered since the last call. Any
+    /// thread may call it with any lock held.
+    pub fn takePermissionRequestPosted(self: *WorkerRuntime) bool {
+        return self.permission_request_posted.swap(false, .seq_cst);
+    }
+
     /// What a turn waits for the user to answer.
     pub const UserWait = enum { approval, question };
 
@@ -5291,6 +5298,9 @@ pub const WorkerRuntime = struct {
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
         self.pending_permission_any_time = any_time;
+        // The mark before the wake, as a queued event comes before its wake.
+        self.permission_request_posted.store(true, .seq_cst);
+        loop_wake.notify();
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -8823,7 +8833,7 @@ fn earlierUnjudged(combo: usize, index: usize, base: usize) bool {
     return false;
 }
 
-test "a switch takes the steering its session owes, and a failed switch gives it back for the exit to count" {
+test "a switch takes the steering its session owes, and leaves none for the next session's requests or exit" {
     const alloc = std.testing.allocator;
     var output = std.heap.ArenaAllocator.init(alloc);
     defer output.deinit();
@@ -8862,12 +8872,6 @@ test "a switch takes the steering its session owes, and a failed switch gives it
     const after_take = taken.closeQueueForExit();
     try std.testing.expectEqual(@as(usize, 0), after_take.total());
     try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
-
-    // A switch that failed leaves the person in the session that owes it: the exit counts it again.
-    runtime.giveBackStrandedSteering(stranded);
-    const counted = runtime.closeQueueForExit();
-    try std.testing.expectEqual(@as(usize, 1), counted.unrecorded);
-    try std.testing.expectEqual(@as(usize, 1), counted.unconfirmed.unrecorded);
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
@@ -13540,6 +13544,37 @@ test "an event a worker queues wakes an armed app loop, once per arm, and a runn
     try std.testing.expectEqual(@as(u32, 2), loop_wakes_for_test.load(.acquire));
 }
 
+var loop_woke_for_permission_test: std.Io.Event = .unset;
+
+fn setLoopWokeForPermissionTest() void {
+    loop_woke_for_permission_test.set(io_mod.getIo());
+}
+
+test "a permission request wakes an armed app loop, as a queued event does" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    defer loop_wake.disarm();
+    loop_woke_for_permission_test.reset();
+    loop_wake.arm(setLoopWokeForPermissionTest);
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const woke = testing_event.setInTime(&loop_woke_for_permission_test);
+    if (!woke) {
+        runtime.requestStop();
+        thread.join();
+        return error.TestExpectedLoopWake;
+    }
+    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
+    // The mark the loop's read after its arm takes, once.
+    try std.testing.expect(runtime.takePermissionRequestPosted());
+    try std.testing.expect(!runtime.takePermissionRequestPosted());
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    try expectAskReturns(thread, &state.returned, &runtime, null);
+}
+
 /// Joins the thread that asked the user once its call has returned, within
 /// the bound every test wait has, and expects `runtime` to wait for the user as
 /// `expected` says by then: a wait drops its count before its call returns. A
@@ -14207,6 +14242,24 @@ test "a time-bounded give-back hands its segment scan to the next take only" {
     var next = runtime.takeEventBatch();
     defer freeBatch(alloc, &next);
     try std.testing.expectEqual(@as(?HeadSegmentProgress, null), next.head_segment);
+}
+
+test "a deferred drain asks for the next pass once, and only while events wait" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    runtime.noteDrainDeferred();
+    try std.testing.expect(!runtime.takeDrainContinuationDue());
+
+    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("waiting") });
+    runtime.noteDrainDeferred();
+    try std.testing.expect(runtime.takeDrainContinuationDue());
+    try std.testing.expect(!runtime.takeDrainContinuationDue());
+
+    var batch = runtime.takeEventBatch();
+    defer freeBatch(alloc, &batch);
+    try std.testing.expectEqual(@as(usize, 1), batch.events.items.len - batch.start);
 }
 
 test "a plain give-back carries no segment scan or continuation" {
