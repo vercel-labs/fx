@@ -5215,21 +5215,17 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
-/// The query and the address are the model's words, so they lose their
-/// escapes (`stripAnsiAlloc`) before the label clips them and adds fx's
-/// "...", which a link or an escape left open would otherwise take.
+/// The query and the address are the model's words, so the label shows them
+/// through `progressLabelAlloc`: without escapes, and with a link that the
+/// clip cuts closed before fx's "...".
 fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
     const query = switch (progress) {
         .query_started => |value| value,
         .results_received => |entry| entry.query,
     };
-    const plain_query = try stripAnsiAlloc(alloc, query);
-    defer if (plain_query.ptr != query.ptr) alloc.free(plain_query);
-    const plain: types.WebSearchProgress = switch (progress) {
-        .query_started => .{ .query_started = plain_query },
-        .results_received => |entry| .{ .results_received = .{ .query = plain_query, .result_count = entry.result_count } },
-    };
-    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, plain);
+    const label = try progressLabelAlloc(alloc, query, tool_presentation.web_search_progress_query_width);
+    defer alloc.free(label);
+    const text = try tool_presentation.formatWebSearchProgressShown(alloc, progress, label);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
@@ -5238,15 +5234,48 @@ fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_ca
     const url = switch (progress) {
         .fetching, .converting => |value| value,
     };
-    const plain_url = try stripAnsiAlloc(alloc, url);
-    defer if (plain_url.ptr != url.ptr) alloc.free(plain_url);
-    const plain: types.WebFetchProgress = switch (progress) {
-        .fetching => .{ .fetching = plain_url },
-        .converting => .{ .converting = plain_url },
-    };
-    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, plain);
+    const label = try progressLabelAlloc(alloc, url, tool_presentation.web_fetch_progress_url_width);
+    defer alloc.free(label);
+    const text = try tool_presentation.formatWebFetchProgressShown(alloc, progress, label);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
+}
+
+/// `text` as a label of at most `max_width` columns, as
+/// `text_utils.clippedLabel` clips one, in the Markdown that `stripAnsiAlloc`
+/// makes. The columns count only the text it shows: escapes and the brackets
+/// and target of a link do not take any. A text too wide is cut after the last
+/// character that fits in `max_width - 3` columns, outside every escape, and
+/// then stripped, so a link that the cut leaves open closes with its target,
+/// and fx's "..." comes after it. A link that would open just after the cut
+/// never opens. The caller owns the result.
+fn progressLabelAlloc(alloc: Allocator, text: []const u8, max_width: usize) ![]u8 {
+    const fits = display_width.fitsWidthIgnoringAnsi(text, max_width);
+    const kept = if (fits) text else text[0..shownPrefixEnd(text, max_width -| 3)];
+    const plain = try stripAnsiAlloc(alloc, kept);
+    defer if (plain.ptr != kept.ptr) alloc.free(plain);
+    return alloc.print("{s}{s}", .{ plain, if (fits) "" else "..." });
+}
+
+/// Where the longest prefix of `text` ends whose shown characters fit in
+/// `max_width` columns, just after its last character: an escape after it
+/// is left out.
+fn shownPrefixEnd(text: []const u8, max_width: usize) usize {
+    var width: usize = 0;
+    var index: usize = 0;
+    var end: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.cell_width > max_width - width) break;
+        width += unit.cell_width;
+        index += unit.byte_len;
+        end = index;
+    }
+    return end;
 }
 
 fn recordToolCallRejected(
@@ -7818,11 +7847,65 @@ test "ACP web progress updates show the query and the address without escapes, w
     for ([_]Case{
         .{ .progress = .{ .search = .{ .query_started = "\x1b[31mred\x1b[0m query" } }, .shown = "Searching red query" },
         .{ .progress = .{ .search = .{ .results_received = .{ .query = link ++ "docs\x1b]8;;\x1b\\", .result_count = 2 } } }, .shown = "Found 2 results for [docs](https://a.example)" },
-        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 116) ++ "..." },
+        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 117) ++ "](https://a.example)..." },
         .{ .progress = .{ .fetch = .{ .fetching = "https://a.example/\x1b[31mpage" } }, .shown = "Fetching https://a.example/page" },
         .{ .progress = .{ .fetch = .{ .converting = "https://a.example/\x1b[1mpage\x1b[0m" } }, .shown = "Converting https://a.example/page" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.shown});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        switch (case.progress) {
+            .search => |progress| try writeWebSearchProgressUpdate(alloc, &out.writer, "call_web", progress),
+            .fetch => |progress| try writeWebFetchProgressUpdate(alloc, &out.writer, "call_web", progress),
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.shown, contentText(parsed.value).?);
+    }
+}
+
+// From #6218's gate (FXC-4447): the label clipped the query after its link
+// became Markdown, so a link at the start lost its target and left an
+// unmatched `[`, and a link that ended at the clip lost its closing `)`.
+test "ACP web progress labels count only the text a link shows and close a link the clip cuts" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const target = "](https://a.example)";
+    const Case = struct { name: []const u8, progress: union(enum) { search: types.WebSearchProgress, fetch: types.WebFetchProgress }, shown: []const u8 };
+    for ([_]Case{
+        .{
+            .name = "a link at the start that the clip cuts",
+            .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) ++ close } },
+            .shown = "Searching [" ++ text_utils.repeat("q", 117) ++ target ++ "...",
+        },
+        .{
+            .name = "a link in the middle, whose Markdown takes no columns",
+            .progress = .{ .search = .{ .query_started = "see " ++ link ++ "docs" ++ close ++ " " ++ text_utils.repeat("w", 111) } },
+            .shown = "Searching see [docs" ++ target ++ " " ++ text_utils.repeat("w", 111),
+        },
+        .{
+            .name = "a link that ends at the clip",
+            .progress = .{ .search = .{ .results_received = .{ .query = text_utils.repeat("q", 113) ++ link ++ "docs" ++ close ++ " and more", .result_count = 1 } } },
+            .shown = "Found 1 result for " ++ text_utils.repeat("q", 113) ++ "[docs" ++ target ++ "...",
+        },
+        .{
+            .name = "a link that would open just after the clip",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "wide characters, cut by columns between two of them",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("\u{754c}", 61) } },
+            .shown = "Searching " ++ text_utils.repeat("\u{754c}", 58) ++ "...",
+        },
+        .{
+            .name = "an address with a link that the clip cuts",
+            .progress = .{ .fetch = .{ .fetching = link ++ text_utils.repeat("p", 100) ++ close } },
+            .shown = "Fetching [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         switch (case.progress) {
