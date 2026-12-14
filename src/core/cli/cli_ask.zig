@@ -192,6 +192,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
     /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
     fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+        // A close waits for no paste's end (R2.5); its queued rest is dropped.
+        ask_presentation.dropOpenPasteAtClose();
         ask_presentation.giveBackTerminal();
         hooks_host.exitBySignal(sig);
     }
@@ -2552,6 +2554,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
     const run_paste_mode = beginRunPasteMode();
     defer if (run_paste_mode) ask_presentation.endPasteMode();
+    // Before the mode goes off: the shell gets no rest of a paste fx read
+    // part of (vercel-labs/fx/188).
+    defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -6392,34 +6397,40 @@ fn dropWaitingDecisionInput(reason: []const u8) DecisionDrop {
         debug_trace.logf("cli_ask", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
     };
     const marks = &ask_presentation.paste_marks.fx_ask_stdin;
+    const markers_before = marks.markers;
     var dropped: usize = 0;
     var result: DecisionDrop = .{};
-    var end_marker_seen = false;
     while (true) {
         if (dropped >= decision_drop_max_bytes) {
             // Input that never stops: it may be a paste whose rest is still
             // in transit (vercel-labs/fx/175).
-            if (inputWaits(fd)) result.tainted = true;
+            if (inputWaits(fd)) {
+                result.tainted = true;
+                ask_presentation.paste_marks.fx_ask_read_cut.store(true, .release);
+            }
             break;
         }
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, 0) catch break;
-        if (ready == 0 or fds[0].revents & std.posix.POLL.IN == 0) break;
+        if (ready == 0 or fds[0].revents & std.posix.POLL.IN == 0) {
+            // Everything that waited is read: no cut paste is left behind.
+            ask_presentation.paste_marks.fx_ask_read_cut.store(false, .release);
+            break;
+        }
         var bytes: [4096]u8 = undefined;
         const n = std.posix.read(fd, &bytes) catch break;
         if (n == 0) break;
         for (bytes[0..n]) |byte| {
-            const was_inside = marks.inside;
-            if (marks.feed(byte) != .marker) {
-                result.text_bytes += 1;
-                // Bytes after a paste's end marker, in the input that kept
-                // coming: a forged end marker's paste goes on here.
-                if (end_marker_seen) result.tainted = true;
-            }
-            if (was_inside and !marks.inside) end_marker_seen = true;
+            if (marks.feed(byte) != .marker) result.text_bytes += 1;
         }
         dropped += n;
     }
+    // Any paste marker in what waited, an end marker that was the last byte
+    // included, means a paste came before the prompt, and its rest may still
+    // be in transit behind a forged end marker: the decision counts as the
+    // default (vercel-labs/fx/187). The tracker keeps its state for the next
+    // read.
+    if (marks.markers != markers_before) result.tainted = true;
     if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s} tainted={}", .{ dropped, reason, result.tainted });
     if (marks.inside) debug_trace.logf("cli_ask", "a paste is still open: its lines decide nothing until its end marker", .{});
     return result;
@@ -6430,7 +6441,8 @@ const DecisionDrop = struct {
     /// Dropped bytes that were no paste marker.
     text_bytes: usize = 0,
     /// The input may still hold a paste's rest: the drop stopped at its cap
-    /// with input still waiting, or bytes came after a paste's end marker.
+    /// with input still waiting, or it read a paste marker
+    /// (vercel-labs/fx/175, vercel-labs/fx/187).
     /// Then the decision takes no line from the terminal: it counts as the
     /// default, and the next prompt drops again.
     tainted: bool = false,

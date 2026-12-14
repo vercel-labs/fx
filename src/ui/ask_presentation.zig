@@ -25,6 +25,7 @@ const ui_terminal = @import("terminal/terminal.zig");
 const late_answers = @import("terminal/late_answers.zig");
 pub const paste_marks = @import("terminal/paste_marks.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const ready_read = @import("terminal/ready_read.zig");
 const signal_disposition = @import("../core/shared/signal_disposition.zig");
 const job_stop = @import("../core/shared/job_stop.zig");
 const activity_status = @import("../core/output/activity_status.zig");
@@ -177,6 +178,140 @@ pub fn giveBackTerminal() void {
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
     // Signal context cannot recover from a failed write.
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+}
+
+/// fx ask's terminal goes back to the shell at exit only once no paste
+/// that fx read part of is open: the shell would run the lines of its rest
+/// (vercel-labs/fx/188). At `finish` and a normal teardown, it reads and
+/// drops the input through the paste tracker, with no bound and no timer,
+/// until the read that carries the paste's end marker ended and nothing
+/// waits. The terminal says so once, when the wait for the rest begins. A Ctrl+C,
+/// a hang-up, or the end of the input ends it at once; after a Ctrl+C, what
+/// is queued is dropped. Never its bytes in the trace: they may be a secret.
+pub fn settleOpenPasteAtExit() void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    if (!paste_marks.holdsTerminalAtExit()) return;
+    const fd = std.posix.STDIN_FILENO;
+    if (giveback.stop_waiting.load(.acquire)) return dropQueuedInputTraced(fd, "cancel");
+    if (terminal_hangup.terminalHungUp(fd)) return;
+    const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
+        debug_trace.logf("ask", "open paste at exit not read err={s}: queued input is dropped", .{@errorName(err)});
+        return dropQueuedInputTraced(fd, "no wake pipe");
+    };
+    defer {
+        _ = std.c.close(wake[0]);
+        _ = std.c.close(wake[1]);
+    }
+    // A Ctrl+C on any thread wakes this wait (`stopWaitingForTerminal`).
+    const old_wake = giveback.wake_fd.swap(wake[1], .acq_rel);
+    defer giveback.wake_fd.store(old_wake, .release);
+    // The notice goes to the terminal, where paste mode went: stderr when it
+    // is one, else stdout (`beginRunPasteMode`).
+    const paste_fd = giveback.paste_mode_fd.load(.acquire);
+    const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
+    const outcome = readOpenPasteToEnd(fd, &paste_marks.fx_ask_stdin, wake[0], &giveback.stop_waiting, notice_fd);
+    debug_trace.logf("ask", "open paste at exit read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
+    if (outcome.end == .stopped) dropQueuedInputTraced(fd, "cancel");
+}
+
+/// A close signal's step before the give-back: a paste that fx read part of
+/// is not waited for (R2.5), its queued rest is dropped, so the shell runs
+/// none of it (vercel-labs/fx/188). Async-signal-safe: atomic loads and one
+/// tcflush(3).
+pub fn dropOpenPasteAtClose() void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    if (!paste_marks.holdsTerminalAtExit()) return;
+    io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+}
+
+fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
+    const queued = shell_runtime.queuedInputBytes(fd) catch 0;
+    io_mod.dropQueuedInput(fd);
+    debug_trace.logf("ask", "open paste at exit dropped queued bytes={d} reason={s}", .{ queued, reason });
+}
+
+const open_paste_notice = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.\n";
+
+const OpenPasteRead = struct {
+    end: enum { ended, input_gone, stopped },
+    dropped: usize = 0,
+    /// Whether it waited for more input, and so said it on `notice_fd`.
+    waited: bool = false,
+};
+
+/// Reads `fd` through the paste tracker `marks` until no paste is open and
+/// nothing waits, waiting with no timer while a paste is open. Ends at a
+/// stop request, which `wake_fd` wakes, or when the input ends.
+fn readOpenPasteToEnd(
+    fd: std.posix.fd_t,
+    marks: *paste_marks.Tracker,
+    wake_fd: std.posix.fd_t,
+    stop: *const std.atomic.Value(bool),
+    notice_fd: std.posix.fd_t,
+) OpenPasteRead {
+    var result: OpenPasteRead = .{ .end = .ended };
+    const own = io_mod.tcgetattr(fd) catch null;
+    if (own) |mode| {
+        var reading = mode;
+        reading.lflag.ICANON = false;
+        reading.lflag.ECHO = false;
+        reading.cc[@backingInt(std.posix.V.MIN)] = 0;
+        reading.cc[@backingInt(std.posix.V.TIME)] = 0;
+        io_mod.tcsetattr(fd, .NOW, reading) catch {};
+    }
+    defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
+        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
+    };
+    while (true) {
+        if (stop.load(.acquire)) {
+            result.end = .stopped;
+            break;
+        }
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        const waiting = marks.inside;
+        if (waiting and !result.waited and !inputWaits(fd)) {
+            result.waited = true;
+            _ = std.c.write(notice_fd, open_paste_notice.ptr, open_paste_notice.len);
+        }
+        const ready = std.c.poll(&fds, fds.len, if (waiting) -1 else 0);
+        if (ready < 0) {
+            if (std.posix.errno(ready) == .INTR) continue;
+            result.end = .input_gone;
+            break;
+        }
+        if (fds[1].revents != 0) {
+            var wake_bytes: [16]u8 = undefined;
+            _ = std.c.read(wake_fd, &wake_bytes, wake_bytes.len);
+            continue;
+        }
+        if (ready == 0) break;
+        if (fds[0].revents & std.posix.POLL.IN == 0) {
+            result.end = .input_gone;
+            break;
+        }
+        var bytes: [4096]u8 = undefined;
+        const n = switch (ready_read.afterReady(std.posix.read(fd, &bytes))) {
+            .bytes => |count| count,
+            .again => continue,
+            .ended, .failed => {
+                result.end = .input_gone;
+                break;
+            },
+        };
+        _ = marks.feedAll(bytes[0..n]);
+        result.dropped += n;
+    }
+    if (result.end != .stopped) paste_marks.fx_ask_read_cut.store(false, .release);
+    return result;
+}
+
+fn inputWaits(fd: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
 }
 
 const paste_mode_on = "\x1b[?2004h";
@@ -1322,6 +1457,8 @@ fn settleLateAnswers(at: []const u8) void {
     else
         probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
+    // What the bound left unread may be a paste's rest (vercel-labs/fx/188).
+    if (result.cut) paste_marks.fx_ask_read_cut.store(true, .release);
     releaseLateAnswers();
 }
 
@@ -1364,6 +1501,8 @@ fn probeTerminal(
         ui_render.initTheme(fallback_light, null);
     }
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
+    // Every byte the probe reads goes through the paste tracker too.
+    terminal.paste_seen = &paste_marks.fx_ask_stdin;
     // Answers an earlier probe gave up on come first, so this probe reads its own.
     settleLateAnswers("probe");
     terminal.captureOriginalTermios() catch return fallback;
@@ -2820,4 +2959,102 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
     var file = try tmp.dir.createFile(std.testing.io, "readonly.txt", .{ .read = true });
     defer file.close(io_mod.getIo());
     try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
+}
+
+fn testOpenPastePipes() ![3][2]std.posix.fd_t {
+    return .{
+        try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }),
+        try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }),
+        try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }),
+    };
+}
+
+fn closeOpenPastePipes(pipes: [3][2]std.posix.fd_t) void {
+    for (pipes) |pipe| for (pipe) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+}
+
+fn testNoticeText(notice_fd: std.posix.fd_t, out: []u8) []const u8 {
+    var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return "";
+    if (ready == 0) return "";
+    const n = std.c.read(notice_fd, out.ptr, out.len);
+    return if (n > 0) out[0..@intCast(n)] else "";
+}
+
+test "an open paste at exit is read to its end marker however late its rest comes, and the wait says so once" {
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    const input = pipes[0];
+    const notice = pipes[1];
+    const wake = pipes[2];
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    const Rest = struct {
+        /// The paste's rest, after the wait began.
+        fn write(write_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
+            var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            _ = std.posix.poll(&fds, 5_000) catch {};
+            const rest = "echo two\n\x1b[201~";
+            _ = std.c.write(write_fd, rest, rest.len);
+        }
+    };
+    var writer = try std.Io.concurrent(io_mod.getIo(), Rest.write, .{ input[1], notice[0] });
+    defer writer.await(io_mod.getIo());
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(input[0], &marks, wake[0], &stop, notice[1]);
+    try std.testing.expectEqual(.ended, result.end);
+    try std.testing.expect(result.waited);
+    try std.testing.expect(!marks.inside);
+    try std.testing.expectEqual(@as(usize, "echo two\n\x1b[201~".len), result.dropped);
+    var text: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(open_paste_notice, testNoticeText(notice[0], &text));
+}
+
+test "no open paste at exit reads nothing and says nothing" {
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    var marks: paste_marks.Tracker = .{};
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.ended, result.end);
+    try std.testing.expect(!result.waited);
+    try std.testing.expectEqual(@as(usize, 0), result.dropped);
+    var text: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("", testNoticeText(pipes[1][0], &text));
+}
+
+test "the end of the input ends the wait for an open paste at exit" {
+    var pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    _ = std.c.close(pipes[0][1]);
+    pipes[0][1] = -1;
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.input_gone, result.end);
+}
+
+test "a stop request wakes the wait for an open paste at exit at once" {
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    var stop = std.atomic.Value(bool).init(false);
+    const Stop = struct {
+        /// The Ctrl+C handler's two steps, after the wait began.
+        fn send(flag: *std.atomic.Value(bool), wake_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
+            var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            _ = std.posix.poll(&fds, 5_000) catch {};
+            flag.store(true, .release);
+            _ = std.c.write(wake_fd, "x", 1);
+        }
+    };
+    var stopper = try std.Io.concurrent(io_mod.getIo(), Stop.send, .{ &stop, pipes[2][1], pipes[1][0] });
+    defer stopper.await(io_mod.getIo());
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.stopped, result.end);
+    try std.testing.expect(marks.inside);
 }

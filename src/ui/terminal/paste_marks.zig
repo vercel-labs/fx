@@ -22,6 +22,11 @@ pub const Kind = enum {
 pub const Tracker = struct {
     /// Whether the bytes read so far left a paste open.
     inside: bool = false,
+    /// How many whole markers, start or end, came so far.
+    markers: usize = 0,
+    /// Takes `inside` after every marker, for a reader that cannot wait for
+    /// the tracker's own reader, such as a close signal's handler.
+    published: ?*std.atomic.Value(bool) = null,
     /// How many bytes of a marker came so far: `ESC [ 2 0` then `0` or `1`
     /// then `~`.
     matched: u8 = 0,
@@ -53,6 +58,8 @@ pub const Tracker = struct {
             5 => {
                 if (byte != '~') return false;
                 self.inside = self.starts;
+                self.markers += 1;
+                if (self.published) |open| open.store(self.inside, .release);
                 self.matched = 0;
                 return true;
             },
@@ -75,7 +82,24 @@ pub const Tracker = struct {
 /// The tracker for fx ask's stdin. fx ask reads stdin on one path at a time:
 /// the late-answer read under the presentation's lock, and the prompts while
 /// the presentation gave the terminal back.
-pub var fx_ask_stdin: Tracker = .{};
+pub var fx_ask_stdin: Tracker = .{ .published = &fx_ask_paste_open };
+
+/// Whether `fx_ask_stdin` has a paste open, for any thread or a signal
+/// handler.
+pub var fx_ask_paste_open = std.atomic.Value(bool).init(false);
+
+/// A read of fx ask's stdin stopped at its byte bound with input still
+/// waiting: what waits may be the rest of a paste whose start marker the
+/// read took (vercel-labs/fx/188). The next read that takes all that waits
+/// ends it.
+pub var fx_ask_read_cut = std.atomic.Value(bool).init(false);
+
+/// Whether fx ask must not give its terminal back yet: a paste it read part
+/// of is still open, or a read left input that may belong to one. Then the
+/// shell would run the paste's lines (vercel-labs/fx/188). Async-signal-safe.
+pub fn holdsTerminalAtExit() bool {
+    return fx_ask_paste_open.load(.acquire) or fx_ask_read_cut.load(.acquire);
+}
 
 /// Removes the paste markers from `line` in place and returns what is left,
 /// for a free-text answer, which takes pasted text as text.
@@ -135,6 +159,21 @@ test "a marker split across reads is still a marker" {
     try testing.expect(tracker.feedAll("00~"));
     try testing.expect(tracker.inside);
     try testing.expectEqual(Kind.pasted, tracker.feed('y'));
+}
+
+test "the tracker counts whole markers only, and publishes whether a paste is open after each" {
+    var open = std.atomic.Value(bool).init(false);
+    var tracker: Tracker = .{ .published = &open };
+    // An arrow key's escape is no marker.
+    _ = tracker.feedAll("\x1b[Ay");
+    try testing.expectEqual(@as(usize, 0), tracker.markers);
+    _ = tracker.feedAll("\x1b[200~ab");
+    try testing.expectEqual(@as(usize, 1), tracker.markers);
+    try testing.expect(open.load(.acquire));
+    // An end marker that is the last byte read still counts.
+    _ = tracker.feedAll("\x1b[201~");
+    try testing.expectEqual(@as(usize, 2), tracker.markers);
+    try testing.expect(!open.load(.acquire));
 }
 
 test "an escape that is no marker leaves the paste state as it was" {
