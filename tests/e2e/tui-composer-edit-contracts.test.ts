@@ -57,6 +57,10 @@ let stderrPath: string | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let fixtureImagePath: string | null = null;
 let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
+let keyCheck: ReturnType<typeof startHeldKeyCheck> | null = null;
+// The trace of a test that holds a key save, and the watchers that wait on it.
+let keySaveTraceDir: string | null = null;
+const traceWatchers: Array<ReturnType<typeof watch>> = [];
 let exitWatcher: FSWatcher | null = null;
 
 afterEach(async () => {
@@ -67,6 +71,12 @@ afterEach(async () => {
   ptyFx?.kill();
   await ptyFx?.exited;
   ptyFx = null;
+  keyCheck?.release();
+  keyCheck?.stop();
+  keyCheck = null;
+  for (const watcher of traceWatchers.splice(0)) watcher.close();
+  if (keySaveTraceDir) rmSync(keySaveTraceDir, { recursive: true, force: true });
+  keySaveTraceDir = null;
   gateway?.stop();
   gateway = null;
   if (root) rmSync(root, { recursive: true, force: true });
@@ -122,10 +132,16 @@ async function startFx(
     `fi`,
     `if [ -f "$state/text" ]; then cat "$state/text"; fi`,
   ].join("\n") + "\n";
+  // Every clipboard text read leaves a line, so a test can show none ran. A
+  // copy ends before that line, so it leaves none.
+  const clipboardTextShimWithLog = clipboardTextShim.replace(
+    `if [ -f "$state/fail" ]`,
+    `echo read >> "${clipboardDir}/reads"\nif [ -f "$state/fail" ]`,
+  );
   writeShim(binDir, "osascript", "#!/bin/sh\nexit 1\n");
-  writeShim(binDir, "pbpaste", clipboardTextShim);
-  writeShim(binDir, "pbcopy", clipboardTextShim);
-  writeShim(binDir, "xclip", clipboardTextShim);
+  writeShim(binDir, "pbpaste", clipboardTextShimWithLog);
+  writeShim(binDir, "pbcopy", clipboardTextShimWithLog);
+  writeShim(binDir, "xclip", clipboardTextShimWithLog);
   writeFileSync(
     join(home, ".fx", "settings.json"),
     JSON.stringify({}),
@@ -223,6 +239,12 @@ function setFakeClipboardImageOnly(): void {
   const clipboardDir = join(root!, "clipboard");
   rmSync(join(clipboardDir, "text"), { force: true });
   writeFileSync(join(clipboardDir, "image-only"), "");
+}
+
+/// How many times fx ran the fake clipboard's text read.
+function fakeClipboardTextReads(): number {
+  const log = join(root!, "clipboard", "reads");
+  return existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).length : 0;
 }
 
 /// Makes the fake clipboard's text read exit 2 with its own stderr.
@@ -2179,10 +2201,10 @@ function writeToFx(bytes: string): void {
 // own pty and answer the way Ghostty 1.4 and kitty answer over SSH.
 // A test that sets `answer` gets every gateway request; the others get one
 // final reply. With `stderrToFile`, fx's stderr goes to `stderrPath`, not to
-// the pty.
+// the pty. `env` adds the names a test needs.
 async function startFxOnPty(
   answer?: (body: string) => Response | Promise<Response>,
-  spawn: { stderrToFile?: boolean } = {},
+  spawn: { stderrToFile?: boolean; env?: Record<string, string> } = {},
 ): Promise<void> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
   const home = join(root, "home");
@@ -2229,6 +2251,7 @@ async function startFxOnPty(
       FX_MODEL: FAKE_GATEWAY_MODEL,
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
+      ...spawn.env,
     }),
     terminal: {
       cols: 112,
@@ -2410,7 +2433,7 @@ test(
   TIMEOUT,
 );
 
-const KEY_FIELD_IMAGE_NOTICE = "image not attached while the key field is open; paste again";
+const KEY_FIELD_IMAGE_NOTICE = "image not attached while a sign-in field is open; paste again";
 
 function hexBytes(text: string): string[] {
   return [...Buffer.from(text, "latin1")].map((byte) => byte.toString(16).padStart(2, "0"));
@@ -2572,7 +2595,7 @@ function sendPasteEventListing(passwordBase64: string, mimes: string): void {
   writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
 }
 
-const KEY_FIELD_PASTE_NOTICE = "paste not added while the key field is open; paste again";
+const KEY_FIELD_PASTE_NOTICE = "paste not added while a sign-in field is open; paste again";
 // fx's output is read as latin1, so a mask bullet is its three UTF-8 bytes.
 const MASK_BULLET = Buffer.from("\u2022", "utf8").toString("latin1");
 
@@ -2637,6 +2660,246 @@ for (const tail of ["part2\x1b[201~", "part2\r\x1b[201~"]) {
     TIMEOUT,
   );
 }
+
+// The key a test saves with `/provider vercel api-key `, and the key the
+// person copied, which no paste that starts while the first one saves may
+// put in the composer (`RULES.md` R4.8).
+const SAVE_KEY = "fxsentinel-save-key";
+const COPIED_KEY = "sk-LEAKED-WHILE-SAVING-6089";
+const SAVED_KEY_NOTICE = "Saved the API key";
+
+// A Gateway key check that holds its answer until `release`, so a test acts
+// while fx says "saving the key...". fx sends the check to
+// `FX_TEST_GATEWAY_CREDITS_URL` (`src/gateway/client.zig`); a request with
+// any other key, such as the launch's credits check, is refused at once.
+function startHeldKeyCheck(key: string) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let noteRequest!: () => void;
+  const requested = new Promise<void>((resolve) => {
+    noteRequest = resolve;
+  });
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    // The held answer outlasts Bun's 10 second default; the test's own
+    // timeout bounds it.
+    idleTimeout: 0,
+    async fetch(request) {
+      if (request.headers.get("authorization") !== `Bearer ${key}`) return new Response("unavailable", { status: 503 });
+      noteRequest();
+      await released;
+      return Response.json({ data: [] });
+    },
+  });
+  return {
+    url: `http://127.0.0.1:${server.port}/coding-agent/v1/models`,
+    requested,
+    release,
+    stop: () => server.stop(true),
+  };
+}
+
+// fx's trace goes to its own folder, made before fx starts, so a test can
+// wait on it from fx's first line.
+function heldKeySaveEnv(): Record<string, string> {
+  keySaveTraceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-key-save-trace-")));
+  writeFileSync(keySaveTracePath(), "");
+  return {
+    FX_TEST_GATEWAY_CREDITS_URL: keyCheck!.url,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TRACE_LOG: keySaveTracePath(),
+    FX_TRACE_SCOPES: "input,clipboard",
+  };
+}
+
+function keySaveTracePath(): string {
+  return join(keySaveTraceDir!, "trace.log");
+}
+
+function keySaveTrace(from = 0): string {
+  return readFileSync(keySaveTracePath(), "latin1").slice(from);
+}
+
+// Resolves once fx's trace holds `text` after byte `from`. It wakes on each
+// write to the file, not on a clock; the test's own timeout bounds it.
+function keySaveTraceHolds(text: string, from: number): Promise<void> {
+  return new Promise((resolve) => {
+    const watcher = watch(keySaveTracePath(), () => {
+      if (keySaveTrace(from).includes(text)) done();
+    });
+    traceWatchers.push(watcher);
+    const done = () => {
+      watcher.close();
+      resolve();
+    };
+    if (keySaveTrace(from).includes(text)) done();
+  });
+}
+
+// What fx's trace must never hold, and what the test must find in it.
+function expectKeySaveTrace(from: number, line: string): void {
+  expect(keySaveTrace(from)).toContain(line);
+  expect(keySaveTrace()).not.toContain(COPIED_KEY);
+}
+
+// Types `/provider vercel api-key `, picks a new key, types `SAVE_KEY`, and
+// presses Enter, then waits until fx says it saves the key and its check
+// waits for `keyCheck.release()`.
+async function startPtyKeySave(): Promise<void> {
+  const beforeField = ptyOutput.length;
+  writeToFx("/provider vercel api-key ");
+  await waitForOutput(() => visibleText(ptyOutput.slice(beforeField)).includes("paste a key"), "the key choices");
+  const beforeEntry = ptyOutput.length;
+  writeToFx("\x1b[B");
+  writeToFx("\r");
+  await waitForOutput(() => visibleText(ptyOutput.slice(beforeEntry)).includes("enter saves"), "the key field");
+  const beforeKey = ptyOutput.length;
+  writeToFx(SAVE_KEY);
+  await waitForOutput(() => longestMask(ptyOutput.slice(beforeKey)) >= 5, "the masked key");
+  const beforeSave = ptyOutput.length;
+  writeToFx("\r");
+  await waitForOutput(() => visibleText(ptyOutput.slice(beforeSave)).includes("saving the key"), "the key save");
+  await keyCheck!.requested;
+}
+
+// Lets the held key check answer and waits for fx to say the key saved.
+async function endPtyKeySave(): Promise<void> {
+  const beforeSaved = ptyOutput.length;
+  keyCheck!.release();
+  await waitForOutput(() => visibleText(ptyOutput.slice(beforeSaved)).includes(SAVED_KEY_NOTICE), "the end of the key save");
+}
+
+// Types a marker and returns the screen once it shows: fx read all input
+// before the marker by then.
+async function screenAfterMarker(): Promise<string> {
+  const beforeMarker = ptyOutput.length;
+  writeToFx("after-marker");
+  await waitForOutput(() => visibleText(ptyOutput.slice(beforeMarker)).includes("after-marker"), "the typed marker");
+  return ptyScreen().join("\n");
+}
+
+test(
+  "a paste event while a /provider key saves reads no clipboard, and text the terminal sends once the save ended stays out of the composer",
+  async () => {
+    keyCheck = startHeldKeyCheck(SAVE_KEY);
+    await startFxOnPty(undefined, { stderrToFile: true, env: heldKeySaveEnv() });
+    await startPtyKeySave();
+
+    const beforeListing = ptyOutput.length;
+    sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+    const readRequest = "\x1b]5522;type=read:pw=c2VjcmV0MTIz";
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeListing)).includes(KEY_FIELD_PASTE_NOTICE) ||
+        ptyOutput.slice(beforeListing).includes(readRequest),
+      "the paste event's outcome",
+    );
+    // fx before this fix asked the terminal for the clipboard here.
+    expect(ptyOutput.slice(beforeListing)).not.toContain(readRequest);
+    expect(visibleText(ptyOutput.slice(beforeListing))).toContain(KEY_FIELD_PASTE_NOTICE);
+    // The save still runs here: only the test lets its key check answer.
+    expectKeySaveTrace(0, "paste event read refused reason=entry_holds_composer");
+
+    await endPtyKeySave();
+    // The reply a terminal that got the read request sends, after the save.
+    writeToFx(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from(COPIED_KEY).toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\",
+    );
+    const screen = await screenAfterMarker();
+    expect(screen).toContain("after-marker");
+    expect(screen).not.toContain(COPIED_KEY);
+    expect(visibleText(ptyOutput)).not.toContain(COPIED_KEY);
+    expect(keySaveTrace()).not.toContain(COPIED_KEY);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "a bracketed paste that starts while a /provider key saves stays out of the composer when it ends after the save",
+  async () => {
+    keyCheck = startHeldKeyCheck(SAVE_KEY);
+    await startFxOnPty(undefined, { stderrToFile: true, env: heldKeySaveEnv() });
+    await startPtyKeySave();
+
+    const traceFrom = keySaveTrace().length;
+    writeToFx(`\x1b[200~${COPIED_KEY}`);
+    // More of the paste keeps arriving while the save ends, so the paste
+    // does not end as stalled (`paste_framing.paste_stall_ms`).
+    const keepArriving = setInterval(() => writeToFx("x"), 200);
+    try {
+      // The save may end only once fx read the paste's start: a paste that
+      // starts after the save went to the composer, as the person's own.
+      await keySaveTraceHolds("paste begin owner=composer", traceFrom);
+      await endPtyKeySave();
+    } finally {
+      clearInterval(keepArriving);
+    }
+    const beforeEnd = ptyOutput.length;
+    writeToFx("\x1b[201~");
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeEnd)).includes(KEY_FIELD_PASTE_NOTICE) ||
+        visibleText(ptyOutput.slice(beforeEnd)).includes(COPIED_KEY) ||
+        visibleText(ptyOutput.slice(beforeEnd)).includes(STALLED_PASTE_NOTICE),
+      "the paste's end",
+    );
+    expect(visibleText(ptyOutput.slice(beforeEnd))).toContain(KEY_FIELD_PASTE_NOTICE);
+    // The paste kept no byte, and was dropped as one the key entry held.
+    expectKeySaveTrace(traceFrom, "paste end owner=composer bytes=0");
+    expectKeySaveTrace(traceFrom, "composer paste dropped bytes=");
+    expectKeySaveTrace(traceFrom, "reason=entry_holds_composer");
+    const screen = await screenAfterMarker();
+    expect(screen).not.toContain(COPIED_KEY);
+    expect(visibleText(ptyOutput)).not.toContain(COPIED_KEY);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Ctrl+V while a /provider key saves reads no clipboard text, then or after the save ends",
+  async () => {
+    keyCheck = startHeldKeyCheck(SAVE_KEY);
+    const active = await startFx(true, 1, false, undefined, undefined, heldKeySaveEnv());
+    setFakeClipboardText(COPIED_KEY);
+    await active.sendLiteralText("/provider vercel api-key ");
+    await active.waitForPane((pane) => pane.includes("paste a key"), TIMEOUT);
+    await active.sendKeys("Down");
+    await active.sendKeys("Enter");
+    await active.waitForPane((pane) => pane.includes("enter saves"), TIMEOUT);
+    await active.sendLiteralText(SAVE_KEY);
+    await active.waitForPane((pane) => pane.includes("\u2022".repeat(5)), TIMEOUT);
+    await active.sendKeys("Enter");
+    await keyCheck.requested;
+    await active.waitForPane((pane) => pane.includes("saving the key"), TIMEOUT);
+
+    await active.sendKeys("C-v");
+    const refused = await active.waitForPane(
+      (pane) => pane.includes("paste not added") || pane.includes(COPIED_KEY),
+      TIMEOUT,
+    );
+    // fx before #6089 ran the clipboard text read for this Ctrl+V.
+    expect(fakeClipboardTextReads()).toBe(0);
+    expect(refused).toContain(KEY_FIELD_PASTE_NOTICE);
+    // The save still runs here: only the test lets its key check answer.
+    expectKeySaveTrace(0, "ctrl+v clipboard read refused reason=entry_holds_composer");
+
+    keyCheck.release();
+    const saved = await active.waitForText(SAVED_KEY_NOTICE, TIMEOUT);
+    expect(saved).not.toContain(COPIED_KEY);
+    expect(await active.captureFullScrollback()).not.toContain(COPIED_KEY);
+    expect(fakeClipboardTextReads()).toBe(0);
+    expect(keySaveTrace()).not.toContain(COPIED_KEY);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
 
 test(
   "kitty paste event enables mode 5522 on startup and disables it on exit",

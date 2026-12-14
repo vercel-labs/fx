@@ -1,43 +1,9 @@
 const std = @import("std");
-const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const interaction_state = @import("interaction_state.zig");
 const resize_runtime = @import("../resize_runtime.zig");
 
 const ApprovalProjection = approval_prompt.Projection;
-
-pub const SettledFileApproval = struct {
-    request_id: u64,
-    file_request: permission_request.FileApprovalRequest,
-    rows: u16,
-    cols: u16,
-};
-
-pub fn settledFileApproval(
-    shell: anytype,
-    approval: ApprovalProjection,
-) ?SettledFileApproval {
-    const Shell = @TypeOf(shell.*);
-    if (comptime !(@hasField(Shell, "render_requests") and
-        @hasField(Shell, "layout") and
-        @hasField(Shell, "terminal_dimensions_invalid") and
-        @hasField(Shell, "pending_resize_observation")))
-    {
-        return null;
-    } else {
-        const request = approval.request;
-        const file_request = request.file orelse return null;
-        if (!shell.render_requests.settledForApproval()) return null;
-        if (!resize_runtime.lifecycleIdle(shell)) return null;
-        if (shell.layout.rows == 0 or shell.layout.cols == 0) return null;
-        return .{
-            .request_id = request.id,
-            .file_request = file_request,
-            .rows = shell.layout.rows,
-            .cols = shell.layout.cols,
-        };
-    }
-}
 
 /// An approval that a yes could answer now: the terminal's size is settled.
 /// `shown_choice` is the choice the prompt held when the key came, which a

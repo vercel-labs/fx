@@ -82,6 +82,7 @@ const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const link_rows = @import("../core/shared/link_rows.zig");
+const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
@@ -1528,7 +1529,7 @@ test "an ACP server's end collects the fx mcp call bridge's stop, so no task of 
     // The open session's command still runs after its shell call returned, as
     // a background terminal's does, so the session's end at the server's end
     // ends the bridge's last registration (`endMcpCallAgent`).
-    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", .{});
     mcp_call_bridge.unfollow(registration);
 
     state.deinit();
@@ -6299,17 +6300,14 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifec
 
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var buf: [1024]u8 = undefined;
+    // The CLI, the TUI, and subagents format the error the same way, which
+    // masks every key the provider quotes (R1.4, R4.8).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
-    const owned_message = if (auth_failure) |failure|
+    const msg = if (auth_failure) |failure|
         try failure.renderText(ctx.alloc)
     else
-        null;
-    defer if (owned_message) |message| ctx.alloc.free(message);
-    const msg = owned_message orelse if (detail.len > 0)
-        std.mem.print(&buf, "HTTP {d}: {s}", .{ @backingInt(status), detail }) catch "HTTP error"
-    else
-        std.mem.print(&buf, "HTTP {d}", .{@backingInt(status)}) catch "HTTP error";
+        try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
+    defer ctx.alloc.free(msg);
     // The failure that ends the turn stays an agent message even for a
     // client that shows notices: a failed turn returns only its stop reason,
     // and ACP v1 says an agent must not rely on a notice to report a fatal
@@ -8464,6 +8462,28 @@ test "fx's failure text starts a line of its own after open agent text" {
             defer alloc.free(joined);
             try std.testing.expectEqualStrings(joined, capture.text.items);
         }
+    }
+}
+
+test "an HTTP error that ends an ACP turn masks the keys it quotes, as the CLI and the TUI do" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+
+    const detail =
+        \\{"error":{"message":"Rejected vck_AcpWhole1234567890ab, cut AIzaSyAcpCut1..., and xai-AcpCut1234…","type":"invalid_request_error"}}
+    ;
+    try pushHttpError(@ptrCast(&ctx), .forbidden, detail, null);
+
+    const shared = try gateway_error_format.formatHttpErrorMessage(alloc, .forbidden, detail);
+    defer alloc.free(shared);
+    try std.testing.expectEqualStrings(shared, capture.text.items);
+    for ([_][]const u8{ "vck_AcpWhole", "AIzaSyAcpCut", "xai-AcpCut" }) |fragment| {
+        try std.testing.expect(std.mem.find(u8, capture.text.items, fragment) == null);
     }
 }
 

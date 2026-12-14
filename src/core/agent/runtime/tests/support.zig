@@ -2837,3 +2837,19 @@ pub fn logIndex(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) ?usize {
 pub fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
     return .{ .id = id, .name = name, .arguments_json = args };
 }
+
+/// Sets the turn's cancel flag once, in the first pulse after the host ran
+/// `executions` tool calls, as steering that cancels the turn does once.
+pub const SteerAfterExecutionsPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    executions: usize,
+    fired: bool = false,
+
+    pub fn run(raw: *anyopaque) anyerror!void {
+        const self: *SteerAfterExecutionsPulse = @ptrCast(@alignCast(raw));
+        if (self.fired or self.hooks.executed_names.items.len < self.executions) return;
+        self.fired = true;
+        self.cancel_flag.store(true, .seq_cst);
+    }
+};
