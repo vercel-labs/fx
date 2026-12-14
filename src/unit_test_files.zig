@@ -21,6 +21,7 @@ test {
     _ = @import("acp/tool_call_presentation.zig");
     _ = @import("acp/types.zig");
     _ = @import("acp/workspace_binding.zig");
+    _ = @import("builtins/bash_tools.zig");
     _ = @import("builtins/browser_workspace_tools.zig");
     _ = @import("builtins/commands.zig");
     _ = @import("builtins/context.zig");
@@ -188,6 +189,7 @@ test {
     _ = @import("core/auth/startup_credential_read.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/bash_session/bash_session.zig");
     _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/ask_tool_call_json.zig");
@@ -822,6 +824,7 @@ test {
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/agent/subagent.zig");
     _ = @import("tools/agent/vision.zig");
+    _ = @import("tools/bash/bash.zig");
     _ = @import("tools/capabilities/capability_search.zig");
     _ = @import("tools/capabilities/toolbox.zig");
     _ = @import("tools/filesystem/edit_file.zig");
