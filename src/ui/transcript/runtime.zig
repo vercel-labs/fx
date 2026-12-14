@@ -16693,7 +16693,7 @@ pub const TranscriptRuntime = struct {
                     collapsed.bottom,
                 },
             );
-            shell.render_requests.replacePendingInvalidation(collapsed);
+            shell.render_requests.replacePendingInvalidation(collapsed, range);
         } else {
             shell.render_requests.requestInvalidation(range);
         }
@@ -18539,6 +18539,27 @@ test "frame invalidation overflow collapses to owned band with dominant reason" 
     try std.testing.expectEqual(render_engine.paint_plan.FrameInvalidationReason.shadow_feed_failure, pending.ranges()[0].reason);
     try std.testing.expectEqual(@as(u16, 7), pending.ranges()[0].top);
     try std.testing.expectEqual(@as(u16, 24), pending.ranges()[0].bottom);
+}
+
+test "an external clear that overflows the pending ranges still marks the shadow stale" {
+    var runtime = TranscriptRuntime{ .layout = invalidationTestLayout(), .owned_top_row = 7 };
+    defer runtime.deinit(std.testing.allocator);
+
+    var i: u8 = 0;
+    while (i < render_engine.paint_plan.max_frame_invalidation_ranges) : (i += 1) {
+        const row: u16 = 7 + i;
+        try runtime.recordFrameInvalidation(.{ .reason = .partial_write, .top = row, .bottom = row });
+    }
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), runtime.render_requests.shadowStaleFrom());
+
+    // The collapse keeps `partial_write`, the more severe reason, but the
+    // clear still says the shadow does not follow the terminal from row 12
+    // (`tests/tla/screen_proof/ScreenProof.tla` ShadowDiverges).
+    try runtime.recordFrameInvalidation(.{ .reason = .external_clear, .top = 12, .bottom = 12 });
+    const pending = runtime.render_requests.pendingInvalidations();
+    try std.testing.expectEqual(@as(u8, 1), pending.len);
+    try std.testing.expectEqual(render_engine.paint_plan.FrameInvalidationReason.partial_write, pending.ranges()[0].reason);
+    try std.testing.expectEqual(@as(u16, 12), runtime.render_requests.shadowStaleFrom());
 }
 
 test "preserved row acknowledgment lowers ownership and viewport boundaries" {
