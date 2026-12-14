@@ -1052,19 +1052,6 @@ fn resolveStartupFastMode(
 
 const loadPermissionMode = config_runtime.resolvePermissionMode;
 
-/// What a control-file re-apply reads (`control_files.Applied`): the mode and the hooks switch the settings files hold
-/// now, as the guard accepts them, without `FX_PERMISSION_MODE`, so a person's narrowing of the files lowers a
-/// session that an override started too. `home_dir` defaults to `HOME`.
-pub fn loadReappliedSettings(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !struct { permission_mode: PermissionMode, experimental_hooks: bool } {
-    // No home given reads the profile under `HOME`, as `discoverPaths` does; null alone would find no profile files.
-    var settings = try config_runtime.loadMergedSettingsFor(alloc, home_dir orelse io_mod.homeDir(), workspace_root, .resolve);
-    defer settings.deinit(alloc);
-    return .{
-        .permission_mode = settings.permission_mode orelse default_permission_mode,
-        .experimental_hooks = settings.experimental_hooks orelse false,
-    };
-}
-
 /// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
 /// Long-running hosts read it when a session starts, so a mode saved by
 /// another fx process since startup applies. `home_dir` defaults to `HOME`.
@@ -1077,26 +1064,6 @@ pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspac
     var settings = try config_runtime.loadStartupStatusSettingsFromPaths(alloc, paths);
     defer settings.deinit(alloc);
     return loadPermissionMode(settings.permission_mode);
-}
-
-test "the re-applied settings with no home given come from the profile under HOME" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "home/.fx");
-    try tmp.dir.createDirPath(io, "work");
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"permission_mode\":\"ask\",\"experimental\":{\"hooks\":true}}" });
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
-    defer alloc.free(work);
-    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home }});
-    defer env.deinit();
-
-    const now = try loadReappliedSettings(alloc, null, work);
-    try std.testing.expectEqual(PermissionMode.ask, now.permission_mode);
-    try std.testing.expect(now.experimental_hooks);
 }
 
 test "a libfx startup gives a session that saved no model fx's own AI Gateway model" {
