@@ -196,29 +196,40 @@ const Cut = struct { text: []const u8, cut: bool };
 
 /// The tool's name and as much of its arguments as fits in `buffer`.
 fn describeCall(buffer: []u8, call: types.ToolCall) Cut {
-    const name = call.name[0..text_utils.secretSafePrefixLen(call.name, buffer.len)];
+    const name = call.name[0..safeHeadLen(call.name, buffer.len)];
     @memcpy(buffer[0..name.len], name);
     if (name.len < call.name.len or name.len + 1 >= buffer.len) {
         return .{ .text = buffer[0..name.len], .cut = name.len < call.name.len or call.arguments_json.len > 0 };
     }
     buffer[name.len] = ' ';
     const room = buffer.len - name.len - 1;
-    const arguments = call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, room)];
+    const arguments = call.arguments_json[0..safeHeadLen(call.arguments_json, room)];
     @memcpy(buffer[name.len + 1 ..][0..arguments.len], arguments);
     return .{ .text = buffer[0 .. name.len + 1 + arguments.len], .cut = arguments.len < call.arguments_json.len };
 }
 
+/// The length of the longest start of `text` within `cap` bytes that keeps
+/// no part of a secret the cut splits. The secret rules read at most
+/// `max_secret_lookback` bytes around a cut, so a huge text costs no more
+/// than a short one.
+fn safeHeadLen(text: []const u8, cap: usize) usize {
+    const window = text[0..@min(text.len, cap + text_utils.max_secret_lookback)];
+    return text_utils.secretSafePrefixLen(window, cap);
+}
+
 fn maskedHead(buffer: []u8, text: []const u8, cap: usize) Cut {
-    const kept = text[0..text_utils.secretSafePrefixLen(text, cap)];
+    const kept = text[0..safeHeadLen(text, cap)];
     return .{ .text = text_utils.maskSecretsInto(buffer, kept), .cut = kept.len < text.len };
 }
 
+/// The end of `text` within `cap` bytes, as `safeHeadLen` cuts a start.
 fn maskedTail(buffer: []u8, text: []const u8, cap: usize) Cut {
     if (text.len <= cap) return .{ .text = text_utils.maskSecretsInto(buffer, text), .cut = false };
-    var start = text.len - cap;
-    while (start < text.len and text[start] & 0b1100_0000 == 0b1000_0000) start += 1;
-    start = text_utils.secretSafeSuffixStart(text, start);
-    return .{ .text = text_utils.maskSecretsInto(buffer, text[start..]), .cut = true };
+    const window = text[text.len -| (cap + text_utils.max_secret_lookback)..];
+    var start = window.len - cap;
+    while (start < window.len and window[start] & 0b1100_0000 == 0b1000_0000) start += 1;
+    start = text_utils.secretSafeSuffixStart(window, start);
+    return .{ .text = text_utils.maskSecretsInto(buffer, window[start..]), .cut = true };
 }
 
 const testing = std.testing;
@@ -358,4 +369,26 @@ test "a tool call's arguments are cut to the text cap and the cut is marked" {
     const whole = describeCall(&buffer, short);
     try testing.expect(!whole.cut);
     try testing.expectEqualStrings("read_file {\"path\":\"src/db.ts\"}", whole.text);
+}
+
+test "a huge or Unicode text is cut at a safe boundary, and a secret by the cut stays masked" {
+    const huge = try testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    defer testing.allocator.free(huge);
+    for (huge, 0..) |*byte, index| byte.* = if (index % 7 == 6) '\n' else 'x';
+    const secret_line = "\nexport GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n";
+    @memcpy(huge[huge.len - task_snapshot.max_output_bytes - 18 ..][0..secret_line.len], secret_line);
+    var board: Board = .init(conversation);
+    recordCommand(&board, 1, .{ .id = "exec-1", .command = huge[0 .. 1024 * 1024], .state = .running, .output = huge });
+    const fact = factOf(&board, .command, "exec-1").?;
+    try testing.expect(fact.text.cut and fact.output.cut);
+    try testing.expect(fact.output.text().len > 0);
+    try testing.expect(std.mem.find(u8, fact.output.text(), "abcdefghijklmnop") == null);
+
+    var unicode: [4 * 400]u8 = undefined;
+    for (0..400) |index| @memcpy(unicode[index * 4 ..][0..4], "\u{1F600}");
+    recordCommand(&board, 2, .{ .id = "exec-2", .command = &unicode, .state = .running, .output = &unicode });
+    const emoji = factOf(&board, .command, "exec-2").?;
+    try testing.expect(emoji.text.cut and emoji.output.cut);
+    try testing.expect(std.unicode.utf8ValidateSlice(emoji.text.text()));
+    try testing.expect(std.unicode.utf8ValidateSlice(emoji.output.text()));
 }
