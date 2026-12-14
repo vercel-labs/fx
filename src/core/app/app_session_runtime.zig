@@ -15675,7 +15675,7 @@ fn testPickerCatalog(workspace: []const u8, count: usize, prefix: []const u8) !s
     return catalog;
 }
 
-test "the picker shows the recent file's first page of its scope at once, and the whole listing replaces it (D121)" {
+test "the picker shows the recent file's first page of its scope at once, and the whole listing replaces it (D123)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15747,7 +15747,7 @@ test "the picker shows the recent file's first page of its scope at once, and th
     try std.testing.expect(!app.agent().session_persistence.session_picker_cache.holdsPageOnly());
 }
 
-test "a search typed before the recent file's first page lands waits for the whole listing (D121)" {
+test "a search typed before the recent file's first page lands waits for the whole listing (D123)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

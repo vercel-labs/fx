@@ -2156,7 +2156,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "the /resume first page comes from the recent file and lists the rows the whole listing lists (S4.10, D121)",
+  "the /resume first page comes from the recent file and lists the rows the whole listing lists (S4.10, D123)",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-first-page-")));
     const home = join(root, "home");
