@@ -32,10 +32,10 @@ pub const authority_keys = [_][]const u8{
     "review_model",
     "additional_directories",
     "skill_symlink_authorities",
+    "env_allow",
     "yolo_acknowledged",
     "gateway_endpoint",
     "credential_source",
-    "env_allow",
     "sandbox_team",
     "sandbox_project",
     "auto_upgrade",
@@ -454,12 +454,12 @@ test "a settings change needs the person only when it changes an authority key" 
     ));
 }
 
-test "a settings change to where fx copies the repository, which credential or secrets it sends, or which build it installs needs the person" {
+test "a settings change to where fx copies the repository, which credential it sends, or which build it installs needs the person" {
     const alloc = std.testing.allocator;
     const base =
         \\{"theme":"dark","workspaces":{"/w":{"effort":"low"}}}
     ;
-    for ([_][]const u8{ "sandbox_team", "sandbox_project", "credential_source", "env_allow", "auto_upgrade", "update_channel" }) |key| {
+    for ([_][]const u8{ "sandbox_team", "sandbox_project", "credential_source", "auto_upgrade", "update_channel" }) |key| {
         var top_buffer: [256]u8 = undefined;
         var top: std.Io.Writer = .fixed(&top_buffer);
         try top.print("{{\"theme\":\"dark\",\"{s}\":\"x\",\"workspaces\":{{\"/w\":{{\"effort\":\"low\"}}}}}}", .{key});
@@ -473,6 +473,36 @@ test "a settings change to where fx copies the repository, which credential or s
             };
         }
     }
+}
+
+test "a change to env_allow needs the person, at the top level and under a workspace" {
+    const alloc = std.testing.allocator;
+    const base =
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+    ;
+    const changed = [_][]const u8{
+        // Added, changed, and removed at the top level.
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN","AI_GATEWAY_API_KEY"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["OPENAI_API_KEY"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+        ,
+        // Added, changed, and removed under a workspace.
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]},"/x":{"env_allow":["AI_GATEWAY_API_KEY"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{"env_allow":["OPENAI_API_KEY"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{}}}
+        ,
+    };
+    for (changed) |after| {
+        errdefer std.debug.print("after {s}\n", .{after});
+        try std.testing.expect(try settingsChangeNeedsPerson(alloc, base, after));
+    }
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, null,
+        \\{"env_allow":["AI_GATEWAY_API_KEY"]}
+    ));
 }
 
 test "a new or unreadable settings file needs the person when fx cannot tell what it grants" {

@@ -1831,7 +1831,7 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation" }) |key| {
+    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation", "experimental.remove_env_secrets" }) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
@@ -1839,8 +1839,10 @@ test "config set and unset change the secret experiments without naming them any
             set.patch.experimental_mods
         else if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
             set.patch.experimental_inline_tool_images
+        else if (std.mem.eql(u8, key, "experimental.child_cooperation"))
+            set.patch.experimental_child_cooperation
         else
-            set.patch.experimental_child_cooperation;
+            set.patch.experimental_remove_env_secrets;
         try std.testing.expect(switched.?);
 
         const unset = try change(try parseForTest(&.{ "unset", key }), &problem);

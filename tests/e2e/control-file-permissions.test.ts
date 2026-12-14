@@ -244,6 +244,29 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(readFileSync(mcpPath, "utf8")).toBe(original);
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
+  // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
+  test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
+    for (const mode of [["--auto"], ["--full-access"]]) {
+      const before = { ...SETTINGS, experimental: { hooks: true, remove_env_secrets: true }, env_allow: ["NPM_TOKEN"], theme: "dark" };
+      const root = createRoot(before);
+      const settingsPath = join(root.fxDir, "settings.json");
+      const original = readFileSync(settingsPath, "utf8");
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("top", "edit_file", { path: settingsPath, old_string: '"env_allow":["NPM_TOKEN"]', new_string: '"env_allow":["NPM_TOKEN","AI_GATEWAY_API_KEY"]' }),
+        () => fakeGatewayToolCall("workspace", "write_file", {
+          path: settingsPath,
+          content: JSON.stringify({ ...before, workspaces: { [root.workspace]: { env_allow: ["AI_GATEWAY_API_KEY"] } } }),
+        }),
+        () => fakeGatewayFinalText("EDITS_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error", "write_file:error"]);
+      expect(readFileSync(settingsPath, "utf8")).toBe(original);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+    }
+  }, TIMEOUT * 4);
 });
 
 // The text of tool call `callId`'s result in a model request, or null when the request holds none.

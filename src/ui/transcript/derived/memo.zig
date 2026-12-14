@@ -70,7 +70,8 @@ pub const Memo = struct {
 
     /// Replaces the actions from entry `start` on with `suffix`, built for
     /// `entries[start..]` with `overrides` applied, and takes both. `start` is
-    /// at most what `covered` returned for `alloc` and `key`. The memo keeps
+    /// at most `overrides_start`, which is at most what `covered` returned for
+    /// `alloc` and `key`. The memo keeps
     /// its own overrides before `overrides_start`, which `suffix` may point
     /// at, and `overrides` holds those from there on. On an error the memo is
     /// empty and the caller still owns `suffix` and `overrides`.
@@ -86,12 +87,14 @@ pub const Memo = struct {
         focus: ?usize,
     ) !void {
         std.debug.assert(overrides_start >= start);
-        if (start == 0) {
+        // A kept override comes from a memo kept with `alloc` for `key`, so
+        // only a build that keeps none starts the memo over.
+        if (overrides_start == 0) {
             self.deinit();
             self.alloc = alloc;
             self.key = key;
         }
-        std.debug.assert(start <= self.ids.items.len);
+        std.debug.assert(overrides_start <= self.ids.items.len);
         errdefer self.deinit();
         try self.ids.ensureTotalCapacity(alloc, entries.len);
         var kept: usize = 0;
@@ -164,6 +167,102 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     // A notebook whose entries differ at the end of what the memo holds.
     const other = rawEntries(&.{ 1, 2, 3, 9 });
     try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, key, &other));
+}
+
+test "a memo rebuilt from its first entry keeps the overrides before the overrides start" {
+    const alloc = std.testing.allocator;
+    var memo: Memo = .{};
+    defer memo.deinit();
+    const key: Key = .{ .cols = 80 };
+    const entries = rawEntries(&.{ 1, 2, 3, 4 });
+    try fillMemo(alloc, &memo, key, &entries);
+
+    // The whole projection is built again, and its row 1 points at the
+    // override the memo keeps.
+    var suffix = try keepProjection(alloc, 4);
+    defer suffix.deinit(alloc);
+    suffix.entry_actions.items[1] = borrowOverride(&memo, 0);
+    var overrides: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &overrides);
+    try overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
+    try memo.replaceFrom(alloc, key, 0, 2, &entries, &suffix, &overrides, null);
+
+    try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
+    try std.testing.expectEqual(@as(usize, 2), memo.overrides.items.len);
+    try std.testing.expectEqualStrings("kept", memo.overrides.items[0].bytes);
+    try std.testing.expectEqualStrings("kept", memo.actions()[1].override.bytes);
+    try std.testing.expectEqualStrings("new", memo.overrides.items[1].bytes);
+}
+
+test "a memo rebuilt from a later entry keeps the overrides up to the overrides start" {
+    const alloc = std.testing.allocator;
+    var memo: Memo = .{};
+    defer memo.deinit();
+    const key: Key = .{ .cols = 80 };
+    const entries = rawEntries(&.{ 1, 2, 3, 4 });
+    try fillMemo(alloc, &memo, key, &entries);
+
+    var suffix = try keepProjection(alloc, 3);
+    defer suffix.deinit(alloc);
+    suffix.entry_actions.items[0] = borrowOverride(&memo, 0);
+    var overrides: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &overrides);
+    try overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
+    try memo.replaceFrom(alloc, key, 1, 3, &entries, &suffix, &overrides, null);
+
+    try std.testing.expectEqual(@as(usize, 2), memo.overrides.items.len);
+    try std.testing.expectEqualStrings("kept", memo.actions()[1].override.bytes);
+    try std.testing.expectEqualStrings("new", memo.overrides.items[1].bytes);
+}
+
+test "a memo whose partial replace runs out of memory is empty and leaves the caller its parts" {
+    const Run = struct {
+        fn run(alloc: Allocator, start: usize, overrides_start: usize) !void {
+            var memo: Memo = .{};
+            defer memo.deinit();
+            const key: Key = .{ .cols = 80 };
+            const entries = rawEntries(&.{ 1, 2, 3, 4 });
+            try fillMemo(alloc, &memo, key, &entries);
+            var suffix = try keepProjection(alloc, entries.len - start);
+            defer suffix.deinit(alloc);
+            suffix.entry_actions.items[1 - start] = borrowOverride(&memo, 0);
+            var overrides: std.ArrayList(Override) = .empty;
+            defer freeOverrides(alloc, &overrides);
+            const bytes = try alloc.dupe(u8, "new");
+            overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = bytes }) catch |err| {
+                alloc.free(bytes);
+                return err;
+            };
+            memo.replaceFrom(alloc, key, start, overrides_start, &entries, &suffix, &overrides, null) catch |err| {
+                try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
+                return err;
+            };
+        }
+    };
+    const failing = @import("../../../core/shared/testing_allocator.zig").no_resize;
+    try std.testing.checkAllAllocationFailures(failing, Run.run, .{ 0, 2 });
+    try std.testing.checkAllAllocationFailures(failing, Run.run, .{ 1, 3 });
+}
+
+/// Keeps a projection of `entries` with the override "kept" at 1 and "old" at 3.
+fn fillMemo(alloc: Allocator, memo: *Memo, key: Key, entries: []const TranscriptEntry) !void {
+    var projection = try keepProjection(alloc, entries.len);
+    defer projection.deinit(alloc);
+    var overrides: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &overrides);
+    for ([_]struct { usize, []const u8 }{ .{ 1, "kept" }, .{ 3, "old" } }) |item| {
+        const bytes = try alloc.dupe(u8, item[1]);
+        overrides.append(alloc, .{ .index = item[0], .kind = .command_output, .bytes = bytes }) catch |err| {
+            alloc.free(bytes);
+            return err;
+        };
+    }
+    try memo.replaceFrom(alloc, key, 0, 0, entries, &projection, &overrides, null);
+}
+
+fn borrowOverride(memo: *const Memo, index: usize) EntryRenderAction {
+    const override = memo.overrides.items[index];
+    return .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
 }
 
 fn rawEntries(comptime ids: []const u32) [ids.len]TranscriptEntry {
