@@ -906,6 +906,7 @@ test {
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
     _ = @import("ui/terminal/owed_replies.zig");
+    _ = @import("ui/terminal/paste_marks.zig");
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");
     _ = @import("ui/terminal/terminal.zig");

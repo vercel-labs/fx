@@ -23,6 +23,7 @@ const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const late_answers = @import("terminal/late_answers.zig");
+pub const paste_marks = @import("terminal/paste_marks.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 const signal_disposition = @import("../core/shared/signal_disposition.zig");
 const job_stop = @import("../core/shared/job_stop.zig");
@@ -1188,7 +1189,7 @@ fn settleLateAnswers(at: []const u8) void {
     const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
         .{ .outcome = .stopped }
     else
-        probe_answers.answers.read(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting);
+        probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
     releaseLateAnswers();
 }

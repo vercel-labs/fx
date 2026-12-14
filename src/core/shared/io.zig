@@ -2284,12 +2284,6 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
 
-/// Drops the input terminal `fd` received and nothing read yet, a line
-/// still being edited included. A descriptor that is no terminal keeps it.
-pub fn dropUnreadInput(fd: std.posix.fd_t) void {
-    while (dropUnreadInputErrno(fd) == .INTR) {}
-}
-
 fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
     return std.posix.errno(tcflush(fd, tciflush));
