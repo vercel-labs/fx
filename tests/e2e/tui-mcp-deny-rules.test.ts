@@ -204,7 +204,8 @@ test.skipIf(!tmuxAvailable())("in the TUI a subagent's menu names only its profi
   await waitForFixtureList(2);
   await tui!.sendText("Start the worker.");
   await tui!.waitForText("PARENT_SENT", 45_000);
-  const child = await Promise.race([childPrompt, Bun.sleep(STEP).then(() => "the subagent sent no request")]);
+  // The subagent's request can come before or after main's; the test's own timeout ends a run with none.
+  const child = await childPrompt;
   // Main's own menu, in full access, names both servers and the tool.
   expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
   expect(firstPromptJson()).toContain("- other (1 tool): echo\\n");

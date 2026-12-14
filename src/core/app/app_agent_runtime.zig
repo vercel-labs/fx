@@ -2808,8 +2808,7 @@ const FakeApp = struct {
         self.menu_servers.clearRetainingCapacity();
         for (servers, 0..) |server, index| {
             // A failed copy leaves the names short, and the test's check of them fails.
-            if (index > 0) self.menu_servers.append(self.alloc, ',') catch {};
-            self.menu_servers.appendSlice(self.alloc, server) catch {};
+            self.menu_servers.print(self.alloc, "{s}{s}", .{ if (index > 0) "," else "", server }) catch {};
         }
         self.readRulesAcrossReload(rules);
         return &.{};
