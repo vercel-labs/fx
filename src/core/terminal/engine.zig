@@ -5311,6 +5311,34 @@ test "SGR 58 takes its color's operands and sets no attribute" {
         .{ .in = "\x1b[4;58;5;3mx", .want = .{ .flags = .{ .underline = true } } },
         .{ .in = "\x1b[58;5;3;1mx", .want = .{ .flags = .{ .bold = true } } },
         .{ .in = "\x1b[58;2;1;2;3;31mx", .want = .{ .fg = .{ .indexed = 1 } } },
+        .{ .in = "\x1b[58;05;3mx", .want = .{} },
+        .{ .in = "\x1b[058;02;1;2;3mx", .want = .{} },
+        .{ .in = "\x1b[58;5;99999mx", .want = .{} },
+        .{ .in = "\x1b[58;2;999;888;777mx", .want = .{} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.in)});
+        var g = try Grid.init(testing.allocator, 2, 1);
+        defer g.deinit();
+        try g.feed(case.in);
+        const c = g.cellAt(1, 1).?;
+        try testing.expect(c.codepoint == 'x' and c.style.eql(case.want));
+    }
+}
+
+// A 58 whose color is cut short or names no color space takes only itself, as
+// 38 and 48 do, so the parameters after it are attributes again. 59, the
+// default underline color, takes no parameters.
+test "SGR 58 with too few or unknown operands takes only itself, and SGR 59 takes none" {
+    const cases = [_]struct { in: []const u8, want: Style }{
+        .{ .in = "\x1b[58mx", .want = .{} },
+        .{ .in = "\x1b[58;5mx", .want = .{} },
+        .{ .in = "\x1b[58;2;1;2mx", .want = .{ .flags = .{ .bold = true, .dim = true } } },
+        .{ .in = "\x1b[58;1mx", .want = .{ .flags = .{ .bold = true } } },
+        .{ .in = "\x1b[4;58;;3mx", .want = .{ .flags = .{ .italic = true } } },
+        .{ .in = "\x1b[4;58;5;mx", .want = .{ .flags = .{ .underline = true } } },
+        .{ .in = "\x1b[59mx", .want = .{} },
+        .{ .in = "\x1b[4;59;1mx", .want = .{ .flags = .{ .underline = true, .bold = true } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.in)});
@@ -6372,6 +6400,7 @@ const fuzz_terminal_pieces = [_][]const u8{
     "\x1b[4l",             "\x1b[?25l",          "\x1b]8;;https://e.x/1\x1b\\",
     "\x1b]8;;\x1b\\",      "\x1b]0;title\x07",   "\x1bPq#0\x1b\\",
     "\x1b[38;2;10;20;30m", "\x1b[48;5;236m",     "\x1b",
+    "\x1b[58;2;1;2;3m",
 };
 
 /// CSI final bytes the grid fuzz test pairs with generated parameters.

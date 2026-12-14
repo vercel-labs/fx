@@ -868,7 +868,8 @@ pub const LaunchViewportConfig = struct {
 /// Places fx's first row, right before the first frame: where the launch
 /// cursor answer puts it, the row below the shell's text. Only when the
 /// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
-/// of the query does fx put it at the footer row, and it traces
+/// of the query, or answered the theme probe's later query first, does fx
+/// put it at the footer row, and it traces
 /// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
 /// `NoInventedRows`). The interactive terminal modes are already on
 /// (`bootstrapInteractiveApp`).

@@ -412,6 +412,19 @@ pub const PendingUserPrompts = struct {
 /// What the exit counts of one worker (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued
 /// or taken as steering (`recorded`, `unrecorded`), and apart from them the steering a request carried that may not
 /// have reached the provider, since no response byte came back (`unconfirmed`). Each steer is in one group only.
+/// The steering a turn took that the session it was taken in still owes (`WorkerRuntime.takeStrandedSteering`):
+/// what no request carried, and what a request carried with no response byte back, by whether the session log
+/// keeps it.
+pub const StrandedSteering = struct {
+    unsent: PendingUserPrompts = .{},
+    unconfirmed: PendingUserPrompts = .{},
+
+    pub fn add(self: *StrandedSteering, other: StrandedSteering) void {
+        self.unsent.add(other.unsent);
+        self.unconfirmed.add(other.unconfirmed);
+    }
+};
+
 pub const ExitQueueCount = struct {
     recorded: usize = 0,
     unrecorded: usize = 0,
@@ -3039,6 +3052,33 @@ pub const WorkerRuntime = struct {
         self.steering_in_flight = self.steering_unsent;
         self.steering_unsent = .{};
         return true;
+    }
+
+    /// Takes, for a session switch, the steering the session it leaves still owes, and clears it here: every
+    /// request after the switch carries the next session's history, which holds none of it, so no count of it
+    /// may stay for those requests to drop or the exit to name in the wrong session (R3.8). Call it once the
+    /// worker is idle, when no request of the session it leaves can still leave.
+    pub fn takeStrandedSteering(self: *WorkerRuntime) StrandedSteering {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var stranded: StrandedSteering = .{ .unsent = self.steering_unsent, .unconfirmed = self.steering_in_flight };
+        stranded.unconfirmed.add(self.steering_unconfirmed);
+        self.steering_unsent = .{};
+        self.steering_in_flight = .{};
+        self.steering_unconfirmed = .{};
+        if (stranded.unsent.total() + stranded.unconfirmed.total() > 0) {
+            debug_trace.logf("worker", "steering taken for session switch unsent={d} unconfirmed={d}", .{ stranded.unsent.total(), stranded.unconfirmed.total() });
+        }
+        return stranded;
+    }
+
+    /// Gives back what `takeStrandedSteering` took, when the switch failed and the person stays in the session
+    /// that owes it: that session's next request carries it again.
+    pub fn giveBackStrandedSteering(self: *WorkerRuntime, stranded: StrandedSteering) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.steering_unsent.add(stranded.unsent);
+        self.steering_unconfirmed.add(stranded.unconfirmed);
     }
 
     /// A response byte of turn `turn_id`'s model request came back: the provider has the request, and with it
@@ -8780,6 +8820,53 @@ fn earlierUnjudged(combo: usize, index: usize, base: usize) bool {
         code /= base;
     }
     return false;
+}
+
+test "a switch takes the steering its session owes, and a failed switch gives it back for the exit to count" {
+    const alloc = std.testing.allocator;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "carried", "model")));
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "not carried", "model")));
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    runtime.finishProcessing();
+
+    const stranded = runtime.takeStrandedSteering();
+    try std.testing.expectEqual(@as(usize, 1), stranded.unsent.unrecorded);
+    try std.testing.expectEqual(@as(usize, 1), stranded.unconfirmed.unrecorded);
+    // The take leaves nothing behind: a second take finds none.
+    const again = runtime.takeStrandedSteering();
+    try std.testing.expectEqual(@as(usize, 0), again.unsent.total() + again.unconfirmed.total());
+    // The next session's first request carries none of it, so its response byte confirms nothing of it.
+    try std.testing.expect(runtime.deliverModelRequest(42));
+    runtime.confirmModelRequest(42);
+    try std.testing.expectEqual(@as(usize, 0), runtime.takeStrandedSteering().unsent.total());
+
+    // Nor does an exit right after a take count any of it.
+    var taken = WorkerRuntime{};
+    defer taken.deinit(alloc);
+    try std.testing.expect(taken.beginDirectProcessing(41));
+    try std.testing.expect(try taken.admitActiveSteering(alloc, try makePrompt(alloc, "carried", "model")));
+    _ = try taken.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(taken.deliverModelRequest(41));
+    try std.testing.expect(try taken.admitActiveSteering(alloc, try makePrompt(alloc, "not carried", "model")));
+    _ = try taken.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    taken.finishProcessing();
+    _ = taken.takeStrandedSteering();
+    const after_take = taken.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), after_take.total());
+    try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
+
+    // A switch that failed leaves the person in the session that owes it: the exit counts it again.
+    runtime.giveBackStrandedSteering(stranded);
+    const counted = runtime.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 1), counted.unrecorded);
+    try std.testing.expectEqual(@as(usize, 1), counted.unconfirmed.unrecorded);
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
