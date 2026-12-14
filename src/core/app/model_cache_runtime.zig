@@ -1313,8 +1313,16 @@ pub const Runtime = struct {
             .view = .picker,
             .renew_after_rejection = if (stored) |*active| active.hook() else null,
         });
-        if (copy_path) |path| saveCopy(self.alloc, path, &result, access.access);
+        // The bytes are taken before the result lands, which may free its
+        // catalog, and written after, so no request waits on the disk.
+        const copy_bytes = if (copy_path != null) copyBytes(self.alloc, &result, access.access) else null;
+        defer if (copy_bytes) |bytes| self.alloc.free(bytes);
         self.completeFetch(fetch.generation, result);
+        if (copy_path) |path| if (copy_bytes) |bytes| {
+            model_catalog_cache.writeBytes(self.alloc, path, bytes) catch |err| {
+                debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+            };
+        };
     }
 
     /// The file that keeps this provider's catalog for `access`, owned by
@@ -1518,17 +1526,19 @@ pub const Runtime = struct {
     }
 };
 
-/// Saves a catalog the fetch read for `access` itself. A public list that
-/// answered for a rejected credential is not that credential's catalog.
-fn saveCopy(alloc: Allocator, path: []const u8, result: *const model_catalog.FetchResult, access: credentials.CatalogAccess) void {
+/// The copy of a catalog the fetch read for `access` itself, owned by the
+/// caller, or null. A public list that answered for a rejected credential is
+/// not that credential's catalog.
+fn copyBytes(alloc: Allocator, result: *const model_catalog.FetchResult, access: credentials.CatalogAccess) ?[]u8 {
     const loaded = switch (result.*) {
         .loaded => |loaded| loaded,
-        .failed => return,
+        .failed => return null,
     };
-    if (loaded.provenance.anonymous_fallback_used or loaded.catalog.items.len == 0) return;
-    if (!std.meta.eql(loaded.provenance.access, model_catalog.AccessMetadata.init(access))) return;
-    model_catalog_cache.write(alloc, path, loaded.catalog.items) catch |err| {
+    if (loaded.provenance.anonymous_fallback_used or loaded.catalog.items.len == 0) return null;
+    if (!std.meta.eql(loaded.provenance.access, model_catalog.AccessMetadata.init(access))) return null;
+    return model_catalog_cache.encodeAlloc(alloc, loaded.catalog.items) catch |err| {
         debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+        return null;
     };
 }
 
@@ -1865,6 +1875,7 @@ test "a launch's first request reads the saved catalog copy while its fetch is s
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true };
+    const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.startWarmup(source.provider(), no_credential_access, .activity);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
@@ -1878,7 +1889,8 @@ test "a launch's first request reads the saved catalog copy while its fetch is s
     try waitForWarmup(&runtime);
     try std.testing.expectEqualStrings("network/model", runtime.catalog.items[0].id);
     try std.testing.expectEqual(CatalogSource.network, runtime.catalog_source);
-    // The fetched catalog is the next launch's copy.
+    // The fetched catalog is the next launch's copy, written once the fetch landed.
+    try FetchesEnded.waitFor(ended_before + 1);
     var ids = (try saved.copyIds(alloc, no_credential_access)).?;
     defer collections.freeStringList(alloc, &ids);
     try std.testing.expectEqualStrings("network/model", ids.items[0]);
@@ -1956,8 +1968,10 @@ test "a public list that answered for a rejected credential is not saved as its 
     var provider = source.provider();
     provider.copy_scope_fn = CopyCatalog.scope;
     const key_access = authenticatedCatalogAccess("key", null);
+    const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.startWarmup(provider, key_access, .activity);
     try waitForWarmup(&runtime);
+    try FetchesEnded.waitFor(ended_before + 1);
     try std.testing.expectEqualStrings("public/model", runtime.catalog.items[0].id);
     const path = try model_catalog_cache.filePath(alloc, home, "test-scope", .init(key_access));
     defer alloc.free(path);

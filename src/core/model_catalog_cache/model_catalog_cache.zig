@@ -219,15 +219,28 @@ pub fn read(alloc: Allocator, path: []const u8) !?std.ArrayList(Entry) {
     return try decode(alloc, bytes);
 }
 
-/// Replaces the copy at the absolute `path` with `entries`, atomically, in a
-/// private folder. It renames a synced file into place, so a crash leaves the
-/// old copy or the new one, never part of one (`RULES.md` R3.4).
-pub fn write(alloc: Allocator, path: []const u8, entries: []const Entry) !void {
+/// `entries` as the bytes of a copy, owned by the caller, or
+/// `error.NotStorable` when they cannot be one or would be too large.
+pub fn encodeAlloc(alloc: Allocator, entries: []const Entry) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try encode(alloc, &out.writer, entries);
     if (out.written().len > max_file_bytes) return error.NotStorable;
+    return out.toOwnedSlice();
+}
 
+/// Replaces the copy at the absolute `path` with `entries`, atomically, in a
+/// private folder.
+pub fn write(alloc: Allocator, path: []const u8, entries: []const Entry) !void {
+    const bytes = try encodeAlloc(alloc, entries);
+    defer alloc.free(bytes);
+    try writeBytes(alloc, path, bytes);
+}
+
+/// Replaces the copy at the absolute `path` with `bytes` that `encodeAlloc`
+/// returned. It renames a synced file into place, so a crash leaves the old
+/// copy or the new one, never part of one (`RULES.md` R3.4).
+pub fn writeBytes(alloc: Allocator, path: []const u8, bytes: []const u8) !void {
     const io = io_mod.getIo();
     const dir_path = std.Io.Dir.path.dirname(path) orelse return error.NotStorable;
     try io_mod.makeDirRecursive(dir_path);
@@ -237,7 +250,7 @@ pub fn write(alloc: Allocator, path: []const u8, entries: []const Entry) !void {
     defer dir.close(io);
     try dir.setPermissions(io, .fromMode(0o700));
     var verified: io_mod.VerifiedDir = .{ .dir = dir };
-    try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), out.written());
+    try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), bytes);
 }
 
 const testing = std.testing;
