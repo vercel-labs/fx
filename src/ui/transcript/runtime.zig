@@ -10634,6 +10634,10 @@ pub const TranscriptRuntime = struct {
             .stable => |value| value,
             .invalid, .recovering => return null,
         };
+        // A split view is not the flow's rows in order, so its commit makes
+        // no anchor (`consumeTranscriptTransition`, FXC-4206): readers of a
+        // stable anchor's selection rely on it.
+        if (@import("builtin").optimize == .debug) std.debug.assert(!anchor.selection.split_active);
         if (!std.mem.startsWith(u8, rendered_flow, anchor.flow)) return null;
         return .{
             .selection = anchor.selection,
