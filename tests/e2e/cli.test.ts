@@ -16440,7 +16440,7 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b", "opaque-cut-a", "opaque-cut-b", "opaque-cmd-a", "opaque-esc-a", "opaque-esc-b", "opaque-lit-a", "opaque-lit-b", "opaque-mix-a", "opaque-mix-b"];
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b", "opaque-cut-a", "opaque-cut-b", "opaque-cmd-a", "opaque-esc-a", "opaque-esc-b", "opaque-lit-a", "opaque-lit-b", "opaque-mix-a", "opaque-mix-b", "opaque-xkey-a", "opaque-passwd-a", "opaque-cookie-a", "opaque-combo-a"];
       writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
       // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
       writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
@@ -16477,19 +16477,21 @@ describe("cli: ask stream events", () => {
       // A key that mixes a literal %4a and a JSON \u escape (/178).
       const mixedKey = (value: string) => `{"%4a\\u0070i_key": "${value}"}`;
       const mixedCommand = `printf '%s\\n' '${mixedKey(opaque[32])}'`;
+      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape (deep review of #6269, B1 and B2).
+      writeFileSync(join(workspace, "hostile.txt"), `head: ok\nCookie: "sid=1; api_key: "${opaque[36]}"\n{"\\\\u004api\\u005fkey": "${opaque[37]}"}\n`, "utf8");
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        const turn = step % 17;
+        const turn = step % 18;
         if (turn === 1) {
           return fakeGatewaySse([
             {
               type: "tool-call",
               toolCallId: "call_args",
               toolName: "read_file",
-              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]), cut: cut(opaque[26]), escaped: escapedKey(opaque[29]), literal: literalKey(opaque[31]), mixed: mixedKey(opaque[33]) },
+              input: { path: "config.json", api_token: opaque[0], "x-api-key": opaque[34], db_passwd: opaque[35], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]), cut: cut(opaque[26]), escaped: escapedKey(opaque[29]), literal: literalKey(opaque[31]), mixed: mixedKey(opaque[33]) },
             },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
@@ -16584,6 +16586,12 @@ describe("cli: ask stream events", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
+        if (turn === 17) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_hostile", toolName: "read_file", input: { path: "hostile.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
         return fakeGatewayFinalText("DONE_SECRET_FIELDS");
       });
 
@@ -16606,11 +16614,16 @@ describe("cli: ask stream events", () => {
           const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
           const calls = lines.at(-1).tool_calls;
           const byId = (id: string) => calls.find((call: { call_id: string }) => call.call_id === id);
-          expect(byId("call_args").arguments.api_token).toBe("[redacted]");
-          expect(byId("call_args").arguments.env).toEqual({ AWS_SECRET_ACCESS_KEY: "[redacted]", REGION: "us-east-1" });
+          // The argument redaction every client gets writes [REDACTED]; fx ask's own key mask writes [redacted].
+          const masked = /^\[redacted\]$/i;
+          expect(byId("call_args").arguments.api_token).toMatch(masked);
+          expect(byId("call_args").arguments["x-api-key"]).toMatch(masked);
+          expect(byId("call_args").arguments.db_passwd).toMatch(masked);
+          expect(byId("call_args").arguments.env.AWS_SECRET_ACCESS_KEY).toMatch(masked);
+          expect(byId("call_args").arguments.env.REGION).toBe("us-east-1");
           // Each file and string argument is cut before its first line with a secret-named word.
           expect(byId("call_json").result.text).toContain("<content>\n1\t{\n" + SECRET_CUT_MARKER);
-          for (const id of ["call_yaml", "call_multi", "call_nested", "call_comment", "call_toml", "call_shell", "call_python", "call_paths", "call_cut", "call_cmd", "call_esc", "call_literal", "call_mixed"]) {
+          for (const id of ["call_yaml", "call_multi", "call_nested", "call_comment", "call_toml", "call_shell", "call_python", "call_paths", "call_cut", "call_cmd", "call_esc", "call_literal", "call_mixed", "call_hostile"]) {
             expect(byId(id).status, id).toBe("success");
             expect(byId(id).result.text, id).toContain(SECRET_CUT_MARKER);
             expect(byId(id).result.truncated, id).toBe(true);
@@ -16625,9 +16638,71 @@ describe("cli: ask stream events", () => {
           expect(byId("call_cmd").command_result.exit_code).toBe(0);
           if (mode === "--stream-events") {
             const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
-            expect(start.arguments.api_token).toBe("[redacted]");
+            expect(start.arguments.api_token).toMatch(/^\[redacted\]$/i);
             const commandStart = lines.find((line) => line.type === "tool_start" && line.call_id === "call_cmd");
             expectShownFreeText(commandStart.target, secretCommand);
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask JSON and stderr cut a tool_end error, a question, a progress line, command output, and a diff that name a secret",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["opaque-fail-a", "opaque-question-a", "opaque-diff-a", "opaque-output-a"];
+      const failingCommand = `printf '%s\\n' "plain line" "client_secret: ${opaque[0]}"; printf '%s\\n' "api_key: ${opaque[3]}"; exit 1`;
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        const turn = step % 4;
+        const call = (toolCallId: string, toolName: string, input: unknown) =>
+          fakeGatewaySse([
+            { type: "tool-call", toolCallId, toolName, input },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        if (turn === 1) return call("call_fail", "shell", { command: failingCommand });
+        if (turn === 2) return call("call_q", "ask_user_question", { questions: [{ question: `Use api_key: ${opaque[1]}?`, options: [{ label: "Yes" }, { label: "No" }] }] });
+        if (turn === 3) return call("call_write", "write_file", { path: "app.env", content: `name=demo\napi_key=${opaque[2]}\n` });
+        return fakeGatewayFinalText("DONE_SIBLINGS");
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-siblings-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          rmSync(join(workspace, "app.env"), { force: true });
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Do the steps"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          for (const value of opaque) {
+            expect(run.stdout, `${mode} stdout ${value}`).not.toContain(value);
+            expect(run.stderr, `${mode} stderr ${value}`).not.toContain(value);
+          }
+          // The command's first line names no secret, so it still shows on stderr.
+          expect(run.stderr, mode).toContain("plain line");
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const calls = lines.at(-1).tool_calls;
+          const question = calls.find((entry: { call_id: string }) => entry.call_id === "call_q");
+          expect(question.question.startsWith(SECRET_CUT_MARKER), mode).toBe(true);
+          if (mode === "--stream-events") {
+            const end = lines.find((line) => line.type === "tool_end" && line.call_id === "call_fail");
+            expect(end.status).toBe("failed");
+            expect(end.error).toContain(SECRET_CUT_MARKER);
           }
         }
       } finally {

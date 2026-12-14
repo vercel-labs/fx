@@ -975,6 +975,7 @@ fn callRun(
             .cwd = cwd,
             .command = command,
             .env_names = policy.envNames(),
+            .expected_destination = if (placed_ctx.placement_destination.len > 0) placed_ctx.placement_destination else null,
         });
     } else null;
     const remote_grace_ms: ?i64 = if (comptime !host_target.is_wasm) blk: {
