@@ -1055,8 +1055,9 @@ pub const WorkerRuntime = struct {
     /// How far the drain that gave the head events back scanned their
     /// segment; the next take hands it over. Guarded by `worker_mutex`.
     head_segment: ?HeadSegmentProgress = null,
-    /// Set by a time-bounded put-back so the main loop runs its next
-    /// iteration without waiting; read once. Guarded by `worker_mutex`.
+    /// Set by a time-bounded put-back or a deferred drain so the main loop
+    /// runs its next iteration without waiting; read once. Guarded by
+    /// `worker_mutex`.
     drain_continuation_due: bool = false,
     worker_processing: bool = false,
     /// A count that `noteTurnBegins` adds one to, and wakes, each time a turn
@@ -14254,6 +14255,24 @@ test "a time-bounded give-back hands its segment scan to the next take only" {
     var next = runtime.takeEventBatch();
     defer freeBatch(alloc, &next);
     try std.testing.expectEqual(@as(?HeadSegmentProgress, null), next.head_segment);
+}
+
+test "a deferred drain asks for the next pass once, and only while events wait" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    runtime.noteDrainDeferred();
+    try std.testing.expect(!runtime.takeDrainContinuationDue());
+
+    try runtime.pushEvent(alloc, .{ .api_status_text = @constCast("waiting") });
+    runtime.noteDrainDeferred();
+    try std.testing.expect(runtime.takeDrainContinuationDue());
+    try std.testing.expect(!runtime.takeDrainContinuationDue());
+
+    var batch = runtime.takeEventBatch();
+    defer freeBatch(alloc, &batch);
+    try std.testing.expectEqual(@as(usize, 1), batch.events.items.len - batch.start);
 }
 
 test "a plain give-back carries no segment scan or continuation" {

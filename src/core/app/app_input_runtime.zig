@@ -3164,7 +3164,7 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "folder_question");
-            debug_trace.logf("input", "folder question ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "folder question ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
         }
 
@@ -3172,7 +3172,8 @@ pub fn Runtime(comptime App: type) type {
         /// the fork, and Enter retries the open, as it does on any row. Other
         /// text does nothing, so the search behind the row stays; arrows,
         /// Ctrl+J, Ctrl+K, and Tab go back to the list, as Esc does
-        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D keep their exit.
+        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D act as they do on
+        /// any picker row (`ctrlCComposerMenu`, `ctrlDComposerMenu`).
         fn routeBusyRowByte(app: *App, agent: *AppAgent, byte: u8) !bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -3191,7 +3192,7 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "busy_row");
-            debug_trace.logf("input", "busy row ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "busy row ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
         }
 
@@ -3242,8 +3243,22 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "fork_question");
-            debug_trace.logf("input", "fork question ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "fork question ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
+        }
+
+        /// The name a trace gives a key that a question drops: a control
+        /// key by its name, and typed text only as `text`, never its byte
+        /// (R3.8).
+        fn droppedKeyKind(byte: u8) []const u8 {
+            return switch (byte) {
+                ctrl_v_byte => "ctrl_v",
+                ctrl_d_byte => "ctrl_d",
+                '\t' => "tab",
+                10 => "ctrl_j",
+                11 => "ctrl_k",
+                else => if (byte < 0x20 or byte == 0x7f) "control" else "text",
+            };
         }
 
         fn answerForkQuestionOnEscape(app: *App, agent: *AppAgent) !bool {
@@ -14670,6 +14685,100 @@ test "the session picker's busy row drops typed text and edits, keeps the search
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
     try std.testing.expect(picker.active);
     try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+}
+
+test "Ctrl+C and Ctrl+D on the session picker's busy row close the picker as on any row, and arm no exit" {
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 3, ctrl_d_byte }) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+
+        try feedRoutingBytes(&app, &.{byte});
+
+        try std.testing.expect(!picker.active);
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    }
+}
+
+test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (R3.8)" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "dropped-keys.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16");
+        try std.testing.expect(picker.selection_failure != null);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        persistence.session_picker.active = true;
+        persistence.session_picker.load_state = .ready;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        // The open owns its request and folder, which it frees with the C allocator.
+        open.question = .{
+            .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+            .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+        };
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16\x0a\x0b");
+        try std.testing.expect(open.question != null);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try askRoutingForkQuestion(&app);
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16\x04\x09\x0a\x0b");
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "byte=") == null);
+    const want = [_][]const u8{
+        "busy row ignored key=text reason=not_an_answer",
+        "busy row ignored key=ctrl_v reason=not_an_answer",
+        "folder question ignored key=text reason=not_an_answer",
+        "folder question ignored key=ctrl_v reason=not_an_answer",
+        "folder question ignored key=ctrl_j reason=not_an_answer",
+        "folder question ignored key=ctrl_k reason=not_an_answer",
+        "fork question ignored key=text reason=not_an_answer",
+        "fork question ignored key=ctrl_v reason=not_an_answer",
+        "fork question ignored key=ctrl_d reason=not_an_answer",
+        "fork question ignored key=tab reason=not_an_answer",
+        "fork question ignored key=ctrl_j reason=not_an_answer",
+        "fork question ignored key=ctrl_k reason=not_an_answer",
+    };
+    for (want) |line| {
+        std.testing.expect(std.mem.find(u8, trace, line) != null) catch |err| {
+            std.debug.print("missing trace line: {s}\n", .{line});
+            return err;
+        };
+    }
+    // One line for each byte: z and the two bytes of é are text.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
 }
 
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {

@@ -688,6 +688,50 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "confirming /permissions remember on a subagent's screen while its parent's run works plays no attention sound",
+  async () => {
+    const childEnd = heldReply();
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) {
+        if (body.includes('"child_cmd"')) {
+          await childEnd.promise;
+          return sseText("child_done", "CHILD_DONE");
+        }
+        return sseToolCalls([{ id: "child_cmd", tool: "shell", input: { request: { action: "run", command: "curl -s -m 1 http://127.0.0.1:9/ || true" } } }]);
+      }
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("CHILD_DONE")) return sseText(`main_saw_${body.length}`, "MAIN_SAW_DONE");
+      if (body.includes('"main_deny"')) return sseText(`main_denied_${body.length}`, "MAIN_DENIED");
+      // Main answers its subagent's approval itself.
+      if (latest.includes("I wait for your approval")) {
+        return sseToolCalls([{ id: "main_deny", tool: "subagent", input: { request: { action: "deny", agent: "worker", message: "Not needed." } } }]);
+      }
+      if (!body.includes('"main_sub"')) return sseToolCalls([messageSubagent("main_sub", "worker", "WORK_TASK")]);
+      return sseText(`main_reply_${body.length}`, `MAIN_REPLY_${body.length}`);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      // Main denied the approval and ended its turn; the run it started still works.
+      await session.waitForReplyAndTurnEnd("MAIN_DENIED", TIMEOUT);
+      await showAgent(session, "worker");
+      await session.sendText('/permissions remember allow shell {"request":{"action":"run","command":"echo hi"}}');
+      await session.waitForText("Remember allow for this saved session", TIMEOUT);
+      await session.sendKeys("2");
+      await session.waitForPane((pane) => !pane.includes("Remember allow for this saved session"), TIMEOUT);
+      childEnd.release();
+      await showAgent(session, "main");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_DONE", TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      expect(traceLines(final, "sound play kind=attention_required")).toEqual([]);
+    }, {
+      permissionMode: "auto",
+      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a monitor event plays no turn-end sound while any monitor runs, and the last monitor's last event does",
   async () => {
     // Each step of the command waits for a file the test writes, so each
@@ -716,6 +760,104 @@ test.skipIf(!tmuxAvailable())(
       const final = await endOneMoreTurn(session, trace);
       // The person's turn, the turn of the monitor's last event, and the turn
       // after it: the event that came while the monitor ran stayed silent.
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(3);
+    }, {
+      settings: { experimental: { monitor: true } },
+      env: { FX_TEST_MONITOR_GAP_MS: "100" },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+const MONITOR_CUE_DROPPED = "turn-end cue dropped reason=monitor_running";
+
+test.skipIf(!tmuxAvailable())(
+  "a person's message that joins a monitor event's turn ends it with a turn-end sound while the monitor runs",
+  async () => {
+    const command = "while [ ! -e go1 ]; do sleep 0.1; done; echo tick-1; while [ ! -e go2 ]; do sleep 0.1; done; exit 0";
+    const tick = heldReply();
+    let tickAsked = false;
+    let steeredBody = "";
+    await withSubagentRun(async (body) => {
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("USER_STEER")) {
+        steeredBody = body;
+        return sseText(`main_steer_${body.length}`, "MAIN_ANSWERED_STEER");
+      }
+      if (latest.includes("exited with code 0")) return sseText(`main_end_${body.length}`, "MAIN_SAW_END");
+      if (latest.includes("tick-1")) {
+        tickAsked = true;
+        await tick.promise;
+        return sseText(`main_tick_${body.length}`, "MAIN_SAW_TICK");
+      }
+      if (!body.includes('"main_watch"')) {
+        return sseToolCalls([{ id: "main_watch", tool: "monitor", input: { action: "start", command, label: "steps" } }]);
+      }
+      return sseText(`main_watching_${body.length}`, "MAIN_WATCHING");
+    }, async (session, trace, workspace) => {
+      await session.sendText("RUN_USER watch");
+      await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      writeFileSync(join(workspace, "go1"), "");
+      await waitForTraceText(trace, () => tickAsked);
+      // The person writes while the monitor event's turn waits for its reply.
+      await session.sendText("USER_STEER what does the tick mean?");
+      await waitForTraceText(trace, (value) =>
+        traceLines(value, "event=steering_admission").some((line) => line.includes("targeted=true")));
+      tick.release();
+      await session.waitForReplyAndTurnEnd("MAIN_ANSWERED_STEER", TIMEOUT);
+      // The message joined the monitor event's turn, not a turn of its own.
+      expect(steeredBody).toContain("tick-1");
+      expect(steeredBody).toContain("<user_steering>");
+      writeFileSync(join(workspace, "go2"), "");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_END", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      // The person's turn, the turn the person's message joined, the turn of
+      // the monitor's last event, and the turn after it.
+      expect(traceLines(final, MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(4);
+    }, {
+      settings: { experimental: { monitor: true } },
+      env: { FX_TEST_MONITOR_GAP_MS: "100", FX_TRACE_SCOPES: "notifications,program_status,worker" },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a monitor that ends while another runs ends its turn without a turn-end sound, and the last one's turn plays one",
+  async () => {
+    const alpha = "while [ ! -e go-alpha ]; do sleep 0.1; done; exit 3";
+    const beta = "while [ ! -e go-beta ]; do sleep 0.1; done; exit 0";
+    await withSubagentRun((body) => {
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("exited with code 3")) return sseText(`main_alpha_${body.length}`, "MAIN_SAW_ALPHA_END");
+      if (latest.includes("exited with code 0")) return sseText(`main_beta_${body.length}`, "MAIN_SAW_BETA_END");
+      if (!body.includes('"main_alpha"')) {
+        return sseToolCalls([
+          { id: "main_alpha", tool: "monitor", input: { action: "start", command: alpha, label: "alpha" } },
+          { id: "main_beta", tool: "monitor", input: { action: "start", command: beta, label: "beta" } },
+        ]);
+      }
+      return sseText(`main_watching_${body.length}`, "MAIN_WATCHING");
+    }, async (session, trace, workspace) => {
+      await session.sendText("RUN_USER watch");
+      await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      writeFileSync(join(workspace, "go-alpha"), "");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_ALPHA_END", TIMEOUT);
+      // Beta still runs, so alpha's last event ends its turn without a sound.
+      await waitForTraceText(trace, (value) => traceLines(value, MONITOR_CUE_DROPPED).length >= 1);
+      writeFileSync(join(workspace, "go-beta"), "");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_BETA_END", TIMEOUT);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 2);
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      // The person's turn, the turn of beta's last event, and the turn after it.
+      expect(traceLines(final, MONITOR_CUE_DROPPED)).toHaveLength(1);
       expect(traceLines(final, TURN_END_SOUND)).toHaveLength(3);
     }, {
       settings: { experimental: { monitor: true } },
