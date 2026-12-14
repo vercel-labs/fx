@@ -705,6 +705,60 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a switch to a configured provider with the same model id drops AI Gateway's routed model", async () => {
+    const env = setup(
+      [routedReply("Routed to GPT.", "openai/gpt-5", "openai", genId(24))],
+      { models: [{ id: "router/coding", type: "router", tags: ["tool-use"] }] },
+    );
+    // A configured provider that serves the same model id; the switch sends it no request.
+    const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("unexpected request", { status: 500 }) });
+    mkdirSync(join(env.home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(env.home, ".fx", "settings.json"), JSON.stringify({
+      providers: {
+        myproxy: {
+          protocol: "openai-chat-completions",
+          base_url: `http://127.0.0.1:${proxy.port}/v1`,
+          auth: { type: "none" },
+          model_metadata: { "router/coding": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+        },
+      },
+      models: { myproxy: "router/coding" },
+    }));
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, FX_MODEL: "router/coding" });
+      await ask(session, "Route it", "Routed to GPT.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      await session.sendText("/provider myproxy");
+      await session.waitForPane((pane) => /\bcoding\b/.test(statusLine(pane)) && !statusLine(pane).includes("→"), TIMEOUT);
+    } finally {
+      await session?.kill();
+      proxy.stop(true);
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+O draws no arrow to a routed model that reads as the model itself or as nothing", async () => {
+    const env = setup([
+      routedReply("Routed to the same name.", "openai/gpt-5", "openai", genId(25)),
+      routedReply("Routed to no name.", "openai/", "openai", genId(26)),
+    ], { models: [{ id: "vmc/gpt-5", type: "virtual", tags: ["tool-use"] }, { id: "vmc/team-alias", type: "virtual", tags: ["tool-use"] }] });
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, FX_MODEL: "vmc/gpt-5" });
+      await ask(session, "Route to the same name", "Routed to the same name.");
+      await session.sendText("/model vmc/team-alias");
+      await session.waitForPane((pane) => statusLine(pane).includes("team-alias"), TIMEOUT);
+      await ask(session, "Route to no name", "Routed to no name.");
+      const rows = await fullDetail(session);
+      expectInOrder(rows, [["gpt-5 via openai", genId(25)], ["team-alias via openai", genId(26)]]);
+      expect(rows.filter((row) => row.includes("→"))).toEqual([]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a call stopped with Esc shows as cancelled after the text it wrote, live and after a resume", async () => {
     // A whole paragraph, so it shows before the stop.
     const env = setup([stalledReply("PARTIAL_ANSWER_BEFORE_ESC\n\n")]);

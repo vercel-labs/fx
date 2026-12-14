@@ -185,6 +185,11 @@ const toolServer = createServer((request, response) => {
     toolBodies.push(body);
     let events = reply("DONE");
     if (body.includes("AFTER_HAND_BACK")) events = reply("AFTER_DONE");
+    // The second turn's request also carries the first turn.
+    else if (body.includes("TURN_TWO") && !body.includes("turn_two_step")) events = toolCall("turn_two_step", "first");
+    else if (body.includes("TURN_TWO")) events = reply("TURN_TWO_DONE");
+    else if (body.includes("TURN_ONE") && !body.includes("turn_one_step")) events = toolCall("turn_one_step", "first");
+    else if (body.includes("TURN_ONE")) events = reply("TURN_ONE_DONE");
     else if (body.includes("TWO_STEPS") && !body.includes("first_step")) events = toolCall("first_step", "first");
     else if (body.includes("TWO_STEPS") && !body.includes("second_step")) events = toolCall("second_step", "second");
     else if (body.includes("TWO_STEPS")) events = reply("TWO_STEPS_DONE");
@@ -336,9 +341,8 @@ try {
   }
   console.log(`${backend} steer settlement passed: a steer taken between two tool steps resolved before the second tool, one waiting at a cancel or close was handed back, and one withdrawn before the take settled as withdrawn`);
 
-  // One open steer per id: a second steer with the id of one still open is
-  // refused at once and never reaches the model, and the first settles as
-  // before.
+  // A second steer with the id of one still open is refused at once and never
+  // reaches the model, and the first settles as before.
   {
     let turn;
     let first;
@@ -381,63 +385,164 @@ try {
     }
   }
 
-  // Once a steer settles, its id is free again: a steer that reuses it in the
-  // same turn waits for its own take, never reads the first one's, and joins
-  // the turn after it.
-  {
+  // A steer id names one input of the turn, also once that steer settled:
+  // taken or withdrawn, a steer that reuses it in the same turn is refused at
+  // once and never reaches the model, and the stored session, whose journal
+  // takes an id once per turn, opens again.
+  const storedJournal = () => {
+    const records = [];
+    return {
+      events: () => records.flatMap((record) => JSON.parse(new TextDecoder().decode(record.data)).events),
+      async load() { return { journal: records.slice() }; },
+      async append({ data }) {
+        records.push({ cursor: String(records.length + 1), data: Uint8Array.from(data) });
+        return { cursor: String(records.length) };
+      },
+    };
+  };
+  const expectOpensAgain = async (store, label) => {
+    const reopened = await createFxEngine({ ...toolOptions([]), persistence: store });
+    try {
+      const next = reopened.prompt("AFTER_HAND_BACK go on");
+      for await (const _event of next) {}
+      assert.equal((await next.result).stopReason, "end_turn", `the stored session opens again and answers (${label})`);
+    } finally {
+      await reopened.close().catch(() => {});
+    }
+  };
+  for (const settled of ["taken", "withdrawn"]) {
+    const label = `a steer id reused after its steer was ${settled}`;
+    const id = `steer-reused-${settled}`;
+    const firstText = `REUSED_${settled.toUpperCase()}_FIRST`;
+    const secondText = `REUSED_${settled.toUpperCase()}_SECOND`;
+    const store = storedJournal();
     let turn;
     let first;
-    let firstState;
-    let firstStateAtSecond = null;
     let second;
-    let secondStateInTool = null;
-    const reusing = await createFxEngine(toolOptions([
-      {
-        name: "first",
-        async execute() {
-          first = turn.steer("REUSED_ID_FIRST", "steer-reused");
-          first.catch(() => {});
-          firstState = track(first);
-          return "FIRST_DONE";
+    let secondState = null;
+    const reuse = async () => {
+      second = turn.steer(secondText, id);
+      second.catch(() => {});
+      const state = track(second);
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+      secondState = state.value;
+    };
+    const tools = settled === "taken"
+      ? [
+        { name: "first", async execute() { first = turn.steer(firstText, id); first.catch(() => {}); return "FIRST_DONE"; } },
+        { name: "second", async execute() { await first; await reuse(); return "SECOND_DONE"; } },
+      ]
+      : [
+        {
+          name: "hold",
+          async execute() {
+            first = turn.steer(firstText, id);
+            first.catch(() => {});
+            assert.equal(await turn.withdraw(id), "withdrawn", `the first steer is withdrawn (${label})`);
+            await first;
+            await reuse();
+            return "HELD";
+          },
         },
-      },
+      ];
+    const reusing = await createFxEngine({ ...toolOptions(tools), persistence: store });
+    try {
+      const firstRequest = toolBodies.length;
+      turn = reusing.prompt(settled === "taken" ? "TWO_STEPS please" : "WITHDRAW_FIRST please");
+      const events = [];
+      for await (const event of turn) events.push(event);
+      assert.equal((await turn.result).stopReason, "end_turn", `the turn goes on (${label})`);
+      assert.equal(secondState, "rejected", `the steer that reuses the id is refused at once, while the tool still runs (${label})`);
+      await assert.rejects(second, /Invalid or repeated input id/, `the refusal names the repeated id (${label})`);
+      assert.deepEqual(await first, settled === "taken" ? { id } : { id, withdrawn: true }, `the first steer settles as before (${label})`);
+      assert.deepEqual(
+        events.filter((event) => event.type === "user_message" && event.id === id).map((event) => event.text),
+        settled === "taken" ? [firstText] : [],
+        `only the first steer can join the turn (${label})`,
+      );
+      assert.ok(toolBodies.slice(firstRequest).every((body) => !body.includes(secondText)), `no request carries the second steer (${label})`);
+      assert.ok(store.events().filter((event) => event.type === "input_accepted" && event.data?.id === id).length <= 1, `the journal accepts the id once (${label})`);
+    } finally {
+      await reusing.close().catch(() => {});
+    }
+    await expectOpensAgain(store, label);
+  }
+
+  // The next turn takes the id again.
+  {
+    const id = "steer-next-turn";
+    const store = storedJournal();
+    let turn;
+    const steered = [];
+    const nextTurn = await createFxEngine({
+      ...toolOptions([
+        {
+          name: "first",
+          async execute() {
+            const steer = turn.steer(`NEXT_TURN_STEER_${steered.length + 1}`, id);
+            steer.catch(() => {});
+            steered.push(steer);
+            return "FIRST_DONE";
+          },
+        },
+      ]),
+      persistence: store,
+    });
+    try {
+      for (const prompt of ["TURN_ONE please", "TURN_TWO please"]) {
+        turn = nextTurn.prompt(prompt);
+        const events = [];
+        for await (const event of turn) events.push(event);
+        assert.equal((await turn.result).stopReason, "end_turn", `the turn ends (${prompt})`);
+        assert.deepEqual(await steered.at(-1), { id }, `the steer with the id resolves (${prompt})`);
+        assert.ok(events.some((event) => event.type === "user_message" && event.id === id), `the steer joins its turn (${prompt})`);
+      }
+    } finally {
+      await nextTurn.close().catch(() => {});
+    }
+    await expectOpensAgain(store, "a steer id reused in the next turn");
+  }
+
+  // A steer the core refuses, as its full queue does, was never accepted:
+  // withdraw() finds nothing to take back, and the turn takes the id again.
+  {
+    const id = "steer-refused-full";
+    let turn;
+    let refusal = null;
+    let overWithdrawal = null;
+    let queuedWithdrawal = null;
+    let again;
+    const refusing = await createFxEngine(toolOptions([
       {
-        name: "second",
+        name: "hold",
         async execute() {
-          firstStateAtSecond = firstState.value;
-          second = turn.steer("REUSED_ID_SECOND", "steer-reused");
-          second.catch(() => {});
-          const state = track(second);
-          await new Promise((resolveTick) => setImmediate(resolveTick));
-          secondStateInTool = state.value;
-          return "SECOND_DONE";
+          for (let index = 0; index < 64; index++) turn.steer(`CORE_QUEUED_${index}`, `steer-core-queued-${index}`).catch(() => {});
+          refusal = await turn.steer("CORE_REFUSED", id).then(() => null, (error) => error);
+          overWithdrawal = await turn.withdraw(id);
+          queuedWithdrawal = await turn.withdraw("steer-core-queued-0");
+          again = turn.steer("CORE_AGAIN", id);
+          again.catch(() => {});
+          return "HELD";
         },
       },
     ]));
     try {
       const firstRequest = toolBodies.length;
-      turn = reusing.prompt("TWO_STEPS please");
-      const events = [];
-      for await (const event of turn) events.push(event);
-      assert.equal((await turn.result).stopReason, "end_turn", "the turn that reuses a steer id ends");
-      assert.equal(firstStateAtSecond, "resolved", "the first steer settled at the boundary after the first tool");
-      assert.equal(secondStateInTool, "pending", "the steer that reuses the id waits for its own take while the tool runs");
-      assert.deepEqual(await first, { id: "steer-reused" }, "the first steer resolves with its id");
-      assert.deepEqual(await second, { id: "steer-reused" }, "the steer that reuses the id resolves once the turn takes it");
-      assert.deepEqual(
-        events.filter((event) => event.type === "user_message" && event.id === "steer-reused").map((event) => event.text),
-        ["REUSED_ID_FIRST", "REUSED_ID_SECOND"],
-        "each steer joins the turn once, in order",
-      );
+      turn = refusing.prompt("WITHDRAW_FIRST please");
+      for await (const _event of turn) {}
+      assert.equal((await turn.result).stopReason, "end_turn", "the turn with a refused steer goes on");
+      assert.match(String(refusal?.message), /steering queue is full/i, "the core's full queue refuses the 65th steer");
+      assert.equal(overWithdrawal, "already_placed", "withdraw() finds no refused steer to take back");
+      assert.equal(queuedWithdrawal, "withdrawn", "a queued steer is withdrawn");
+      assert.deepEqual(await again, { id }, "the id the core refused takes a steer again, and the turn takes it");
       const bodies = toolBodies.slice(firstRequest);
-      assert.equal(bodies.length, 3, "one request per step");
-      assert.ok(bodies[1].includes("REUSED_ID_FIRST") && !bodies[1].includes("REUSED_ID_SECOND"), "the request after the first tool carries only the first steer");
-      assert.ok(bodies[2].includes("REUSED_ID_SECOND"), "the request after the second tool carries the second steer");
+      assert.ok(bodies.at(-1).includes("CORE_AGAIN"), "the reply's request carries the new steer");
+      assert.ok(bodies.every((body) => !body.includes("CORE_REFUSED")), "no request carries the refused steer");
     } finally {
-      await reusing.close().catch(() => {});
+      await refusing.close().catch(() => {});
     }
   }
-  console.log(`${backend} repeated steer ids passed: a second steer with an open id was refused at once and never reached the model, and once the first settled, its id was free again`);
+  console.log(`${backend} repeated steer ids passed: a steer with an id the turn used, open, taken, or withdrawn, was refused at once and the stored session opened again, the next turn took the id, and an id the core refused took a steer again`);
 
   // The native core answers `libfx/steer` and `libfx/withdraw` after it sends
   // their journal events, so the turn can end before the answer reaches the
@@ -681,8 +786,177 @@ try {
         await imaging.close().catch(() => {});
       }
     }
-    console.log(`${backend} steer withdrawn during image preparation passed: it settled as withdrawn after a cancel and after the start, and no request carried it`);
+    // A steer the full queue refuses before it is sent was never accepted:
+    // withdraw() finds nothing to take back, and a steer that uses the id
+    // again meets the full queue, not a repeated id. The queue holds at most
+    // 64 steers while the images are prepared.
+    {
+      const id = "steer-images-full";
+      const imaging = await createFxEngine({
+        ...(testHooks ? { hooks: testHooks } : {}),
+        backend,
+        nativeAddon: addon,
+        ...(wasm ? { wasm } : {}),
+        fetch: imageFetch,
+        apiKey: "steering-key",
+        model: "steering/vision",
+        resizeImage: (image) => image,
+      });
+      try {
+        const firstRequest = imageBodies.length;
+        const turn = imaging.prompt([{ type: "text", text: "look at this" }, { type: "image", data: png, mimeType: "image/png" }]);
+        const queued = Array.from({ length: 64 }, (_, index) => turn.steer(`IMAGES_FULL_QUEUED_${index}`, `steer-images-queued-${index}`));
+        for (const steered of queued) steered.catch(() => {});
+        const refused = turn.steer("IMAGES_FULL_REFUSED", id);
+        refused.catch(() => {});
+        const refusedWithdrawal = turn.withdraw(id);
+        const again = turn.steer("IMAGES_FULL_AGAIN", id);
+        again.catch(() => {});
+        // Nothing reaches the model: each queued steer is withdrawn.
+        const withdrawals = queued.map((steered) => turn.withdraw(steered.id));
+        const repeated = turn.steer("IMAGES_FULL_REPEATED", queued[0].id);
+        repeated.catch(() => {});
+        for await (const _event of turn) {}
+        assert.equal((await turn.result).stopReason, "end_turn", "the turn with a refused steer goes on");
+        await assert.rejects(refused, /steering queue is full/, "the full queue refuses the steer");
+        assert.equal(await refusedWithdrawal, "already_placed", "withdraw() finds no refused steer to take back");
+        await assert.rejects(again, /steering queue is full/, "a steer that uses the refused id again meets the full queue, not a repeated id");
+        assert.deepEqual(await Promise.all(withdrawals), queued.map(() => "withdrawn"), "each queued steer is withdrawn");
+        await assert.rejects(repeated, /Invalid or repeated input id/, "a withdrawn steer still holds its id in the turn");
+        assert.ok(imageBodies.slice(firstRequest).every((body) => !body.includes("IMAGES_FULL_")), "no request carries a steer");
+      } finally {
+        await imaging.close().catch(() => {});
+      }
+    }
+    // The preparation fails: the turn fails with resizeImage's error, the
+    // withdrawn steer still settles as withdrawn, and no request goes out.
+    {
+      const label = "withdrawn while the images are prepared, then the preparation failed";
+      const id = "steer-images-fails";
+      const imaging = await createFxEngine({
+        ...(testHooks ? { hooks: testHooks } : {}),
+        backend,
+        nativeAddon: addon,
+        ...(wasm ? { wasm } : {}),
+        fetch: imageFetch,
+        apiKey: "steering-key",
+        model: "steering/vision",
+        resizeImage: () => { throw new Error("RESIZE_FAILED_ON_PURPOSE"); },
+      });
+      try {
+        const firstRequest = imageBodies.length;
+        const turn = imaging.prompt([{ type: "text", text: "look at this" }, { type: "image", data: png, mimeType: "image/png" }]);
+        const steered = turn.steer("WITHDRAWN_DURING_IMAGES_FAILS", id);
+        steered.catch(() => {});
+        const withdrawal = turn.withdraw(id);
+        try { for await (const _event of turn) {} } catch {}
+        await assert.rejects(turn.result, /RESIZE_FAILED_ON_PURPOSE/, `the turn fails with resizeImage's error (${label})`);
+        assert.equal(await withdrawal, "withdrawn", `the model never saw the steer (${label})`);
+        assert.deepEqual(await steered, { id, withdrawn: true }, `the steer settles as withdrawn (${label})`);
+        assert.equal(imageBodies.length - firstRequest, 0, `no request goes out (${label})`);
+      } finally {
+        await imaging.close().catch(() => {});
+      }
+    }
+    console.log(`${backend} steer withdrawn during image preparation passed: it settled as withdrawn after a cancel, after the start, and after resizeImage failed, and no request carried it; a steer the full queue refused held no id`);
   }
+
+  // A queued follow-up settles when no turn can start for it. A short wait
+  // shows one that never settles.
+  const settledWithin = async (promise, label) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise.then((value) => ({ value }), (error) => ({ error })),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} never settled`)), 3000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // The journal fails to store the end of the turn a follow-up waits for. No
+  // turn starts after a failed append, so the follow-up fails with that
+  // failure, and no request carries it.
+  {
+    const label = "a follow-up queued behind a turn whose end the journal failed to store";
+    const text = "QUEUED_BEHIND_FAILED_JOURNAL";
+    const stored = [];
+    let agent;
+    let followed;
+    agent = await createFxEngine({
+      ...toolOptions([
+        { name: "hold", async execute() { followed = agent.followUp(text); followed.catch(() => {}); followed.accepted.catch(() => {}); return "HELD"; } },
+      ]),
+      persistence: {
+        async load() { return { journal: [] }; },
+        async append({ data }) {
+          const events = JSON.parse(new TextDecoder().decode(data)).events;
+          if (events.some((event) => event.type === "turn_committed")) throw new Error("the store refused the turn's end");
+          stored.push(...events);
+          return { cursor: String(stored.length) };
+        },
+      },
+    });
+    try {
+      const firstRequest = toolBodies.length;
+      const turn = agent.prompt("WITHDRAW_FIRST please");
+      try { for await (const _event of turn) {} } catch {}
+      await assert.rejects(turn.result, /libfx journal append failed/, `the turn fails with the journal's failure (${label})`);
+      const settled = await settledWithin(followed, `the follow-up (${label})`);
+      assert.match(String(settled.error?.message), /libfx journal append failed/, `the follow-up fails with the journal's failure (${label})`);
+      assert.ok(toolBodies.slice(firstRequest).every((body) => !body.includes(text)), `no request carries the follow-up (${label})`);
+    } finally {
+      await agent.close().catch(() => {});
+    }
+  }
+  console.log(`${backend} follow-up behind a failed journal write passed: it failed with the journal's failure and never ran`);
+
+  // close() while a turn runs and a follow-up waits for it: close begins
+  // before the turn ends, so the follow-up never starts, no request carries
+  // it, and it fails with the close's error.
+  {
+    const label = "a follow-up queued when close() began";
+    const text = "QUEUED_WHEN_CLOSE_BEGAN";
+    const lateText = "ASKED_AFTER_CLOSE_BEGAN";
+    let agent;
+    let followed;
+    let late;
+    let closed;
+    agent = await createFxEngine(toolOptions([
+      {
+        name: "hold",
+        async execute() {
+          followed = agent.followUp(text);
+          followed.catch(() => {});
+          followed.accepted.catch(() => {});
+          closed = agent.close();
+          // The turn has not ended yet, but close began.
+          late = agent.followUp(lateText);
+          late.catch(() => {});
+          return "HELD";
+        },
+      },
+    ]));
+    try {
+      const firstRequest = toolBodies.length;
+      const turn = agent.prompt("WITHDRAW_FIRST please");
+      try { for await (const _event of turn) {} } catch {}
+      await turn.result.catch(() => {});
+      assert.ok(!("error" in await settledWithin(closed, `close (${label})`)), `close ends cleanly (${label})`);
+      const carried = toolBodies.slice(firstRequest).filter((body) => body.includes(text) || body.includes(lateText));
+      assert.equal(carried.length, 0, `no request carries either follow-up (${label})`);
+      const settled = await settledWithin(followed, `the follow-up (${label})`);
+      assert.match(String(settled.error?.message), /fx agent closed before the follow-up ran/, `the follow-up fails with the close's error (${label})`);
+      const accepted = await settledWithin(followed.accepted, `the follow-up's acceptance (${label})`);
+      assert.match(String(accepted.error?.message), /fx agent closed before the follow-up ran/, `the follow-up's acceptance fails with the close's error (${label})`);
+      const refused = await settledWithin(late, `the follow-up asked for after close began (${label})`);
+      assert.match(String(refused.error?.message), /fx agent is closed/, `a follow-up asked for after close began fails at once (${label})`);
+    } finally {
+      await agent.close().catch(() => {});
+    }
+  }
+  console.log(`${backend} follow-up queued when close began passed: it never started, no request carried it, and it failed with the close's error`);
 } finally {
   toolServer.closeAllConnections();
   await new Promise((resolveClose) => toolServer.close(resolveClose));

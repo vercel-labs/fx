@@ -2609,6 +2609,93 @@ tmuxTest("/provider during a content-filter wait puts the prompt back and sends 
   await switchToCodexAndSendAgain(prompt, 4);
 }, TIMEOUT * 2);
 
+const GATEWAY_NO_CREDIT = () => new Response(GATEWAY_NO_CREDIT_BODY, { status: 402, headers: { "content-type": "application/json" } });
+
+/// Starts fx on the Gateway with a saved Codex login and two instances, and
+/// moves to the second, whose requests the Gateway answers with `failures`.
+async function startSecondInstanceForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
+  home = mkdtempSync(join(tmpdir(), prefix));
+  stderrPath = join(home, "stderr.log");
+  gateway = startFakeGateway(failures);
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededChatGptLogin(home);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+    provider: "gateway",
+    models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+  }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, FX_TEST_INSTANCES: "2" });
+  await session.waitForText("fx 1/2", TIMEOUT);
+  // Ctrl+X lists the open instances; the second is below the first.
+  await session.sendKeys("C-x");
+  await session.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+  await session.sendKeys("Down");
+  await session.sendKeys("Enter");
+  await session.waitForText("fx 2/2", TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+}
+
+/// Picks "Switch provider", the third choice, on the out-of-credits question.
+async function chooseSwitchProviderForCredits(): Promise<void> {
+  const pane = await session!.waitForText("Out of credits. What should fx do?", TIMEOUT);
+  expect(pane).toContain("Switch provider");
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Down");
+  await session!.sendKeys("Enter");
+}
+
+tmuxTest("out of credits in a second instance offers a switch that ends the wait and sends the prompt on Codex alone", async () => {
+  await startSecondInstanceForProviderSwitch("fx-provider-no-credit-2of2-", [GATEWAY_NO_CREDIT]);
+  const prompt = "Second instance answers on Codex.";
+  await session!.sendText(prompt);
+  await chooseSwitchProviderForCredits();
+  await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("out of credits after a /fork made inside a second instance offers a switch that ends the wait and sends the prompt on Codex alone", async () => {
+  const done = (text: string) => () => fakeGatewayFinalText(text);
+  await startSecondInstanceForProviderSwitch("fx-provider-no-credit-fork-", [done("FORK_ONE_DONE"), done("FORK_TWO_DONE"), done("FORK_THREE_DONE"), GATEWAY_NO_CREDIT]);
+  for (const [prompt, answer] of [["Fork prompt one.", "FORK_ONE_DONE"], ["Fork prompt two.", "FORK_TWO_DONE"], ["Fork prompt three.", "FORK_THREE_DONE"]] as const) {
+    await session!.sendText(prompt);
+    await session!.waitForText(answer, TIMEOUT);
+    await session!.waitForComposer(TIMEOUT);
+  }
+  // Fork before the second prompt, which comes back to the composer.
+  await session!.sendText("/fork");
+  await session!.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+  await session!.sendKeys("Up");
+  await session!.sendKeys("Up");
+  await session!.sendKeys("Enter");
+  const prompt = "Fork prompt two.";
+  await session!.waitForPane((pane) => composerContains(pane, prompt) && !pane.includes("enter fork"), TIMEOUT);
+  await session!.sendKeys("Enter");
+  await chooseSwitchProviderForCredits();
+  await switchToCodexAndSendAgain(prompt, 4);
+}, TIMEOUT * 3);
+
+tmuxTest("Enter on an empty composer still resends a content-filter wait", async () => {
+  const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+  await startWaitingForProviderSwitch("fx-filter-enter-", [blocked, blocked, blocked, blocked, () => fakeGatewayFinalText("FILTER_ANSWERED_AFTER_ENTER")]);
+  await session!.sendText("Enter resends after the filter.");
+  await session!.waitForText("rephrase", TIMEOUT);
+  await session!.sendKeys("Enter");
+  await session!.waitForText("FILTER_ANSWERED_AFTER_ENTER", TIMEOUT);
+  expect(gateway!.requests).toHaveLength(5);
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, TIMEOUT * 2);
+
+tmuxTest("Enter on an empty composer still resends an out-of-credits wait after /provider closes", async () => {
+  await startWaitingForProviderSwitch("fx-credits-enter-", [GATEWAY_NO_CREDIT, () => fakeGatewayFinalText("CREDITS_RESENT_ANSWER")]);
+  await session!.sendText("The credits wait answers on Enter.");
+  await chooseSwitchProviderForCredits();
+  await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+  await session!.sendKeys("Escape");
+  await session!.sendKeys("C-u");
+  await session!.sendKeys("Enter");
+  await session!.waitForText("CREDITS_RESENT_ANSWER", TIMEOUT);
+  expect(gateway!.requests).toHaveLength(2);
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, TIMEOUT * 2);
+
 tmuxTest(
   "unavailable configured credentials remain recoverable in TUI ask and ACP",
   async () => {
@@ -5623,6 +5710,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
 
@@ -5803,6 +5892,8 @@ async function openForkQuestionOverSignInWait(
   }
   await session.sendText("/fork");
   await session.waitForText("enter fork", TIMEOUT);
+  // Up from the row below the newest prompt to that prompt (D119).
+  await session.sendKeys("Up");
   await session.sendKeys("Enter");
   await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
   releaseChild();
@@ -6145,6 +6236,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6252,6 +6345,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6379,6 +6474,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
     releaseChild();
@@ -6538,6 +6635,8 @@ for (const fork of ["gateway-key", "fx-login-signed-out"] as const) for (const m
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/fork");
       await session.waitForText("enter fork", TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await session.sendKeys("Up");
       await session.sendKeys("Enter");
       await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
       releaseChild();
@@ -6702,6 +6801,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     const forked = await session.waitForText("session forked", TIMEOUT);
     expect(forked).not.toContain("fx 2/2");
@@ -8162,6 +8263,75 @@ tmuxTest(
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
+);
+
+tmuxTest(
+  "the API key check reads a model list past the credits cap up to the catalog's 16 MiB and refuses a larger one",
+  async () => {
+    // The key check reads the whole catalog at FX_GATEWAY_BASE_URL's
+    // /coding-agent/v1/models, so it keeps the catalog reader's 16 MiB cap,
+    // not the 1 MiB of a credits answer.
+    const mib = 1024 * 1024;
+    const key = "fxsentinel-key-check-cap";
+    let size = 0;
+    const keyChecks: Array<string | null> = [];
+    const keyServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname !== "/coding-agent/v1/models") return new Response("{}", { status: 404 });
+        keyChecks.push(request.headers.get("authorization"));
+        const head = '{"object":"list","data":[],"pad":"';
+        const tail = '"}';
+        return new Response(head + "x".repeat(size - head.length - tail.length) + tail, {
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    try {
+      for (const [bytes, notice] of [
+        [2 * mib, "Saved the API key to profile file and made it active"],
+        [17 * mib, "Could not verify that API key with AI Gateway. Nothing was stored."],
+      ] as const) {
+        size = bytes;
+        home = mkdtempSync(join(tmpdir(), "fx-tui-key-check-cap-"));
+        stderrPath = join(home, "stderr.log");
+        writeFileSync(stderrPath, "");
+        const tracePath = join(home, "trace.log");
+        gateway = startFakeGateway([]);
+        session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+          FX_GATEWAY_BASE_URL: `http://127.0.0.1:${keyServer.port}`,
+        });
+        await session.waitForComposer(TIMEOUT);
+        const checksBefore = keyChecks.length;
+
+        await session.sendText("/provider vercel api-key new");
+        await session.waitForText("Paste or type a key", TIMEOUT);
+        await session.sendLiteralText(key);
+        await session.sendKeys("Enter");
+        await session.waitForText(notice, TIMEOUT);
+
+        expect(keyChecks.slice(checksBefore)).toEqual([`Bearer ${key}`]);
+        if (bytes > 16 * mib) {
+          expect(readFileSync(tracePath, "utf8")).toContain("api key validation failed err=GatewayJsonResponseTooLarge");
+          expect(existsSync(join(home, ".fx", "api-key"))).toBe(false);
+        } else {
+          expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(key);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session.kill();
+        session = null;
+        gateway.stop();
+        gateway = null;
+        rmSync(home, { recursive: true, force: true });
+        home = null;
+      }
+    } finally {
+      keyServer.stop(true);
+    }
+  },
+  90_000,
 );
 
 /** A model-list request that waits, once armed, until the test releases it. */

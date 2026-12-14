@@ -6554,32 +6554,50 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
     };
   }
 
+  /// fx started with an unknown FX_THEME on a `width`x`height` pane, then a
+  /// twenty-row reply: the full scrollback holds the banner, the theme
+  /// notice, and every reply row once.
+  async function expectUnknownThemeStartKeepsEveryRow(width: number, height: number) {
+    const rows = Array.from({ length: 20 }, (_, i) => `reply-row-${String(i + 1).padStart(2, "0")}`);
+    const gateway = startFakeGateway([fakeGatewayFinalText(rows.join("\n\n"))]);
+    gateways.push(gateway);
+    session = await createResizeSession({
+      cmd: shellQuote(FX_BIN),
+      env: { ...shortTerminalEnv(gateway), FX_THEME: "nope" },
+      width,
+      height,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Reply with twenty rows.");
+    await waitForJoinedCount(session, rows[rows.length - 1]!, 1);
+    await session.waitForComposer(TIMEOUT);
+    const joined = joinedRows(await session.captureFullScrollback());
+    expect(count(joined, "Run /help for commands")).toBe(1);
+    expect(count(
+      joined,
+      "FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    )).toBe(1);
+    for (const row of rows) expect(count(joined, row)).toBe(1);
+  }
+
   test(
     "a start on a 60x5 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
     async () => {
       // The banner and the notice are taller than the 1-row transcript area
       // at the first frame, so its view starts below them; they are owed and
       // written later, never counted as in scrollback unwritten (FXC-4058).
-      const rows = Array.from({ length: 20 }, (_, i) => `reply-row-${String(i + 1).padStart(2, "0")}`);
-      const gateway = startFakeGateway([fakeGatewayFinalText(rows.join("\n\n"))]);
-      gateways.push(gateway);
-      session = await createResizeSession({
-        cmd: shellQuote(FX_BIN),
-        env: { ...shortTerminalEnv(gateway), FX_THEME: "nope" },
-        width: 60,
-        height: 5,
-      });
-      await session.waitForComposer(TIMEOUT);
-      await session.sendText("Reply with twenty rows.");
-      await waitForJoinedCount(session, rows[rows.length - 1]!, 1);
-      await session.waitForComposer(TIMEOUT);
-      const joined = joinedRows(await session.captureFullScrollback());
-      expect(count(joined, "Run /help for commands")).toBe(1);
-      expect(count(
-        joined,
-        "FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
-      )).toBe(1);
-      for (const row of rows) expect(count(joined, row)).toBe(1);
+      await expectUnknownThemeStartKeepsEveryRow(60, 5);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "a start on a 40x7 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
+    async () => {
+      // The first frame pins the banner above the notice's last row, rows
+      // that do not follow each other; the next frame wrote that row into
+      // scrollback in place of the notice's first row (FXC-4206).
+      await expectUnknownThemeStartKeepsEveryRow(40, 7);
     },
     TIMEOUT * 3,
   );
