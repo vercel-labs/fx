@@ -12619,6 +12619,50 @@ test "processQueuedPrompt replaces scheduled retry after provider pre-admission 
     try std.testing.expectEqual(@as(usize, 0), hooks.route_recovery_clear_count);
 }
 
+test "a request fx itself could not send keeps the turn, says why, and goes out once the person answers" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+        .{ .content = "SENT_AFTER_ANSWER" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    // The turn did not end on the error: it asked, then the same turn sent
+    // the request and finished with the reply.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
+    try std.testing.expectEqualStrings("SENT_AFTER_ANSWER", hooks.finish_assistant_text.?);
+    try expectModuleStatus(&hooks, 0, .need_user, "Not sent: test provider serialization failed · Enter to send again, ↑ to edit, Esc to stop");
+}
+
+test "a request fx itself could not send still ends the turn where nobody can answer" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try std.testing.expectError(
+        error.TestProviderSerializationFailed,
+        runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()),
+    );
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+}
+
 test "processQueuedPrompt clears the waiting status when the retrying status cannot be published" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -17074,7 +17118,9 @@ test "processQueuedPrompt trace records history shape returned tool calls and wa
         .assistant = @constCast("I was about to write it."),
         .tool_call = prior_call,
     } }};
-    const calls = [_]ToolCall{toolCall("call_1", "write_file", "{\"path\":\"secret.txt\",\"content\":\"super secret file contents\",\"metadata\":{\"token\":\"abc123\"}}")};
+    // write_file refuses a field it does not take unless it is null, and
+    // debug_trace.zig's own tests cover a nested value's redaction.
+    const calls = [_]ToolCall{toolCall("call_1", "write_file", "{\"path\":\"secret.txt\",\"content\":\"super secret file contents\",\"metadata\":null}")};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &calls, .finish_reason = .tool_calls },
         .{ .content = "Done" },
@@ -17108,10 +17154,8 @@ test "processQueuedPrompt trace records history shape returned tool calls and wa
     try std.testing.expect(std.mem.find(u8, trace, "\"path\"") == null);
     try std.testing.expect(std.mem.find(u8, trace, "\"content\"") == null);
     try std.testing.expect(std.mem.find(u8, trace, "\"metadata\"") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "\"token\"") == null);
     try std.testing.expect(std.mem.find(u8, trace, "super secret file contents") == null);
     try std.testing.expect(std.mem.find(u8, trace, "secret.txt") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "abc123") == null);
 }
 
 test "processQueuedPrompt assigns trace lineage to subagent runs" {
