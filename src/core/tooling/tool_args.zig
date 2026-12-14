@@ -252,7 +252,7 @@ pub const ArgsDecoder = struct {
     }
 };
 
-fn isOneOf(name: []const u8, names: []const []const u8) bool {
+pub fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }

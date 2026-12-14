@@ -3333,6 +3333,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
         .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
+        .sync_session_log = if (ctx.v2 != null) SessionCallbacks.syncWritten else null,
         .turn_cancel = if (ctx.v2 != null) ctx.turnCancel() else null,
         .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
@@ -6861,7 +6862,7 @@ fn testProcessQueuedPromptRepeatsSkillDiagnostic(agent: *agent_runtime.Agent, de
     try std.testing.expectEqual(@as(usize, 0), cfg.context_limits.skill_catalog_bytes.effectiveBytes());
     const diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/tmp/bad-skill/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     }};
@@ -7067,7 +7068,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
         .name = name,
         .description = description,
         .path = path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     };
 
     const diagnostics = try alloc.alloc(skill_runtime.SkillDiagnostic, 1);
@@ -7076,7 +7077,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
     errdefer alloc.free(diagnostic_path);
     diagnostics[0] = .{
         .path = diagnostic_path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     };

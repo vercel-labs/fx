@@ -22,6 +22,10 @@ pub const Input = struct {
     }
 };
 
+/// The fields install_skill takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "source", "skill" };
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -32,6 +36,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     if (parsed.value != .object) {
         return .{ .failure = try ctx.allocator.dupe(u8, "install_skill arguments must be an object") };
     }
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "install_skill" };
+    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
 
     const source_value = parsed.value.object.get("source") orelse {
         return .{ .failure = try ctx.allocator.dupe(u8, "install_skill field \"source\" is required") };

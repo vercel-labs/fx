@@ -76,8 +76,6 @@ pub const KnownWait = enum {
     /// N906: a close stops the commands, awaits their stops, and joins their
     /// threads (`stopAllAndJoin`). Bounded since #5433.
     command_threads_stop,
-    /// N908: a cancelled sign-in joins its poll thread.
-    sign_in_cancel_join,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
     /// N964, macOS only: a Keychain read, write, or delete runs a `security`

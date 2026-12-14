@@ -8,6 +8,7 @@ const execution_memory = @import("execution_memory.zig");
 const lifecycle_runtime = @import("lifecycle.zig");
 const telemetry = @import("telemetry.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
 
 const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
@@ -42,6 +43,8 @@ pub const TurnFinalizationGuard = struct {
     lifecycle: LifecycleContext,
     state: State = .open,
     outcome: ?types.TurnPresentationOutcome = null,
+    /// A monitor's event opened the turn (`noteOpeningPrompt`).
+    opened_by_monitor: bool = false,
     /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
     /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
     ended_by_user: bool = false,
@@ -93,6 +96,12 @@ pub const TurnFinalizationGuard = struct {
     pub fn showWaitingRows(self: *TurnFinalizationGuard) void {
         const rows = self.waiting_rows orelse return;
         rows.show(rows.ctx);
+    }
+
+    /// Notes whether a monitor's event opened the turn, from the prompt
+    /// that begins it.
+    pub fn noteOpeningPrompt(self: *TurnFinalizationGuard, job: QueuedPrompt) void {
+        self.opened_by_monitor = isMonitorEvent(job.author, job.prompt);
     }
 
     pub fn init(
@@ -307,6 +316,7 @@ pub const TurnFinalizationGuard = struct {
             .turn_id = self.turn_id,
             .outcome = outcome,
             .provider_disposition = settled,
+            .opened_by_monitor = self.opened_by_monitor,
         });
 
         if (finished_prompt) |finished| {
@@ -321,6 +331,22 @@ pub const TurnFinalizationGuard = struct {
         }
     }
 };
+
+/// A monitor's event reaches the agent as another agent's message in a
+/// monitor's frame, which fx writes itself.
+fn isMonitorEvent(author: types.MessageAuthor, prompt: []const u8) bool {
+    return author == .child and agent_frame.monitorHeaderLen(prompt) != null;
+}
+
+test "only a message in a monitor's frame from fx counts as a monitor's event" {
+    const event = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n";
+    try std.testing.expect(isMonitorEvent(.child, event));
+    try std.testing.expect(isMonitorEvent(.child, agent_frame.legacy_monitor_header ++ "{}\n"));
+    // The person typing the frame's words is still the person.
+    try std.testing.expect(!isMonitorEvent(.user, event));
+    try std.testing.expect(!isMonitorEvent(.child, agent_frame.message_header ++ "{}\n"));
+    try std.testing.expect(!isMonitorEvent(.parent, event));
+}
 
 /// What a finish tells its host about the turn's place in the history. A
 /// disposition the caller passed stays. A failed finish that carries a
