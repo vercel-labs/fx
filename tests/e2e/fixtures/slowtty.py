@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs a program on a terminal that answers late.
 
-Usage: slowtty.py [--delay-ms N] [--answers-only] [--burst HEX] [--type-after OUT_HEX IN_HEX] [--log PATH] -- PROGRAM [ARG...]
+Usage: slowtty.py [--delay-ms N] [--answers-only] [--drop-cursor-answers] [--burst HEX] [--type-after OUT_HEX IN_HEX] [--log PATH] -- PROGRAM [ARG...]
 
 The program gets a pseudo-terminal of its own, the size of this one. What it
 writes reaches this terminal at once. Every byte this terminal sends, the
@@ -10,8 +10,12 @@ program N milliseconds (600 by default) after it arrived, in order, as on a
 terminal that is slow to answer. The relay ends when the program ends, with
 its exit status.
 
---answers-only: only this terminal's cursor position reports are late; every
-other byte, such as a key or a paste, reaches the program at once.
+--answers-only: only this terminal's reports are late, in the order it sent
+them, as a terminal answers its queries in order: cursor position, device
+attributes, color, and mode reports. Every other byte, such as a key or a
+paste, reaches the program at once.
+--drop-cursor-answers: this terminal never answers a cursor position query,
+but answers every other query.
 --burst HEX: holds every byte this terminal sends until it answers a device
 attributes query, then sends the bytes HEX stands for and every held byte in
 one write, as a slow link delivers what a person typed together with the
@@ -37,14 +41,21 @@ import time
 import tty
 
 
-USAGE = "usage: slowtty.py [--delay-ms N] [--answers-only] [--burst HEX] [--type-after OUT_HEX IN_HEX] [--log PATH] -- PROGRAM [ARG...]"
+USAGE = "usage: slowtty.py [--delay-ms N] [--answers-only] [--drop-cursor-answers] [--burst HEX] [--type-after OUT_HEX IN_HEX] [--log PATH] -- PROGRAM [ARG...]"
 CURSOR_REPORT = re.compile(rb"\x1b\[\d+;\d+R")
+# Every report a terminal sends back to a query: a cursor position, a
+# private-mode report such as device attributes or a color scheme, an OSC
+# reply such as the background color, or a DCS reply.
+TERMINAL_REPORT = re.compile(
+    rb"\x1b\[\d+;\d+R|\x1b\[\?[\d;]*\$?[cnuy]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\"
+)
 DEVICE_ATTRIBUTES_REPORT = re.compile(rb"\x1b\[\?[\d;]*c")
 
 
 def parse_args(argv):
     delay_ms = 600
     answers_only = False
+    drop_cursor_answers = False
     burst = None
     type_after = None
     log_path = None
@@ -55,6 +66,9 @@ def parse_args(argv):
             args = args[2:]
         elif args[0] == "--answers-only":
             answers_only = True
+            args = args[1:]
+        elif args[0] == "--drop-cursor-answers":
+            drop_cursor_answers = True
             args = args[1:]
         elif args[0] == "--burst" and len(args) > 1:
             burst = bytes.fromhex(args[1])
@@ -69,7 +83,7 @@ def parse_args(argv):
             raise SystemExit(USAGE)
     if not args or len(args) < 2:
         raise SystemExit(USAGE)
-    return delay_ms, answers_only, burst, type_after, log_path, args[1:]
+    return delay_ms, answers_only, drop_cursor_answers, burst, type_after, log_path, args[1:]
 
 
 def copy_size(source_fd, target_fd):
@@ -108,10 +122,10 @@ def write_all(fd, data):
 
 
 def split_answers(data):
-    """The bytes of `data` in order, each run marked as a cursor report or not."""
+    """The bytes of `data` in order, each run marked as a terminal report or not."""
     parts = []
     start = 0
-    for match in CURSOR_REPORT.finditer(data):
+    for match in TERMINAL_REPORT.finditer(data):
         if match.start() > start:
             parts.append((False, data[start:match.start()]))
         parts.append((True, match.group()))
@@ -121,7 +135,7 @@ def split_answers(data):
     return parts
 
 
-def relay(delay_ms, answers_only, burst, type_after, log_path, program):
+def relay(delay_ms, answers_only, drop_cursor_answers, burst, type_after, log_path, program):
     stdin = sys.stdin.fileno()
     stdout = sys.stdout.fileno()
     master, slave = pty.openpty()
@@ -179,6 +193,10 @@ def relay(delay_ms, answers_only, burst, type_after, log_path, program):
                     stdin_open = False
                     continue
                 now = time.monotonic()
+                if drop_cursor_answers:
+                    data = CURSOR_REPORT.sub(b"", data)
+                    if not data:
+                        continue
                 if log_path is not None and CURSOR_REPORT.search(data):
                     with open(log_path, "a") as log:
                         log.write("answer\n")
@@ -212,8 +230,8 @@ def relay(delay_ms, answers_only, burst, type_after, log_path, program):
 
 
 def main():
-    delay_ms, answers_only, burst, type_after, log_path, program = parse_args(sys.argv[1:])
-    sys.exit(relay(delay_ms, answers_only, burst, type_after, log_path, program))
+    delay_ms, answers_only, drop_cursor_answers, burst, type_after, log_path, program = parse_args(sys.argv[1:])
+    sys.exit(relay(delay_ms, answers_only, drop_cursor_answers, burst, type_after, log_path, program))
 
 
 if __name__ == "__main__":

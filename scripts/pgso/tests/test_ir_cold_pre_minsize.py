@@ -2803,7 +2803,7 @@ elif cmd == "inspect":
             "ui.transcript.full_transcript_worker.Task.run",
             "ui.full_transcript_screen.appendStoredResultContent",
             "ui.full_transcript_screen.CommandByteReader.next",
-            "core.session.command_replay_store.Reader.nextByte",
+            "core.session.command_replay_store.Reader.peekRun",
             "ui.render_engine.assistant_wrap.wrapAssistantTextWithBaseGutter",
             "core.shared.text_utils.IncrementalTerminalSafeEncoder.append",
             "core.tooling.command_output_content.CanonicalOutput.append",
