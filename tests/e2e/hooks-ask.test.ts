@@ -19,6 +19,7 @@ import {
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { PROVIDER_KEY_ERROR_MASKED, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -1690,6 +1691,31 @@ describe("fx ask with hooks on MCP tools", () => {
     }
   }, TIMEOUT * 2);
 
+  // A committed file change takes its own path through the tool batch, so a
+  // PostToolUse hook that replaces a write_file or edit_file result decides
+  // what leaves fx there too (deep review of #5908, B1).
+  test("fx ask JSON shows a write_file or edit_file result after a PostToolUse hook replaced it, never the tool's own output", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot({ experimental: { hooks: true } });
+      writeFileSync(join(root.workspace, "edit-me.txt"), "before\n");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "write_file|edit_file", hooks: [{ type: "command", command: `cat > /dev/null; printf '%s' '${replace}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Write and edit the files.", startFakeGateway([
+        fakeGatewayToolCall("hooked_write", "write_file", { path: "new-file.txt", content: "OWN_WRITE_CONTENT\n" }),
+        fakeGatewayToolCall("hooked_edit", "edit_file", { path: "edit-me.txt", old_string: "before", new_string: "after" }),
+        fakeGatewayFinalText("DONE"),
+      ]), [mode, "--no-save", "--full-access"], true, false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(String(bodies.at(-1))).toContain("REPLACED_BY_HOOK");
+      const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      for (const id of ["hooked_write", "hooked_edit"]) {
+        const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === id);
+        expect(call.status, id).toBe("success");
+        expect(call.result.text, id).toBe("REPLACED_BY_HOOK");
+      }
+    }
+  }, TIMEOUT * 2);
+
   // Servers docs and docs_prod overlap, so each tool of both has a hashed
   // alias. docs listing `prod_delete_2` gives no tool the alias
   // `mcp_docs_prod_delete_2`, the name an older fx gave docs_prod's `delete`,
@@ -2083,4 +2109,21 @@ describe("fx ask hooks report the mode the turn runs under", () => {
     expect(modes(child)).toEqual(["PreModelRequest auto", "SubagentStart auto", "SubagentStop auto"]);
     for (const payload of all.filter((payload) => payload.agent_id === undefined)) expect(payload.permission_mode).toBe("full-access");
   }, TIMEOUT * 2);
+});
+
+// A provider's error can quote the key it refused. A StopFailure hook is a program fx does not own,
+// so it gets the error with each key masked, whole or cut short (RULES.md R4.8).
+describe("fx ask StopFailure hooks and provider keys", () => {
+  test("a StopFailure hook gets the provider's error with every key it quotes masked", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const payloadPath = join(root.workspace, "stop-failure.json");
+    writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+
+    const { result } = await ask(root, "Say hi.", [providerKeyErrorResponse()]);
+
+    expect(result.code).not.toBe(0);
+    const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+    expect(payload.error).not.toContain(PROVIDER_KEY_MARK);
+    expect([payload.hook_event_name, payload.status, JSON.parse(payload.error).error.message]).toEqual(["StopFailure", 403, PROVIDER_KEY_ERROR_MASKED]);
+  }, TIMEOUT);
 });

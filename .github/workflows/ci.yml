@@ -217,6 +217,9 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check live steering boundary
+        run: ./scripts/check-live-steering-boundary.sh
+
       - name: Check child environment boundary
         run: ./scripts/check-child-env-boundary.sh
 
@@ -324,7 +327,7 @@ jobs:
           python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -418,6 +421,9 @@ jobs:
 
       - name: Model-check the compaction row's number
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+
+      - name: Model-check live steering and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
@@ -446,6 +452,9 @@ jobs:
 
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
+
+      - name: Walk the live steering module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -2005,6 +2014,7 @@ jobs:
             scripts/check-image-fit-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
+            scripts/check-live-steering-boundary.sh
             scripts/check-mods-store-boundary.sh
             scripts/check-process-door-boundary.sh
             scripts/check-provider-versions.sh
@@ -2024,6 +2034,7 @@ jobs:
             scripts/check-unused-imports.sh
             scripts/check-worker-wait-boundary.sh
             scripts/ci-diff-base.sh
+            scripts/clean-git.sh
             scripts/delete-older-caches.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
@@ -2046,6 +2057,7 @@ jobs:
             tests/tla/configured_provider/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
             tests/tla/mods/check.sh

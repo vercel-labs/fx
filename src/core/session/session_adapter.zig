@@ -54,6 +54,8 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
+const experiments = @import("../config/experiments.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -2199,14 +2201,16 @@ fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
 /// A moved name's key: a folder of a few bytes and a handle of at most 160.
 const movedKeyMax = 256;
 
-/// Whether the session `fx -c` opens in `workspace` left a request that a
-/// crash, a closed window, or an upgrade's restart stopped, the one its
-/// resume finds (`readStoppedTurn`, as `Session.interruptedRequest` reads
-/// it). A session another fx has open is working, not interrupted. Reads the
-/// index, the session's lock, and its log tail, and writes nothing. A log it
-/// cannot read points at nothing.
+/// Whether the session `fx -c` opens in `workspace`, when fx worked in it
+/// lately, left a request that a crash, a closed window, or an upgrade's
+/// restart stopped, the one its resume finds (`readStoppedTurn`, as
+/// `Session.interruptedRequest` reads it). A session another fx has open is
+/// working, not interrupted. Plain fx runs it at every start, so it reads
+/// only the index's newest entries (`Manager.lastOpenedRecently`), the
+/// session's lock, and its log tail, and writes nothing. A log it cannot
+/// read points at nothing.
 pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8) bool {
-    const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
+    const id = (store.manager.lastOpenedRecently(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
     if (store.manager.isBusy(id) catch true) return false;
     const found = readStoppedTurn(.{ .store = store, .id = id }) catch |err| {
@@ -2477,6 +2481,11 @@ pub const Session = struct {
     /// The session's token totals as its newest `set usage` holds them
     /// (D92), read from the log on the first reply this process records.
     usage: ?types.Usage = null,
+    /// What each provider billed the session, as that value's providers
+    /// record holds it (D121): a ledger, or a newer fx's record kept as it
+    /// is. Read with `usage` while `experimental.provider_usage` is on;
+    /// owned, with a foreign record's text.
+    providers: ?*session_usage.Saved = null,
     /// Next accepted-input id candidate on this session handle.
     next_input_id: u64 = 1,
     /// Highest log seq known on this session, guarded by `host.write_lock`.
@@ -2835,6 +2844,23 @@ pub const Session = struct {
         return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir, self.id() });
     }
 
+    /// Where the input box's unsent text for this session is kept: the
+    /// session's own folder once it is on disk, and before that a folder for
+    /// the next session of `workspace`, `~/.fx/drafts/<hash>`, which only
+    /// this profile's owner can enter. Caller owns it.
+    pub fn draftFolder(self: *const Session, alloc: Allocator, workspace: []const u8) ![]u8 {
+        if (self.saved()) return self.folderPath(alloc);
+        var name_buf: [16]u8 = undefined;
+        const name = std.mem.print(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
+        return profile_paths.rootPath(alloc, self.store.home, &.{ "drafts", name });
+    }
+
+    /// Which folder `draftFolder` names: it changes with the session, and
+    /// once the session reaches the disk.
+    pub fn draftKey(self: *const Session) u64 {
+        return std.hash.Wyhash.hash(@intFromBool(self.saved()), self.id());
+    }
+
     /// Closes the session and frees the adapter. Every child thread of this
     /// session must have joined (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
     /// A copy of its capability that a background reader still holds keeps
@@ -2934,6 +2960,10 @@ pub const Session = struct {
         if (self.language) |value| alloc.free(value);
         if (self.instructions) |value| alloc.free(value);
         if (self.first_title) |value| alloc.free(value);
+        if (self.providers) |record| {
+            if (record.* == .foreign) alloc.free(record.foreign);
+            alloc.destroy(record);
+        }
         alloc.free(self.files_path);
         alloc.destroy(self);
     }
@@ -4034,6 +4064,13 @@ pub const Session = struct {
         const trim = if (chain_first) self.continuation.?.trim else self.trim;
         if (trim.turn != kept) return .{ .keep_from_turn = kept };
         return .{ .keep_from_turn = kept, .keep_tool_steps = trim.tool_steps, .keep_steering = trim.steering };
+    }
+
+    /// Returns once every line written so far is on disk, before the turn's
+    /// next request leaves fx (`AgentRuntimeDeps.sync_session_log`).
+    pub fn syncWritten(self: *Session) !void {
+        if (comptime !durable_sessions_enabled) return;
+        try self.handle.syncWritten();
     }
 
     /// Saves `status` in the open turn as a `model_recovery` item. With no
@@ -5277,9 +5314,37 @@ pub const Session = struct {
 
     /// Adds one model reply's provider usage to the session's totals and
     /// writes them as `set usage`, so a run that is killed or times out
-    /// keeps the usage of every reply it received (D92). A reply with no
-    /// counts writes nothing.
-    pub fn recordUsage(self: *Session, reply: types.Usage) !void {
+    /// keeps the usage of every reply it received (D92). With
+    /// `experimental.provider_usage` on, the same value also keeps the
+    /// request under its provider and billing mode (D121): a request the
+    /// session already counts, by its id, replaces its evidence and adds
+    /// nothing to the totals. A reply with no counts and no request writes
+    /// nothing.
+    pub fn recordUsage(self: *Session, reply: session_usage.Reply) !void {
+        if (!experiments.on(.provider_usage)) return self.recordTotals(reply.usage);
+        if (reply.source == null and std.meta.eql(reply.usage, types.Usage{})) return;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var total = self.usage orelse try self.savedUsage(sa);
+        const kept = self.providers orelse try self.savedProviders(sa);
+        // Changed on a copy, so a failed write leaves the record as saved.
+        const next = try sa.create(session_usage.Saved);
+        next.* = kept.*;
+        if (session_usage.recordReply(&total, next, reply) == .unattributed) if (reply.source) |from| {
+            debug_trace.logf("session", "event=provider_usage_unattributed session={s} provider_bytes={d} record={s}", .{ self.id(), from.provider.len, @tagName(next.*) });
+        };
+        const value = try session_usage.encode(sa, total, next);
+        _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
+        self.usage = total;
+        kept.* = next.*;
+    }
+
+    /// `recordUsage` while `experimental.provider_usage` is off: the D92
+    /// totals alone, as fx wrote them before D121.
+    fn recordTotals(self: *Session, reply: types.Usage) !void {
         if (std.meta.eql(reply, types.Usage{})) return;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -5291,6 +5356,27 @@ pub const Session = struct {
         const value = try std.json.Stringify.valueAlloc(sa, total, .{});
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
+    }
+
+    /// The providers record the log's newest `set usage` holds, now owned
+    /// by the session. A value with none starts an empty ledger, so the
+    /// totals it already holds stay unattributed (D121).
+    fn savedProviders(self: *Session, sa: Allocator) !*session_usage.Saved {
+        const raw = (try self.handle.state(sa)).usage;
+        var read: session_usage.Saved = if (raw) |value| try session_usage.decode(sa, value) else .absent;
+        const owned = try self.alloc.create(session_usage.Saved);
+        errdefer self.alloc.destroy(owned);
+        switch (read) {
+            .absent => read = .{ .ledger = .{} },
+            .ledger => {},
+            .foreign => |text| {
+                debug_trace.logf("session", "event=provider_usage_foreign session={s} bytes={d}", .{ self.id(), text.len });
+                read = .{ .foreign = try self.alloc.dupe(u8, text) };
+            },
+        }
+        owned.* = read;
+        self.providers = owned;
+        return owned;
     }
 
     /// The totals the log's newest `set usage` holds. A value written
@@ -12284,6 +12370,105 @@ test "a session's usage, compaction and map values read as fx writes them" {
     try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "[]"));
 }
 
+/// The providers record the session's newest `set usage` holds, read into
+/// `arena`, and its D92 totals.
+fn savedProviderUsage(s: *Session, arena: Allocator) !struct { totals: types.Usage, saved: session_usage.Saved } {
+    const raw = (try s.handle.state(arena)).usage orelse return error.TestExpectedUsage;
+    return .{ .totals = try decodeUsage(arena, raw), .saved = try session_usage.decode(arena, raw) };
+}
+
+test "a session keeps each provider's requests across a stop and a resume, and the same request again adds nothing (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const gateway: session_usage.Source = .{ .provider = "gateway", .billing = .metered };
+
+    // An fx from before D121 saved totals with no providers record.
+    experiments.forceForTest(.provider_usage, false);
+    defer experiments.forceForTest(.provider_usage, true);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 500, .output_tokens = 50 }, .source = gateway });
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    try testing.expect((try savedProviderUsage(s, a)).saved == .absent);
+    experiments.forceForTest(.provider_usage, true);
+
+    // Two requests of one turn, then the first again, as a duplicate
+    // confirmation brings it, and usage tied to no request.
+    var first = gateway;
+    first.request_id = "gen_1";
+    var second = gateway;
+    second.request_id = "gen_2";
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7, .cache_read_tokens = 80 }, .source = first });
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 50, .output_tokens = 3 }, .source = second });
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7, .cache_read_tokens = 80 }, .source = first });
+    try s.recordUsage(.{ .usage = .{ .cache_read_tokens = 9 } });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // The turn never ends: the process stops here.
+    s.close();
+
+    const resumed = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer resumed.close();
+    const after_stop = try savedProviderUsage(resumed, a);
+    try testing.expectEqual(@as(?u64, 650), after_stop.totals.input_tokens);
+    try testing.expectEqual(@as(?u64, 89), after_stop.totals.cache_read_tokens);
+    const ledger = &after_stop.saved.ledger;
+    try testing.expectEqual(@as(usize, 1), ledger.rows().len);
+    try testing.expectEqual(@as(u32, 2), ledger.total(0).requests);
+    try testing.expectEqual(@as(?u64, 150), ledger.total(0).usage.input_tokens);
+    try testing.expectEqual(@as(?u64, 80), ledger.total(0).usage.cache_read_tokens);
+    try testing.expectEqual(session_usage.CostStatus.unavailable, ledger.total(0).costStatus());
+
+    // The resume replays nothing into the record; a new request counts.
+    try resumed.recordUsage(.{ .usage = .{ .input_tokens = 12_000, .output_tokens = 800 }, .source = .{ .provider = "codex", .billing = .subscription, .request_id = "resp_1" } });
+    const after_resume = try savedProviderUsage(resumed, a);
+    try testing.expectEqual(@as(?u64, 12_650), after_resume.totals.input_tokens);
+    try testing.expectEqual(@as(usize, 2), after_resume.saved.ledger.rows().len);
+    try testing.expectEqual(@as(u32, 2), after_resume.saved.ledger.total(0).requests);
+    try testing.expectEqual(@as(?session_usage.Billing, .subscription), after_resume.saved.ledger.rows()[1].billing);
+    try testing.expectEqual(@as(?u64, 12_000), after_resume.saved.ledger.total(1).usage.input_tokens);
+}
+
+test "with experimental.provider_usage off, a session saves its D92 totals as before" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "test-model".*;
+    experiments.forceForTest(.provider_usage, false);
+    defer experiments.forceForTest(.provider_usage, true);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 3 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 3 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    try testing.expectEqualStrings(
+        "{\"input_tokens\":6,\"output_tokens\":null,\"cache_read_tokens\":null,\"cache_write_tokens\":null,\"reasoning_tokens\":null}",
+        (try s.handle.state(arena.allocator())).usage.?,
+    );
+}
+
+test "a providers record a newer fx saved is kept as it is while the totals go on counting (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    _ = try s.write(&.{.{ .set = .{ .key = .usage, .value = "{\"input_tokens\":4,\"providers\":{\"v\":9,\"rows\":\"new\"}}" } }});
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 1 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    const saved = try savedProviderUsage(s, a);
+    try testing.expectEqual(@as(?u64, 5), saved.totals.input_tokens);
+    try testing.expectEqualStrings("{\"v\":9,\"rows\":\"new\"}", saved.saved.foreign);
+}
+
 test "a saved item's or piece's text reads only from a JSON string" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -13247,6 +13432,43 @@ test "plain fx points at an interrupted turn exactly when a resume finds its req
         defer r.close();
         try testing.expectEqual(case.interrupted, (try r.interruptedRequest()) != null);
     }
+}
+
+test "plain fx's start check reads no other session's log" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const io = io_mod.getIo();
+    const other = try Session.create(testing.allocator, &t.store, "/other", .app, testSeed(&model));
+    try other.commitTurn(assistantTurn("hello", "hi"), types.ConversationLanguage.default());
+    const other_id = try closeForId(other);
+    defer testing.allocator.free(other_id);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    const id = try crashForId(s);
+    defer testing.allocator.free(id);
+
+    // The other session's log moved on since its entry was written, as one
+    // an older fx wrote does: a listing reads that log again and rewrites the
+    // entry, but the check plain fx runs at every start must read only what
+    // it needs, so its cost does not grow with saved sessions (R2.2).
+    const other_log = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{other_id});
+    defer testing.allocator.free(other_log);
+    const log_bytes = try t.tmp.dir.readFileAlloc(io, other_log, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(log_bytes);
+    const grown = try std.mem.concat(testing.allocator, u8, &.{ log_bytes, "{\"torn\":" });
+    defer testing.allocator.free(grown);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = other_log, .data = grown });
+
+    const index_path = ".fx/sessions/v2/index.jsonl";
+    const before = try t.tmp.dir.readFileAlloc(io, index_path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(before);
+    try testing.expect(hasInterruptedTurn(&t.store, testing.allocator, "/w"));
+    try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/other"));
+    const after = try t.tmp.dir.readFileAlloc(io, index_path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
 }
 
 test "a cleared record leaves the turn resumable without one" {
