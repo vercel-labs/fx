@@ -2978,13 +2978,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
         // B is asked while main is on screen.
         releaseB();
-        await waitForCondition(() => childCalls >= 2 && traceText().includes("approval_requested"), 15_000);
+        expect(await waitForCondition(() => childCalls >= 2 && traceText().includes("approval_requested"), 15_000)).toBe(true);
         await showAgent(session, "writer");
         const pane = await session.waitForPane((p) => p.includes("SAMEIDB_"), 15_000);
         expect(pane).toContain("touch same-id-b-marker");
 
         await session.sendKeys("Enter");
-        await waitForCondition(() => existsSync(join(workspace, "same-id-b-marker")), 15_000);
+        expect(await waitForCondition(() => existsSync(join(workspace, "same-id-b-marker")), 15_000)).toBe(true);
         expect(existsSync(join(workspace, "same-id-a-marker"))).toBe(false);
       }, (home) => {
         writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask" }));
