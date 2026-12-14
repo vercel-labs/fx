@@ -147,6 +147,7 @@ const subagent_reports = @import("core/subagent/reports.zig");
 const agent_frame = @import("core/shared/agent_frame.zig");
 const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
+const toolbox = @import("core/tooling/toolbox.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
 const experiments = @import("core/config/experiments.zig");
@@ -392,13 +393,13 @@ test "skill submit snapshot keeps display spans exact while agent bindings dedup
             .raw_start = "raw $review then ".len,
             .raw_end = "raw $review then $review".len,
             .name = "review",
-            .path = "/tmp/.codex/skills/review",
+            .path = "/tmp/.agents/skills/review",
         },
         .{
             .raw_start = "raw $review then $review and ".len,
             .raw_end = "raw $review then $review and $review".len,
             .name = "review",
-            .path = "/tmp/.codex/skills/review",
+            .path = "/tmp/.agents/skills/review",
         },
     };
 
@@ -1389,12 +1390,20 @@ const App = struct {
         return AgentsAppRuntime.anyTurnRunning(self);
     }
 
-    pub fn screenSubagentsWorking(self: *App) bool {
-        return AgentsAppRuntime.screenSubagentsWorking(self);
+    pub fn runWorkBesidesScreen(self: *App) bool {
+        return AgentsAppRuntime.runWorkBesidesScreen(self);
     }
 
-    pub fn screenWorkGoing(self: *App) bool {
-        return AgentsAppRuntime.screenWorkGoing(self);
+    pub fn runWorkGoing(self: *App) bool {
+        return AgentsAppRuntime.runWorkGoing(self);
+    }
+
+    pub fn approvalWaitsOnPerson(self: *App, agent: *const agents.Agent) bool {
+        return AgentsAppRuntime.approvalWaitsOnPerson(self, agent);
+    }
+
+    pub fn monitorsRunning(self: *App) bool {
+        return MonitorAppRuntime.anyRunning(self);
     }
 
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
@@ -1881,6 +1890,15 @@ const App = struct {
 
     pub fn flushBeforeBlockingExternalWork(self: *App) !void {
         try self.flushRequestedFrame();
+    }
+
+    /// fx painted the whole screen again, as after Ctrl+L or a resize. A
+    /// terminal that attached again, as by dtach, holds none of fx's status
+    /// records, so the next reports go out again. A result the user already
+    /// saw goes out as idle, so a resize never notifies again.
+    pub fn noteScreenRepainted(self: *App) void {
+        self.program_status.invalidate();
+        AgentsAppRuntime.resendSubagentStatus(self);
     }
 
     pub fn suspendToJobControl(self: *App) !void {
@@ -2981,6 +2999,13 @@ const App = struct {
         return self.mcp.serverNames(alloc);
     }
 
+    pub fn mcpMenuTools(self: *App, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        // The browser terminal runs no MCP servers, so it holds no tool list,
+        // and wasm32 cannot read the runtime's 64-bit list counters.
+        if (comptime host_target.is_wasm) return &.{};
+        return self.mcp.menuTools(arena, servers, rules);
+    }
+
     fn effectiveToolSet(self: *const App, agent: *const agents.Agent) tool_set_contract.ToolSet {
         if (comptime host_profile.tools) {
             return agent.profile_tools orelse builtin_tools.advertisement_set;
@@ -3962,7 +3987,11 @@ const App = struct {
 
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
-        if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
+        // Owed at the exit only when it went to the transcript the person is looking at. A hidden agent's tick puts
+        // that agent's transcript on the screen while it runs (`visitScreen`): its notice stays in that transcript
+        // and its session, and the exit owes it to no one.
+        const shown = if (self.agent_on_screen) |child| &child.agent else &self.main_agent;
+        if (record and notice.visibility != .full_only and agents.screenAgentOf(self) == shown) self.owed_notices.note(shown.screen_id, notice.body);
     }
 
     /// Shows `notice` in the footer's status line for a few seconds. The transcript and the session log never hold
@@ -4713,6 +4742,7 @@ const App = struct {
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
+        AgentsAppRuntime.announceUnansweredApprovals(self);
         AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);
@@ -4775,7 +4805,7 @@ const App = struct {
 
     /// Whether `agent`'s own wait is for the person's answer to a failure
     /// other than an expired sign-in, hidden or on screen.
-    pub fn agentWaitsForAnswer(self: *App, agent: *agents.Agent) bool {
+    pub fn agentWaitsForAnswer(self: *App, agent: *const agents.Agent) bool {
         return AgentsAppRuntime.agentWaitsForAnswer(self, agent);
     }
 
@@ -8537,9 +8567,9 @@ test "the screen's subagents count as working until their host is quiet" {
     app.main_agent.session_persistence.subagent_host = &busy_host;
     defer app.main_agent.session_persistence.subagent_host = null;
 
-    try std.testing.expect(app.screenSubagentsWorking());
+    try std.testing.expect(app.runWorkBesidesScreen());
     alloc.free(busy_host.busy.swapRemove(0));
-    try std.testing.expect(!app.screenSubagentsWorking());
+    try std.testing.expect(!app.runWorkBesidesScreen());
 }
 
 test "a closed window closes as a hang-up for a turn on any agent, not for an ended turn the main loop has not applied" {
@@ -9182,6 +9212,45 @@ fn giveTestUnsentPrompts(alloc: Allocator, agent: *agents.Agent, held: usize) !v
     for (0..held) |index| {
         try agent.submission.held.append(alloc, .{ .turn_id = 2 + index, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     }
+}
+
+test "a hidden subagent's notice is not owed at the exit, so it never forces out a later notice on screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    alpha.agent.screen_id = 7;
+    // The hidden subagent's provider error, which its own tick writes into its own transcript (`visitScreen`), too
+    // long for the room the exit keeps.
+    const too_long: [app_lifecycle.owed_notices_max_bytes]u8 = @splat('x');
+    try App.AgentsAppRuntime.writeNoticeForAgent(&app, &alpha.agent, .{ .topic = "error", .tone = .warning, .body = &too_long }, true);
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_SCREEN_NOTICE" }, true);
+    try std.testing.expectEqualStrings("ON_SCREEN_NOTICE\n", app.owed_notices.take());
+}
+
+test "closing an instance keeps the notice it owed from its own screen for the exit, and main's paint still clears main's" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    second.agent.screen_id = 5;
+    // On the second instance's screen, a notice; a switch back to the first before a frame leaves it owed.
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    try app.writeDomainNotice(.{ .topic = "error", .tone = .warning, .body = "ON_SECOND" }, true);
+    app.agent_on_screen = null;
+    app.screen_owner = null;
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_MAIN" }, true);
+
+    // The close, in the same input pass, keeps the second's notice for the exit by the screen it had before its
+    // teardown reset it; a frame of main then shows main's.
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+    app.owed_notices.painted(agents.screenAgentOf(&app).screen_id);
+    try std.testing.expectEqualStrings("ON_SECOND\n", app.owed_notices.take());
 }
 
 test "closing an instance says on the agent left on screen how many of its prompts were not sent" {
@@ -11990,7 +12059,7 @@ test "a $ skill list shows only for the draft of the agent on screen, through ev
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     defer app.skills.items = &.{};
@@ -12060,7 +12129,7 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
                 .name = "demo",
                 .description = "demo",
                 .path = "/tmp/demo/SKILL.md",
-                .source = .workspace_shared,
+                .source = .workspace_fx,
             }};
             app.skills.items = @constCast(&skills);
             defer app.skills.items = &.{};
@@ -12099,9 +12168,9 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
 
 /// Three skills that a `$sk` list shows in this order.
 const sk_skills = [_]skill_runtime.Skill{
-    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
-    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
-    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_fx },
+    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_fx },
+    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_fx },
 };
 
 /// The skill the `$` list on screen highlights, or "" when none shows.
@@ -12236,7 +12305,7 @@ test "a $ list keeps its skill, not its row, when the catalog changes, and a new
     const child = try addTestChildAgent(&app, "child-1");
     // A catalog with one more skill, listed first.
     const grown = [_]skill_runtime.Skill{
-        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_fx },
         sk_skills[0],
         sk_skills[1],
         sk_skills[2],
@@ -13152,6 +13221,47 @@ test "a handoff that gives way before it pushed any row only redraws" {
     try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
     try std.testing.expect(!app.shell.sessionScrollbackHandoffPending());
     try std.testing.expect(!app.shell.terminal_reset_pending);
+}
+
+test "Ctrl+L under an open question or approval draws the screen again and keeps the prompt" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |approval| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{
+            .alloc = alloc,
+            .shell = .{ .stdout_file = sink, .layout = .{
+                .rows = 24,
+                .cols = 80,
+                .content_bottom = 21,
+                .divider_top_row = 22,
+                .input_row = 23,
+                .divider_bottom_row = 24,
+                .hint_row = 22,
+            } },
+        };
+        defer app.deinit();
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        try app.shell.writeTranscript(alloc, &app.metrics, "before the prompt\n", true);
+        app.shell.has_committed_frame = true;
+        if (approval) {
+            try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+        } else {
+            const options = [_]types.QuestionOption{ .{ .label = "Alpha", .description = null }, .{ .label = "Beta", .description = null } };
+            const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+            try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+        }
+        try app.input_runtime.textReplacementState().replace(alloc, "draft");
+
+        try App.InputAppRuntime.handleTerminalByteWithLimits(&app, 0x0c, App.input_limits, max_prompt_history);
+
+        // A terminal attached again, as by dtach, sends Ctrl+L to have fx
+        // draw the open prompt and the footer on its blank screen.
+        try std.testing.expect(app.shell.terminal_reset_pending);
+        try std.testing.expect(app.main_agent.question_prompt.isActive() or app.main_agent.approval_prompt.isActive());
+        try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "a subagent its parent closes during a pending handoff is dropped once the handoff ends" {
@@ -21676,7 +21786,7 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
             .name = "demo",
             .description = "demo",
             .path = "/tmp/demo/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         }};
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
@@ -21779,7 +21889,7 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
             .name = "demo",
             .description = "demo",
             .path = "/tmp/demo/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         }};
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
@@ -21830,7 +21940,7 @@ const demo_skills = [_]skill_runtime.Skill{.{
     .name = "demo",
     .description = "demo",
     .path = "/tmp/demo/SKILL.md",
-    .source = .workspace_shared,
+    .source = .workspace_fx,
 }};
 
 test "a failed or launch prompt that fx puts in the composer opens the $ list of its $ word at the cursor" {
@@ -22233,7 +22343,7 @@ test "the agent list holds the composer as its search, so a typed $ opens no ski
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     defer app.skills.items = &.{};

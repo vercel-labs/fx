@@ -152,7 +152,7 @@ fn read(self: *Policy, arena: Allocator, fx_home: []const u8, home: []const u8) 
         return invalid(self, arena, "could not open {s}: {f}", .{ config_path, error_words.of(err) });
     };
     defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
+    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes + 1) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return invalid(self, arena, "could not read {s} (at most 256 KiB): {f}", .{ config_path, error_words.of(err) });
     };
@@ -284,4 +284,22 @@ test "an fx home that is not a folder or is a link says why in words when the co
         defer alloc.free(expected);
         try testing.expectEqualStrings(expected, policy.message());
     }
+}
+
+test "a sandbox config of exactly the 256 KiB a config may hold loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    const head = "{\"grace_ms\":2000}";
+    const text = try alloc.alloc(u8, max_config_bytes);
+    defer alloc.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len..], ' ');
+    try writeConfigFile(tmp.dir, text);
+
+    const policy = try load(alloc, fx_home, "/Users/example");
+    defer policy.destroy();
+    try testing.expectEqualStrings("", policy.message());
 }

@@ -131,7 +131,9 @@ pub fn parse(
     };
 }
 
-/// The largest config file fx reads.
+/// The largest config file fx reads, and the largest it writes: a file of
+/// exactly this size is read. `readFileToEnd` refuses a file of its limit or
+/// more, so readers pass `max_bytes + 1`.
 pub const max_bytes: usize = 256 * 1024;
 
 /// write compares with what this process loaded (spec U9). The object is written
