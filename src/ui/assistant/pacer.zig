@@ -1736,7 +1736,7 @@ pub const AssistantPacer = struct {
                 // Keep ANSI sequences atomic and hold incomplete tails for a later tick.
                 const end = display_width.ansiSequenceEnd(bytes, i);
                 if (end > i) {
-                    if (!ansiSequenceComplete(bytes, i, end)) break;
+                    if (!display_width.ansiSequenceComplete(bytes, i, end)) break;
                     i = end;
                     continue;
                 }
@@ -1752,7 +1752,7 @@ pub const AssistantPacer = struct {
         if (bytes.len == 0) return 0;
         if (bytes[0] == 0x1b) {
             const end = display_width.ansiSequenceEnd(bytes, 0);
-            if (end > 0 and ansiSequenceComplete(bytes, 0, end)) return end;
+            if (end > 0 and display_width.ansiSequenceComplete(bytes, 0, end)) return end;
             return 0;
         }
         const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch 1;
@@ -1798,30 +1798,6 @@ pub const AssistantPacer = struct {
 
     fn isSgr(sequence: []const u8) bool {
         return sgrBody(sequence) != null;
-    }
-
-    fn ansiSequenceComplete(bytes: []const u8, start: usize, end: usize) bool {
-        if (end <= start + 1) return false;
-        if (start + 1 >= bytes.len) return false;
-        const kind = bytes[start + 1];
-        if (kind == '[') {
-            if (end <= start + 2) return false;
-            const last = bytes[end - 1];
-            return last >= '@' and last <= '~';
-        }
-        if (kind == ']') {
-            if (end <= start + 2) return false;
-            const last = bytes[end - 1];
-            if (last == 0x07) return true;
-            if (end >= start + 4 and bytes[end - 2] == 0x1b and last == '\\') return true;
-            return false;
-        }
-        // ESC ( B is whole at its final byte. One that a byte cut short,
-        // with more bytes after it, cannot grow.
-        if (display_width.isEscapeIntermediate(kind)) {
-            return end < bytes.len or display_width.isEscapeFinal(bytes[end - 1]);
-        }
-        return end == start + 2;
     }
 
     fn clearPending(self: *AssistantPacer) void {

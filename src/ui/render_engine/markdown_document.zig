@@ -193,10 +193,7 @@ fn drawnRows(alloc: Allocator, rows: []const u8) ![]u8 {
                 const end = @max(display_width.ansiSequenceEnd(row, index), index + 1);
                 const sequence = row[index..end];
                 if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') style.apply(sequence);
-                if (link_rows.linkSequence(sequence)) |update| link = switch (update) {
-                    .open => |open| open,
-                    .close => null,
-                };
+                link_rows.updateLink(sequence, &link);
                 index = end;
                 continue;
             }

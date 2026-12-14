@@ -19,7 +19,13 @@ STEP_END = re.compile(
 )
 TOP_LEVEL_KEY = re.compile(r"^[A-Za-z0-9_-]+:(?: |$)", re.MULTILINE)
 JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:(?: |$)|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
-JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", re.MULTILINE)
+JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):(?:[ \t]+(?:#.*)?)?(?:\n|\Z)", re.MULTILINE)
+# A whole job header line: a plain id at two spaces, its colon, and maybe a
+# comment after whitespace. A `#` glued to the colon is part of the key.
+JOB_HEADER_LINE = re.compile(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?")
+# A whole trigger header line in `on:`: a plain name at two spaces, maybe
+# `{}` (group 2), and maybe a comment after whitespace.
+TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?")
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
@@ -37,16 +43,50 @@ def workflow_jobs(workflow: str) -> dict[str, str]:
     """Map each job id to the text of its body. Jobs are read only inside the
     top-level `jobs:` block, which ends at the next top-level key. A workflow
     with no job at two-space indent is an error, so a check over every job
-    cannot pass on none."""
+    cannot pass on none. So is a line left of the job keys that is not a
+    whole job header or a comment, such as `  lint:#note`, which YAML does
+    not read as job `lint`: read as part of the job above, it would hide
+    that job's own lines from a check."""
     block = header_line("", "jobs").search(workflow)
     if block is None:
         raise AssertionError("the workflow has no jobs: block")
     later_key = TOP_LEVEL_KEY.search(workflow, block.end())
     body = workflow[block.end() : len(workflow) if later_key is None else later_key.start()]
+    for line in body.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip(" ")) < 4 and JOB_HEADER_LINE.fullmatch(line) is None:
+            raise AssertionError(f"the jobs: block has a line that is no job header: {line!r}")
     parts = JOB_HEADER.split(body)
     found = dict(zip(parts[1::2], parts[2::2]))
     if not found:
         raise AssertionError("the workflow's jobs: block has no job at two-space indent")
+    return found
+
+
+def trigger_blocks(workflow: str) -> dict[str, str]:
+    """Map each trigger of the workflow's top-level `on:` block to the text
+    below its header line. `on:` must be a block mapping, and each line left
+    of a trigger's settings must be a whole trigger header or a comment, so a
+    trigger written another way raises instead of dropping out of a check."""
+    if re.search(r"(?m)^on:[ \t]*[^ \t#\n]", workflow):
+        raise AssertionError("on: must be a block mapping")
+    found: dict[str, str] = {}
+    current: str | None = None
+    for line in top_level_block(workflow, "on").splitlines(keepends=True):
+        text = line.rstrip("\n")
+        if text.strip() and not text.lstrip().startswith("#") and len(text) - len(text.lstrip(" ")) < 4:
+            header = TRIGGER_HEADER_LINE.fullmatch(text)
+            if header is None or header.group(1) in found:
+                raise AssertionError(f"on: has a line that is no trigger header: {text!r}")
+            current = header.group(1)
+            found[current] = ""
+        elif current is not None:
+            found[current] += line
+        elif text.strip() and not text.lstrip().startswith("#"):
+            raise AssertionError(f"on: has a setting before any trigger: {text!r}")
+    if not found:
+        raise AssertionError("on: has no trigger")
     return found
 
 
@@ -119,11 +159,13 @@ def first_code_line(text: str, needle: str, start: int = 0, end: int | None = No
     other line does, in any form or at any indent, so a second real use of a
     step or command is found where a whole-line read would miss it. `start`
     and `end` must each be a line start, such as a step's start from
-    `step_index`, or the text's end; any other offset raises ValueError,
-    since a line cut there could not be read as code or comment."""
+    `step_index`, or the text's end; any other offset, a negative one or one
+    past the end too, raises ValueError, since a line cut there could not be
+    read as code or comment, and a missing step's -1 must not read as the
+    text's end."""
     stop = len(text) if end is None else end
     for offset in (start, stop):
-        if offset not in (0, len(text)) and text[offset - 1] != "\n":
+        if offset < 0 or offset > len(text) or (offset not in (0, len(text)) and text[offset - 1] != "\n"):
             raise ValueError(f"offset {offset} is not a line start")
     for found in re.finditer(r"(?m)^.*$", text[:stop]):
         if found.start() < start:
@@ -260,7 +302,8 @@ class _Reader:
 
     def node(self, indent: int) -> object:
         line = self.peek()
-        assert line is not None and line[0] == indent
+        if line is None or line[0] != indent:
+            raise self.fail(f"expected a line at column {indent}")
         if line[1] == "-" or line[1].startswith("- "):
             return self.sequence(indent)
         return self.mapping(indent)

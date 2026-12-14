@@ -1532,30 +1532,26 @@ fn resolveResizeHistoryTarget(
     if (comptime @hasDecl(@TypeOf(self.*), "stableTranscriptProjectionForFlow")) {
         if (self.stableTranscriptProjectionForFlow(transcript_bytes)) |stable| {
             prepared.measured_resize_target_provenance = .stable;
-            if (!stable.selection.split_active) {
-                committed_offset = prepared.sourceVisualOffsetFor(stable.selection);
-            }
+            // A stable anchor's view is never split: a split view commits
+            // as no anchor (`TranscriptRuntime.consumeTranscriptTransition`).
+            committed_offset = prepared.sourceVisualOffsetFor(stable.selection);
             if (row_delta > 0 and self.committed_frame_layout.terminal_cols > 0) {
                 prepared.measured_history_origin = .{
                     .source_cols = self.committed_frame_layout.terminal_cols,
                     .source_visual_offset = stable.visual_offset,
                 };
-                if (!stable.selection.split_active) {
-                    if (try advanceMeasuredHistoryEndpoint(
-                        alloc,
-                        prepared.batch(),
-                        stable.selection,
-                        self.committed_frame_layout.terminal_cols,
-                        self.layout.cols,
-                        @intCast(row_delta),
-                    )) |endpoint| {
-                        const mapping = mapMeasuredEndpointTarget(prepared, self.layout.cols, endpoint);
-                        exact_measured_target = mapping.visual_offset;
-                        if (mapping.start_flow_offset) |flow_offset| start_flow_offset.* = flow_offset;
-                        trace_endpoint_status = mapping.trace_status;
-                    } else {
-                        trace_endpoint_status = "unavailable";
-                    }
+                if (try advanceMeasuredHistoryEndpoint(
+                    alloc,
+                    prepared.batch(),
+                    stable.selection,
+                    self.committed_frame_layout.terminal_cols,
+                    self.layout.cols,
+                    @intCast(row_delta),
+                )) |endpoint| {
+                    const mapping = mapMeasuredEndpointTarget(prepared, self.layout.cols, endpoint);
+                    exact_measured_target = mapping.visual_offset;
+                    if (mapping.start_flow_offset) |flow_offset| start_flow_offset.* = flow_offset;
+                    trace_endpoint_status = mapping.trace_status;
                 } else {
                     trace_endpoint_status = "unavailable";
                 }
@@ -1574,23 +1570,21 @@ fn resolveResizeHistoryTarget(
                         "exact"
                     else
                         "unavailable";
-                    if (!stable.selection.split_active) {
-                        if (origin.endpoint) |endpoint| {
-                            const flow_offset = try rewindMeasuredHistoryEndpoint(
-                                alloc,
+                    if (origin.endpoint) |endpoint| {
+                        const flow_offset = try rewindMeasuredHistoryEndpoint(
+                            alloc,
+                            prepared.batch(),
+                            endpoint,
+                            self.layout.cols,
+                            @intCast(-@as(i64, row_delta)),
+                        );
+                        if (flow_offset) |exact_flow_offset| {
+                            exact_measured_target = visualOffsetForExactFlowOffset(
                                 prepared.batch(),
-                                endpoint,
+                                prepared.sourceVisualRows(),
                                 self.layout.cols,
-                                @intCast(-@as(i64, row_delta)),
+                                exact_flow_offset,
                             );
-                            if (flow_offset) |exact_flow_offset| {
-                                exact_measured_target = visualOffsetForExactFlowOffset(
-                                    prepared.batch(),
-                                    prepared.sourceVisualRows(),
-                                    self.layout.cols,
-                                    exact_flow_offset,
-                                );
-                            }
                         }
                     }
                 }

@@ -31,7 +31,7 @@ import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
-import { writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -2445,8 +2445,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(await session.paneTitle()).not.toBe("pwned");
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
-        // fx never wrote the sequences themselves to the terminal.
-        const written = (await writtenBytes(tape, TIMEOUT)).toString("latin1");
+        // fx never wrote the sequences themselves to the terminal. fx records a
+        // write after the terminal takes it, so the check waits for the task's
+        // row on the subagent's screen.
+        const written = (await writtenBytesHolding(tape, "the task's row", (bytes) => {
+          const text = bytes.toString("latin1");
+          const task = text.lastIndexOf("SWITCH_TASK");
+          return task >= 0 && text.indexOf("2J tail", task) > task;
+        }, TIMEOUT)).toString("latin1");
         expect(written).not.toContain("\u001b]2;pwned");
         expect(written).not.toContain("\u001b[31mred");
         expect(written).not.toContain("\u00c2\u009b2J");
@@ -6533,6 +6539,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
         await session.sendKeys("Enter");
@@ -6563,6 +6571,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
 
@@ -7216,7 +7226,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         return text("main_done", "SPIKE_MAIN_DONE");
       }, async (session, { workspace, classifierRequests }) => {
         await session.sendText("SPIKE_USER_r1");
-        await session.waitForText("Safety review unavailable: the reviewer refused the request (HTTP 401)", 30_000);
+        await session.waitForText("Safety review unavailable: unauthorized (HTTP 401)", 30_000);
         expect(noteSeen).toBe(true);
         expect(existsSync(join(workspace, file))).toBe(false);
         await session.sendKeys("1");
@@ -10286,6 +10296,68 @@ describe("a subagent's wait shows in the view the person is on", () => {
       } finally {
         await herdr.close();
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S7c: a model picked while a later instance's refused request waits is its next turn's, and the request is not sent again",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      let taskCalls = 0;
+      await withFx(
+        async (body) => {
+          if (body.includes("WAIT_S7C_NEXT")) return text("s7c_next", "WAIT_S7C_NEXT_DONE");
+          if (body.includes("WAIT_S7C_TASK")) {
+            taskCalls += 1;
+            if (taskCalls === 1) return refused();
+            return text("s7c_again", "WAIT_S7C_TASK_AGAIN");
+          }
+          return text("s7c_other", "WAIT_S7C_OTHER");
+        },
+        async (session, context) => {
+          await session.sendKeys("C-x");
+          await session.waitForText(LIST_HINT, 10_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.sendText("SWITCH_USER WAIT_S7C_TASK");
+          await session.waitForText("The provider rejected this request", 30_000);
+          // An instance's wait is its own, as the first instance's is: the
+          // pick is its next turn's model, and the refused request waits on.
+          await session.sendText(`/model ${secondModel}`);
+          await session.waitForText(`Next turn will use ${secondModel} (`, 15_000);
+          await session.sendKeys("Escape");
+          // Esc ends the wait. A resend of the refused request would answer
+          // it instead, so the wait ends on whichever shows first.
+          const ended = await session.waitForPane(
+            (pane) => pane.includes("WAIT_S7C_TASK_AGAIN") || (!pane.includes("rejected this request · press Esc") && pane.includes("Cancelled")),
+            15_000,
+          );
+          const taskModels = () => context.requests
+            .filter((request) => request.body.includes("WAIT_S7C_TASK") && !request.body.includes("WAIT_S7C_NEXT"))
+            .map((request) => request.headers.get("ai-language-model-id"));
+          expect(taskModels()).toEqual([FAKE_GATEWAY_MODEL]);
+          expect(ended).not.toContain("WAIT_S7C_TASK_AGAIN");
+          await session.sendText("SWITCH_USER WAIT_S7C_NEXT");
+          const done = await session.waitForText("WAIT_S7C_NEXT_DONE", 30_000);
+          // The refused request went out once, and the next request fx 2
+          // sent is the new turn's, on the model the person picked.
+          expect(taskModels()).toEqual([FAKE_GATEWAY_MODEL]);
+          const nextRequests = context.requests.filter((request) => request.body.includes("WAIT_S7C_NEXT"));
+          expect(nextRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual([secondModel]);
+          expect(done).not.toContain("WAIT_S7C_TASK_AGAIN");
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+        "--instances 2",
+      );
     },
     TIMEOUT,
   );

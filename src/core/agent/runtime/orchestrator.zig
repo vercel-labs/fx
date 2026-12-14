@@ -1278,8 +1278,10 @@ fn askStoppedQuestionsAgain(
         if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
     } else return .none;
     // A turn cancelled before it got here asks nothing and writes nothing:
-    // its first cancel check ends it (RULES.md R2.4).
-    if (config.cancel_flag.load(.seq_cst)) return .cancelled;
+    // its first cancel check ends it (RULES.md R2.4). A resumed turn's image
+    // snapshot reads come just before it, host waits that a one-thread host
+    // does not pulse.
+    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) return .cancelled;
     const issuing = issuingMessageIndex(within_turn_suffix.items, step.tool_calls) orelse {
         debug_trace.logf("agent", "event=stopped_question_kept reason=no_issuing_message", .{});
         return .none;
@@ -1419,7 +1421,16 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
 
-    for ([_]bool{ true, false }) |cancelled| {
+    // FXC-4370: a cancel only the one-thread host's pulse has read counts too.
+    const CancellingPulse = struct {
+        fn run(raw: *anyopaque) anyerror!void {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            flag.store(true, .seq_cst);
+        }
+    };
+    for ([_]enum { set, in_pulse, none }{ .set, .in_pulse, .none }) |cancel| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(cancel)});
+        const cancelled = cancel != .none;
         var sink: Sink = .{};
         defer {
             for (sink.ran.items) |name| std.testing.allocator.free(name);
@@ -1433,7 +1444,8 @@ test "a resumed turn asks its open question as the question tool itself, and a c
         deps.execute_tool_call = Sink.execute;
         deps.tool_registry = .{ .tools = &.{question_tool} };
         var fixture: support.PromptFixture = .{};
-        fixture.cancel_flag.store(cancelled, .seq_cst);
+        fixture.cancel_flag.store(cancel == .set, .seq_cst);
+        if (cancel == .in_pulse) deps.cooperative_transport_pulse = .{ .ctx = &fixture.cancel_flag, .run = CancellingPulse.run };
         var job = fixture.job();
         job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
         var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
@@ -7542,6 +7554,12 @@ fn waitForUser(
         return switch (choice) {
             .switch_model => .switch_model,
             .use_api_key => .use_gemini_api_key,
+            // As for credits: the request waits while the provider picker is
+            // open, and a switch ends it with the prompt back.
+            .switch_provider => {
+                try deps.push_event(deps.ctx, .open_provider_picker);
+                return waitForAnswer(request_recovery);
+            },
             .cancel => .cancelled,
         };
     };
@@ -8059,8 +8077,28 @@ fn providerFailureReplaySafe(
         streamReplaySafe(stream_ctx);
 }
 
-fn routeFailureDetail(completion: types.ModelCompletion) []const u8 {
-    return if (completion.provider_failure_detail) |detail| debug_trace.preview(detail, 240) else "";
+/// The provider's words for a route failure's trace line. Only the request's
+/// own key is masked before here, and the trace masks nothing, so any key the
+/// provider quotes, whole or cut short, is masked before the cut (R4.8). The
+/// result is in `arena`.
+fn routeFailureDetail(arena: Allocator, completion: types.ModelCompletion) []const u8 {
+    const detail = completion.provider_failure_detail orelse return "";
+    const masked = text_utils.maskSecretsCutShort(arena, detail) catch return "[not traced: out of memory]";
+    return debug_trace.preview(masked, 240);
+}
+
+test "a route failure's trace detail masks a key the provider quotes, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const quoted = [_][]const u8{
+        "Key ghp_SplitSecret123456... was rejected.",
+        "Key ghp_" ++ text_utils.repeat("a", 36) ++ " was rejected.",
+    };
+    for (quoted) |detail| {
+        const traced = routeFailureDetail(arena_state.allocator(), .{ .provider_failure_detail = detail });
+        try std.testing.expect(std.mem.find(u8, traced, "ghp_") == null);
+        try std.testing.expect(std.mem.find(u8, traced, "[redacted]") != null);
+    }
 }
 
 fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool {
@@ -8705,8 +8743,11 @@ fn prepareExternalFailureDiagnostic(
         null;
     defer if (owned_source) |source| alloc.free(source);
     const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
-    const masked = try text_utils.maskSecrets(alloc, source);
-    defer if (masked.ptr != source.ptr) alloc.free(masked);
+    // A provider can quote a key it cut short, which `maskSecrets` finds
+    // only whole; the cut below could also drop its `...` (R4.8).
+    var mask_arena = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena.deinit();
+    const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), source);
 
     var encoded = try text_utils.encodeTerminalSafe(
         alloc,
@@ -8729,6 +8770,17 @@ fn hasDiagnosticIdentifier(text: []const u8) bool {
     return text.len > 0;
 }
 
+test "a provider failure detail masks a key the provider cut short before its cut" {
+    // The key starts a few bytes before the diagnostic's limit, so a cut
+    // after it would keep its start and lose the `...` that marks it.
+    const raw = text_utils.repeat("x", 232) ++ " ghp_SplitSecret123456... tail";
+    const diagnostic = try prepareExternalFailureDiagnostic(std.testing.allocator, raw, "provider failed");
+    try std.testing.expect(std.mem.find(u8, diagnostic.view(), "ghp") == null);
+    const short = try prepareExternalFailureDiagnostic(std.testing.allocator, "Key ghp_SplitSecret123456... was rejected.", "provider failed");
+    try std.testing.expect(std.mem.find(u8, short.view(), "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, short.view(), "[redacted]") != null);
+}
+
 fn providerCompletionDiagnostic(
     alloc: Allocator,
     completion: types.ModelCompletion,
@@ -8742,6 +8794,7 @@ fn providerCompletionDiagnostic(
 }
 
 fn traceRouteFailure(
+    arena: Allocator,
     step_ctx: TraceContext,
     selected_model: []const u8,
     route_model: []const u8,
@@ -8772,7 +8825,7 @@ fn traceRouteFailure(
             if (stream_ctx.saw_visible_text or completionContentBytes(completion) > 0) "true" else "false",
             if (stream_ctx.saw_tool_start) "true" else "false",
             if (retry) "true" else "false",
-            routeFailureDetail(completion),
+            routeFailureDetail(arena, completion),
         },
     );
 }
@@ -10724,17 +10777,23 @@ fn compactWithProgress(
     return result;
 }
 
-/// What the person reads when the provider writes no compaction block: fx's
-/// own summary of every turn follows, which takes longer than the block.
-fn providerBlockFailedNotice(reason: compactor.FailureReason) []const u8 {
+/// What the person reads when the provider writes no compaction block for
+/// this compaction: fx's own summary of every turn follows, which takes
+/// longer than the block.
+fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
     const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+    const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
-        .transport => "The provider's compaction request failed, " ++ after,
-        .provider => "The provider wrote no compaction block, " ++ after,
-        .overflow => "The conversation is too long for the provider to compact, " ++ after,
-        .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
-        .incomplete => "The provider's compaction reply stopped early, " ++ after,
-        .truncated => "The provider's compaction reply was not valid text, " ++ after,
+        .block_failed => |failure| switch (failure) {
+            .transport => "The provider's compaction request failed, " ++ after,
+            .provider => "The provider wrote no compaction block, " ++ after,
+            .overflow => too_long,
+            .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
+            .incomplete => "The provider's compaction reply stopped early, " ++ after,
+            .truncated => "The provider's compaction reply was not valid text, " ++ after,
+        },
+        .overflow_recovery => too_long,
+        .no_request => "The provider compacts only right before a request, " ++ after,
     };
 }
 
@@ -10749,13 +10808,13 @@ const CompactionProgress = struct {
     before_summary: ?BeforeSummary,
 
     fn interface(self: *CompactionProgress) compactor.Progress {
-        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked, .provider_failed_fn = providerFailed };
+        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked, .own_summary_fn = ownSummary };
     }
 
-    fn providerFailed(context: *anyopaque, reason: compactor.FailureReason) void {
+    fn ownSummary(context: *anyopaque, reason: compactor.OwnSummaryReason) void {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
-        self.deps.pushWarningNotice(providerBlockFailedNotice(reason)) catch |err| {
-            debug_trace.logf("compaction", "provider block failure notice dropped: {s}", .{@errorName(err)});
+        self.deps.pushWarningNotice(ownSummaryNotice(reason)) catch |err| {
+            debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
         };
     }
 
@@ -13910,6 +13969,7 @@ fn processQueuedPromptLoop(
                     !(content_filtered and retries))
                 {
                     traceRouteFailure(
+                        arena,
                         step_ctx,
                         job.model,
                         gateway_model,
@@ -14023,6 +14083,7 @@ fn processQueuedPromptLoop(
                     // every other failure here waits.
                     const resend_now = try request_recovery.failed(.{ .kind = failure_kind.? }) != null;
                     if (content_filtered) traceRouteFailure(
+                        arena,
                         step_ctx,
                         job.model,
                         gateway_model,
@@ -15571,7 +15632,9 @@ fn processQueuedPromptLoop(
                         .provider_executed => unreachable,
                         .ready => {},
                     }
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    // A call before the group can end with a cancel that only
+                    // the one-thread host's pulse has read.
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,
@@ -15628,7 +15691,7 @@ fn processQueuedPromptLoop(
                 const executable_classification_complete = &parallel_scope.executable_classification_complete;
                 for (parallel_calls, precomputed_results, 0..) |parallel_call, precomputed, group_index| {
                     if (precomputed != null) continue;
-                    if (config.cancel_flag.load(.seq_cst)) {
+                    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
                             deps,

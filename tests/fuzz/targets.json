@@ -11,6 +11,7 @@
     {"name": "google_session_parse", "module": "fx", "test": "a Google session record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "slack_installation", "module": "fx", "test": "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same", "iterations": 400000},
     {"name": "usage_cache", "module": "fx", "test": "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same", "iterations": 400000},
+    {"name": "google_usage", "module": "fx", "test": "google usage response parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 400000},
     {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 1000000},
     {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 1000000},
     {"name": "acp_mcp_servers", "module": "fx", "test": "ACP MCP parser handles fuzzed request bytes", "iterations": 670000},
@@ -232,6 +233,7 @@
     {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 1000000},
     {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000},
     {"name": "tool_result_view_cap", "module": "fx", "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes", "iterations": 500000},
-    {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000}
+    {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000},
+    {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000}
   ]
 }

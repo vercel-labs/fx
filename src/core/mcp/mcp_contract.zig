@@ -314,22 +314,48 @@ pub fn freeHttpHeaderEnv(alloc: Allocator, headers: []const McpHttpHeaderEnv) vo
     alloc.free(headers);
 }
 
+/// Frees `vars`. A value can be a credential written in the config, such as
+/// an API key, so each goes back wiped (`RULES.md` R4.8).
 pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
     if (vars.len == 0) return;
     for (vars) |entry| {
         alloc.free(entry.key);
-        alloc.free(entry.value);
+        wipeAndFree(alloc, entry.value);
     }
     alloc.free(vars);
 }
 
+/// Frees `headers`. A value can be a credential written in the config, such
+/// as a bearer token, so each goes back wiped (`RULES.md` R4.8).
 pub fn freeHttpHeaders(alloc: Allocator, headers: []const McpHttpHeader) void {
     if (headers.len == 0) return;
     for (headers) |header| {
         alloc.free(header.name);
-        alloc.free(header.value);
+        wipeAndFree(alloc, header.value);
     }
     alloc.free(headers);
+}
+
+/// This module imports only `std`, so it zeroes the block itself, as
+/// `secret.zeroAndFree` does.
+fn wipeAndFree(alloc: Allocator, value: []u8) void {
+    std.crypto.secureZero(u8, @volatileCast(value));
+    alloc.free(value);
+}
+
+test "a server config gives back wiped every env value and header value, which can hold a credential" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const ReleaseScan = @import("../shared/testing_allocator.zig").ReleaseScan;
+    var scan: ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const a = scan.allocator();
+    const env = try a.alloc(McpEnvVar, 1);
+    env[0] = .{ .key = try a.dupe(u8, "API_KEY"), .value = try a.dupe(u8, "SECRET_MARK-env") };
+    const headers = try a.alloc(McpHttpHeader, 1);
+    headers[0] = .{ .name = try a.dupe(u8, "authorization"), .value = try a.dupe(u8, "Bearer SECRET_MARK-header") };
+    var config: McpServerConfig = .{ .name = try a.dupe(u8, "s"), .env = env, .headers = headers };
+    config.deinit(a);
+    try scan.expectWiped();
 }
 
 test "JSON-RPC response envelopes require version 2.0 and one payload member" {

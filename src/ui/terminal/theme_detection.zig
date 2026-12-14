@@ -5,6 +5,7 @@ const terminal_env = @import("../../core/shared/terminal_env.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const themes = @import("../../core/themes/themes.zig");
 const shell_runtime = @import("../shell_runtime.zig");
+const ready_read = @import("ready_read.zig");
 const terminal_sequences = @import("terminal.zig");
 const theme_protocol = @import("theme_protocol.zig");
 const launch_cursor = shell_runtime.launch_cursor;
@@ -149,8 +150,12 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
             continue;
         }
 
-        const n = terminal_state.read(read.buf[read.len .. read.len + 1]) catch break;
-        if (n == 0) break;
+        const n = switch (ready_read.afterReady(terminal_state.read(read.buf[read.len .. read.len + 1]))) {
+            .bytes => |count| count,
+            // Past the deadline, nothing waits after all.
+            .again => if (remaining_ms == 0) break else continue,
+            .ended, .failed => break,
+        };
         read.len += n;
         if (fenceStart(read.bytes()) != null) break;
     }
@@ -246,6 +251,20 @@ test "the startup background query reads a reply that waited past its deadline" 
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
     const background = readBackgroundReplyUntilDeadline(&terminal, 0, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(background.light);
+}
+
+test "the background probe waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+
+    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, null) orelse return error.TestUnexpectedResult;
     try std.testing.expect(background.light);
 }
 

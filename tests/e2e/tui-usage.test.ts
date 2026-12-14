@@ -20,6 +20,7 @@ import {
   codexBreakdownBody,
   codexProfileBody,
   codexUsageBody,
+  googleUsageBody,
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
@@ -29,6 +30,7 @@ import {
   type UsageFakeOptions,
   utcDate,
   writeChatGptLogin,
+  writeGoogleLogin,
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
@@ -319,6 +321,76 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "Google /usage shows monthly allowance and model shares at 120x40 and narrow width, and key mode stays unavailable without Gateway copy",
+    async () => {
+      const { home, fake, env } = start("fx-tui-usage-google-", {
+        google: { usage: googleUsageBody() },
+      });
+      writeGoogleLogin(home, "acct_google_e2e", "ya29.google-tui");
+      session = await TmuxSession.create({
+        width: 120,
+        height: 40,
+        env: { ...env, FX_PROVIDER: "google", FX_MODEL: "gemini-4-hydrogen" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const pane120 = await session.waitForText("5.1% used, 94.9% left this month", TIMEOUT);
+      expect(pane120).toContain("Usage: Google AI Ultra plan");
+      expect(pane120).toContain("resets in 19d 16h");
+      expect(pane120).toContain("Share of usage by model");
+      expect(pane120).toContain("gemini-4-neon");
+      expect(pane120).toContain("70%");
+      expect(pane120).toContain("gemini-4-hydrogen");
+      expect(pane120).toContain("30%");
+      expect(pane120).toContain("ctrl+r refresh");
+      expect(pane120).toContain("esc close");
+      expect(pane120).not.toContain("tab period");
+      expect(pane120).not.toContain("AI Gateway");
+      expect(fake.requests).toHaveLength(1);
+      expect(fake.requests[0]).toMatchObject({
+        path: "/v1alpha:getUsagePerUserQuota",
+        authorization: "Bearer ya29.google-tui",
+        team: null,
+        dpop: null,
+        apiKey: null,
+      });
+
+      // Narrow terminal keeps the balance and model shares readable.
+      await session.resizeWindow(50, 30, 400);
+      const pane50 = await session.waitForPane(
+        (pane) => pane.includes("5.1% used, 94.9% left this month") && pane.includes("gemini-4-neon") && pane.includes("70%"),
+        TIMEOUT,
+      );
+      expect(pane50).toContain("Share of usage by model");
+      expect(pane50).toContain("30%");
+
+      // ctrl+r refreshes at once inside the one-minute floor.
+      await session.sendHexBytes(["12"]);
+      await session.waitForPane(() => fake.requests.length === 2, TIMEOUT);
+      await session.kill();
+      session = null;
+
+      // Key mode shows unavailable without calling Google or Gateway and never mentions AI Gateway.
+      const keyFixture = start("fx-tui-usage-google-key-", {
+        google: { usage: googleUsageBody() },
+      });
+      session = await TmuxSession.create({
+        width: 120,
+        height: 40,
+        env: { ...keyFixture.env, FX_PROVIDER: "google", FX_MODEL: "gemini-4-hydrogen", GEMINI_API_KEY: "test-gemini-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const keyPane = await session.waitForText("Gemini API key has no plan allowance", TIMEOUT);
+      expect(keyPane).toContain("/provider google plan");
+      expect(keyPane).not.toContain("AI Gateway");
+      expect(keyPane).toContain("esc close");
+      expect(keyFixture.fake.requests).toHaveLength(0);
+    },
+    TIMEOUT * 2,
   );
 
   test(

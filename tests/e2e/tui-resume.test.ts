@@ -54,7 +54,7 @@ import {
 } from "./tmux-helpers";
 import { joinStdout, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames } from "./render-lab/tape";
-import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding } from "./tape-writes";
+import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
@@ -1661,7 +1661,7 @@ printf '${trailingMarker}   '
         normalizeVolatileStatusRows(compactGrid),
       );
 
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      const tape = await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT);
       expect(tape.includes(Buffer.from(`│ ${ansiMarker}`))).toBe(false);
       expect(tape.includes(Buffer.from(`\x1b[31m${ansiMarker}`))).toBe(false);
       expect(tape.includes(Buffer.from(`NUL:\x00:END`))).toBe(false);
@@ -3746,7 +3746,7 @@ test.skipIf(!tmuxAvailable())(
       await Bun.sleep(250);
       const inlineAfterWheel = (await active.capturePaneGrid()).join("\n");
       expect(inlineAfterWheel).not.toContain("esc close · pgup/pgdn scroll");
-      expect((await writtenBytes(tapePath, TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
+      expect((await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       expect(readFileSync(tracePath, "utf8")).not.toContain(
         "depth_transition from=inline to=full",
       );
@@ -3757,7 +3757,13 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await active.sendKeys("Right");
       await active.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      expect((await writtenBytes(tapePath, TIMEOUT)).includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
+      // fx records a write after the terminal takes it, so the check waits
+      // for the view's enter and its footer.
+      const viewerOpen = await writtenBytesHolding(tapePath, "Ctrl-O's view and its footer", (bytes) => {
+        const enter = bytes.lastIndexOf("\x1b[?1049h");
+        return enter > bytes.lastIndexOf("\x1b[?1049l") && bytes.indexOf("esc close", enter) > enter;
+      }, TIMEOUT);
+      expect(viewerOpen.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(false);
       const alternateScrollTraceStart = statSync(tracePath).size;
       await active.sendHexBytes(["1b", "5b", "41"]);
       await active.sendHexBytes(["1b", "5b", "42"]);
@@ -4454,6 +4460,9 @@ test.skipIf(!tmuxAvailable())(
     writeFileSync(stderrPath, "");
 
     const priorSummary = "CTRL_O_FILE_PRIOR_SUMMARY";
+    // The command ends, and the file approval comes, only once the test
+    // creates this file, after the tape shows Ctrl-O's view open.
+    const handoffGate = join(realpathSync(workspace), "ctrl-o-handoff.gate");
     const priorCommand = "zsh -lc 'for i in {1..650}; do printf \"CTRL_O_FILE_FOLD_%04d: preserve full scrollback semantics\\n\" \"$i\"; done'";
     const fileContent = Array.from(
       { length: 80 },
@@ -4474,7 +4483,7 @@ test.skipIf(!tmuxAvailable())(
           input: {
             request: {
               action: "run",
-              command: "sh -c 'sleep 5; printf \"CTRL_O_HANDOFF_READY\\n\"'",
+              command: `sh -c 'while [ ! -e ${handoffGate} ]; do sleep 0.05; done; printf "CTRL_O_HANDOFF_READY\\n"'`,
               yield_time_ms: 30_000,
               timeout_ms: 600_000,
             },
@@ -4527,9 +4536,11 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
-      await Bun.sleep(150);
+      await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf("\x1b[?1049h") > bytes.lastIndexOf("\x1b[?1049l"), TIMEOUT);
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
       await active.sendHexBytes(["1b", "5b", "35", "7e"]);
+      writeFileSync(handoffGate, "");
       await active.waitForText("Apply this change?", TIMEOUT);
 
       await active.sendKeys("3");
@@ -4550,8 +4561,10 @@ test.skipIf(!tmuxAvailable())(
         expect(occurrences).toBeGreaterThanOrEqual(1);
         expect(occurrences).toBeLessThanOrEqual(2);
       }
-      const tape = (await writtenBytesHolding(tapePath, "the alternate screen's leave", (bytes) =>
-        bytes.includes(Buffer.from("\x1b[?1049l")), TIMEOUT)).toString("latin1");
+      // The reply comes after the leave, so the tape holds every enter and
+      // leave once it holds the reply's end.
+      const tape = (await writtenBytesHolding(tapePath, "the alternate screen's leave and the reply", (bytes) =>
+        bytes.includes(Buffer.from("\x1b[?1049l")) && bytes.includes(Buffer.from("CTRL_O_HANDOFF_DONE")), TIMEOUT)).toString("latin1");
       expect(countOccurrences(tape, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(tape, "\x1b[?1049l")).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("AnsiBandOverflow");
@@ -4581,6 +4594,7 @@ test.skipIf(!tmuxAvailable())(
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const stderrPath = join(root, "stderr.log");
+    const tapePath = join(root, "ctrl-o-shell-approval.fxtape");
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(
@@ -4589,9 +4603,15 @@ test.skipIf(!tmuxAvailable())(
     );
     writeFileSync(stderrPath, "");
 
+    // The approval must reach fx while Ctrl-O's view is open, so the gateway
+    // sends the command only after the tape shows the view open.
+    let releaseCommand!: () => void;
+    const commandGate = new Promise<void>((resolve) => {
+      releaseCommand = resolve;
+    });
     const gateway = startFakeGateway([
       async () => {
-        await Bun.sleep(300);
+        await commandGate;
         return fakeShellRun(
           "ctrl-o-shell-approval",
           "sh -c 'printf \"CTRL_O_SHELL_APPROVAL_RAN\\n\"'",
@@ -4604,7 +4624,7 @@ test.skipIf(!tmuxAvailable())(
       active = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
         cwd: realpathSync(workspace),
-        env: gatewayEnv(home, gateway),
+        env: { ...gatewayEnv(home, gateway), FX_RECORD: tapePath },
         stderrPath,
         width: 100,
         height: 32,
@@ -4612,6 +4632,9 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared shell command.");
       await active.sendKeys("C-o");
+      await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
+        bytes.lastIndexOf("\x1b[?1049h") > bytes.lastIndexOf("\x1b[?1049l"), TIMEOUT);
+      releaseCommand();
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
 
       await active.sendKeys("1");
@@ -7253,9 +7276,9 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // The footer keeps the hidden subagents' count beside the update notice when
-// both fit, drops the count first when the row is short, and shows it again
-// when the row grows (`src/ui/footer/input_presentation.zig`, "compose hint
-// row keeps the subagent count beside the update notice when it fits").
+// both fit, drops its verb and then the count first when the row is short, and
+// shows it again when the row grows (`src/ui/footer/input_presentation.zig`,
+// "compose hint row keeps the subagent count beside the update notice when it fits").
 test.skipIf(!tmuxAvailable())(
   "update notice keeps the working subagent count beside it on a wide footer",
   async () => {
@@ -7293,6 +7316,7 @@ test.skipIf(!tmuxAvailable())(
     const release = startUpgradeServer(root, argvLogPath);
     const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("update ready: ctrl+g to reload")) ?? "";
     const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const shortCount = "update ready: ctrl+g to reload · 1 subagent · main ↓";
     const noticeOnly = "update ready: ctrl+g to reload · main ↓";
 
     try {
@@ -7316,8 +7340,14 @@ test.skipIf(!tmuxAvailable())(
       expect(footerRow(wide)).toContain("gpt-5");
 
       // Sixty-five columns cannot hold both beside the model name, so the
-      // count gives way and the notice stays.
+      // count drops its verb.
       await active.resizeWindow(65, 32);
+      const verbless = await active.waitForPane((pane) => footerRow(pane).endsWith(shortCount), TIMEOUT);
+      expect(footerRow(verbless)).toContain("gpt-5");
+
+      // Fifty-seven cannot hold the short count either, so it gives way and
+      // the notice stays.
+      await active.resizeWindow(57, 32);
       const short = await active.waitForPane((pane) => footerRow(pane).endsWith(noticeOnly), TIMEOUT);
       expect(footerRow(short)).not.toContain("subagent working");
       expect(footerRow(short)).toContain("gpt-5");
@@ -9385,6 +9415,8 @@ test.skipIf(!tmuxAvailable())(
       const sessionsBeforeFork = rootSessionIds(f.home).length;
       await active.sendText("/fork");
       await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
       expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
@@ -14028,7 +14060,7 @@ test.skipIf(!tmuxAvailable())(
         height: 24,
       });
       await active.waitForComposer(TIMEOUT);
-      const initialTape = await writtenBytes(initialTapePath, TIMEOUT);
+      const initialTape = await writtenBytesThroughEcho(active, initialTapePath, "tapebarrier", TIMEOUT);
       expect(initialTape.includes(Buffer.from("\x1b[?1002h"))).toBe(false);
       expect(initialTape.includes(Buffer.from("\x1b[?1006h"))).toBe(false);
       expect(initialTape.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
@@ -14058,7 +14090,7 @@ test.skipIf(!tmuxAvailable())(
 
       const resumed = await waitForScrollback(active, earlyMarker);
       expect(resumed).toContain(earlyMarker);
-      const tape = await writtenBytes(tapePath, TIMEOUT);
+      const tape = await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT);
       expect(tape.includes(Buffer.from("\x1b[?1002h"))).toBe(false);
       expect(tape.includes(Buffer.from("\x1b[?1006h"))).toBe(false);
       expect(tape.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
@@ -14149,8 +14181,9 @@ test.skipIf(!tmuxAvailable())(
         height: 40,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("What can fx do differently?", TIMEOUT);
-      const resumedGrid = await active.capturePaneGrid();
+      const resumedGrid = (await active.waitForAllText(["What can fx do differently?", "▪ Cancelled"], TIMEOUT))
+        .replace(/\n$/, "")
+        .split("\n");
       const footer = findFooterBlocks(resumedGrid).at(-1);
       const cancelledRow = resumedGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
@@ -14425,9 +14458,9 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      const resumed = stripAnsi(await waitForScrollback(
+      const resumed = stripAnsi(await waitForScrollbackMarkers(
         active,
-        "What can fx do differently?",
+        ["What can fx do differently?", "▪ Cancelled"],
         timeout,
       ));
       const cancelledIndex = resumed.indexOf("Cancelled");
@@ -14556,7 +14589,7 @@ for (const scenario of cancelledRowCases) {
         await active.sendText("Run the commands.");
         await waitForCondition(() => existsSync(readyPath), "the command's readiness file", timeout);
         await active.sendInterruptEscapePair(timeout);
-        const live = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const live = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         await waitForCondition(
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
           "the interrupted turn on disk",
@@ -14584,7 +14617,7 @@ for (const scenario of cancelledRowCases) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const resumed = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toEqual([CANCELLED_COMMAND_NOTICE]);
         expect(resumed.join("\n")).not.toContain(scenario.command);
@@ -14679,7 +14712,9 @@ for (const scenario of cancelledCallCases) {
         await active.sendText("Make the call.");
         await active.waitForText("esc cancel", timeout);
         await active.sendKeys("Escape");
-        const live = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const live = compactToolRows(
+          await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled", scenario.row], timeout),
+        );
         await waitForCondition(
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
           "the interrupted turn on disk",
@@ -14703,7 +14738,9 @@ for (const scenario of cancelledCallCases) {
         await active.waitForComposer(TIMEOUT);
         // The row, and the notice under it, read as they did live, with no
         // second notice of the turn's own.
-        const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const resumed = compactToolRows(
+          await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled", scenario.row], timeout),
+        );
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toHaveLength(1);
         // Ctrl+O gains the call's line, as it has live.
@@ -14793,7 +14830,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       // A resume shows no row for it either, only the turn's notice.
-      const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+      const resumed = compactToolRows(await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled"], timeout));
       expect(resumed).toEqual(["▪ Cancelled · What can fx do differently?"]);
       // Ctrl+O shows no line of the call's own, and no raw arguments.
       await active.sendKeys("C-o");
@@ -19086,6 +19123,8 @@ test.skipIf(!tmuxAvailable())("a forked prompt that ends in a $ word comes back 
     await terminal.waitForComposer(TIMEOUT);
     await terminal.sendText("/fork");
     await terminal.waitForPane((pane) => pane.includes("enter fork") && pane.includes("run $s1"), TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await terminal.sendKeys("Up");
     await terminal.sendKeys("Enter");
     await waitForDollarPromptList(terminal);
   });

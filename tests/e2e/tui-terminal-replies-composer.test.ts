@@ -102,11 +102,16 @@ function turnsFinished(): number {
 type CursorAnswer = (column: number) => string;
 
 // `answerPrivateCursor` gives the reply to each `CSI ? 6 n`; fx sends them in
-// pairs, at columns 1 and 2.
+// pairs, at columns 1 and 2. `early` is written into the cooked tty before fx
+// starts, so it waits there as type-ahead when fx turns raw mode on. With
+// `lightTheme`, the terminal answers fx's color-scheme and background queries
+// as a light terminal does, and fx may color its screen.
 async function startFx(
   rows: number,
   replies: string[],
   answerPrivateCursor: CursorAnswer | null = null,
+  early: string | null = null,
+  lightTheme = false,
 ): Promise<{ privateQueries: () => number }> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-replies-")));
   const home = join(root, "home");
@@ -132,13 +137,15 @@ async function startFx(
 
   let privateQueries = 0;
   ptyOutput = "";
-  ptyFx = bunSpawnFx([], {
-    bin: BIN,
+  const gate = join(root, "start-fx");
+  const waitForGate = `n=0; until [ -e "$1" ]; do n=$((n+1)); if [ "$n" -gt 400 ]; then exit 3; fi; sleep 0.02; done; exec "$0"`;
+  ptyFx = bunSpawnFx(early === null ? [] : ["-c", waitForGate, BIN, gate], {
+    bin: early === null ? BIN : "/bin/sh",
     cwd: workspace,
     env: fxChildEnv({
       HOME: home,
       TERM: "xterm-256color",
-      NO_COLOR: "1",
+      NO_COLOR: lightTheme ? undefined : "1",
       AI_GATEWAY_API_KEY: "fake-terminal-replies-key",
       FX_GATEWAY_BASE_URL: gateway.baseUrl,
       FX_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -147,7 +154,7 @@ async function startFx(
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "theme,resize,clipboard,worker",
+      FX_TRACE_SCOPES: "theme,resize,clipboard,worker,input",
     }),
     terminal: {
       cols: 100,
@@ -156,6 +163,8 @@ async function startFx(
         const text = Buffer.from(chunk).toString("latin1");
         ptyOutput += text;
         if (text.includes("\x1b[6n")) terminal.write(`\x1b[${rows};1R`);
+        if (lightTheme && text.includes("\x1b[?996n")) terminal.write("\x1b[?997;2n");
+        if (lightTheme && text.includes("\x1b]11;?")) terminal.write("\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
         if (text.includes("\x1b[c")) terminal.write("\x1b[?62;22;52c");
         for (const _ of text.matchAll(/\x1b\[\?6n/g)) {
           const column = privateQueries % 2 === 0 ? 1 : 2;
@@ -166,6 +175,10 @@ async function startFx(
       },
     },
   });
+  if (early !== null) {
+    write(early);
+    writeFileSync(gate, "");
+  }
   await waitFor(() => visibleText(ptyOutput).includes("Run /help for commands"), "the composer");
   return { privateQueries: () => privateQueries };
 }
@@ -270,6 +283,59 @@ test(
     await startFx(40, ["ok"]);
     write(OTHER_REPLIES.join(""));
     expect(await submitMarker(1)).toBe(MARKER);
+  },
+  TIMEOUT,
+);
+
+// Replies that came before fx set raw mode, such as the color-scheme report a
+// terminal sends, wait in the cooked tty with any text typed then. fx sends
+// each of its own queries after raw mode turns on, so they answer none of
+// them: every escape sequence there is dropped whole, and the typed text
+// waits in the composer as a paste (`src/ui/terminal/cooked_typeahead.zig`).
+const EARLY_REPLIES = [
+  "\x1b[?997;1n", // color-scheme report
+  "\x1b[?62;22;52c", // primary device attributes
+  "\x1b[>1;10;0c", // secondary device attributes
+  "\x1b]11;rgb:ffff/ffff/ffff\x1b\\", // OSC 11 background
+  "\x1b[?2026;2$y", // DECRPM
+  "\x1b[?5522;0$y", // clipboard mode report
+  "\x1b[?31u", // kitty keyboard flags
+  "\x1b[?12;40;1R", // DEC cursor position report
+].join("");
+
+test(
+  "terminal replies queued before raw mode never reach the composer, and theme detection settles from the answers to fx's own queries",
+  async () => {
+    // The queued report says dark; the terminal answers fx's own queries
+    // light, and theme detection follows those.
+    await startFx(40, ["ok"], null, EARLY_REPLIES, true);
+    // The cooked tty echoed the replies before fx set raw mode; fx's own
+    // screen, from its welcome line on, shows none of them, and the
+    // composer held nothing before the marker.
+    expect(await submitMarker(1)).toBe(MARKER);
+    const drawn = visibleText(ptyOutput);
+    expect(drawn.slice(drawn.indexOf("Run /help for commands"))).not.toContain("997");
+    expect(trace()).toContain("event=typeahead_sequences_dropped count=8");
+    await waitFor(() => trace().includes("theme_update_settled"), "the theme fx's own queries settle");
+    expect(trace()).toContain("theme_update_settled light=true");
+  },
+  TIMEOUT,
+);
+
+test(
+  "text typed around terminal replies before raw mode waits in the composer as a paste without them, and sends nothing",
+  async () => {
+    // A kitty Enter and a paste end inside the text are dropped whole too.
+    await startFx(40, ["ok"], null, `hi${EARLY_REPLIES}\x1b[13u\x1b[201~hi\r`);
+    await waitFor(() => {
+      const drawn = visibleText(ptyOutput);
+      return drawn.slice(drawn.indexOf("Run /help for commands")).includes("hi");
+    }, "the typed text in the composer");
+    expect(gateway!.requestCount()).toBe(0);
+    write("\r");
+    await waitForRequests(1);
+    expect(userText(0)).toBe("hihi");
+    expect(trace()).toContain("event=typeahead_sequences_dropped count=10");
   },
   TIMEOUT,
 );

@@ -136,10 +136,10 @@ pub fn sanitizeGeneratedTitle(alloc: Allocator, raw: []const u8) !?[]u8 {
 /// `max_recent_excerpt_bytes`. Null when the history holds no message with
 /// text, so there is nothing to name yet. Caller owns the result.
 pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTurn) !?[]u8 {
+    if (!hasRecentMessages(history)) return null;
     var pieces: [max_recent_messages]Piece = undefined;
     var count: usize = 0;
     var used: usize = 0;
-    var has_message = false;
     var index = history.len;
     collect: while (index > 0) {
         index -= 1;
@@ -167,11 +167,9 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
             pieces[count] = piece;
             count += 1;
             used += cost;
-            if (history[index] != .compacted_summary) has_message = true;
         }
         if (history[index] == .compacted_summary) break;
     }
-    if (!has_message) return null;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -185,6 +183,26 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
         if (count > 0) out.appendSliceAssumeCapacity("\n\n");
     }
     return try out.toOwnedSlice(alloc);
+}
+
+/// Whether `history` holds a message a bare `/rename` can name the session
+/// from: one with text since the newest compaction summary, other than a
+/// slash command alone. `recentMessagesExcerpt` is null exactly when it is
+/// not, and ACP checks it before reading a sign-in. Allocates nothing.
+pub fn hasRecentMessages(history: []const types.HistoryTurn) bool {
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        switch (history[index]) {
+            .assistant => |entry| if (userPiece(entry.user) != null or textPiece("Assistant", entry.assistant) != null) return true,
+            .interrupted => |entry| {
+                if (userPiece(entry.user) != null) return true;
+                if (entry.assistant) |text| if (textPiece("Assistant", text) != null) return true;
+            },
+            .compacted_summary => return false,
+        }
+    }
+    return false;
 }
 
 const Piece = struct {
@@ -211,6 +229,12 @@ fn textPiece(label: []const u8, text: []const u8) ?Piece {
     if (!std.unicode.utf8ValidateSlice(trimmed)) return null;
     return .{ .label = label, .text = capUtf8(trimmed, max_recent_message_bytes) };
 }
+
+/// Why a bare `/rename` sends no title request, for its notices in the
+/// terminal app and over ACP.
+pub const nothing_to_name_text = "nothing to name yet: send a message first";
+pub const no_title_model_text = "this provider has no title model";
+pub const needs_sign_in_text = "the title model needs a sign-in that this provider takes";
 
 /// Why a request the person asked for gave no title, as one clause for a
 /// notice such as `kept "Old title": <reason> (<detail>)`.
@@ -952,6 +976,26 @@ test "recentMessagesExcerpt has nothing to name in a chat with no message" {
     try std.testing.expect(try recentMessagesExcerpt(alloc, &only_commands) == null);
     const only_summary = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("older work"), .removed_turn_count = 3, .compaction_count = 1 } }};
     try std.testing.expect(try recentMessagesExcerpt(alloc, &only_summary) == null);
+}
+
+test "hasRecentMessages answers as recentMessagesExcerpt does" {
+    const alloc = std.testing.allocator;
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("older work"), .removed_turn_count = 3, .compaction_count = 1 } };
+    const cases = [_][]const types.HistoryTurn{
+        &.{},
+        &.{testAssistantTurn("/status", "  ")},
+        &.{summary},
+        &.{ testAssistantTurn("before the summary", "gone"), summary },
+        &.{ summary, testAssistantTurn("/status", "") },
+        &.{testAssistantTurn("fix the resize test", "")},
+        &.{ summary, testAssistantTurn("/status", "a reply") },
+    };
+    for (cases, 0..) |history, index| {
+        const excerpt = try recentMessagesExcerpt(alloc, history);
+        defer if (excerpt) |text| alloc.free(text);
+        try std.testing.expectEqual(excerpt != null, hasRecentMessages(history));
+        try std.testing.expectEqual(index >= 5, hasRecentMessages(history));
+    }
 }
 
 test "recentMessagesExcerpt stops at a compaction summary and names its author" {

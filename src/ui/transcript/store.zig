@@ -30,6 +30,7 @@ const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
 const source_preparation = @import("source_preparation.zig");
 const derived = @import("derived/derived.zig");
+const replaceable_line = @import("replaceable_line.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -309,6 +310,8 @@ fn compactEntriesToRetainedSet(
     alloc: Allocator,
     retained_entry_ids: *const EntryIdSet,
 ) void {
+    const count = self.notebook.entries.items.len;
+    if (count > 0 and !retained_entry_ids.contains(self.notebook.entries.items[count - 1].id())) replaceable_line.end(&self.notebook);
     var write_index: usize = 0;
     for (self.notebook.entries.items, 0..) |entry, read_index| {
         if (!retained_entry_ids.contains(entry.id())) {
@@ -545,27 +548,25 @@ pub fn refreshFoldedCommandSummaryIndices(self: anytype, alloc: Allocator) !void
 
 fn refreshReplaceableStateAfterEntriesRebuild(self: anytype) void {
     if (!self.notebook.replaceable_last_line) return;
-    if (self.notebook.entries.items.len == 0) {
-        self.notebook.replaceable_last_line = false;
-        self.notebook.replaceable_start = 0;
-        return;
-    }
+    if (self.notebook.entries.items.len == 0) return replaceable_line.end(&self.notebook);
 
     const tail = self.notebook.entries.items[self.notebook.entries.items.len - 1];
     switch (tail) {
         .raw_bytes => |e| {
-            if (e.bytes.len <= self.notebook.transcript.items.len) {
+            if (e.lifecycle_pinned) {
+                // A pinned line is never the replace's own line.
+                debug_trace.logf("transcript.replaceable_flip", "retention: tail is pinned, entries={d}", .{self.notebook.entries.items.len});
+                replaceable_line.end(&self.notebook);
+            } else if (e.bytes.len <= self.notebook.transcript.items.len) {
                 self.notebook.replaceable_start = self.notebook.transcript.items.len - e.bytes.len;
             } else {
                 debug_trace.logf("transcript.replaceable_flip", "retention: tail_bytes>transcript, tail={d} transcript={d}", .{ e.bytes.len, self.notebook.transcript.items.len });
-                self.notebook.replaceable_last_line = false;
-                self.notebook.replaceable_start = 0;
+                replaceable_line.end(&self.notebook);
             }
         },
         else => {
             debug_trace.logf("transcript.replaceable_flip", "retention: tail is {s}, entries={d}", .{ @tagName(tail), self.notebook.entries.items.len });
-            self.notebook.replaceable_last_line = false;
-            self.notebook.replaceable_start = 0;
+            replaceable_line.end(&self.notebook);
         },
     }
 }
@@ -796,8 +797,7 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (comptime @hasDecl(@TypeOf(self.*), "resetTranscriptAnchor")) self.resetTranscriptAnchor("clear_transcript_state") else self.invalidateTranscriptAnchor("clear_transcript_state");
     }
     self.notebook.command_output_display = .{};
-    self.notebook.replaceable_last_line = false;
-    self.notebook.replaceable_start = 0;
+    replaceable_line.end(&self.notebook);
     self.resetPaintedTranscriptView(owned_top);
     requestTranscriptPaint(self);
 }
@@ -893,8 +893,7 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
         self.closeFullTranscriptState();
     }
     self.notebook.command_output_display = .{};
-    self.notebook.replaceable_last_line = false;
-    self.notebook.replaceable_start = 0;
+    replaceable_line.end(&self.notebook);
     self.resetPaintedTranscriptView(null);
     self.recomputeCursorFromTranscript();
     if (comptime @hasDecl(@TypeOf(self.*), "invalidateTranscriptAnchor")) {
@@ -914,6 +913,8 @@ pub fn appendPinnedToolStatusAtomic(
 /// Appends `text` as a line of `class` that stays live, so it can change in
 /// place wherever later lines put it, until its pin is released
 /// (`settlePinnedLineAtomic`, `releasePinnedLineAtomic`). Returns its entry id.
+/// The line is no replaceable line: a replaceable line before it stays as it
+/// is, and a later trailing replace never takes the pinned line.
 pub fn appendPinnedLineAtomic(
     self: anytype,
     alloc: Allocator,
@@ -952,10 +953,25 @@ pub fn appendPinnedLineAtomic(
         self,
         &shadow,
         alloc,
-        "atomic_pinned_tool_status_append",
+        pinnedLineAppendReason(class),
         .preserve_same_epoch,
     );
     return entry_id;
+}
+
+/// The trace reason of `appendPinnedLineAtomic` for a line of `class`.
+fn pinnedLineAppendReason(class: RawEntryClass) []const u8 {
+    return switch (class) {
+        .welcome => "atomic_pinned_welcome_append",
+        .turn_summary => "atomic_pinned_turn_summary_append",
+        .tool_status => "atomic_pinned_tool_status_append",
+        .command_output => "atomic_pinned_command_output_append",
+        .diff_block => "atomic_pinned_diff_block_append",
+        .question_resolution => "atomic_pinned_question_resolution_append",
+        .turn_cancellation => "atomic_pinned_turn_cancellation_append",
+        .subagent_status => "atomic_pinned_subagent_status_append",
+        .unknown_raw => "atomic_pinned_line_append",
+    };
 }
 
 fn appendSemanticNoticeEntry(
@@ -982,6 +998,7 @@ fn appendSemanticNoticeEntry(
         .detail_visibility = owned.detail_visibility,
         .pending_replacement = pending_replacement,
     } });
+    replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
 }
@@ -1207,6 +1224,11 @@ pub fn writeRecordedCommandOutputChunkAtomic(
             &mutation,
         );
     }
+    // An appended entry drops a shown assistant tail, which only a shadow's
+    // failed commit gives back.
+    if (self.assistant_tail.items.len == 0) {
+        return command_output_runtime.applyDecodedCommandOutputInPlace(self, alloc, metrics, styles, lifecycle_id, stream, text, null);
+    }
 
     var shadow = try cloneRecordedMutationState(self, alloc);
     defer shadow.deinit(alloc);
@@ -1242,6 +1264,36 @@ pub fn writeRecordedCommandOutputChunkAtomic(
     return entry_id;
 }
 
+// Once the stored replay owns a finished command's tail, its empty rows
+// have no display or block identity. Compact only the mutation shadow so a
+// failed publication leaves the live notebook and its anchors untouched.
+fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
+    const entries = &shadow.notebook.entries;
+    // Page selection counts source positions before filtering hidden rows.
+    // Keep one full page per run so no page can span a previously wider gap.
+    const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
+    var hidden: usize = 0;
+    var kept: usize = 0;
+    for (entries.items, 0..) |*entry, index| {
+        if (entry.* == .raw_bytes and entry.raw_bytes.class == .command_output and
+            entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
+            !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor)
+        {
+            hidden += 1;
+            if (hidden > page_size) {
+                if (kept == index) derived.noteMoved(&shadow.notebook, index);
+                entry.deinit(alloc);
+                continue;
+            }
+        } else hidden = 0;
+        if (kept != index) entries.items[kept] = entry.*;
+        kept += 1;
+    }
+    if (kept == entries.items.len) return false;
+    entries.items.len = kept;
+    return true;
+}
+
 pub fn flushRecordedCommandOutputSummaryAtomic(
     self: anytype,
     alloc: Allocator,
@@ -1265,6 +1317,9 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         lifecycle_id,
         true,
     );
+    const anchor = if (comptime @hasDecl(@TypeOf(self.*), "fullTranscriptAnchorEntryId")) self.fullTranscriptAnchorEntryId() else null;
+    const compacted = compactTrimmedOutput(&shadow, alloc, anchor);
+    if (compacted) try shadow.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildCommandOutputTranscriptCache(
         &shadow,
         alloc,
@@ -1277,7 +1332,7 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         alloc,
         "command output consolidation",
         .preserve_same_epoch,
-        if (retention_changed) null else dirty_entry_id,
+        if (retention_changed or compacted) null else dirty_entry_id,
     );
 }
 
@@ -1418,6 +1473,7 @@ fn replacePinnedToolStatusAtomicInternal(
     if (reposition) {
         const entry = shadow.notebook.entries.orderedRemove(shadow_index);
         shadow.notebook.entries.appendAssumeCapacity(entry);
+        replaceable_line.end(&shadow.notebook);
     }
     var retention_anchor = entry_id;
     if (reservations.turn_cancellation_line) |cancellation_line| {
@@ -2511,6 +2567,7 @@ pub fn appendRawBytesEntryClassifiedAt(
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, class);
     try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
+    replaceable_line.end(&self.notebook);
     return entry_id;
 }
 
@@ -2533,8 +2590,10 @@ pub fn insertRawBytesEntryClassifiedAfter(
         },
     };
     clearAssistantTail(self, alloc);
+    const at_tail = anchor_index + 1 == self.notebook.entries.items.len;
     noteInsert(&self.notebook, anchor_index + 1, class);
     try self.notebook.entries.insert(alloc, anchor_index + 1, entry);
+    if (at_tail) replaceable_line.end(&self.notebook);
     return entry_id;
 }
 
@@ -2555,8 +2614,10 @@ pub fn insertRawBytesEntryClassifiedAt(
         },
     };
     clearAssistantTail(self, alloc);
+    const at_tail = index >= self.notebook.entries.items.len;
     noteInsert(&self.notebook, @min(index, self.notebook.entries.items.len), class);
     try self.notebook.entries.insert(alloc, @min(index, self.notebook.entries.items.len), entry);
+    if (at_tail) replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
 }
@@ -2610,7 +2671,7 @@ pub fn appendRawTranscriptEntryClassified(
         &self.notebook.replaceable_last_line,
         &self.notebook.replaceable_start,
     );
-    self.notebook.replaceable_last_line = false;
+    replaceable_line.end(&self.notebook);
     _ = self.advanceCursor(text);
     requestTranscriptPaintFrom(self, entry_id);
     rollback_entry = false;
@@ -2634,6 +2695,11 @@ pub fn updateRawBytesEntry(
     const idx = match_idx orelse return false;
 
     try self.assertCanMutateTranscript();
+    // Only the replace's own line, the tail, stays replaceable.
+    const keeps_replaceable_line = self.notebook.replaceable_last_line and idx == self.notebook.entries.items.len - 1;
+    // The line starts its length before the transcript's end, and the cap
+    // keeps no more than its own bytes, so a longer line has no start.
+    if (keeps_replaceable_line and new_bytes.len > self.notebook.max_transcript_bytes) return error.ReplaceableLineTooLong;
 
     const new_dup = try alloc.dupe(u8, new_bytes);
     var committed = false;
@@ -2663,11 +2729,11 @@ pub fn updateRawBytesEntry(
     alloc.free(old_bytes);
     committed = true;
 
-    if (idx == self.notebook.entries.items.len - 1) {
+    if (keeps_replaceable_line and new_bytes.len <= self.notebook.transcript.items.len) {
         self.notebook.replaceable_start = self.notebook.transcript.items.len - new_bytes.len;
         self.notebook.replaceable_last_line = true;
     } else {
-        self.notebook.replaceable_last_line = false;
+        replaceable_line.end(&self.notebook);
     }
     try pruneOrphanedCommandState(self, alloc);
     self.recomputeCursorFromTranscript();
@@ -2813,6 +2879,7 @@ fn appendUserTurnOwnedWithSkillTokensAndRetention(
         .skill_tokens = owned_skill_tokens,
     } });
     handed_off = true;
+    replaceable_line.end(&self.notebook);
     const retention_changed = try pruneOrphanedCommandStateAndReport(self, alloc);
     return .{
         .entry_id = entry_id,
@@ -2826,6 +2893,7 @@ pub fn appendAssistantTurnEntry(self: anytype, alloc: Allocator) !u32 {
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .assistant_turn = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .segments = .{} } });
+    replaceable_line.end(&self.notebook);
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
 }
@@ -2841,9 +2909,12 @@ fn appendAssistantBlockInPlace(
     const entry_id = entry.id();
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, derived.rawClass(entry));
+    const replaceable = replaceable_line.save(&self.notebook);
     try self.notebook.entries.append(alloc, entry);
+    replaceable_line.end(&self.notebook);
     errdefer {
         _ = self.notebook.entries.pop();
+        replaceable_line.restore(&self.notebook, replaceable);
     }
 
     try rebuildTranscriptForEntries(self, alloc, rebuild_reason);
@@ -3035,6 +3106,7 @@ fn appendFrozenTailEntry(
     setEntryId(&copy, id);
     derived.noteAppend(&shadow.notebook, derived.rawClass(copy));
     try shadow.notebook.entries.append(alloc, copy);
+    replaceable_line.end(&shadow.notebook);
     shadow.notebook.next_entry_id +%= 1;
     return id;
 }
@@ -3160,6 +3232,7 @@ fn commitAssistantStreamChunkFast(
             .created_at_ms = io_mod.milliTimestamp(),
             .segments = pending_segments,
         } });
+        replaceable_line.end(&self.notebook);
         pending_segments = .{};
         self.notebook.next_entry_id +%= 1;
     }
@@ -3352,6 +3425,22 @@ pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: 
     _ = try rebaseTranscriptRewrite(self, self, alloc, checkpoint);
     requestTranscriptPaint(self);
     return true;
+}
+
+test "a turn's summary after a question's resolution line is a finalized publication entry" {
+    // #6215's deep review: the resolution line's replaceable state stayed on
+    // after the summary, so the summary counted as the replace's own line
+    // and was never a finalized publication entry.
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    _ = try runtime.appendReplaceableTranscriptLineClassified(alloc, &metrics, "Answered: yes\n", .question_resolution);
+    const summary_id = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1200 });
+    const summary = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1];
+    try std.testing.expectEqual(summary_id, summary.id());
+    try std.testing.expect(finalizedPublicationEntry(&runtime, &runtime, summary));
 }
 
 fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntry) bool {
@@ -3668,19 +3757,21 @@ pub fn appendReplaceableTranscriptLineSilent(self: anytype, alloc: Allocator, te
         &self.notebook.replaceable_last_line,
         &self.notebook.replaceable_start,
     );
-    self.notebook.replaceable_start = self.notebook.transcript.items.len - appended;
-    self.notebook.replaceable_last_line = true;
+    const start = self.notebook.transcript.items.len - appended;
 
     // Mirror the replaceable line into the entries list as its own
     // raw_bytes entry. Subsequent replaces target this trailing
     // entry via `replaceTrailingTranscriptLineSilent` so spinners
     // stay a single entry rather than accumulating historical
-    // ticks in the entries list.
+    // ticks in the entries list. The append ends any earlier line, so
+    // this line is set after it.
     const dup = try alloc.dupe(u8, text);
     var handed_off = false;
     errdefer if (!handed_off) alloc.free(dup);
     const entry_id = try appendRawBytesEntry(self, alloc, dup);
     handed_off = true;
+    self.notebook.replaceable_start = start;
+    self.notebook.replaceable_last_line = true;
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
 }

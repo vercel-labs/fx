@@ -38,7 +38,8 @@ import { PtySession } from "./pty-session";
 import { startFakeHerdr } from "./fake-herdr";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
-import { withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
+import { writtenBytesThroughEcho } from "./tape-writes";
+import { waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -895,6 +896,7 @@ async function resumeLastSession(ctx: Awaited<ReturnType<typeof launchScenario>>
 }
 
 const CANCELLED_NOTICE = "▪ Cancelled";
+const PERMISSIONS_COMMAND = "/permissions full-access";
 
 // The rows from the prompt to the cancelled turn's notice, without blank rows.
 function cancelledQuestionRows(grid: string[]) {
@@ -1901,7 +1903,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("generic approval denied handled", TIMEOUT);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
-      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the reply the screen shows, and any write before it.
+      const stdout = await writtenBytesThroughEcho(ctx.session, tapePath, "tapebarrier", TIMEOUT);
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const mouseTrackingEnter = Buffer.from("\x1b[?1000h\x1b[?1006h");
       const mouseTrackingLeave = Buffer.from("\x1b[?1000l\x1b[?1006l");
@@ -2841,6 +2845,212 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     },
     TIMEOUT,
   );
+
+  // A paste can pause in transit for any length of time, so no timer can
+  // tell a paused paste from an ended one. A paste over an approval stays a
+  // paste until its end marker, and a digit it sends after a long pause
+  // never decides (vercel-labs/fx/163).
+  test(
+    "a paste over an approval that pauses past every timer answers nothing when it goes on",
+    async () => {
+      const ctx = await openApprovalPrompt("paused paste");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      // The pause is the input: longer than a stall and a late rest together.
+      await sleep(3000);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await sleep(100);
+      await ctx.session.sendHexBytes(PASTE_END);
+      expect(
+        await waitForCondition(
+          () => existsSync(accepted) || readTrace(ctx.tracePath).includes("reason=late_end_marker"),
+          TIMEOUT,
+        ),
+      ).toBe(true);
+      expect(existsSync(accepted)).toBe(false);
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused paste handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // The bytes that come in the same read as a paste's end marker came with
+  // the paste: a person cannot type into a delivery already in flight. After
+  // a pause, an end marker and a digit in one delivery never decide
+  // (vercel-labs/fx/164).
+  test(
+    "a digit in the same delivery as a paused paste's end marker answers nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late end marker");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(concatHex(PASTE_END, textHex("1")));
+      expect(
+        await waitForCondition(
+          () => existsSync(accepted) || /decision prompt paste (late input )?dropped bytes=\d+ reason=(decision_prompt_active|late_end_marker)/.test(readTrace(ctx.tracePath)),
+          TIMEOUT,
+        ),
+      ).toBe(true);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late end marker handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste can carry a Ctrl+C or an Esc byte of its own, which looks the
+  // same as the person's: no key ends a decision's paste quarantine, so the
+  // paste's rest never answers a later approval (vercel-labs/fx/177).
+  test(
+    "a Ctrl+C byte inside a paste that stalled over an approval does not let the paste's rest answer the next approval",
+    async () => {
+      const ctx = await launchScenario(
+        [outerCommandCall(), outerCommandCall(), outerText("paste ctrl-c handled")],
+        "input",
+        {},
+      );
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=1 reason=stalled");
+      // The paste's own Ctrl+C byte, in a delivery of its own: it denies the
+      // approval, and the model's next reply asks for a second one.
+      await ctx.session.sendHexBytes(["03"]);
+      expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
+      expect(existsSync(accepted)).toBe(false);
+      // The second approval's panel draws after its request.
+      await sleep(500);
+      // The paste's rest, in a later delivery.
+      await ctx.session.sendHexBytes(concatHex(textHex("1"), PASTE_END));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=1 reason=late_end_marker");
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paste ctrl-c handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste whose end marker never comes keeps its quarantine on, on every
+  // screen (vercel-labs/fx/181): Esc only cancels the approval, and typed keys,
+  // the composer's included, are dropped until a new paste ends the
+  // quarantine. That paste lands in the composer and sends nothing; then the
+  // next approval takes a typed key.
+  test(
+    "Esc at an approval whose paste never ends cancels it, typed keys stay dropped, and a new paste lets the next approval take a typed key",
+    async () => {
+      const ctx = await launchScenario(
+        [outerCommandCall(), outerCommandCall(), outerText("stuck paste second approval handled")],
+        "input",
+        {},
+      );
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      // The footer may cut the note after its first words.
+      await ctx.session.waitForText("A paste is still open", TIMEOUT);
+      await ctx.session.sendKeys("Escape");
+      await ctx.session.waitForText(CANCELLED_NOTICE, TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+
+      // Typed keys in the composer, Enter included, are dropped while the
+      // paste is open: 13 text bytes and the Enter.
+      await ctx.session.sendLiteralText("Run it again.");
+      await ctx.session.sendKeys("Enter");
+      // A new paste ends the quarantine. Its text lands in the composer as a
+      // paste and sends nothing.
+      await sendPaste(ctx.session, textHex("Run it again."));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=14 reason=new_paste");
+      await waitForPaneState(ctx.session, "pasted draft", (value) => value.includes("Run it again."), TIMEOUT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+
+      // Now keys are the person's: Enter sends the draft, and the next
+      // approval takes a typed "1".
+      await ctx.session.sendKeys("Enter");
+      expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
+      // The cancelled approval's panel is gone, so its text shows only once
+      // the second approval draws.
+      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT), TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await ctx.session.sendLiteralText("1");
+      await ctx.session.waitForText("stuck paste second approval handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste's own Ctrl+C or Esc byte clears the approval, and from then on no
+  // decision shows. The paste's rest is still a paste, so it never reaches the
+  // composer, where a slash command and an Enter would change a setting
+  // (vercel-labs/fx/181). The rest in the same delivery as the Ctrl+C, and the
+  // rest in a later delivery after an Esc, are both dropped.
+  for (const form of ["ctrl-c, rest in the same delivery", "esc, rest in a later delivery"] as const) {
+    test(
+      `a paste that clears an approval cannot change permissions from the composer (${form})`,
+      async () => {
+        const viaCtrlC = form.startsWith("ctrl-c");
+        const handled = "paste permissions handled";
+        const ctx = await launchScenario(
+          viaCtrlC ? [outerCommandCall(), outerText(handled)] : [outerCommandCall()],
+          "input",
+          {},
+        );
+        const settingsPath = join(ctx.root.home, ".fx", "settings.json");
+        const settingsBefore = readFileSync(settingsPath, "utf8");
+        const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+        await ctx.session.sendText("Run the generic approval fixture.");
+        await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+        await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+        await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=1 reason=stalled");
+        const rest = concatHex(textHex(PERMISSIONS_COMMAND), ["0d"]);
+        if (viaCtrlC) {
+          // One delivery: the paste's Ctrl+C denies the approval, and the
+          // model's next reply ends the turn.
+          await ctx.session.sendHexBytes(concatHex(["03"], rest));
+          await ctx.session.waitForText(handled, TIMEOUT);
+        } else {
+          // The paste's Esc cancels the turn; its rest comes later.
+          await ctx.session.sendHexBytes(["1b"]);
+          await ctx.session.waitForText(CANCELLED_NOTICE, TIMEOUT);
+          await ctx.session.sendHexBytes(rest);
+        }
+        // The paste's end marker ends the quarantine and counts what it dropped.
+        await ctx.session.sendHexBytes(PASTE_END);
+        await waitForInputTrace(
+          ctx.tracePath,
+          `decision prompt paste late input dropped bytes=${PERMISSIONS_COMMAND.length + 1} reason=late_end_marker`,
+        );
+        expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+        const pane = await ctx.session.capturePane();
+        expect(pane).not.toContain("Full access enabled");
+        expect(pane).not.toContain(PERMISSIONS_COMMAND);
+        expect(readTrace(ctx.tracePath)).not.toContain("full-access");
+        expect(existsSync(accepted)).toBe(false);
+        expect(ctx.gateway.requests).toHaveLength(viaCtrlC ? 2 : 1);
+        await assertProcessAliveAndClean(ctx);
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "false paste starts do not pin ownership under approval or question prompts",

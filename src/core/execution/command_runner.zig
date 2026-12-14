@@ -7,6 +7,7 @@ const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
 const process_group = @import("../shared/process_group.zig");
 const io_mod = @import("../shared/io.zig");
+const experiments = @import("../config/experiments.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -74,7 +75,7 @@ pub const EnvironmentVariable = struct {
 };
 
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try child_env.apply(environment, cfg.identity);
+    try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
@@ -4593,6 +4594,36 @@ test "command environment clears inherited FX_SESSION_ID unless session_id is no
     try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
 }
 
+test "while child_cooperation is off, a command learns no chat, agent, outer chat, or fx path, not even inherited ones" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_SESSION_ID", "outer-session");
+    try environment.put("FX_AGENT", "outer-agent");
+    try environment.put("FX_PARENT_SESSION_ID", "outer-parent");
+    try environment.put("FX_BIN", "/outer/fx");
+
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const result = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{
+            .session_id = "chat-1",
+            .agent = "reviewer",
+            .parent_session_id = "outer-session",
+            .executable = "/opt/fx/bin/fx",
+        } },
+        &.{ "/bin/sh", "-c", "printf '%s/%s/%s/%s %s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\" \"${FX_BIN-unset}\" \"${AI_AGENT-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset/unset/unset/unset fx", result.stdout);
+}
+
 test "authorized command executes exactly once" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7253,7 +7284,12 @@ test "natural completion keeps its exit when the deadline passes during the outp
             const pids = if (absoluteFileExists(self.pid_path)) try readPidsForTest(run_alloc, self.pid_path) else try run_alloc.alloc(std.posix.pid_t, 0);
             defer run_alloc.free(pids);
             defer stopProcessesForTest(pids);
-            if (!absoluteFileExists(self.on_time_path)) return false;
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
 
             const result = try outcome;
             try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7578,7 +7614,12 @@ test "natural completion marks output incomplete when the deadline cuts leftover
                 .on_output_chunk = SlowOutputConsumer.onChunk,
             }, run_alloc, command, self.workspace);
             defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
-            if (!absoluteFileExists(self.on_time_path)) return false;
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
 
             const command_result = (try outcome).command_result.?;
             try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
