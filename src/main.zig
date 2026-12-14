@@ -173,6 +173,7 @@ const mcp_owner = mcp_host.owner;
 const session_runtime = @import("core/session/session.zig");
 const session_codec = @import("core/session/session_codec.zig");
 const session_child_store = @import("core/session/session_child_store.zig");
+const session_persistence = @import("core/session/session_persistence.zig");
 const builtin_tools = @import("builtins/tools.zig");
 const shell_projection = @import("builtins/shell_projection.zig");
 const browser_workspace_tools = @import("builtins/browser_workspace_tools.zig");
@@ -599,7 +600,7 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
+        try self.routeTerminalInputIngress(try InputAppRuntime.flushQuietTerminalAction(
             self,
             input_now_ms,
             input_escape_timeout_ms,
@@ -951,6 +952,9 @@ const App = struct {
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
         );
+        if (comptime !host_profile.cooperative_agent) {
+            if (io_mod.homeDir()) |home| app.model_cache.keepCopiesUnder(home);
+        }
         app_session_runtime.initPersistence(&app.main_agent.session_persistence);
         InputRuntime.initInto(&app.input_runtime);
         SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
@@ -1518,6 +1522,7 @@ const App = struct {
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
         dropped_prompts.unsent = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
+        InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
@@ -1597,6 +1602,7 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.begin("session_close");
+        SessionAppRuntime.flushDraftForExit(self, main_agent);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
@@ -1612,6 +1618,11 @@ const App = struct {
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
         main_agent.question_prompt.deinit(self.alloc);
+        // The tasks the closed agents left running, such as a Ctrl+O read or
+        // a picker's open, end after their cancel; past the handover the
+        // process ends them.
+        shutdown_trace.begin("handed_off_tasks_wait");
+        session_persistence.awaitHandedOffTasks(handover_ms);
 
         shutdown_trace.begin("credentials_save");
         // An API key save and the sign-out revocations in flight get until
@@ -1741,6 +1752,7 @@ const App = struct {
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         cache_warmer.awaitLeft();
         shutdown_trace.begin("session_close");
+        SessionAppRuntime.flushDraftForExit(self, main_agent);
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
@@ -1751,6 +1763,9 @@ const App = struct {
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         shutdown_trace.begin("transcript_loads_stop");
+        // A picker open a closed agent left running finalizes its transcript
+        // through the shell, so it ends before the shell goes.
+        session_persistence.awaitHandedOffTasks(null);
         self.shell.deinit(self.alloc);
         AgentsAppRuntime.deinitChildren(self);
         // After main's worker and the children, the turns that write to it.
@@ -1765,6 +1780,10 @@ const App = struct {
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistence(self, main_agent);
         SessionAppRuntime.finishCaptureMaintenance(self, main_agent);
+        // After every agent's persistence: the tasks they left running, and the stores those read through.
+        session_persistence.awaitHandedOffTasks(null);
+        // Every agent has closed, so no fork copy gets a new owner.
+        SessionAppRuntime.finishLeftForkCopies();
         self.provider_selection.deinit();
         if (self.requested_resume) |*target| {
             target.deinit(self.alloc);
@@ -2055,6 +2074,7 @@ const App = struct {
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
+            .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3514,9 +3534,9 @@ const App = struct {
         self.model_cache.markHeldModelQueryStale();
     }
 
-    /// Cancels a provider switch still preparing when the screen moves from
-    /// `leaving` to another agent, as the held `/model <name>` below is
-    /// dropped. Never fails.
+    /// Ends a provider switch or team change still preparing when the screen
+    /// moves from `leaving` to another agent, as the held `/model <name>`
+    /// below is dropped. Never fails.
     pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
         AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
     }
@@ -4220,6 +4240,8 @@ const App = struct {
         if (self.terminal_input_runtime.native_clear_probe.disabled() or
             self.terminal_input_runtime.native_clear_probe.active() or
             self.input_runtime.paste.active() or
+            // A stalled paste's late rest is dropped, so it types nothing.
+            self.input_runtime.late_paste.active() or
             self.terminal_input_runtime.hasPendingTerminalAction() or
             agent.question_prompt.isActive() or
             agent.approval_prompt.isActive() or
@@ -4545,6 +4567,7 @@ const App = struct {
             SessionAppRuntime.collectInterruptedTurnHint(self);
             SessionAppRuntime.renameRexSessionAfterFirstFrame(self);
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
+            SessionAppRuntime.collectDraft(self, self.screenAgent());
         }
         // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
         try app_commands.Handlers(App).collectHookGateFacts(self);
@@ -4681,6 +4704,8 @@ const App = struct {
         if (archive_installed and self.shell.fullTranscriptActive()) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
         }
+        // The tasks a closed agent left running, once they ended, and their stores.
+        session_persistence.reapHandedOffTasks();
         try self.shell.prewarmFullTranscriptPage(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
@@ -4724,7 +4749,7 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        const terminal_input = InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
+        const terminal_input = try InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
         try self.routeTerminalInputIngress(terminal_input);
         // Posts go first, before any agent's events, the shown one's too. A
         // message carries who started the turn that sent it
@@ -7156,6 +7181,38 @@ test "app teardown waits for a closed agent's warmer whose ping is on the wire b
     const step_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=left_tasks_end ") orelse return error.TestExpectedStageBegin;
     const next_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=session_close ") orelse return error.TestExpectedStageBegin;
     try std.testing.expect(step_at < returned_at and returned_at < next_at);
+}
+
+test "app teardown awaits a fork copy that a closed agent left running, so none outlives it" {
+    const turn_capture = @import("core/workspace/turn_capture.zig");
+    if (comptime !turn_capture.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // An agent's close left its fork copy while the copy still runs.
+    var hold: turn_capture.TestHold = .{};
+    try hold.begin();
+    const copy = try turn_capture.ForkCopy.startEmptyForTest();
+    copy.leave();
+    try std.testing.expectEqual(@as(usize, 1), turn_capture.leftForkCopiesForTest());
+    const Releaser = struct {
+        /// Lets the copy run once the teardown took it to await, or once the
+        /// teardown returned without taking it.
+        fn run(held: *turn_capture.TestHold, teardown_returned: *std.atomic.Value(bool)) void {
+            while (turn_capture.leftForkCopiesForTest() != 0 and !teardown_returned.load(.acquire)) std.atomic.spinLoopHint();
+            held.release();
+        }
+    };
+    var teardown_returned: std.atomic.Value(bool) = .init(false);
+    var releaser = try io.concurrent(Releaser.run, .{ &hold, &teardown_returned });
+    const traced = shutdownTraceOf(alloc, App.deinit);
+    teardown_returned.store(true, .release);
+    releaser.await(io);
+    const left = turn_capture.leftForkCopiesForTest();
+    // A teardown that did not await it left the copy; collected here, so the
+    // next test starts with nothing of this one.
+    turn_capture.finishLeftForkCopies();
+    alloc.free(try traced);
+    try std.testing.expectEqual(@as(usize, 0), left);
 }
 
 /// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
@@ -14984,6 +15041,95 @@ test "the agent list says failed or stopped on a subagent row whose last turn en
     try std.testing.expectEqualStrings("failed", try menuRowState(runtime.menuProjection(app), "failing"));
 }
 
+// From #6337's deep review (FXC-4655): the agent list covers the footer's
+// approval, so once it closes a yes waits for the frame that shows the
+// approval again, not the frame drawn before the list opened.
+test "closing the agent list over an approval waits for the frame that shows the approval again" {
+    const alloc = std.testing.allocator;
+    const Close = enum { submit, back, first_row_up, close };
+    for ([_]Close{ .submit, .back, .first_row_up, .close }) |close| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const runtime = App.AgentsAppRuntime;
+        _ = try addTestChildAgent(app, "reviewer");
+        const prompt = &agents.screenAgentOf(app).approval_prompt;
+        defer prompt.deinit(alloc);
+        try std.testing.expect(try prompt.syncRequest(alloc, .{ .id = 1, .label = "shell.run touch hidden-approval-marker" }));
+
+        try runtime.openMenu(app);
+        app.shell.render_requests = .{};
+        switch (close) {
+            .submit => try std.testing.expect(try runtime.submitMenu(app)),
+            .back => try std.testing.expect(try runtime.backMenu(app)),
+            .first_row_up => try std.testing.expect(try runtime.moveMenu(app, -1, 10)),
+            .close => try std.testing.expect(runtime.closeMenu(app)),
+        }
+        try std.testing.expect(!runtime.menuActive(app));
+        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        try std.testing.expect(!app.shell.render_requests.settledForApproval());
+    }
+}
+
+// From #6337's deep review (FXC-4655): a saved-session rule prompt is a new
+// approval, so what a frame showed of an earlier one, whose id can be the
+// same number, says nothing about it, and its Confirm waits for its own frame.
+test "a saved-session rule prompt forgets what the screen showed and waits for its own frame" {
+    const alloc = std.testing.allocator;
+    const session_permission_state = @import("core/permissions/session_permission_state.zig");
+    const child_state = @import("core/subagent/child_state.zig");
+    var tp: child_state.TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    for ([_]bool{ false, true }) |revoke| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const agent = agents.screenAgentOf(app);
+        agent.session_persistence.v2 = tp.parent;
+        defer agent.session_persistence.v2 = null;
+        defer agent.session.deinit(alloc);
+        defer agent.approval_prompt.deinit(alloc);
+        const key = try session_permission_state.RuleKey.init(.command, "echo rule-fixture");
+        _ = try agent.session.applyPermissionEvent(alloc, .{ .set = .{
+            .key = key,
+            .display_identity = "echo rule-fixture",
+            .decision = .allow,
+            .expected_generation = null,
+        } });
+        var snapshot = try agent.session.snapshotPermissionState(alloc);
+        defer snapshot.deinit(alloc);
+        var command_buf: [64]u8 = undefined;
+        const command = if (revoke)
+            try std.mem.print(&command_buf, "/permissions revoke {d}", .{snapshot.rules.items[0].id.value})
+        else
+            "/permissions remember allow shell {\"action\":\"run\",\"command\":\"echo rule-fixture\"}";
+
+        // A frame showed an earlier approval, scrolled down.
+        app.approval_screen.scrollDocument(6);
+        app.approval_screen.recordScreenCommit(9, .{
+            .request_id = 9,
+            .rows = 24,
+            .cols = 80,
+            .identity_visible = true,
+            .all_decision_controls_visible = true,
+            .changed_or_notice_visible = true,
+            .document_scrollable = true,
+            .choice_index = 0,
+            .choice_labels_whole = @splat(true),
+        });
+        app.shell.render_requests = .{};
+        try app.handleCommand(command);
+        try std.testing.expect(agent.approval_prompt.isActive());
+        try std.testing.expect(agent.approval_prompt.request.?.confirmation_only);
+        try std.testing.expectEqual(ApprovalScreenState{}, app.approval_screen);
+        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        try std.testing.expect(!app.shell.render_requests.settledForApproval());
+    }
+}
+
 test "a subagent's record in /trace says failed or stopped as its row does" {
     const alloc = std.testing.allocator;
     var fixture: EndsFixture = undefined;
@@ -21370,7 +21516,7 @@ test "a clipboard image read that ends while a key field takes keys is dropped w
         try App.InputAppRuntime.collectClipboardImageFacts(&app);
 
         try std.testing.expect(app.clipboard_read.phase == .idle);
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -21400,7 +21546,7 @@ test "a terminal clipboard image that arrives while a key field takes keys is dr
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -21436,7 +21582,7 @@ test "a terminal paste event's text that arrives while a key field takes keys is
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while a sign-in field is open; paste again");
     }
 }
 
@@ -21464,7 +21610,7 @@ test "a bracketed paste into the composer that ends after a worker's Gemini key 
     try std.testing.expect(app.input_runtime.paste.owner == .none);
 
     try sendTerminalBytes(&app, "sk-test");
-    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while the key field is open; paste again");
+    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while a sign-in field is open; paste again");
 }
 
 test "a terminal paste event's text for the composer that lands while a bracketed paste into a key field is still arriving leaves that paste alone, and the key arrives whole" {
@@ -21506,8 +21652,8 @@ test "a terminal paste event's text for the composer that lands while a brackete
 
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
-            try std.testing.expectEqualStrings("paste not added while the key field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
-            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while the key field is open; paste again") == null);
+            try std.testing.expectEqualStrings("paste not added while a sign-in field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while a sign-in field is open; paste again") == null);
 
             try sendTerminalBytes(&app, tail);
             try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
@@ -21615,8 +21761,8 @@ test "a clipboard image or text that arrives while the sign-in picker's staged k
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expect(app.clipboard_read.phase == .idle);
             try expectStagedKeyFieldKeptOverClipboard(&app, switch (arrival) {
-                .terminal_image, .clipboard_read_image => "image not attached while the key field is open; paste again",
-                .paste_event_text => "paste not added while the key field is open; paste again",
+                .terminal_image, .clipboard_read_image => "image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "paste not added while a sign-in field is open; paste again",
             });
         }
     }
@@ -21692,8 +21838,8 @@ test "a paste event or Ctrl+V the person makes while a turn hides the sign-in pi
                     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
                     const notice = switch (arrival) {
-                        .terminal_image => "image not attached because a key field opened during it; paste again",
-                        .paste_event_text => "paste not added because a key field opened during it; paste again",
+                        .terminal_image => "image not attached because a sign-in field opened during it; paste again",
+                        .paste_event_text => "paste not added because a sign-in field opened during it; paste again",
                     };
                     try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
                     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
@@ -21752,8 +21898,8 @@ test "a clipboard image or text that arrives while a /provider key saves is drop
             try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
             const notice = switch (arrival) {
-                .terminal_image => "image not attached while the key field is open; paste again",
-                .paste_event_text => "paste not added while the key field is open; paste again",
+                .terminal_image => "image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "paste not added while a sign-in field is open; paste again",
             };
             try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
             try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);

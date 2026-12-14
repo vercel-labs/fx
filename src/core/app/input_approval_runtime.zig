@@ -482,7 +482,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
             self.agent().approval_prompt.deinit(self.alloc);
         }
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };

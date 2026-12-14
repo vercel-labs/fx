@@ -1741,11 +1741,13 @@ fn replacePinnedToolStatusFast(
     var replacement_owned = true;
     errdefer if (replacement_owned) alloc.free(replacement);
 
+    const notes = derived.savedNotes(&self.notebook);
     noteRawChange(&self.notebook, entry_index, new_bytes, .tool_status);
     const old_bytes = self.notebook.entries.items[entry_index].raw_bytes.bytes;
     self.notebook.entries.items[entry_index].raw_bytes.bytes = replacement;
     defer if (replacement_owned) {
         self.notebook.entries.items[entry_index].raw_bytes.bytes = old_bytes;
+        derived.restoreNotes(&self.notebook, notes);
     };
 
     const rendered = try renderPlainEntries(
@@ -2515,7 +2517,10 @@ pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
 fn noteRawChange(notebook: anytype, index: usize, bytes: []const u8, class: RawEntryClass) void {
     const raw = notebook.entries.items[index].raw_bytes;
     if (raw.class != class) return derived.noteMoved(notebook, index);
-    if (!std.mem.eql(u8, raw.bytes, bytes)) derived.noteAt(notebook, index);
+    if (std.mem.eql(u8, raw.bytes, bytes)) return;
+    // A command output entry's bytes change no action (`derived/floors.zig`).
+    if (class == .command_output) return derived.noteRowsAt(notebook, index);
+    derived.noteAt(notebook, index);
 }
 
 /// Notes a raw entry of `class` about to go in at `index`.
@@ -2711,11 +2716,13 @@ pub fn updateRawBytesEntry(
     // Swap the pointer so renderEntriesToBytes sees the new content.
     // The paired errdefer restores the pointer on any later failure so
     // the entry keeps owning `old_bytes` (still alive until commit).
+    const notes = derived.savedNotes(&self.notebook);
     noteRawChange(&self.notebook, idx, new_bytes, self.notebook.entries.items[idx].raw_bytes.class);
     const old_bytes = self.notebook.entries.items[idx].raw_bytes.bytes;
     self.notebook.entries.items[idx].raw_bytes.bytes = new_dup;
     errdefer if (!committed) {
         self.notebook.entries.items[idx].raw_bytes.bytes = old_bytes;
+        derived.restoreNotes(&self.notebook, notes);
     };
 
     const new_buffer = try renderPlainEntries(
@@ -2914,6 +2921,7 @@ fn appendAssistantBlockInPlace(
     const entry_id = entry.id();
     try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     clearAssistantTail(self, alloc);
+    const notes = derived.savedNotes(&self.notebook);
     derived.noteAppend(&self.notebook, derived.rawClass(entry));
     const replaceable = replaceable_line.save(&self.notebook);
     self.notebook.entries.appendAssumeCapacity(entry);
@@ -2921,6 +2929,7 @@ fn appendAssistantBlockInPlace(
     errdefer {
         _ = self.notebook.entries.pop();
         replaceable_line.restore(&self.notebook, replaceable);
+        derived.restoreNotes(&self.notebook, notes);
     }
 
     try rebuildTranscriptForEntries(self, alloc, rebuild_reason);
@@ -4022,6 +4031,75 @@ test "appendCappedWithinCapacity that fails an allocation leaves the list and th
     try expectFailedCappedAppendKeepsState("one\ntwo\n", "abcdefghijklmnopqrst", 10, 4);
     // No trim at all.
     try expectFailedCappedAppendKeepsState("one\n", "two\n", 64, 0);
+}
+
+const FloorTestRuntime = @import("runtime.zig").TranscriptRuntime;
+
+/// Runs `write` on a runtime with two settled rows, with each of its
+/// allocations failing in turn: a failed write that left the rows as they
+/// were leaves the dirty floor as it was
+/// (`tests/tla/incremental_transcript/IncrementalTranscript.tla` `Fail`),
+/// and a write that changed them, even one that failed after, lowers it.
+fn expectFailedWriteKeepsFloor(comptime write: fn (*FloorTestRuntime, Allocator, Allocator) anyerror!void) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+        defer runtime.deinit(alloc);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "one\n", .tool_status);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "two\n", .tool_status);
+        runtime.notebook.derived.settle();
+        const before = try testRowsText(&runtime, std.testing.allocator);
+        defer std.testing.allocator.free(before);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = write(&runtime, alloc, failing.allocator());
+        const after = try testRowsText(&runtime, std.testing.allocator);
+        defer std.testing.allocator.free(after);
+        const changed = !std.mem.eql(u8, before, after);
+        try std.testing.expectEqual(changed, runtime.notebook.derived.floor() != derived.clean);
+        result catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expect(changed);
+        try std.testing.expect(!failing.has_induced_failure);
+        return;
+    }
+}
+
+/// Each row's id, class, and bytes, so two states compare as text. The
+/// caller owns the result.
+fn testRowsText(runtime: *const FloorTestRuntime, alloc: Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    for (runtime.notebook.entries.items) |entry| try out.writer.print("{d} {t} {s}\n", .{ entry.id(), entry.raw_bytes.class, entry.raw_bytes.bytes });
+    return out.toOwnedSlice();
+}
+
+fn updateFirstRow(runtime: *FloorTestRuntime, _: Allocator, alloc: Allocator) !void {
+    try std.testing.expect(try updateRawBytesEntry(runtime, alloc, runtime.notebook.entries.items[0].id(), "ONE\n"));
+}
+
+fn replaceFirstStatus(runtime: *FloorTestRuntime, _: Allocator, alloc: Allocator) !void {
+    try std.testing.expect(try replacePinnedToolStatusFast(runtime, alloc, 0, "ONE\n"));
+}
+
+fn appendRowInPlace(runtime: *FloorTestRuntime, owner: Allocator, alloc: Allocator) !void {
+    const bytes = try owner.dupe(u8, "three\n");
+    const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = runtime.notebook.next_entry_id, .bytes = bytes, .class = .tool_status } };
+    _ = appendAssistantBlockInPlace(runtime, alloc, entry, "test_append") catch |err| {
+        owner.free(bytes);
+        return err;
+    };
+}
+
+test "an in-place write that fails an allocation leaves the dirty floor as it was" {
+    // #6369's deep review: these writes noted their change before the steps
+    // that can fail, and their rollback did not take the note back.
+    try expectFailedWriteKeepsFloor(updateFirstRow);
+    try expectFailedWriteKeepsFloor(replaceFirstStatus);
+    try expectFailedWriteKeepsFloor(appendRowInPlace);
 }
 
 test "refreshFoldedCommandSummaryIndices uses final preparation indices" {

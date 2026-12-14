@@ -621,6 +621,9 @@ ACTS = (
     r"Allocator",
 )
 
+# What Zig allows between `pub` and `fn`.
+FN_QUALIFIERS = r'(?:(?:inline|noinline|export|extern(?:\s+"[^"\n]*")?)\s+)*'
+
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | TargetPickScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
@@ -743,6 +746,33 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/workspace/grep_search.zig", "runGitForTest"),
                 ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
             ),
+        ),
+    ),
+    "live-steering": (
+        FrontDoor("src/core/live_steering", "live_steering.zig", "Only src/core/live_steering/live_steering.zig may be imported from outside the live steering module:"),
+        OwnImports("src/core/live_steering", "The live steering module may import only std and its own files:"),
+        Scan("src/core/live_steering", ACTS, "The live steering module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
+        Scan(
+            ("src/core/live_steering/live_steering.zig",),
+            (
+                # A second operation: any public function but State.step.
+                rf"\bpub\s+{FN_QUALIFIERS}fn\s+(?!step\s*\()",
+                # A re-export: a public constant whose value is an import, a
+                # name in another namespace, or a function under another name,
+                # such as `pub const decide = State.step;`.
+                r"\bpub\s+const\s+\w+\s*(?::[^=]*)?=\s*&?\s*(?:@import\b|[a-z_]\w*\s*\.|(?:[A-Z]\w*\s*\.\s*)+[a-z_]\w*\s*;)",
+            ),
+            "State.step is the only operation of the live steering module, so every host decides each event the same way "
+            "(RULES.md R1.4, R1.7). Keep other functions private, and declare public types and constants in "
+            "live_steering.zig itself rather than re-exporting them:",
+        ),
+        Scan(
+            "src/core/live_steering",
+            # A method of a type: zig fmt indents every declaration inside one.
+            (rf"^\s+pub\s+{FN_QUALIFIERS}fn\b",),
+            "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
+            "method there would be a second operation. Give the front door a top-level function instead:",
+            allowed=("src/core/live_steering/live_steering.zig",),
         ),
     ),
     "mods-store": (

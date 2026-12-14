@@ -594,10 +594,13 @@ fn takeCancelNotice(agent: anytype, notice: CancelNotice) void {
 /// nowhere, as one the full list of earlier notices refuses, never settles,
 /// so its pinned line is released and keeps saying "Cancelling…". The slot
 /// keeps that notice until the release returns, so a release that fails
-/// leaves both notices as they were. A release that waits for another
-/// agent's screen, as an inbox answer's cancel on main can, gives the slot
-/// to the new notice all the same: the slot holds one notice, and the new
-/// one is the person's latest cancel.
+/// leaves both notices as they were. Every caller has `agent` on the
+/// screen: the keys reach the agent on screen, a lent question's answer
+/// visits its subagent, and the inbox's commands run on main's screen
+/// (`app_control_runtime` `applyCommand`). Off the screen, the release
+/// would change nothing and the slot would still go to the new notice, the
+/// person's latest cancel, so the earlier line would keep its pin with no
+/// notice left to release it.
 pub fn takeCancelNoticeOnScreen(app: anytype, agent: anytype, notice: CancelNotice) !void {
     if (agent.cancel_notice) |earlier| {
         const kept = earlier.turn != notice.turn and parkEarlierCancelNotice(agent, earlier, notice.turn.id());
@@ -610,8 +613,9 @@ pub fn takeCancelNoticeOnScreen(app: anytype, agent: anytype, notice: CancelNoti
 /// Whether `agent`'s transcript is the one on `app`'s screen. A cancel
 /// notice's line belongs to the screen that showed it, so every settle and
 /// release of a pinned cancel line asks this first: another agent's
-/// transcript is on the screen otherwise, and a view that moved on rebuilds
-/// this agent's transcript when it comes back.
+/// transcript is on the screen otherwise. This agent's own waits unchanged
+/// in its screen slot until its view or a visit puts it back, so a caller
+/// that keeps its notice tries again then.
 fn cancelLineOnScreen(app: anytype, agent: anytype, notice: CancelNotice, action: []const u8) bool {
     if (agents.screenAgentOf(app) == agent) return true;
     debug_trace.logf("interrupt", "cancel notice {s} off screen turn_id={d} shown_on={s} reason=view_on_another_agent", .{ action, notice.turn.id(), @tagName(notice.shown_on) });
@@ -2433,9 +2437,9 @@ pub fn Runtime(comptime App: type) type {
 
             agent.stream.phase = update.phase;
             agent.stream.phase_step_id = update.step_id;
-            // Also when the phase stays: its first update follows the
-            // provider's admission of a request, which ends the turn's wait to
-            // start, so the row shows the turn's word at once.
+            // Also when the phase stays: its first update comes as the turn's
+            // first step begins, which ends the turn's wait to start, so the
+            // row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
         }
     };
@@ -7678,11 +7682,12 @@ test "a cancel notice that a new cancel drops keeps the slot until its line's re
     agent.worker.finishProcessing();
 }
 
-test "a new cancel notice takes the slot while the earlier one's release waits for another agent's screen (D108)" {
-    // #6343's gate: an inbox answer's cancel on main can come while a
-    // subagent is on the screen. With the list full, the earlier notice's
-    // release waits for main's screen, and the slot, which holds one
-    // notice, goes to the person's latest cancel.
+test "off the screen, a new cancel notice still takes the slot, and the earlier one's release changes no line of the screen (D108)" {
+    // #6343's gate: the slot holds one notice and goes to the person's latest
+    // cancel. No caller is off the screen since #6350's deep review, which
+    // put the inbox's commands on main's screen, so the earlier line keeps
+    // its pin here with no notice left to release it; the release only
+    // never touches another agent's transcript.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -7695,7 +7700,7 @@ test "a new cancel notice takes the slot while the earlier one's release waits f
     app.screen_owner = &app.other_agent;
     try takeCancelNoticeOnScreen(&app, agent, .{ .turn = agents.NoticeTurn.of(slots + 2).?, .shown_on = .line, .line = line });
     try std.testing.expectEqual(line, agent.cancel_notice.?.line);
-    // The release changed no line of the screen it waited for.
+    // The release changed no line of the other agent's screen.
     try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
     try std.testing.expectEqual(slots, agent.closing_cancel_notices.len);
     app.screen_owner = null;
@@ -7720,6 +7725,32 @@ test "a cancel notice that a later turn's begin finds with the list full keeps t
     try std.testing.expectEqual(slot_line, agent.cancel_notice.?.line);
     try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
 
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expect(!app.entryLine(slot_line).?.lifecycle_pinned);
+    agent.worker.finishProcessing();
+}
+
+test "a cancel notice that a later turn's begin finds with the list full keeps the slot while another agent is on the screen, and releases its line once its own is back (D108)" {
+    // #6350's deep review: `finishCancelNotice`'s release of a notice that
+    // the full list refuses asks whose transcript the screen holds, and no
+    // test showed it.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const slot_line = try fillCancelNotices(&app);
+    const slots = agent.closing_cancel_notices.items.len;
+    try std.testing.expect(agent.worker.beginDirectProcessing(slots + 2));
+
+    app.screen_owner = &app.other_agent;
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice != null);
+    try std.testing.expectEqual(slot_line, agent.cancel_notice.?.line);
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+    try std.testing.expectEqual(slots, agent.closing_cancel_notices.len);
+
+    app.screen_owner = null;
     try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expect(agent.cancel_notice == null);
     try std.testing.expect(!app.entryLine(slot_line).?.lifecycle_pinned);
