@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const draft_saver = @import("draft_saver.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -924,6 +925,7 @@ pub const SessionPickerOpen = struct {
 
         fn run(self: *Task) void {
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) CloseTestHold.pause();
             switch (self.stage) {
                 .read => {
                     const started = io_mod.nanoTimestamp();
@@ -1094,6 +1096,20 @@ pub const SessionPickerOpen = struct {
                 future.await(io_mod.getIo());
                 finished_wait.end();
             }
+            self.future = null;
+        }
+
+        /// The owner's end, before the store the open reads through goes. An
+        /// agent's close runs it on the input loop, where an open that has
+        /// not ended yet is the listed wait `session_open_agent_close`.
+        fn awaitForEnd(self: *Task) void {
+            const future = if (self.future) |*future| future else return;
+            if (self.done.load(.acquire)) return self.await();
+            // Not through `await`, whose own read of `done` could find the
+            // task ended since, and leave this site with no wait to count.
+            const known = input_loop_guard.beginKnownWait(.session_open_agent_close, &.{.task_await});
+            future.await(io_mod.getIo());
+            known.end();
             self.future = null;
         }
 
@@ -1352,7 +1368,7 @@ pub const SessionPickerOpen = struct {
     pub fn deinit(self: *SessionPickerOpen) void {
         self.cancel("shutdown");
         if (self.task) |task| {
-            task.await();
+            task.awaitForEnd();
             task.destroy();
         }
         self.* = .{};
@@ -2104,6 +2120,7 @@ pub const PendingInputRestore = struct {
 
         fn run(self: *Task) void {
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) CloseTestHold.pause();
             var pending = self.reader.read(alloc, &self.cancel_requested) catch |err| {
                 self.failure = err;
                 return;
@@ -2126,6 +2143,20 @@ pub const PendingInputRestore = struct {
                 future.await(io_mod.getIo());
                 finished_wait.end();
             }
+            self.future = null;
+        }
+
+        /// The owner's end, before the session log the restore reads goes. An
+        /// agent's close runs it on the input loop, where a restore that has
+        /// not ended yet is the listed wait `input_restore_agent_close`.
+        fn awaitForEnd(self: *Task) void {
+            const future = if (self.future) |*future| future else return;
+            if (self.done.load(.acquire)) return self.await();
+            // Not through `await`, whose own read of `done` could find the
+            // task ended since, and leave this site with no wait to count.
+            const known = input_loop_guard.beginKnownWait(.input_restore_agent_close, &.{.task_await});
+            future.await(io_mod.getIo());
+            known.end();
             self.future = null;
         }
 
@@ -2284,7 +2315,7 @@ pub const PendingInputRestore = struct {
                     debug_trace.logf("session", "event=pending_input_restore_dropped reason=deinit session={s}", .{task.session_id});
                 }
                 task.cancel_requested.store(true, .release);
-                task.await();
+                task.awaitForEnd();
                 task.deinit();
             },
         }
@@ -2292,7 +2323,7 @@ pub const PendingInputRestore = struct {
         while (self.retired_head) |task| {
             self.retired_head = task.next;
             task.cancel_requested.store(true, .release);
-            task.await();
+            task.awaitForEnd();
             task.deinit();
         }
     }
@@ -2453,6 +2484,8 @@ pub const Persistence = struct {
     transcript_archive_read: TranscriptArchiveRead = .{},
     /// The deferred, off-main-thread restore of undelivered accepted prompts.
     pending_input_restore: PendingInputRestore = .{},
+    /// The input box's unsent text, kept in the session's draft file.
+    draft: draft_saver.DraftSaver = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -2532,6 +2565,7 @@ pub const Persistence = struct {
         storage.resumed_archive_boundary = null;
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
+        storage.draft = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
@@ -2960,6 +2994,57 @@ const ArchiveReadHold = struct {
                 error.Canceled => {},
             };
         }
+    }
+};
+
+/// Tests only: holds the next session open or pending input restore before it
+/// works, while armed, until the test lets it go or `hold_ms` passed, so an
+/// agent's close finds it still running.
+const CloseTestHold = struct {
+    var armed: std.atomic.Value(bool) = .init(false);
+    /// 1 while a held task is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    /// 1 once the test let it go.
+    var gate: std.atomic.Value(u32) = .init(0);
+    const hold_ms: i64 = 1_000;
+
+    fn arm() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed.store(true, .seq_cst);
+    }
+
+    fn pause() void {
+        if (!armed.swap(false, .seq_cst)) return;
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + hold_ms;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        armed.store(false, .seq_cst);
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
     }
 };
 
@@ -3882,6 +3967,80 @@ test "a pending input restore that a session switch retired is freed on the inpu
     const taken = restore.takeCompleted();
     input_loop_guard.leave();
     try std.testing.expect(taken == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
+}
+
+test "closing an agent while its session open runs waits only at the listed site" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    CloseTestHold.waitInside();
+
+    // As `Persistence.deinit` does when an agent closes: the open sees the
+    // cancel once the hold ends, and the close waits for it.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    open.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+}
+
+test "closing an agent while its pending input restore runs waits only at the listed site" {
+    if (comptime !runtime_profile.host.durable_sessions or builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "closing an agent while a pending input restore that a session switch retired still runs waits only at the listed site" {
+    if (comptime !runtime_profile.host.durable_sessions or builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    CloseTestHold.waitInside();
+    restore.abandonActive("session_switch");
+    try std.testing.expect(restore.retired_head != null);
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.deinit();
+    input_loop_guard.leave();
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(restore.retired_head == null);
 }

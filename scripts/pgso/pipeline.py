@@ -994,8 +994,13 @@ def rewrite_sparse_constants(
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
+        cold_memops_options: tuple[str, ...] = (
+            ("--fixed-helpers",)
+            if toolchain.target == "x86_64-linux" and paths.selector in ("fx", "unit_tests")
+            else ()
+        )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
+            ir_size_argv(toolchain, "cold-memops", tail_merged, memops, options=cold_memops_options),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
