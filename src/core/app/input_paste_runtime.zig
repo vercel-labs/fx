@@ -155,7 +155,7 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
 pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
 
-pub const no_text_notice = "this prompt doesn't take pasted text";
+const no_text_notice = "this prompt doesn't take pasted text";
 pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
 
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
@@ -173,12 +173,12 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
 /// key nor land in the draft after it, and the person pastes again.
 pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
 pub const key_field_typing_notice = "typing not added while the key field is open";
-pub const key_field_image_notice = "image not attached while the key field is open; paste again";
+const key_field_image_notice = "image not attached while the key field is open; paste again";
 /// The notices for clipboard text or an image whose paste a key field
 /// opened during, which lands once the field no longer holds the composer:
 /// the clipboard may now hold the key.
 pub const key_field_opened_paste_notice = "paste not added because a key field opened during it; paste again";
-pub const key_field_opened_image_notice = "image not attached because a key field opened during it; paste again";
+const key_field_opened_image_notice = "image not attached because a key field opened during it; paste again";
 
 /// The notice for clipboard text that `late` drops.
 pub fn keyFieldPasteNotice(late: LateComposerWrite) []const u8 {

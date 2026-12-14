@@ -5091,7 +5091,7 @@ const FakeApprovalCancelApp = struct {
         try self.transcript.appendSlice(self.alloc, content);
     }
 
-    pub fn writeTranscriptClassified(self: *FakeApprovalCancelApp, content: []const u8, redraw: bool, class: transcript_runtime.RawEntryClass) !void {
+    fn writeTranscriptClassified(self: *FakeApprovalCancelApp, content: []const u8, redraw: bool, class: transcript_runtime.RawEntryClass) !void {
         self.last_class = class;
         try self.writeTranscript(content, redraw);
     }
@@ -5108,7 +5108,7 @@ const FakeApprovalCancelApp = struct {
         self.agent().stream = .{};
     }
 
-    pub fn appendReplaceableTranscriptLine(self: *FakeApprovalCancelApp, content: []const u8) !u32 {
+    fn appendReplaceableTranscriptLine(self: *FakeApprovalCancelApp, content: []const u8) !u32 {
         try self.shell.transcript.appendSlice(self.alloc, content);
         return 1;
     }
@@ -5123,7 +5123,7 @@ const FakeApprovalCancelApp = struct {
         return self.appendReplaceableTranscriptLine(text);
     }
 
-    pub fn fileCompletions(
+    fn fileCompletions(
         _: *FakeApprovalCancelApp,
         _: []const u8,
         out: []file_index.SearchResult,
@@ -5170,27 +5170,27 @@ const RoutingSubagents = struct {
         return self.active;
     }
 
-    pub fn mainApprovalPresented(self: *const RoutingSubagents) bool {
+    fn mainApprovalPresented(self: *const RoutingSubagents) bool {
         return self.main_approval_presented;
     }
 
-    pub fn count(_: *const RoutingSubagents) usize {
+    fn count(_: *const RoutingSubagents) usize {
         return 0;
     }
 
-    pub fn panelText(_: *RoutingSubagents, alloc: std.mem.Allocator, _: u16, _: u16, _: transcript_runtime.Styles) ![]u8 {
+    fn panelText(_: *RoutingSubagents, alloc: std.mem.Allocator, _: u16, _: u16, _: transcript_runtime.Styles) ![]u8 {
         return alloc.dupe(u8, "");
     }
 
-    pub fn managerPasteActive(self: *const RoutingSubagents) bool {
+    fn managerPasteActive(self: *const RoutingSubagents) bool {
         return self.active and self.manager_paste.paste.active();
     }
 
-    pub fn beginManagerPaste(self: *RoutingSubagents) void {
+    fn beginManagerPaste(self: *RoutingSubagents) void {
         self.manager_paste.paste.begin(.decision_prompt, std.math.maxInt(usize));
     }
 
-    pub fn consumeManagerPasteByte(
+    fn consumeManagerPasteByte(
         self: *RoutingSubagents,
         alloc: std.mem.Allocator,
         byte: u8,
@@ -5200,7 +5200,7 @@ const RoutingSubagents = struct {
         return true;
     }
 
-    pub fn settleManagerPasteDeliveryEpoch(
+    fn settleManagerPasteDeliveryEpoch(
         self: *RoutingSubagents,
         _: std.mem.Allocator,
     ) bool {
@@ -5221,11 +5221,11 @@ const RoutingUpgradeStatus = struct {
         return self.state;
     }
 
-    pub fn stop(self: *RoutingUpgradeStatus) void {
+    fn stop(self: *RoutingUpgradeStatus) void {
         self.stop_count += 1;
     }
 
-    pub fn statusLabel(_: *const RoutingUpgradeStatus, _: []u8) []const u8 {
+    fn statusLabel(_: *const RoutingUpgradeStatus, _: []u8) []const u8 {
         return "";
     }
 };
@@ -5380,7 +5380,7 @@ const RoutingWorker = struct {
 
     pub fn syncQueuedPromptEffort(_: *RoutingWorker, _: types.ReasoningEffort) void {}
 
-    pub fn clearQueuedPrompts(
+    fn clearQueuedPrompts(
         self: *RoutingWorker,
         _: std.mem.Allocator,
         _: []const types.ImageAttachment,
@@ -5651,7 +5651,7 @@ const RoutingFakeApp = struct {
         self.prompt_retry_after_auth = false;
     }
 
-    pub fn suspendToJobControl(self: *RoutingFakeApp) !void {
+    fn suspendToJobControl(self: *RoutingFakeApp) !void {
         self.suspend_count += 1;
     }
 
@@ -5782,7 +5782,7 @@ const RoutingFakeApp = struct {
         return self.file_index_failed;
     }
 
-    pub fn appendReplaceableTranscriptLine(self: *RoutingFakeApp, content: []const u8) !u32 {
+    fn appendReplaceableTranscriptLine(self: *RoutingFakeApp, content: []const u8) !u32 {
         try self.transcript.appendSlice(self.alloc, content);
         return 1;
     }
@@ -5798,7 +5798,7 @@ const RoutingFakeApp = struct {
         return self.appendReplaceableTranscriptLine(text);
     }
 
-    pub fn writeTranscriptClassified(self: *RoutingFakeApp, content: []const u8, _: bool, _: transcript_runtime.RawEntryClass) !void {
+    fn writeTranscriptClassified(self: *RoutingFakeApp, content: []const u8, _: bool, _: transcript_runtime.RawEntryClass) !void {
         try self.transcript.appendSlice(self.alloc, content);
     }
 
@@ -5822,7 +5822,7 @@ const RoutingFakeApp = struct {
         try self.transcript.appendSlice(self.alloc, rendered);
     }
 
-    pub fn writeUserPromptCard(self: *RoutingFakeApp, user: types.UserTurn) !void {
+    fn writeUserPromptCard(self: *RoutingFakeApp, user: types.UserTurn) !void {
         try self.transcript.appendSlice(self.alloc, user.text);
     }
 
@@ -5830,11 +5830,11 @@ const RoutingFakeApp = struct {
         self.agent().stream = .{};
     }
 
-    pub fn prepareLiveSessionResume(_: *RoutingFakeApp) !void {}
+    fn prepareLiveSessionResume(_: *RoutingFakeApp) !void {}
 
-    pub fn finishLiveSessionResume(_: *RoutingFakeApp) !void {}
+    fn finishLiveSessionResume(_: *RoutingFakeApp) !void {}
 
-    pub fn resumeSelectedSession(self: *RoutingFakeApp, _: anytype) !bool {
+    fn resumeSelectedSession(self: *RoutingFakeApp, _: anytype) !bool {
         self.resume_selected_count += 1;
         if (self.resume_selected_closes_picker) {
             self.agent().session_persistence.session_picker.active = false;
@@ -5842,7 +5842,7 @@ const RoutingFakeApp = struct {
         return self.resume_selected_error;
     }
 
-    pub fn loadMoreSessionPicker(self: *RoutingFakeApp, _: anytype) !bool {
+    fn loadMoreSessionPicker(self: *RoutingFakeApp, _: anytype) !bool {
         const picker = &self.agent().session_persistence.session_picker;
         if (!picker.active or picker.load_state != .ready or !picker.has_more or
             picker.selected != picker.filteredItemCount(self.input_runtime.edit_state.input.items)) return false;
@@ -5850,7 +5850,7 @@ const RoutingFakeApp = struct {
         return true;
     }
 
-    pub fn applyAuthPickerChoice(self: *RoutingFakeApp, _: anytype, choice: auth_runtime.Choice) !void {
+    fn applyAuthPickerChoice(self: *RoutingFakeApp, _: anytype, choice: auth_runtime.Choice) !void {
         switch (choice) {
             .provider => {},
             .source => |source| _ = try self.selectCredentialSource(source),
@@ -5859,7 +5859,7 @@ const RoutingFakeApp = struct {
         }
     }
 
-    pub fn selectCredentialSource(self: *RoutingFakeApp, source: types.CredentialSource) !bool {
+    fn selectCredentialSource(self: *RoutingFakeApp, source: types.CredentialSource) !bool {
         self.selected_credential_source = source;
         return true;
     }
@@ -5902,7 +5902,7 @@ const RoutingFakeApp = struct {
         return self.next_image_id_counter;
     }
 
-    pub fn transitionFullTranscriptProjection(
+    fn transitionFullTranscriptProjection(
         self: *RoutingFakeApp,
         event: transcript_presentation.Event,
     ) !transcript_presentation.Depth {
@@ -5914,7 +5914,7 @@ const RoutingFakeApp = struct {
         return depth;
     }
 
-    pub fn writeSubagentSnapshot(self: *RoutingFakeApp) !void {
+    fn writeSubagentSnapshot(self: *RoutingFakeApp) !void {
         self.subagents.toggle_view_calls += 1;
     }
 
@@ -12838,7 +12838,7 @@ test "U7: commandShowUsage while /usage is active preserves active menu and stas
         } = .{},
         notice_write_count: usize = 0,
 
-        pub fn agent(self: *@This()) *@FieldType(@This(), "main_agent") {
+        fn agent(self: *@This()) *@FieldType(@This(), "main_agent") {
             return &self.main_agent;
         }
         pub fn writeDomainNotice(self: *@This(), _: types.SemanticNotice, _: bool) !void {
@@ -13261,7 +13261,7 @@ test "app_input_runtime owns pending image discard and release" {
             pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         } = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -14488,7 +14488,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
                 host_menu: struct {
                     screen: enum { list, server, confirm } = .server,
                     confirm: ?struct {
-                        pub fn asksOnRow(_: @This()) bool {
+                        fn asksOnRow(_: @This()) bool {
                             return false;
                         }
                     } = null,
@@ -14546,11 +14546,11 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
 
             pub fn cancelPromptRetryAfterAuth(_: *@This(), _: anytype) void {}
 
-            pub fn selectCredentialSource(_: *@This(), _: types.CredentialSource) !bool {
+            fn selectCredentialSource(_: *@This(), _: types.CredentialSource) !bool {
                 return true;
             }
 
-            pub fn applyAuthPickerChoice(_: *@This(), _: anytype, _: auth_runtime.Choice) !void {}
+            fn applyAuthPickerChoice(_: *@This(), _: anytype, _: auth_runtime.Choice) !void {}
 
             pub fn resolvedModelCapabilities(_: *const @This(), _: []const u8) model_capabilities.Capabilities {
                 return .{};
@@ -20566,22 +20566,22 @@ const ApprovalOwnershipSubagents = struct {
     presented_binding: ?ApprovalOwnershipBinding = null,
     card_binding: ?ApprovalOwnershipBinding = null,
 
-    pub fn isViewActive(self: *const ApprovalOwnershipSubagents) bool {
+    fn isViewActive(self: *const ApprovalOwnershipSubagents) bool {
         return self.view_active;
     }
 
-    pub fn childRouteId(self: *const ApprovalOwnershipSubagents) ?[]const u8 {
+    fn childRouteId(self: *const ApprovalOwnershipSubagents) ?[]const u8 {
         return self.child_id;
     }
 
-    pub fn mainApprovalBinding(
+    fn mainApprovalBinding(
         self: *const ApprovalOwnershipSubagents,
         _: u64,
     ) ?ApprovalOwnershipBinding {
         return self.presented_binding;
     }
 
-    pub fn mainApprovalCardBinding(
+    fn mainApprovalCardBinding(
         self: *const ApprovalOwnershipSubagents,
         _: u64,
     ) ?ApprovalOwnershipBinding {
@@ -21911,7 +21911,7 @@ const FakeSubmitApp = struct {
             return self.pending;
         }
 
-        pub fn hasCompletedAssistantPresentationTail(self: *const @This()) bool {
+        fn hasCompletedAssistantPresentationTail(self: *const @This()) bool {
             return self.completed_assistant_presentation_tail;
         }
     } = .{},
@@ -22119,7 +22119,7 @@ const FakeSubmitApp = struct {
         self.queue_accept_count += 1;
     }
 
-    pub fn enqueuePrompt(self: *FakeSubmitApp, text: []const u8) !bool {
+    fn enqueuePrompt(self: *FakeSubmitApp, text: []const u8) !bool {
         return self.enqueuePromptWithSkillBindings(text, &.{});
     }
 

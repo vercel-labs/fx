@@ -10,7 +10,7 @@ const picker_state = @import("../input/picker_state.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const vertical_navigation = @import("../input/vertical_navigation.zig");
 
-pub const ClipboardResult = enum {
+const ClipboardResult = enum {
     inactive,
     copied,
     cut,
