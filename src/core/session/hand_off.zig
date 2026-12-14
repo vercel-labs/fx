@@ -1,20 +1,19 @@
-//! The header a task embeds once its owner ended while it still ran, and
-//! the store such a task can read through. `session_persistence.zig` keeps
-//! the process's one list of these tasks (`handed_off`); this file holds
-//! only the types, so a task's own file can embed the header without
-//! importing the list's owner.
+//! The header that a session task embeds when its owner can end while it
+//! still runs, and the count of such tasks that ended. The list that owns
+//! the handed-off tasks is in `session_persistence.zig` (`HandedOffTasks`).
+//! These two live apart so that the title request, which that file imports,
+//! can embed the header and raise the count.
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const session_adapter = @import("session_adapter.zig");
 
 /// A task whose owner ended while it still ran: the Ctrl+O archive read,
-/// the picker's open, the pending-input restore, or the draft's write of an
-/// agent that closed. Each such task embeds one.
+/// the picker's listing or open, or the pending-input restore of an agent
+/// that closed, or a title request whose answer no one takes any more.
 pub const HandOff = struct {
     next: ?*HandOff = null,
-    /// The store the task reads through, or null for a task that reads
-    /// through none, such as the draft's write.
+    /// The store the task reads through, if any.
     store: ?*session_adapter.Store,
     /// That store, once its owner ended too: it goes with the last listed
     /// task that reads through it.
@@ -40,12 +39,22 @@ pub const OwnedStore = struct {
     }
 };
 
-/// Raised each time a task that can be handed off ends, after its `done`.
-/// A wait for such tasks, such as the exit's (`awaitHandedOffTasks`),
-/// sleeps on it.
-pub var tasks_ended: std.atomic.Value(u32) = .init(0);
+/// Raised each time a task that can be handed off ends, as its last step.
+var tasks_ended: std.atomic.Value(u32) = .init(0);
 
 pub fn noteTaskEnded() void {
     _ = tasks_ended.fetchAdd(1, .seq_cst);
     io_mod.getIo().futexWake(u32, &tasks_ended.raw, std.math.maxInt(u32));
+}
+
+pub fn tasksEnded() u32 {
+    return tasks_ended.load(.seq_cst);
+}
+
+/// Returns once a task ended after `seen` was read, or after `timeout`.
+pub fn waitForTaskEnd(seen: u32, timeout: std.Io.Timeout) void {
+    io_mod.getIo().futexWaitTimeout(u32, &tasks_ended.raw, seen, timeout) catch |err| switch (err) {
+        // The caller looks at its list again either way.
+        error.Canceled => {},
+    };
 }

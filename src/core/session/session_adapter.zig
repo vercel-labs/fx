@@ -2201,14 +2201,16 @@ fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
 /// A moved name's key: a folder of a few bytes and a handle of at most 160.
 const movedKeyMax = 256;
 
-/// Whether the session `fx -c` opens in `workspace` left a request that a
-/// crash, a closed window, or an upgrade's restart stopped, the one its
-/// resume finds (`readStoppedTurn`, as `Session.interruptedRequest` reads
-/// it). A session another fx has open is working, not interrupted. Reads the
-/// index, the session's lock, and its log tail, and writes nothing. A log it
-/// cannot read points at nothing.
+/// Whether the session `fx -c` opens in `workspace`, when fx worked in it
+/// lately, left a request that a crash, a closed window, or an upgrade's
+/// restart stopped, the one its resume finds (`readStoppedTurn`, as
+/// `Session.interruptedRequest` reads it). A session another fx has open is
+/// working, not interrupted. Plain fx runs it at every start, so it reads
+/// only the index's newest entries (`Manager.lastOpenedRecently`), the
+/// session's lock, and its log tail, and writes nothing. A log it cannot
+/// read points at nothing.
 pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8) bool {
-    const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
+    const id = (store.manager.lastOpenedRecently(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
     if (store.manager.isBusy(id) catch true) return false;
     const found = readStoppedTurn(.{ .store = store, .id = id }) catch |err| {
@@ -13430,6 +13432,43 @@ test "plain fx points at an interrupted turn exactly when a resume finds its req
         defer r.close();
         try testing.expectEqual(case.interrupted, (try r.interruptedRequest()) != null);
     }
+}
+
+test "plain fx's start check reads no other session's log" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const io = io_mod.getIo();
+    const other = try Session.create(testing.allocator, &t.store, "/other", .app, testSeed(&model));
+    try other.commitTurn(assistantTurn("hello", "hi"), types.ConversationLanguage.default());
+    const other_id = try closeForId(other);
+    defer testing.allocator.free(other_id);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    const id = try crashForId(s);
+    defer testing.allocator.free(id);
+
+    // The other session's log moved on since its entry was written, as one
+    // an older fx wrote does: a listing reads that log again and rewrites the
+    // entry, but the check plain fx runs at every start must read only what
+    // it needs, so its cost does not grow with saved sessions (R2.2).
+    const other_log = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{other_id});
+    defer testing.allocator.free(other_log);
+    const log_bytes = try t.tmp.dir.readFileAlloc(io, other_log, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(log_bytes);
+    const grown = try std.mem.concat(testing.allocator, u8, &.{ log_bytes, "{\"torn\":" });
+    defer testing.allocator.free(grown);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = other_log, .data = grown });
+
+    const index_path = ".fx/sessions/v2/index.jsonl";
+    const before = try t.tmp.dir.readFileAlloc(io, index_path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(before);
+    try testing.expect(hasInterruptedTurn(&t.store, testing.allocator, "/w"));
+    try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/other"));
+    const after = try t.tmp.dir.readFileAlloc(io, index_path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
 }
 
 test "a cleared record leaves the turn resumable without one" {

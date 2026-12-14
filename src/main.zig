@@ -7191,6 +7191,12 @@ test "app teardown awaits a fork copy that a closed agent left running, so none 
     // An agent's close left its fork copy while the copy still runs.
     var hold: turn_capture.TestHold = .{};
     try hold.begin();
+    // The hold goes before the left copies are awaited, on every path, so a
+    // test that fails early neither hangs nor leaves the hold's watcher.
+    defer {
+        hold.release();
+        turn_capture.finishLeftForkCopies();
+    }
     const copy = try turn_capture.ForkCopy.startEmptyForTest();
     copy.leave();
     try std.testing.expectEqual(@as(usize, 1), turn_capture.leftForkCopiesForTest());
@@ -7207,10 +7213,9 @@ test "app teardown awaits a fork copy that a closed agent left running, so none 
     const traced = shutdownTraceOf(alloc, App.deinit);
     teardown_returned.store(true, .release);
     releaser.await(io);
+    // A teardown that did not await it left the copy, which the deferred end
+    // collects, so the next test starts with nothing of this one.
     const left = turn_capture.leftForkCopiesForTest();
-    // A teardown that did not await it left the copy; collected here, so the
-    // next test starts with nothing of this one.
-    turn_capture.finishLeftForkCopies();
     alloc.free(try traced);
     try std.testing.expectEqual(@as(usize, 0), left);
 }
