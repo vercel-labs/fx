@@ -766,7 +766,7 @@ test "a page build asked to stop ends inside its projection build" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // More units than the checkpoint's work between two polls, and the rest
     // of the projection takes far fewer.
-    const record_bytes = 4 * 4096;
+    const record_bytes = 4 * build_checkpoint.work_quota;
     for ([_]bool{ false, true }) |stopped| {
         errdefer std.debug.print("asked to stop: {}\n", .{stopped});
         var load: Load = .{};
