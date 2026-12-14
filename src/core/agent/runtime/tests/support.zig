@@ -6,6 +6,7 @@ const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
+const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
@@ -560,6 +561,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
+    /// Who billed each recorded reply, its strings owned, or null for usage
+    /// tied to no request.
+    recorded_sources: std.ArrayList(?session_usage.Source) = .empty,
     validation_mcp_runtime_generation: ?u64 = null,
     validation_mcp_tool_name: ?[]const u8 = null,
     execute_mutex: std.Io.Mutex = .init,
@@ -938,6 +942,11 @@ pub const FakeAgentRuntimeDeps = struct {
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
         self.recorded_usages.deinit(self.alloc);
+        for (self.recorded_sources.items) |recorded| if (recorded) |source| {
+            self.alloc.free(source.provider);
+            if (source.request_id) |id| self.alloc.free(id);
+        };
+        self.recorded_sources.deinit(self.alloc);
         freeStringList(self.alloc, &self.capture_log);
         freeStringList(self.alloc, &self.log);
         freeStringList(self.alloc, &self.texts);
@@ -2105,9 +2114,14 @@ pub const FakeAgentRuntimeDeps = struct {
         self.inner_usages.append(self.alloc, usage) catch return;
     }
 
-    fn recordUsage(ctx: *anyopaque, usage: types.Usage) anyerror!void {
+    fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply) anyerror!void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
-        try self.recorded_usages.append(self.alloc, usage);
+        try self.recorded_usages.append(self.alloc, reply.usage);
+        try self.recorded_sources.append(self.alloc, if (reply.source) |source| .{
+            .provider = try self.alloc.dupe(u8, source.provider),
+            .billing = source.billing,
+            .request_id = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null,
+        } else null);
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {

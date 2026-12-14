@@ -29,6 +29,9 @@ pub const Experiment = enum {
     /// `FX_SESSION_ID`, `FX_AGENT`, `FX_PARENT_SESSION_ID`, and `FX_BIN`
     /// (`src/core/child_env/child_env.zig` `Tell`), and `fx session current`.
     child_cooperation,
+    /// Each provider's share of a session's usage, saved beside the session's
+    /// token totals (`src/core/session_usage/session_usage.zig`, D120).
+    provider_usage,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;
