@@ -3320,8 +3320,6 @@ const TokenShape = struct {
     body: TokenBody = .any,
     /// The fewest bytes of the whole token, its start included.
     min_bytes: usize,
-    /// The most bytes of the whole token: a longer run is another word.
-    max_bytes: usize = std.math.maxInt(usize),
     /// For `dotted_random`, the fewest bytes of the longest piece.
     min_piece_bytes: usize = 0,
 };
@@ -3345,8 +3343,9 @@ const inline_token_shapes = [_]TokenShape{
     // and Google.
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
     // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
-    // part of one. A longer run is another word.
-    .{ .prefix = "AIza", .body = .random, .min_bytes = 16, .max_bytes = 39 },
+    // part of one. A longer run is masked whole, since a key that more token
+    // bytes follow is still a key (vercel-labs/fx/236).
+    .{ .prefix = "AIza", .body = .random, .min_bytes = 16 },
     // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
     // A piece as long as the shortest body, so a token at the floor matches.
     .{ .prefix = "ya29.", .body = .dotted_random, .min_bytes = 16, .min_piece_bytes = 16 - "ya29.".len },
@@ -3367,7 +3366,7 @@ fn tokenEnd(text: []const u8, start: usize, shape: TokenShape) ?usize {
         while (end > body_start and text[end - 1] == '.') : (end -= 1) {}
     }
     const total = end - start;
-    if (total < shape.min_bytes or total > shape.max_bytes) return null;
+    if (total < shape.min_bytes) return null;
     const body = text[body_start..end];
     const kept = switch (shape.body) {
         .any => true,
@@ -5214,6 +5213,27 @@ test "maskSecrets masks each Vercel and Google token shape from its whole-token 
     }
 }
 
+test "maskSecrets masks a whole key of every shape that more token bytes follow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const keys = [_][]const u8{
+        "vck_" ++ repeat("Fk0", 18) ++ "ab",
+        "vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG",
+        "AIzaSyD-fake0fake1fake2fake3fake4fake56",
+        "ya29.a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
+        "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
+        "xai-AbCdEf1234567890abcdef",
+        "ghp_" ++ repeat("Fk0", 12),
+    };
+    for (keys) |key| {
+        for ([_][]const u8{ "Suffix7Tail", "_more-bytes9", "x" }) |suffix| {
+            const text = try arena.print("rejected {s}{s} now", .{ key, suffix });
+            try std.testing.expectEqualStrings("rejected [redacted] now", try maskSecrets(arena, text));
+        }
+    }
+}
+
 test "maskSecrets keeps names, URL segments, host names, and numbers that only start like a Vercel or Google token" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -5223,7 +5243,6 @@ test "maskSecrets keeps names, URL segments, host names, and numbers that only s
         "open https://vercel.com/acme/vca_dashboard_settings_page now",
         "connect to ya29.internal-cluster.example.com.local:443",
         "x = 1//0.0000000000000000000000000001",
-        "AIzaConfigurationLoaderForTheWholeApplicationStack",
         "AIza.config.loader.module.settings.value",
     };
     for (kept) |text| {
@@ -5246,6 +5265,8 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
         // A shorter run with a capital or a digit is part of a key, as a
         // provider's error text can quote one.
         .{ .input = "load AIzaSyShortButStillThirtyBytes0 now", .masked = "load [redacted] now" },
+        // A longer run can hold a whole key, so it is masked whole.
+        .{ .input = "load AIzaConfigurationLoaderForTheWholeApplicationStack now", .masked = "load [redacted] now" },
         // A service account's access token holds dots.
         .{ .input = "auth ya29.c.b0Aaek" ++ repeat("Fk0_Fk1-", 12) ++ " done", .masked = "auth [redacted] done" },
         .{ .input = "token ya29.a0AfB_fakeAccessToken0123456789abcdef. Next", .masked = "token [redacted]. Next" },
@@ -5308,8 +5329,7 @@ fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
 
     const shape = inline_token_shapes[input.pick(inline_token_shapes.len)];
     var token_buf: [max_planted_token_bytes]u8 = undefined;
-    const extra_room = @min(shape.max_bytes - shape.min_bytes, max_planted_extra_bytes);
-    const token = token_buf[0 .. shape.min_bytes + input.pick(extra_room + 1)];
+    const token = token_buf[0 .. shape.min_bytes + input.pick(max_planted_extra_bytes + 1)];
     @memcpy(token[0..shape.prefix.len], shape.prefix);
     const body = token[shape.prefix.len..];
     for (body) |*byte| byte.* = piece_alphabet[input.pick(piece_alphabet.len)];
