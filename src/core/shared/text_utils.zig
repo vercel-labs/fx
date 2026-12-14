@@ -1217,7 +1217,7 @@ const SecretSpans = struct {
                 findKnownSecretSpan(self.text, self.at) orelse
                 if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
             if (span) |whole| {
-                const covered = if (whole.structured) coverSecrets(reader.seg, whole) else whole;
+                const covered = coverSecrets(reader.seg, whole);
                 if (reader.inJsonString(covered)) |kept| {
                     self.at = kept.prefix_end + kept.value_len;
                     self.returned_end = self.at;
@@ -3211,8 +3211,7 @@ test "terminal-safe text shows tag characters and supplementary variation select
 /// The secret that starts at `start` in `text`, read as plain text.
 /// `SecretSpans` reads a JSON document's strings instead.
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
-    if (findKnownSecretSpan(text, start)) |span| return span;
-    const span = matchesPasswordOrCookie(.plain(text, start)) orelse return null;
+    const span = findKnownSecretSpan(text, start) orelse matchesPasswordOrCookie(.plain(text, start)) orelse return null;
     return coverSecrets(.plain(text), span);
 }
 
@@ -3233,18 +3232,20 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
 const cover_work_per_unit = 16;
 const cover_work_floor = 64 * 1024;
 
-/// `span`, a password or cookie value in `seg`, grown to the end of each
-/// secret that starts inside it and runs past it: a key or token
-/// (`findKnownSecretSpan`) or another password or cookie field
-/// (`matchesPasswordOrCookie`). Masking resumes after a span, so without this
-/// a span that ends inside `API_TOKEN="x y"`, or a quoted value that runs
-/// into the next line and ends at the next field's opening quote, would hide
-/// that field's key and show its value. It reads the span's units once; a
-/// line inside it starts after each line break it reads, and an inner key,
-/// token, or cookie it finds is stepped over, not searched again, so a run
-/// such as `TOKEN=TOKEN=...` costs time in proportion to its length. An inner
-/// password value is searched, since a flag inside it can take a longer
-/// value.
+/// `span`, a secret in `seg`, grown to the end of each secret that starts
+/// inside it and runs past it: a key or token (`findKnownSecretSpan`) or a
+/// password or cookie field (`matchesPasswordOrCookie`). Masking resumes after
+/// a span, so without this a span that ends inside `API_TOKEN="x y"`, as the
+/// value `PASSWORD=` of `OPENAI_API_KEY=PASSWORD="x y"` does, or a quoted
+/// value that runs into the next line and ends at the next field's opening
+/// quote, would hide that field's key and show its value. It looks for a
+/// secret at each unit of the span, as it grows, and a line inside it starts
+/// after each line break it reads. Each secret it finds pays its length from
+/// the read budget (`Segment.takeWork`), which the password rules also read
+/// within, so a run such as `TOKEN=TOKEN=...` or a line of `Cookie:` headers,
+/// whose values all reach its end, costs time in proportion to its length.
+/// When the budget runs out the span runs to its segment's end, `inexact`, so
+/// it fails closed.
 fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     var work: usize = cover_work_per_unit * (span_seg.end -| span.prefix_end) + cover_work_floor;
     var seg = span_seg;
@@ -3254,27 +3255,23 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     var prev: ?u8 = null;
     var line_start: ?usize = null;
     var command: CommandStart = .{ .start = null };
-    var skip_to = at;
     while (at < covered.prefix_end + covered.value_len and at < seg.end) {
-        if (at >= skip_to) {
-            // As `SegmentReader.ruleAt` does, a line start more than
-            // max_field_line_bytes back is not known.
-            const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
-            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
-            const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
-            if (inner) |found| {
-                const inner_end = found.prefix_end + found.value_len;
-                if (inner_end > covered.prefix_end + covered.value_len) {
-                    covered.value_len = inner_end - covered.prefix_end;
-                    covered.quote = found.quote;
-                    covered.inexact = covered.inexact or found.inexact;
-                }
-                // A key's or token's value, or a cookie's, which runs to its
-                // line's end, holds nothing that ends later, so it is stepped
-                // over. A password value ends at its quote or word, and a
-                // flag or key inside it can take a longer value, so it is
-                // searched, within the read budget (`Segment.takeWork`).
-                if (!found.structured or std.mem.eql(u8, found.kind, "cookie")) skip_to = inner_end;
+        // As `SegmentReader.ruleAt` does, a line start more than
+        // max_field_line_bytes back is not known.
+        const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
+        const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
+        const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
+        if (inner) |found| {
+            const inner_end = found.prefix_end + found.value_len;
+            if (!seg.takeWork(inner_end -| at)) {
+                covered.value_len = seg.end - covered.prefix_end;
+                covered.inexact = true;
+                return covered;
+            }
+            if (inner_end > covered.prefix_end + covered.value_len) {
+                covered.value_len = inner_end - covered.prefix_end;
+                covered.quote = found.quote;
+                covered.inexact = covered.inexact or found.inexact;
             }
         }
         const unit = seg.unitAt(at);
@@ -3453,7 +3450,7 @@ fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
     const assignment = sensitiveAssignmentFrom(text, key_start) orelse return token;
     const value_end = assignment.prefix_end + assignment.value_len;
     if (value_end <= end) return token;
-    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind };
+    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind, .quote = assignment.quote, .inexact = assignment.inexact };
 }
 
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
@@ -3522,7 +3519,7 @@ fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
+        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.runs_on };
     }
     return null;
 }
@@ -4008,8 +4005,14 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
         // `case "cookie": v = x` is not a header.
         return null;
     } else open = rule.openQuote();
+    // The value runs to its line's end, so a line of headers, each found
+    // inside the one before it by `coverSecrets`, would read the line again
+    // for each: every unit read is paid from the read budget, and when it runs
+    // out the value runs to the segment's end (`Segment.takeWork`).
+    const cut_short: SecretSpan = .{ .prefix_end = at, .value_len = seg.end - at, .kind = "cookie", .quote = quote, .structured = true, .inexact = true };
     var name_end = at;
     while (name_end < seg.end) {
+        if (!seg.takeWork(1)) return cut_short;
         const unit = seg.unitAt(name_end);
         if (!isTokenChar(unit.byte) and unit.byte != '%') break;
         name_end += unit.len;
@@ -4018,13 +4021,16 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
     var i = name_end;
     var value_end = name_end;
     while (i < seg.end) {
+        if (!seg.takeWork(1)) return cut_short;
         const unit = seg.unitAt(i);
         if (unit.byte == '\n' or unit.byte == '\r') break;
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
+            const run_start = i;
             if (quoteAt(seg, i)) |inner| {
                 if (open != null and endsString(open.?, inner)) break;
                 i = inner.end;
             } else i = backslashRunEnd(seg, i);
+            if (!seg.takeWork(i - run_start)) return cut_short;
             value_end = i;
             continue;
         }
@@ -4663,6 +4669,10 @@ const AssignmentValueSpan = struct {
     /// The quote that ends the value: its own opening quote, or the `"` of
     /// a `"KEY=value"` assignment; null when whitespace ends it.
     quote: ?u8 = null,
+    /// Whether the value runs on from a word that ends in `=` into the quoted
+    /// part after it, as in `KEY=x="y z"`, so it holds the quote between them
+    /// (`SecretSpan.inexact`).
+    runs_on: bool = false,
 };
 
 fn secretAssignmentValueSpan(
@@ -4755,6 +4765,16 @@ fn assignmentValueSpan(
     var end = value_start;
     while (end < text.len and text[end] != '\n' and text[end] != '\r' and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') : (end += 1) {}
     if (end == value_start) return null;
+    // A value that ends in `=` right before a quote, as in
+    // `OPENAI_API_KEY=x="y z"`, holds an assignment whose value is that quoted
+    // part, so it runs on to that part's end. `coverSecrets` then finds a
+    // field inside the quoted part whose own value holds the quote.
+    const opens_quote = end < text.len and (text[end] == '"' or text[end] == '\'');
+    if (opens_quote and text[end - 1] == '=') {
+        if (assignmentValueSpan(text, end - 1, end)) |inner| {
+            return .{ .prefix_end = value_start, .value_len = inner.prefix_end + inner.value_len - value_start, .quote = inner.quote, .runs_on = true };
+        }
+    }
     return .{ .prefix_end = value_start, .value_len = end - value_start };
 }
 
@@ -6872,6 +6892,81 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
     for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
         try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
     }
+}
+
+test "an assignment value that ends in a nested assignment's name is masked through its quoted value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("curl -H [redacted]\" done", try maskSecrets(arena, "curl -H Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" done"));
+    try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]' done", try maskSecrets(arena, "env OPENAI_API_KEY=MY_TOKEN='opaque secret+value' done"));
+    try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]\" done", try maskSecrets(arena, "env OPENAI_API_KEY=x=\"opaque secret+value\" done"));
+
+    for ([_][]const u8{
+        "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=MY_TOKEN='opaque secret+value'",
+        "\x1b[1mBearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"\x1b[0m",
+        "Bearer OPENAI_API_KEY=A_TOKEN=PASSWORD=\"opaque secret+value\"",
+        "ghp_" ++ repeat("A", 36) ++ "_API_KEY=PASSWORD=\"opaque secret+value\"",
+        "OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" after",
+        "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value...",
+        // The inner name need not name a secret: the quoted part is still
+        // the outer value's.
+        "OPENAI_API_KEY=x=\"opaque secret+value\" after",
+        "Bearer OPENAI_API_KEY=x=\"opaque secret+value\"",
+        "OPENAI_API_KEY=MY_TOKEN=x='opaque secret+value'",
+        "Bearer OPENAI_API_KEY=x=y=\"opaque secret+value\"",
+        "\x1b[1mBearer OPENAI_API_KEY=x='opaque secret+value'\x1b[0m",
+        // A quoted value can hold a field whose own value holds the quote.
+        "OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
+        "OPENAI_API_KEY=x='{\"password\":\"it's opaque secret+value\"}'",
+        "Bearer OPENAI_API_KEY=x='{\"password\":\"it's opaque secret+value\"}'",
+        "Bearer OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
+        "MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
+        "OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it'\\''s opaque secret+value\"}'",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
+    }
+
+    // A long run of names that ends in a quoted part costs time in
+    // proportion to its length: its cover runs out of budget and masks to the
+    // end instead of reading the run again for each name.
+    const names = try arena.alloc(u8, 6 * 100_000);
+    for (0..100_000) |i| @memcpy(names[6 * i ..][0..6], "TOKEN=");
+    const chain = try std.mem.concat(arena, u8, &.{ names, "x=\"opaque secret+value\" after" });
+    for ([_][]const u8{ try maskSecrets(arena, chain), try maskSecretsCutShort(arena, chain) }) |masked| {
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    }
+
+    // So does a long line of cookie headers, each of whose values runs to
+    // the line's end, also when the line ends in a long run of spaces that
+    // each value reads but does not hold.
+    const headers = try arena.alloc(u8, 12 * 50_000 + 600_000);
+    for (0..50_000) |i| @memcpy(headers[12 * i ..][0..12], "Cookie: a=b ");
+    @memset(headers[12 * 50_000 ..], ' ');
+    for ([_][]const u8{ try maskSecrets(arena, headers), try maskSecretsCutShort(arena, headers) }) |masked| {
+        try std.testing.expect(std.mem.startsWith(u8, masked, "Cookie: [redacted]"));
+        try std.testing.expect(std.mem.find(u8, masked, "a=b") == null);
+    }
+
+    // A cookie inside a quoted value can end at the quote that opens a later
+    // password's value; that password is masked too.
+    for ([_][]const u8{
+        "MY_TOKEN='Cookie: \"sid=abc' PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=x='Cookie: \"sid=abc' PASSWORD=\"opaque secret+value\"",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
+    }
+
+    // An empty quoted value holds nothing, and the text after it stays.
+    try std.testing.expectEqualStrings("OPENAI_API_KEY=[redacted]\"\" after", try maskSecrets(arena, "OPENAI_API_KEY=PASSWORD=\"\" after"));
 }
 
 test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each whole value in order" {
