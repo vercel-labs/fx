@@ -249,6 +249,17 @@ pub fn formatApprovalCommand(
     };
 }
 
+/// Whether `approval_command` starts with an environment line, which
+/// `writeApprovalDisplay` shows in words above the command itself.
+pub fn hasApprovalEnvironmentLine(approval_command: []const u8) bool {
+    const line_end = std.mem.findScalar(u8, approval_command, '\n') orelse return false;
+    const line = approval_command[0..line_end];
+    return std.mem.eql(u8, line, approval_legacy_line) or
+        std.mem.eql(u8, line, approval_workspace_clean_line) or
+        std.mem.startsWith(u8, line, approval_clean_prefix) or
+        std.mem.startsWith(u8, line, approval_user_prefix);
+}
+
 /// Writes `approval_command` as a person reads it: its environment line in
 /// words, such as "# runs in your shell (/bin/bash)", then the command. Text
 /// without such a line is written as it is.

@@ -15,6 +15,7 @@ const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const tool_presentation = @import("../../core/tooling/tool_presentation.zig");
 const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const mcp_call_capability = @import("../../core/tool_bridge/tool_bridge.zig").capability;
 const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
 const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
@@ -72,6 +73,8 @@ fn failure(alloc: Allocator, message: []const u8) Allocator.Error!tool_dispatch.
     return .{ .failure = try alloc.dupe(u8, message) };
 }
 
+pub const fields = toolbox_core.fields;
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     // std.json.Stringify cannot write back arguments nested this deep, and
     // toolbox_core.carriedCall carries no such run.
@@ -83,6 +86,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     defer parsed.deinit();
     if (parsed.value != .object) return failure(ctx.allocator, "toolbox arguments must be an object");
     const args = parsed.value.object;
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "toolbox" };
+    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
 
     var action: ?Action = null;
     var target: []const u8 = "";

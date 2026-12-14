@@ -10,6 +10,7 @@ const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
+const config_runtime = @import("../../config/config_runtime.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
@@ -8652,6 +8653,28 @@ fn pushUnsafeNoRetryStatus(
 /// A turn that can never recover hands the user's prompt back to the composer
 /// so nothing typed is lost. Only genuine user turns restore: resumed recovery
 /// jobs and subagent turns keep their own state.
+/// fx's words for why it could not send a request, cut to what the status
+/// line takes, with a mark where it was cut, so a long reason still shows.
+/// Borrows `buf`.
+fn notSentCause(buf: *[runtime_request_recovery.max_cause_text_bytes]u8, words: []const u8) []const u8 {
+    if (words.len <= buf.len) return words;
+    const marker = "...";
+    const prefix = text_utils.utf8PrefixByBytes(words, buf.len - marker.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len..][0..marker.len], marker);
+    return buf[0 .. prefix.len + marker.len];
+}
+
+test "a reason too long for the status line is cut at a whole character, with a mark" {
+    var buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("invalid gateway url", notSentCause(&buf, "invalid gateway url"));
+    const long = text_utils.repeat("é", 100);
+    const cut = notSentCause(&buf, long);
+    try std.testing.expectEqual(buf.len - 1, cut.len);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "é..."));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
 fn restorePromptAfterTerminalFailure(
     deps: *const AgentRuntimeDeps,
     job: QueuedPrompt,
@@ -8959,6 +8982,7 @@ pub fn processAgentPrompt(
         effective_lifecycle,
     );
     defer finalization.deinit();
+    finalization.noteOpeningPrompt(effective_job);
 
     var observed_error: ?anyerror = null;
     if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
@@ -9415,7 +9439,7 @@ fn toolboxMenu(
     // Sorted here, so the menu never depends on the order a host lists them.
     const servers = try arena.dupe([]const u8, config.toolbox_mcp_servers);
     sort_utils.sort([]const u8, servers, {}, sort_utils.lessThanBytes);
-    for (servers) |name| try entries.append(arena, .{ .kind = .mcp_server, .name = name });
+    for (servers) |name| try entries.append(arena, if (kept) .{ .kind = .mcp_server, .name = name } else try toolbox.mcpServerEntry(arena, name, config.toolbox_mcp_tools));
     for (config.toolbox_behind) |name| {
         const tool = deps.tool_registry.lookup(name) orelse continue;
         try entries.append(arena, .{ .kind = .tool, .name = name, .description = if (kept) "" else tool.description });
@@ -12068,6 +12092,13 @@ fn processQueuedPromptLoop(
             },
         };
         step_scope.stream_ctx = &stream_ctx;
+        // A step begins only once every tool of the step before it ended, so the turn works on this step from
+        // here, and its model has done nothing yet. Publishing that ends the tools phase the step before left
+        // set, so a steer during this step's compaction and its PreCompact hooks, or anything else that reads
+        // the phase, sees no tools to wait for, while a step's own tools still keep it waiting between its calls
+        // (`tests/e2e/tui-hooks.test.ts` "steering during a PreCompact hook after a step that ran tools stops the
+        // hook and joins the turn").
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .working);
 
         if (earlier_run.toRestore()) |checkpoint| {
             earlier_run.restored = true;
@@ -12172,6 +12203,7 @@ fn processQueuedPromptLoop(
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.model_pick_flag = config.recovery_model_pick_flag;
+        request_recovery.exit_flag = config.exit_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12970,6 +13002,14 @@ fn processQueuedPromptLoop(
                 // No write goes before this send, so its record goes now.
                 request_recovery.flushRecord();
             }
+            // Every line the turn wrote, its prompt first, reaches the disk
+            // before the request leaves fx: a hard stop after the model has
+            // the prompt never loses it (`RULES.md` R3.4).
+            if (deps.sync_session_log) |sync| {
+                const sync_started_ns = io_mod.nanoTimestamp();
+                try sync(deps.ctx);
+                debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
+            }
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13170,10 +13210,32 @@ fn processQueuedPromptLoop(
                 // start another tool, so a tool start ends the turn instead.
                 const reconciliation_tool_violation =
                     recovery_strategy == .reconcile_tool and stream_ctx.saw_tool_start;
+                // fx itself failed before the request left: nothing reached
+                // the provider and no tool started, so sending it again
+                // repeats no work. A host that can ask keeps the turn and
+                // waits for the person, saying why, also across a relaunch
+                // (`tests/tla/recovery/Recovery.tla` NotSentAsks).
+                const not_sent = network_failure == null and
+                    !cancel_requested and
+                    gateway_delivery.load() == .definitely_unsent and
+                    !stream_ctx.saw_tool_start and
+                    stream_ctx.raw_text.items.len == 0 and
+                    request_recovery.canAskUser();
+                var not_sent_words: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+                // A custom connection's own words name what to fix, as the
+                // turn's error notice did before.
+                const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
+                const failure_cause_text = if (not_sent)
+                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
+                else
+                    cause_text;
                 // Network failures wait and resend through the recovery
-                // module. Any other thrown error keeps its terminal path.
+                // module, and so does a send fx could not make. Any other
+                // thrown error keeps its terminal path.
                 const failure_kind: ?runtime_request_recovery.Failure.Kind = if (network_failure) |evidence|
                     if (evidence.cause == .unreadable_reply) .unreadable else runtime_request_recovery.failureKind(failure_cause)
+                else if (not_sent)
+                    .not_sent
                 else
                     null;
                 const retryable = !cancel_requested and
@@ -13224,7 +13286,7 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 var steered_during_wait = false;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = cause_text });
+                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text });
                     if (!request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
                         const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
@@ -15703,19 +15765,9 @@ fn processQueuedPromptLoop(
                     last_tool_call_name = parallel_call.name;
                     last_tool_call_id = parallel_call.id;
                     debug_trace.eventf("tool", "tool_call", step_ctx, "call_id={s} name={s}", .{ parallel_call.id, parallel_call.name });
-                    switch (parallel_prepared_call) {
-                        .blocked => |blocked| {
-                            precomputed_results[group_index] = .{
-                                .status = .failure,
-                                .model_output = blocked.model_output.?,
-                            };
-                            continue;
-                        },
-                        .provider_executed => unreachable,
-                        .ready => {},
-                    }
                     // A call before the group can end with a cancel that only
-                    // the one-thread host's pulse has read.
+                    // the one-thread host's pulse has read, so the check runs
+                    // before a blocked call is settled, as for a single call.
                     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
@@ -15736,6 +15788,17 @@ fn processQueuedPromptLoop(
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
+                    }
+                    switch (parallel_prepared_call) {
+                        .blocked => |blocked| {
+                            precomputed_results[group_index] = .{
+                                .status = .failure,
+                                .model_output = blocked.model_output.?,
+                            };
+                            continue;
+                        },
+                        .provider_executed => unreachable,
+                        .ready => {},
                     }
                     if (preparation_batch.preparations[tool_call_index + group_index]) |preparation| {
                         switch (preparation) {
@@ -17881,15 +17944,50 @@ fn processQueuedPromptLoop(
                 );
             }
         }
+        if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
+            const transition = try runtime_vision_contracts.transition_pending_images(
+                arena,
+                .text_only,
+                pending_image_ids,
+                .{ .valid = settled_vision_ids.items },
+            );
+            pending_image_ids = transition.pending_ids;
+        }
+        // The streamed text, as on the other paths: it holds the paragraph
+        // break after a tool with no row that the provider's content lacks,
+        // and it matches the reply that keeps the provider's replay. The
+        // arena holds it, since the step's stream frees its text when the
+        // step ends and the turn can go on with it.
+        const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
+            null
+        else
+            try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
         // The step's last call can also return normally while a cancel waits
         // in a one-thread host's pulse, and the step's end must not take the
-        // turn on to a retry or a failure past it (RULES.md R2.4). Steering
-        // that set the flag joins here, as at the next step's start.
-        if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse) and
-            !(try step_cancel.joinSteering("")))
-        {
+        // turn on to a hook, a retry, or a failure past it (RULES.md R2.4).
+        // Steering that set the flag joins after the step's notes and reply,
+        // as at the next step's start, when the turn can go on: another step
+        // is allowed and no hook stopped the turn. Otherwise it stays queued
+        // for the next turn (RULES.md R3.8).
+        if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
             runtime_telemetry.traceCancelObserved(step_ctx, true);
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+            if (step_batch.stop_reason == null and
+                agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+                try append_pending_steering_after_assistant(
+                    deps,
+                    arena,
+                    &within_turn_suffix,
+                    turn_id,
+                    terminal_reply orelse "",
+                    if (terminal_reply != null) final_provider_replay else null,
+                    .cancelled,
+                ))
+            {
+                step_cancel.resend.drop();
+                if (terminal_reply != null) try endReply(deps);
+                continue :agent_steps_loop;
+            }
             try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
@@ -17908,15 +18006,6 @@ fn processQueuedPromptLoop(
             &step_batch,
             &within_turn_suffix,
         );
-        if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
-            const transition = try runtime_vision_contracts.transition_pending_images(
-                arena,
-                .text_only,
-                pending_image_ids,
-                .{ .valid = settled_vision_ids.items },
-            );
-            pending_image_ids = transition.pending_ids;
-        }
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
             deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
@@ -18032,11 +18121,7 @@ fn processQueuedPromptLoop(
             );
             return;
         }
-        if (terminal_provider_completion) {
-            // The streamed text, as on the other paths: it holds the paragraph
-            // break after a tool with no row that the provider's content lacks,
-            // and it matches the reply that keeps the provider's replay.
-            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
+        if (terminal_reply) |raw_final| {
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 

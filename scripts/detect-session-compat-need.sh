@@ -6,7 +6,8 @@
 #
 # The check runs for a change to the code that writes and reads sessions
 # (src/core/session/, src/core/session_manager/, src/core/compactor/), to the
-# corpus or the helpers it loads, to the build files, or to the check itself.
+# corpus or the helpers it loads, to the build files, or to the check itself,
+# with the scripts its detect job runs.
 # Set SESSION_COMPAT_REQUESTED to a reason, such as a push to main, to run it
 # for any change.
 #
@@ -14,6 +15,13 @@
 # $GITHUB_STEP_SUMMARY when those files are set. Exits non-zero when it cannot
 # read the change, so the check fails instead of passing without looking.
 set -euo pipefail
+
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
 
 if [ "$#" -ne 2 ]; then
   printf 'usage: %s <base-revision> <head-revision>\n' "$0" >&2
@@ -27,7 +35,7 @@ if [ -n "${SESSION_COMPAT_REQUESTED:-}" ]; then
   needed=true
   reasons+=("requested: $SESSION_COMPAT_REQUESTED")
 else
-  if ! changed="$(git diff --name-only "$1" "$2")"; then
+  if ! changed="$(clean_git . diff --name-only "$1" "$2")"; then
     printf 'error: cannot read the change from %s to %s\n' "$1" "$2" >&2
     exit 1
   fi
@@ -36,7 +44,8 @@ else
       src/core/session/* | src/core/session_manager/* | src/core/compactor/* | \
         tests/e2e/session-compat/* | tests/e2e/saved-sessions.ts | tests/e2e/tmux-helpers.ts | \
         tests/e2e/fixtures/held-replies.ts | tests/e2e/fx-spawn.ts | tests/evals/eval-helpers.ts | \
-        build.zig | build.zig.zon | .github/workflows/session-compat.yml | scripts/detect-session-compat-need.sh)
+        build.zig | build.zig.zon | .github/workflows/session-compat.yml | scripts/detect-session-compat-need.sh | \
+        scripts/clean-git.sh | scripts/ci-diff-base.sh)
         needed=true
         reasons+=("$path")
         ;;

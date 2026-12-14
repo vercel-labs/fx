@@ -437,7 +437,12 @@ reused as ideas; no v1 code is shared.
     D85);
   - on `close()`;
   - on the first publish;
-  - at the end of `open(.resume)` repair.
+  - at the end of `open(.resume)` repair;
+  - right before each model request of a turn leaves fx (`syncWritten`), so
+    the prompt and the input lines it carries are durable before the model
+    can have them, and a hard stop after the send loses nothing
+    (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
+    path.
 
   A blob is durable before `put_blob` returns: its file, then its folder
   entry. That is required because one log `fsync` makes every line already
@@ -470,22 +475,23 @@ reused as ideas; no v1 code is shared.
 - **Versioning:** `v` is on every line, and only the manager writes it.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
-  - A session's lines keep `v` 1 until the host raises it
-    (`Session.raiseVersion`), before the first line an older reader would
-    get wrong. Version 2 is the first `compacted` line that leaves a turn in
-    progress without its text, which the compactor's part records hold
-    (`OpenTurn.last_part`, `tests/tla/compaction/OpenTurnParts.tla`).
-  - A raise lasts: a resume writes with the highest `v` of the tail it
-    checked and of the newest `compacted` line, and a fork with the highest
-    `v` it copied, since an open checks only the last lines. So an older fx
-    refuses to resume a raised session (`UnsupportedVersion`).
-  - An older fx can still fork a raised session: it copies the lines and
-    adds its own as `v` 1. When its own lines fill the tail, as with an input
-    waiting at the fork point, it opens the fork writable, and a compaction
-    there saves the turn in progress from the line's text, which a new-form
-    line holds as a fixed marker: the saved record says it is partial and
-    that the session log holds the whole turn. A newer fx that opens the
-    fork writes `v` 2 again, from the newest `compacted` line.
+  - Every line the manager writes has `v` 1 (`schema.first_version`), so
+    every released fx reads every session it writes (R3.5). A `compacted`
+    line that leaves a turn in progress without its text, which the
+    compactor's part records hold (`OpenTurn.last_part`), keeps a fixed
+    marker as its text, so a turn an older fx saves from it says it is
+    partial while the log keeps the whole turn
+    (`tests/tla/compaction/OpenTurnParts.tla` `SavedTurnExactOrLabeled`).
+  - The manager reads `v` 2 (`schema.version`). Development builds wrote it
+    for a while, from the first such `compacted` line on, and its lines mean
+    what lines of `v` 1 mean. An older fx refuses a session whose last lines
+    have `v` 2 until two lines of `v` 1 follow them, since an open checks
+    only the last two lines (`OpenTurnParts.tla` `OlderReads`).
+  - A fork copies a line of `v` 2 as `v` 1, with a new checksum, so an older
+    fx opens the fork. A fork, and a copy of a child, fails with
+    `UnsupportedVersion` at a source line of a version newer than the
+    manager reads, as a resume does, so it never writes such a line again
+    as a version it knows (`session.zig` `forkReads`).
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
