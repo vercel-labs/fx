@@ -801,7 +801,9 @@ pub fn gutterWidth(cols: u16) u16 {
     return if (cols >= 3) 2 else if (cols == 2) 1 else 0;
 }
 
-pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16) ![]u8 {
+/// `checkpoint` counts each row's bytes as work, and a blank row as one unit
+/// (R2.1).
+pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (gutter == 0 or bytes.len == 0) return alloc.dupe(u8, bytes);
 
     var out: std.ArrayList(u8) = .empty;
@@ -810,6 +812,7 @@ pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16) ![
     while (line_start < bytes.len) {
         const newline = std.mem.findScalarPos(u8, bytes, line_start, '\n');
         const line_end = newline orelse bytes.len;
+        try build_checkpoint.consume(checkpoint, @max(line_end - line_start, 1));
         if (firstVisibleWidth(bytes[line_start..line_end]) != null) {
             try out.appendNTimes(alloc, ' ', gutter);
         }

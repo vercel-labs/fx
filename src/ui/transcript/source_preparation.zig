@@ -381,7 +381,8 @@ pub const TranscriptPreparationSource = struct {
         for (line_visual_rows, visible_lines, 0..) |*rows, *line, index| {
             const ref = hardLineRefAt(hard_lines, self.bytes.len, index);
             const bytes = (TranscriptRef{ .ref = ref }).resolve(transcript);
-            try build_checkpoint.consume(checkpoint, bytes.len);
+            // A blank line's text is empty, but it is still a line's work.
+            try build_checkpoint.consume(checkpoint, @max(bytes.len, 1));
             rows.* = visualRowsForLine(bytes, self.cols);
             line.* = viewport_selection.visibleFromTranscript(ref);
             visual_row_offsets[index + 1] = visual_row_offsets[index] + rows.*;
@@ -2146,7 +2147,7 @@ fn buildLineIndex(
     var line = visual_rows.items.len;
     while (line < starts.items.len) : (line += 1) {
         const text = (TranscriptRef{ .ref = hardLineRefAt(hard_lines, bytes.len, line) }).resolve(transcript);
-        try build_checkpoint.consume(checkpoint, text.len);
+        try build_checkpoint.consume(checkpoint, @max(text.len, 1));
         try visual_rows.append(alloc, visualRowsForLine(text, cols));
     }
     const visible = try alloc.alloc(viewport_selection.VisibleTranscriptLine, starts.items.len);
@@ -2188,11 +2189,12 @@ fn transcriptFlowPreviewFromSourceInterruptible(
             if (foldedBlockAtTranscriptLine(self, folded_summary_indices, transcript_index)) |block| {
                 const effective_cols: u16 = if (self.layout.cols > 2) self.layout.cols - 2 else self.layout.cols;
                 for (block.lines.items) |line| {
-                    try build_checkpoint.consume(checkpoint, line.text.len);
+                    try build_checkpoint.consume(checkpoint, @max(line.text.len, 1));
                     natural_rows += visualRowsForLine(stripTrailingNewline(line.text), effective_cols);
                 }
                 continue;
             }
+            try build_checkpoint.tick(checkpoint);
             natural_rows += rows;
         }
     } else if (bytes.len > 0) {
@@ -2205,7 +2207,7 @@ fn transcriptFlowPreviewFromSourceInterruptible(
             if (foldedBlockAtTranscriptLine(self, folded_summary_indices, transcript_index)) |block| {
                 const effective_cols: u16 = if (self.layout.cols > 2) self.layout.cols - 2 else self.layout.cols;
                 for (block.lines.items) |line| {
-                    try build_checkpoint.consume(checkpoint, line.text.len);
+                    try build_checkpoint.consume(checkpoint, @max(line.text.len, 1));
                     natural_rows += visualRowsForLine(stripTrailingNewline(line.text), effective_cols);
                 }
                 continue;
@@ -2214,7 +2216,7 @@ fn transcriptFlowPreviewFromSourceInterruptible(
             const ref = hardLineRefAt(hard_lines, transcript_buf.bytes.len, transcript_index);
             const transcript_ref = TranscriptRef{ .ref = ref };
             const line = transcript_ref.resolve(transcript_buf);
-            try build_checkpoint.consume(checkpoint, line.len);
+            try build_checkpoint.consume(checkpoint, @max(line.len, 1));
             natural_rows += visualRowsForLine(line, self.layout.cols);
         }
     }
@@ -2232,6 +2234,84 @@ fn transcriptFlowPreviewFromSourceInterruptible(
         .tail_kind = if (bytes.len > 0) tail_kind else null,
         .replaceable_active = replaceable_last_line,
     };
+}
+
+// From #6087's review (FXC-4342): a blank line's text is empty, so the line
+// loops after the byte scan counted no work for it, and the flow preview's
+// loop over the line index's rows counted none at all (R2.1).
+test "a pending key stops the line loops over a transcript of blank lines" {
+    const alloc = std.testing.allocator;
+    const Pending = struct {
+        fn check(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    const Idle = struct {
+        fn check(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var context: u8 = 0;
+    // The byte scan before each loop counts one unit for each newline, so it
+    // stays under the work between two polls, and only the loop's own work
+    // can reach a poll.
+    const blank = try alloc.alloc(u8, 4095);
+    defer alloc.free(blank);
+    @memset(blank, '\n');
+
+    // A full-transcript window's line index.
+    {
+        var pending = build_checkpoint.BuildCheckpoint.init(&context, Pending.check);
+        try std.testing.expectError(error.InputPending, prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, blank), 80, &pending));
+        var idle = build_checkpoint.BuildCheckpoint.init(&context, Idle.check);
+        var counted = try prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, blank), 80, &idle);
+        defer counted.deinit(alloc);
+        var plain = try prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, blank), 80, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualSlices(usize, plain.hard_line_starts, counted.hard_line_starts);
+        try std.testing.expectEqualSlices(u32, plain.transcript_visual_row_offsets, counted.transcript_visual_row_offsets);
+    }
+    // The line index a render from entries builds.
+    {
+        var pending = build_checkpoint.BuildCheckpoint.init(&context, Pending.check);
+        try std.testing.expectError(error.InputPending, buildLineIndex(alloc, blank, 80, null, &pending));
+        var idle = build_checkpoint.BuildCheckpoint.init(&context, Idle.check);
+        var counted = try buildLineIndex(alloc, blank, 80, null, &idle);
+        defer counted.deinit(alloc);
+        var plain = try buildLineIndex(alloc, blank, 80, null, null);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualSlices(usize, plain.starts, counted.starts);
+        try std.testing.expectEqualSlices(u32, plain.offsets, counted.offsets);
+    }
+    // The flow preview, from the bytes and from the line index's rows.
+    const View = struct {
+        layout: struct { cols: u16 } = .{ .cols = 80 },
+        notebook: struct { folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty } = .{},
+        cursor_row: u16 = 1,
+        cursor_col: u16 = 1,
+        replaceable_row: u16 = 1,
+
+        pub fn fullTranscriptActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    var view: View = .{};
+    const rows = try alloc.alloc(u16, 4096);
+    defer alloc.free(rows);
+    @memset(rows, 1);
+    const Case = struct { name: []const u8, bytes: []const u8, line_rows: ?[]const u16 };
+    for ([_]Case{
+        .{ .name = "bytes", .bytes = blank, .line_rows = null },
+        .{ .name = "line rows", .bytes = "x", .line_rows = rows },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var pending = build_checkpoint.BuildCheckpoint.init(&context, Pending.check);
+        try std.testing.expectError(error.InputPending, transcriptFlowPreviewFromSourceInterruptible(&view, alloc, case.bytes, &.{}, 0, false, null, case.line_rows, &pending));
+        var idle = build_checkpoint.BuildCheckpoint.init(&context, Idle.check);
+        const counted = try transcriptFlowPreviewFromSourceInterruptible(&view, alloc, case.bytes, &.{}, 0, false, null, case.line_rows, &idle);
+        const plain = try transcriptFlowPreviewFromSourceInterruptible(&view, alloc, case.bytes, &.{}, 0, false, null, case.line_rows, null);
+        try std.testing.expectEqualDeep(plain, counted);
+    }
 }
 
 fn rebaseLineIndexForCappedTail(

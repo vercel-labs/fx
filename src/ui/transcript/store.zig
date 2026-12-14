@@ -220,6 +220,28 @@ pub fn entrySnapshotRetainedBytes(entry: TranscriptEntry) usize {
     return @sizeOf(TranscriptEntry) +| entryRetainedBytes(entry);
 }
 
+/// The work that one entry counts for the input poll: its retained bytes,
+/// and at least one, so a run of entries that hold none, such as thematic
+/// rules, still polls (R2.1).
+fn entryWork(entry: TranscriptEntry) usize {
+    return @max(entryRetainedBytes(entry), 1);
+}
+
+// From #6087's review (FXC-4342): the retention rebase counted each entry's
+// retained bytes as its work, so an entry that holds none counted nothing.
+// The rebase polls before its entry loop, so an always-pending checkpoint
+// stops it there; this checks the count that the loop takes.
+test "every entry counts work for the input poll, also one that holds no bytes" {
+    const rule: TranscriptEntry = .{ .assistant_thematic_rule = .{ .id = 1 } };
+    try std.testing.expectEqual(@as(usize, 1), entryWork(rule));
+    const empty_code: TranscriptEntry = .{ .assistant_code_block = .{ .id = 2, .block = .{ .language = "", .code = "" } } };
+    try std.testing.expectEqual(@as(usize, 1), entryWork(empty_code));
+    var language = "zig".*;
+    var text = "x\n".*;
+    const code: TranscriptEntry = .{ .assistant_code_block = .{ .id = 3, .block = .{ .language = &language, .code = &text } } };
+    try std.testing.expectEqual(@as(usize, 5), entryWork(code));
+}
+
 fn dupeSkillTokenSpans(alloc: Allocator, skill_tokens: []const SkillTokenSpan) ![]SkillTokenSpan {
     if (skill_tokens.len == 0) return &.{};
     const copy = try alloc.alloc(SkillTokenSpan, skill_tokens.len);
@@ -3513,7 +3535,7 @@ fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, check
     compactEntriesToRetainedSet(&retained, alloc, &previous_ids);
     derived.noteAt(&retained.notebook, 0);
     for (retained.notebook.entries.items) |*entry| {
-        try build_checkpoint.consume(checkpoint, entryRetainedBytes(entry.*));
+        try build_checkpoint.consume(checkpoint, entryWork(entry.*));
         // Lifecycle status replaces an existing presentation. Other raw entries
         // may have grown since the last frame and must retain its byte extent.
         if (entry.* == .raw_bytes and entry.raw_bytes.class != .tool_status) {
