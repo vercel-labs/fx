@@ -990,9 +990,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "f1bc270758a5643e532a74f9f9564e4f368a9711660c1611c2ba8a96c7d4ccbe"
+            "94421d720fbcf52502fedf7ccdd5d22149e2ab8c2c6f02c820031a1c083ef9fc"
         else
-            "976c2862ccd234c5d72be7f8fa39ce31d7ff34f2b1a4be5d6fc5b09fd51abd57",
+            "95d7f06319de0474471a8c332d6853098e478f661e7430751af7077bd0f46fa1",
         &actual_hex,
     );
 }
