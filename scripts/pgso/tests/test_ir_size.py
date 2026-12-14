@@ -2716,6 +2716,16 @@ class ColdMemopsTests(LlvmCase):
                 "  ret void",
                 "}",
             ])
+        # The doubles arrive in xmm0 and xmm1 and stay there across both helper
+        # calls, because preserve_allcc lets this minsize caller skip a spill.
+        ir_lines.extend([
+            "define double @keep_xmm_97(ptr %dst, ptr %src, ptr %fill, double %a, double %b) minsize {",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 97, i1 false)",
+            "  call void @llvm.memset.p0.i64(ptr %fill, i8 255, i64 65, i1 false)",
+            "  %sum = fadd double %a, %b",
+            "  ret double %sum",
+            "}",
+        ])
         ll_path = self.root / "rt_helpers.ll"
         bc_path = self.root / "rt_helpers.bc"
         ll_path.write_text("\n".join(ir_lines) + "\n", encoding="utf-8")
@@ -2729,9 +2739,20 @@ class ColdMemopsTests(LlvmCase):
 
         obj_path = self.root / "rt_helpers.o"
         subprocess.run([str(LLVM_BIN / "llc"), "-filetype=obj", "-O=2", "-relocation-model=pic", str(output), "-o", str(obj_path)], check=True)
+        keep_dis = subprocess.check_output(
+            [str(LLVM_BIN / "llvm-objdump"), "-d", "--no-show-raw-insn", "--disassemble-symbols=keep_xmm_97", str(obj_path)],
+            text=True,
+        )
+        self.assertIn("<__pgso_cold_memcpy_97>", keep_dis)
+        self.assertIn("<__pgso_cold_memset_65_255>", keep_dis)
+        keep_insns = [line for line in keep_dis.splitlines() if re.match(r"^\s+[0-9a-f]+:", line)]
+        self.assertGreater(len(keep_insns), 0)
+        for line in keep_insns:
+            self.assertFalse("xmm" in line and "rsp" in line, f"caller spills XMM around the helpers: {line}")
         c_decls = "\n".join(
             [f"extern void do_cpy_{n}(unsigned char*, const unsigned char*);" for n in sizes_cpy]
             + [f"extern void do_set_{n}_{fill}(unsigned char*);" for n, fill in sizes_set]
+            + ["extern double keep_xmm_97(unsigned char*, const unsigned char*, unsigned char*, double, double);"]
         )
         c_checks_cpy = "\n".join(f"  check_cpy({n}, do_cpy_{n});" for n in sizes_cpy)
         c_checks_set = "\n".join(f"  check_set({n}, {fill}, do_set_{n}_{fill});" for n, fill in sizes_set)
@@ -2759,7 +2780,15 @@ class ColdMemopsTests(LlvmCase):
             "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != fill) { fprintf(stderr, \"set body %zu at %zu\\n\", n, i); exit(6); }\n"
             "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"set post %zu\\n\", n); exit(7); }\n"
             "  }\n}\n"
-            "int main(void) {\n" + c_checks_cpy + "\n" + c_checks_set + "\n  return 0;\n}\n",
+            "static void check_live_xmm(void) {\n"
+            "  _Alignas(16) unsigned char src_buf[128], dst_buf[128], fill_buf[128];\n"
+            "  for (size_t i = 0; i < 128; ++i) { src_buf[i] = (unsigned char)((i * 37 + 11) & 0xFF); dst_buf[i] = 0x5A; fill_buf[i] = 0x5A; }\n"
+            "  double sum = keep_xmm_97(dst_buf, src_buf, fill_buf, 1234.5, 0.25);\n"
+            "  if (sum != 1234.75) { fprintf(stderr, \"xmm clobber in minsize caller: %f\\n\", sum); exit(8); }\n"
+            "  for (size_t i = 0; i < 128; ++i) if (dst_buf[i] != (i < 97 ? src_buf[i] : 0x5A)) { fprintf(stderr, \"keep copy at %zu\\n\", i); exit(9); }\n"
+            "  for (size_t i = 0; i < 128; ++i) if (fill_buf[i] != (i < 65 ? 0xFF : 0x5A)) { fprintf(stderr, \"keep fill at %zu\\n\", i); exit(10); }\n"
+            "}\n"
+            "int main(void) {\n  check_live_xmm();\n" + c_checks_cpy + "\n" + c_checks_set + "\n  return 0;\n}\n",
             encoding="utf-8",
         )
         exe = self.root / "rt_driver"
@@ -2846,6 +2875,24 @@ class ColdMemopsTests(LlvmCase):
         cold_body = cleaned.split("define void @cold_weak")[1].split("}")[0]
         self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
         self.assertNotIn("call ptr @memcpy(", cold_body)
+
+
+class ColdMemopsDocsTests(unittest.TestCase):
+    # The deep review of #6420: --help and the README still described
+    # cold-memops before --fixed-helpers.
+    def test_help_lists_every_cold_memops_flag(self) -> None:
+        result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        usage = [line for line in result.stdout.splitlines() if "> cold-memops " in line]
+        self.assertEqual(1, len(usage), result.stdout)
+        for flag in ("[--min-bytes N]", "[--fixed-helpers]", "[--max-helper-bytes N]", "[--min-helper-uses N]"):
+            self.assertIn(flag, usage[0])
+
+    def test_readme_names_fixed_helpers_with_cold_memops(self) -> None:
+        readme = (IR_SIZE_SCRIPT.parent / "README.md").read_text(encoding="utf-8")
+        paragraphs = [p for p in readme.split("\n\n") if "`cold-memops`" in p]
+        self.assertGreater(len(paragraphs), 0)
+        self.assertTrue(any("`--fixed-helpers`" in p and "`x86_64-linux`" in p for p in paragraphs), paragraphs)
 
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")

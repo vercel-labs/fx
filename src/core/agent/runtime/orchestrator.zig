@@ -713,11 +713,15 @@ fn append_pending_steering_after_assistant(
     };
 
     // A reply with no text and nothing to replay adds no assistant message, as
-    // after a cancel (append_immediate_steering_after_cancel).
+    // after a cancel (append_immediate_steering_after_cancel). The text is
+    // copied: a caller may pass the step's streamed text, which the step frees
+    // before the next request reads the message (`tests/gateway_flow.zig`
+    // "steering after a reply that follows a provider-run tool keeps the
+    // reply's text").
     if (assistant_text.len > 0 or provider_replay != null) {
         try within_turn_suffix.append(arena, .{
             .role = .assistant,
-            .content = assistant_text,
+            .content = try arena.dupe(u8, assistant_text),
             .provider_replay = provider_replay,
         });
     }
@@ -943,6 +947,9 @@ const StepCancel = struct {
         partial_assistant: *[]const u8,
         checkpoint: SteeredWaitCheckpoint,
     ) !ResendWait {
+        // No tool call of the failed attempt runs, so the person's message
+        // ends the wait at once, also after the attempt streamed one.
+        runtime_assistant_stream.endToolsPhase(stream_ctx);
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
@@ -6223,7 +6230,9 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
         });
         return;
     };
-    record(deps.ctx, usage) catch |err| {
+    // A ping is not yet tied to a request, so it counts in the session's
+    // totals only.
+    record(deps.ctx, .{ .usage = usage }) catch |err| {
         debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
     };
 }
@@ -13447,7 +13456,11 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                if (deps.record_usage) |record| record(deps.ctx, completion.usage) catch |err| {
+                if (deps.record_usage) |record| record(deps.ctx, .{ .usage = completion.usage, .source = .{
+                    .provider = job.provider.label(),
+                    .billing = types.billingOf(job.credential_source),
+                    .request_id = completion.generation_id,
+                } }) catch |err| {
                     debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
                 };
                 armCacheWarming(deps, .{
@@ -15012,6 +15025,10 @@ fn processQueuedPromptLoop(
         }
 
         if (completion.tool_calls.len == 0) {
+            // No tool runs here, also when the provider ran one, so a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             // This reply finishes an answer that cut replies began, so the
             // turn's text is every part of it.
             const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix);
@@ -18122,6 +18139,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_reply) |raw_final| {
+            // The provider ran every tool call, so none runs here: a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 

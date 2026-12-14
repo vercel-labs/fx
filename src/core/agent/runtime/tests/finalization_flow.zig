@@ -2431,6 +2431,97 @@ test "the step after a tool step starts out of the tools phase, before its compa
     try std.testing.expect(std.mem.findScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
 }
 
+// From #6039's deep review (FXC-4659): the step took its steering while the step before it still held the tools
+// phase, so a steer typed between that take and the step's Working waited for no tool, and its request left without it.
+test "a steer typed as the step after a tool step takes its steering joins that step's request" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, work);
+
+    const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"only\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "It ran, and I read the steer." } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.steering_worker = &worker;
+    // The second take is the one step 2 makes as it starts.
+    hooks.worker_steer = .{ .text = "STEER_AS_STEP_2_STARTS", .at = .{ .after_model_take = 2 } };
+    const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "only ran" } }};
+    hooks.exec_plans = &plans;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.cancel_flag = &worker.worker_cancel_requested;
+    var job = fixture.job();
+    job.turn_id = work.prompt.turn_id;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    worker.finishProcessing();
+
+    try std.testing.expect(hooks.worker_steer.?.admitted);
+    try std.testing.expect(hooks.worker_steer.?.in_tools_phase);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "only ran", "STEER_AS_STEP_2_STARTS" });
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
+}
+
+// From #6039's deep review (FXC-4659): a failed attempt that streamed a tool call kept the step in the tools phase,
+// though the call never runs, through the wait to send it again and the whole resend.
+test "a request that failed after streaming a tool call waits and resends out of the tools phase" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_lost", "terminal", "{\"action\":\"exec\",\"command\":\"lost\"}")};
+    const Case = struct { name: []const u8, steer: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .name = "no steer", .steer = null },
+        .{ .name = "a steer during the wait", .steer = "STEER_DURING_RETRY_WAIT" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
+        const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+        defer worker_runtime.freeWorkItem(alloc, work);
+
+        const completions = [_]FakeCompletion{
+            .{ .streamed_tool_starts = &calls, .stream_error_after_tool_starts = error.ReadFailed },
+            .{ .content = "Answered." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.steering_worker = &worker;
+        if (case.steer) |text| hooks.worker_steer = .{ .text = text, .at = .retry_wait };
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.cancel_flag = &worker.worker_cancel_requested;
+        var job = fixture.job();
+        job.turn_id = work.prompt.turn_id;
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+        worker.finishProcessing();
+
+        try std.testing.expect(std.mem.findScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        // The resend's reply can be cut short by a steer, as any reply with no tool call.
+        try std.testing.expectEqual(@as(?bool, false), hooks.tools_phase_at_admit[1]);
+        if (case.steer) |text| {
+            // The steer came as the request began to wait, before its wait
+            // ended the tools phase, and it joined the resend.
+            try std.testing.expect(hooks.worker_steer.?.admitted);
+            try expectBodyContains(&gateway, 1, text);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+        try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
+    }
+}
+
 /// A prompt the worker owns, allocated the way its queue frees it.
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
@@ -2451,6 +2542,8 @@ const SteerDuringStop = struct {
     alloc: std.mem.Allocator,
     worker: *worker_runtime.WorkerRuntime,
     calls: usize = 0,
+    /// Whether the steer's admission asked the turn to stop at once.
+    cut_short: bool = false,
 
     fn run(
         raw: *anyopaque,
@@ -2464,6 +2557,7 @@ const SteerDuringStop = struct {
                 worker_runtime.freeQueuedPrompt(self.alloc, steer);
                 return error.Failed;
             };
+            self.cut_short = self.worker.isCancelRequested();
         }
         return .allow;
     }
@@ -2527,6 +2621,10 @@ test "common Stop steer submitted during the hook joins the turn for every final
         );
         worker.finishProcessing();
 
+        // A reply that runs no tool of fx's holds no tools phase, so the steer
+        // asks the turn to stop at once, also after a provider-run tool's
+        // streamed start (FXC-4659).
+        try std.testing.expect(handler.cut_short);
         // The steer reaches the turn's next request, and the turn ends once,
         // with the updated reply.
         try std.testing.expectEqual(@as(usize, 2), handler.calls);
