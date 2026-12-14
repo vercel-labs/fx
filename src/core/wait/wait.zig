@@ -93,7 +93,7 @@ pub fn nextChangeMs(waits: []const ?Wait, now_ms: i64) ?i64 {
 }
 
 /// What a running turn waits for: its own start, from its begin until its
-/// first request goes out. Its owner keeps it under one lock.
+/// first step begins. Its owner keeps it under one lock.
 pub const TurnWait = struct {
     own: ?Wait = null,
 
@@ -102,7 +102,8 @@ pub const TurnWait = struct {
         self.own = .{ .name = .starting_turn, .started_ms = now_ms };
     }
 
-    /// The turn's first request goes out, so it no longer waits to start.
+    /// The turn's first step begins and says the turn works, so it no
+    /// longer waits to start.
     pub fn settle(self: *TurnWait) void {
         self.own = null;
     }

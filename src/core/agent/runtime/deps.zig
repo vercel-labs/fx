@@ -10,6 +10,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
@@ -453,10 +454,11 @@ pub const AgentRuntimeDeps = struct {
     /// goes ahead or is cancelled (`WorkerRuntime.holdForRestart`). Null: the
     /// turn returns `error.TurnYielded` at once.
     hold_for_restart: ?*const fn (ctx: *anyopaque) RestartHoldEnd = null,
-    /// Called once with each main-model completion's provider usage, as soon
-    /// as it arrives, so a saved session keeps the usage of every reply even
-    /// when the turn never ends. A failure is traced and never fails the turn.
-    record_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) anyerror!void = null,
+    /// Called once with each main-model completion's provider usage, and the
+    /// provider, billing mode, and request id behind it, as soon as it
+    /// arrives, so a saved session keeps the usage of every reply even when
+    /// the turn never ends. A failure is traced and never fails the turn.
+    record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply) anyerror!void = null,
     /// Keeps the conversation's Claude prompt cache warm between requests.
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.

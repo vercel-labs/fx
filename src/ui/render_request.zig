@@ -178,6 +178,13 @@ pub const RenderRequestState = struct {
         });
     }
 
+    /// Drops `range` from the pending invalidations when it is there as it
+    /// was recorded: a frame that paints that change itself consumes it.
+    /// Every other pending invalidation stays.
+    pub fn dropPendingInvalidation(self: *RenderRequestState, range: paint_plan.FrameInvalidationRange) void {
+        _ = self.pending_invalidations.remove(range);
+    }
+
     /// A repaint for a shadow that failed to feed, for an external clear,
     /// or for a resize, whose reflow the terminal makes and the shadow does
     /// not, says the shadow does not follow the terminal from its top row.
@@ -244,12 +251,17 @@ pub const RenderRequestState = struct {
             !self.resizeLifecyclePending();
     }
 
+    /// Replaces the pending ranges with `range`, the collapse of them and
+    /// `incoming`. The collapse keeps the most severe reason, so the shadow
+    /// is noted stale from either range that says so.
     pub fn replacePendingInvalidation(
         self: *RenderRequestState,
         range: paint_plan.FrameInvalidationRange,
+        incoming: paint_plan.FrameInvalidationRange,
     ) void {
         self.pending_invalidations.replaceWith(range);
         self.noteShadowStale(range);
+        self.noteShadowStale(incoming);
         self.request(switch (range.reason) {
             .resize => .resize,
             else => .external_damage,
@@ -584,6 +596,22 @@ test "committing an attempt acknowledges only its captured work" {
     try std.testing.expect(state.hasReason(.transcript));
 }
 
+test "dropping the invalidation a frame paints itself keeps every other pending one" {
+    var state: RenderRequestState = .{};
+    state.requestInvalidation(.{ .reason = .external_clear, .top = 2, .bottom = 6 });
+    state.requestInvalidation(.{ .reason = .viewport_reanchor, .top = 1, .bottom = 12 });
+    state.requestInvalidation(.{ .reason = .partial_write, .top = 3, .bottom = 9 });
+    state.dropPendingInvalidation(.{ .reason = .viewport_reanchor, .top = 1, .bottom = 12 });
+    const left = state.pendingInvalidations().ranges();
+    try std.testing.expectEqual(@as(usize, 2), left.len);
+    try std.testing.expectEqual(paint_plan.FrameInvalidationReason.external_clear, left[0].reason);
+    try std.testing.expectEqual(paint_plan.FrameInvalidationReason.partial_write, left[1].reason);
+    try std.testing.expectEqual(@as(u16, 2), state.shadowStaleFrom());
+    // A range that is not there as recorded stays untouched.
+    state.dropPendingInvalidation(.{ .reason = .external_clear, .top = 1, .bottom = 6 });
+    try std.testing.expectEqual(@as(usize, 2), state.pendingInvalidations().ranges().len);
+}
+
 test "retry restores captured work ahead of facts requested during the attempt" {
     var state = RenderRequestState{};
     state.request(.footer);
@@ -894,7 +922,7 @@ test "a stale shadow's rows stay unproven when more repaints than the set holds 
         try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
 
         // A replacement, as the transcript's own collapse makes, keeps it too.
-        state.replacePendingInvalidation(.{ .reason = later_reason, .top = 1, .bottom = 12 });
+        state.replacePendingInvalidation(.{ .reason = later_reason, .top = 1, .bottom = 12 }, .{ .reason = later_reason, .top = 12, .bottom = 12 });
         try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
 
         var repaint = (try state.beginAttempt()).?;
