@@ -100,6 +100,55 @@ pub fn utf8PrefixByBytes(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..utf8BackwardBoundary(text, max_bytes)];
 }
 
+const cut_mark = "...";
+
+/// `text` cut to fit `buf`, with a "..." mark where it was cut. The cut falls
+/// on a whole character and never inside a link: a word that holds "://"
+/// stays whole or is left out, because a cut link opens the wrong page.
+/// Returns `text` itself when it fits, else a slice of `buf`.
+pub fn cutOutsideLinks(buf: []u8, text: []const u8) []const u8 {
+    if (text.len <= buf.len) return text;
+    if (buf.len < cut_mark.len) return buf[0..0];
+    const kept = std.mem.trimEnd(u8, prefixOutsideLinks(text, buf.len - cut_mark.len), " \t\r\n");
+    @memcpy(buf[0..kept.len], kept);
+    @memcpy(buf[kept.len..][0..cut_mark.len], cut_mark);
+    return buf[0 .. kept.len + cut_mark.len];
+}
+
+/// The longest start of `text` within `max_bytes` that ends on a whole
+/// character and outside every word that holds "://".
+fn prefixOutsideLinks(text: []const u8, max_bytes: usize) []const u8 {
+    const prefix = utf8PrefixByBytes(text, max_bytes);
+    if (prefix.len == text.len) return prefix;
+    const spaces = " \t\r\n";
+    const word_start = if (std.mem.findLastAny(u8, prefix, spaces)) |space| space + 1 else 0;
+    const word_end = std.mem.findAnyPos(u8, text, prefix.len, spaces) orelse text.len;
+    const ends_between_words = word_start == prefix.len or word_end == prefix.len;
+    if (ends_between_words or std.mem.find(u8, text[word_start..word_end], "://") == null) return prefix;
+    return prefix[0..word_start];
+}
+
+test "a cut never falls inside a link" {
+    const link = "https://platform.openai.com/settings/organization/status-and-access";
+    const text = "apply for Daybreak access via " ++ link ++ " before retrying.";
+    var whole: [text.len]u8 = undefined;
+    try std.testing.expectEqualStrings(text, cutOutsideLinks(&whole, text));
+    var buf: [64]u8 = undefined;
+    // The cut would fall in the link, so the link is left out.
+    try std.testing.expectEqualStrings("apply for Daybreak access via...", cutOutsideLinks(&buf, text));
+    // A cut just after the link keeps it whole.
+    var after: ["apply for Daybreak access via ".len + link.len + "...".len]u8 = undefined;
+    try std.testing.expectEqualStrings("apply for Daybreak access via " ++ link ++ "...", cutOutsideLinks(&after, text));
+    // A cut inside a plain word stays where it is, on a whole character.
+    var plain: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("é é...", cutOutsideLinks(&plain, "é é é é é é"));
+    try std.testing.expectEqualStrings("abcdefg...", cutOutsideLinks(&plain, "abcdefghijklmnop"));
+    // A link that fills the start leaves only the mark.
+    try std.testing.expectEqualStrings("...", cutOutsideLinks(&plain, link));
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("", cutOutsideLinks(&tiny, text));
+}
+
 pub fn normalizeLineEndingsInPlace(bytes: []u8) []u8 {
     var read: usize = 0;
     var write: usize = 0;

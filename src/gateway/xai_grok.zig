@@ -1131,8 +1131,8 @@ test "xAI Grok shows none of the bytes of a token that the detail's cut splits" 
     const alloc = std.testing.allocator;
     const token = "SECRET_MARK_0123456789";
     const stars: [token.len]u8 = @splat('*');
-    // The detail keeps its first 253 bytes and marks the cut with "...".
-    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
     for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
         const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
         defer alloc.free(wire);
@@ -1152,7 +1152,7 @@ test "xAI Grok shows none of the bytes of a token that the detail's cut splits" 
         var result = try streamed;
         defer result.deinit(alloc);
         const detail = result.completed.completion.provider_failure_detail.?;
-        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
         try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);

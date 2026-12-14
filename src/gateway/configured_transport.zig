@@ -977,8 +977,8 @@ test "a configured connection's detail shows none of the bytes of a key or a hea
     const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", header }});
     defer env.deinit();
     const stars: [token.len]u8 = @splat('*');
-    // The detail keeps its first 253 bytes and marks the cut with "...".
-    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
     const before_cut = 9;
     for ([_][]const u8{ token, header }) |quoted| for ([_]bool{ false, true }) |escaped| {
         errdefer std.debug.print("failed case: {s}, escaped {}\n", .{ quoted, escaped });
@@ -1003,7 +1003,7 @@ test "a configured connection's detail shows none of the bytes of a key or a hea
         defer result.deinit(alloc);
         try server.finish();
         const detail = result.completed.completion.provider_failure_detail.?;
-        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
         try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
     };
