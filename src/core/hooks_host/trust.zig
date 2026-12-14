@@ -44,8 +44,8 @@ pub const Owner = enum { person, repo };
 
 pub fn ownerOf(layer: hooks.config.Layer) Owner {
     return switch (layer) {
-        .project, .claude_project => .repo,
-        .profile, .workspace, .claude_user => .person,
+        .project => .repo,
+        .profile, .workspace => .person,
     };
 }
 
@@ -217,8 +217,7 @@ pub fn decide(store: *const Store, owner: Owner, folder_trusted: bool, source: S
 /// The hash of a hook file's hooks of `layer`: the id and the `hook.hash` of each, in file order. `hook.hash` leaves
 /// the id out, since a hook with no id takes its id from it, so the id goes in here: `fx hook disable` names a hook by
 /// its id, and a renamed hook must not slip past that. Each id is written after its length, so two hooks' ids cannot
-/// run together. An edit elsewhere in the file, such as another setting in `.claude/settings.json`, leaves the hash as
-/// it was, and any added, removed, renamed, or edited hook changes it.
+/// run together. An edit elsewhere in the file, such as a key fx does not know, leaves the hash as it was, and any added, removed, renamed, or edited hook changes it.
 pub fn hooksSha256(file_hooks: []const hooks.config.Hook, layer: hooks.config.Layer) Hash {
     var hasher = Sha256.init(.{});
     for (file_hooks) |*hook| {
@@ -885,10 +884,8 @@ test "a repo file's hooks run only in a trusted folder, and every file's hooks o
 
 test "the repo layers need the folder's trust and the person's layers do not" {
     try std.testing.expectEqual(Owner.repo, ownerOf(.project));
-    try std.testing.expectEqual(Owner.repo, ownerOf(.claude_project));
     try std.testing.expectEqual(Owner.person, ownerOf(.profile));
     try std.testing.expectEqual(Owner.person, ownerOf(.workspace));
-    try std.testing.expectEqual(Owner.person, ownerOf(.claude_user));
 }
 
 test "a hook file's hash follows its hooks of one layer, and not its other settings" {
@@ -897,7 +894,7 @@ test "a hook file's hash follows its hooks of one layer, and not its other setti
     const with_model = "{\"model\":\"a\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
     const edited = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./other.sh\"}]}]}}";
     const added = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"},{\"type\":\"command\",\"command\":\"true\"}]}]}}";
-    const options: hooks.config.ParseOptions = .{ .layer = .claude_project, .report_unknown_keys = false };
+    const options: hooks.config.ParseOptions = .{ .layer = .project };
 
     var base = try hooks.config.parse(alloc, guard, options);
     defer base.deinit(alloc);
@@ -908,12 +905,12 @@ test "a hook file's hash follows its hooks of one layer, and not its other setti
     var more = try hooks.config.parse(alloc, added, options);
     defer more.deinit(alloc);
 
-    const hash = hooksSha256(base.hooks, .claude_project);
-    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(other_setting.hooks, .claude_project));
-    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(changed.hooks, .claude_project)));
-    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(more.hooks, .claude_project)));
+    const hash = hooksSha256(base.hooks, .project);
+    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(other_setting.hooks, .project));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(changed.hooks, .project)));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(more.hooks, .project)));
     // Hooks of another layer in the same file do not count.
-    try std.testing.expectEqualSlices(u8, &hooksSha256(&.{}, .claude_project), &hooksSha256(base.hooks, .project));
+    try std.testing.expectEqualSlices(u8, &hooksSha256(&.{}, .profile), &hooksSha256(base.hooks, .profile));
 }
 
 test "a hook file's hash changes when a hook's id is renamed or removed, since fx hook disable names hooks by id" {
@@ -924,7 +921,7 @@ test "a hook file's hash changes when a hook's id is renamed or removed, since f
     // The id moves from one hook to the other: the same set of ids, in a different order.
     const pair = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"a\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"b\",\"command\":\"y\"}]}]}}";
     const swapped = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"b\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"a\",\"command\":\"y\"}]}]}}";
-    const options: hooks.config.ParseOptions = .{ .layer = .project, .report_unknown_keys = false };
+    const options: hooks.config.ParseOptions = .{ .layer = .project };
 
     var base = try hooks.config.parse(alloc, named, options);
     defer base.deinit(alloc);
@@ -956,7 +953,7 @@ test "untrusting a folder forgets it and its own files' approvals, and keeps the
     _ = try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1));
     _ = try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json" }, testHash(2));
 
-    const repo_files = [_][]const u8{ "/work/app/.fx/hooks.json", "/work/app/.claude/settings.json" };
+    const repo_files = [_][]const u8{"/work/app/.fx/hooks.json"};
     try std.testing.expect(store.untrustFolder(alloc, "/work/app", &repo_files));
     try std.testing.expect(!store.isFolderTrusted("/work/app"));
     try std.testing.expect(store.isFolderTrusted("/work/other"));

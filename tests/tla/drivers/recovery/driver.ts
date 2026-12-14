@@ -162,6 +162,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
     case "Drop": return [{ op: "failed", kind: "dropped" }];
+    case "LocalFails": return [{ op: "failed", kind: "not_sent" }];
     case "TimerFires": return [{ op: "wait" }];
     case "Crash": return [{ op: "exit" }];
     case "Close": return [{ op: "event", name: "closing" }, { op: "exit" }];
@@ -172,6 +173,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "UserActs": return [{ op: "event", name: "user_continue" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
     case "TroubleClears": case "FilterFault": case "FilterClears": case "RefusalFault": case "RefusalClears":
+    case "LocalFault": case "LocalClears":
       return [];
     default:
       throw new Error(`no mapping for model action ${label}`);
