@@ -6009,6 +6009,153 @@ test "welcome logo stays pinned during footer-reserved overflow" {
     try expectGridContains(&h, "content line 44");
 }
 
+/// A launch on a 40x7 terminal: the welcome and four rows that a 3-row area
+/// cannot hold, so the first frame pins the welcome above the last row.
+fn startPinnedWelcome(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewportWithReservedRows(&h.metrics, 1, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(h.alloc);
+    defer h.alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, welcome, true, .welcome);
+    try h.shell.writeTranscript(h.alloc, &h.metrics, "note 1\nnote 2\nnote 3\nnote 4\n", true);
+    try fillFrame(h, screen, input, approval);
+}
+
+/// How many of `rows` hold `needle`.
+fn rowsHolding(rows: []const []u8, needle: []const u8) usize {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (std.mem.find(u8, row, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "a first frame that pins the welcome above the last rows writes every row once" {
+    // The pinned welcome shows rows that do not follow each other in the
+    // flow (the welcome, then the last note). Its commit claimed the screen
+    // held the flow's first rows in order, so the next frame scrolled the
+    // last note into scrollback where the first one belonged (FXC-4206).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &.{ "note 1", "note 2", "note 3", "note 4" });
+}
+
+test "a pinned welcome over a long overflow writes every row once" {
+    // The setup of "welcome logo stays pinned during footer-reserved
+    // overflow": 45 rows under the welcome, of which the first frame shows
+    // only the last.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 96, 43, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(96, 43);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(alloc);
+    defer alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, welcome, true, .welcome);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var names: [45][]const u8 = undefined;
+    var name_bufs: [45][24]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| {
+        name.* = try std.mem.print(buf, "content line {d}", .{i});
+        try body.appendSlice(alloc, name.*);
+        try body.append(alloc, '\n');
+    }
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, body.items, true, .subagent_status);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
+}
+
+test "frames after a pinned welcome reach a stable commit while rows keep arriving, and write every row once" {
+    // The pin lasts while no frame reached the terminal whole
+    // (`has_committed_frame`), so a busy terminal that cuts the first frames
+    // repeats it. The first frame after a whole one has no pin and commits
+    // stable, whatever arrives meanwhile.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var names: [12][]const u8 = undefined;
+    var name_bufs: [12][16]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| name.* = try std.mem.print(buf, "note {d}", .{i + 1});
+
+    var cut = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    var next: usize = 4;
+    while (next < 7) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        // No frame reached the terminal whole, so this one pins the welcome
+        // again.
+        errdefer std.debug.print("a cut frame counted as whole before frame {d}\n", .{next});
+        try std.testing.expect(!h.shell.has_committed_frame);
+        var again = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+        h.shell.test_frame_sink = again.sink();
+        try fillFrame(&h, &screen, &input, &approval);
+        h.shell.test_frame_sink = null;
+    }
+
+    var whole_frames: usize = 0;
+    while (h.shell.transcriptCommitDiagnostic().state != .stable) : (whole_frames += 1) {
+        if (whole_frames >= 3) return error.TestPinnedWelcomeNeverStable;
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        next += 1;
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+        // The first whole frame still pins the welcome: none reached the
+        // terminal whole before it.
+        if (whole_frames == 0) {
+            errdefer std.debug.print("the first whole frame did not pin the welcome\n", .{});
+            try std.testing.expect(h.shell.last_visible_transcript_split_active);
+        }
+    }
+    while (next < names.len) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
+}
+
 test "welcome pinning does not hide submitted user prompt" {
     var h = try Harness.init(std.testing.allocator, 82, 47, 4);
     defer h.deinit();

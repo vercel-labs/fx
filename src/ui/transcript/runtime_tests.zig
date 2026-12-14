@@ -3086,7 +3086,10 @@ test "measured history origin matrix restores hard soft wide and folded sources"
     }
 }
 
-test "positive measured shrink retains split source origin without exact endpoint" {
+test "a split selection commits no stable anchor, so a measured shrink after it has no origin" {
+    // A split view shows rows that do not follow each other in the flow, so
+    // its commit leaves no anchor and the flow unwritten (FXC-4206); a
+    // resize after it has no committed view to measure from.
     const alloc = std.testing.allocator;
     const flow =
         "line 00 abcdefghij\n" ++
@@ -3127,6 +3130,8 @@ test "positive measured shrink retains split source origin without exact endpoin
         wide_prepared.cursor.cursor_col,
         705,
     );
+    try std.testing.expect(runtime.transcript_commit_state == .invalid);
+    try std.testing.expect(runtime.flow_unwritten);
 
     runtime.layout = transcriptTestLayout(12, 8, 4);
     runtime.resize_history_row_delta = 2;
@@ -3138,11 +3143,7 @@ test "positive measured shrink retains split source origin without exact endpoin
         &narrow_source,
     );
     defer narrow_prepared.deinit(alloc);
-    const origin = narrow_prepared.measured_history_origin orelse
-        return error.TestExpectedMeasuredHistoryOrigin;
-    try std.testing.expectEqual(@as(u16, 24), origin.source_cols);
-    try std.testing.expectEqual(source_origin, origin.source_visual_offset);
-    try std.testing.expect(origin.endpoint == null);
+    try std.testing.expect(narrow_prepared.measured_history_origin == null);
 }
 
 test "zero measured history controls do not consume a nonqualifying origin" {
