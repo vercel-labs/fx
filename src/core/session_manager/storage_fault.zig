@@ -756,10 +756,11 @@ test "a power loss and reboot on one thread while another writes leave the store
     const Writer = struct {
         fn run(store: storage.Storage, log: storage.File) void {
             for (0..rounds) |i| {
-                // A write or sync while the machine is down fails with
-                // `Io`, which is what a power loss does; the test checks
-                // the store after the join.
+                // A write while the machine is down fails with `Io`, which
+                // is what a power loss does; the test checks the store
+                // after the join.
                 store.writeAt(log, "x", i) catch {};
+                // A sync fails the same way, for the same reason.
                 store.sync(log) catch {};
             }
         }
