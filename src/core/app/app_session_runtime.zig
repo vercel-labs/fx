@@ -16088,7 +16088,7 @@ test "persistence shutdown drops pending picker work" {
     try std.testing.expect(app.agent().session_persistence.session_picker_load.pending == null);
 }
 
-test "persistence shutdown cancels an active picker task before joining" {
+test "persistence shutdown cancels an active picker task, and the end never waits for it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16118,6 +16118,10 @@ test "persistence shutdown cancels an active picker task before joining" {
     Runtime(TestApp).requestPersistenceShutdown((&app).agent());
     app.agent().session_persistence.session_picker_load.deinit();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 500);
+    // A listing that still ran went to the handed-off tasks; it ends once
+    // its cancel lands.
+    session_persistence.awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), session_persistence.handedOffTasksForTest());
 }
 
 fn createHeldSessionPickerTask(
