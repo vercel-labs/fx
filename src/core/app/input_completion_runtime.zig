@@ -213,8 +213,10 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// The row the slash list highlights, which Tab, Enter, the arrows,
         /// and the `/theme` preview all act on: the row the arrows moved to,
         /// or, until they move, the theme in use in an unfiltered `/theme`
-        /// list, as `/model` starts on the model in use. It needs no frame,
-        /// so keys that arrive before one act on the same row.
+        /// list, as `/model` starts on the model in use. A theme in use with
+        /// no row, a name whose file does not load or a `light` or `dark`
+        /// pin, shows fx's own colors, so the list starts on `fx`. It needs
+        /// no frame, so keys that arrive before one act on the same row.
         pub fn slashCompletionIndex(app: *App, agent: *AppAgent) usize {
             const draft = &app.input_runtime.picker.draft;
             const count = visibleSlashCompletionCount(app, agent);
@@ -222,7 +224,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (!draft.slash_completion_moved) {
                 if (themeListRows(app, count)) |list| {
                     if (list.query.len == 0) {
-                        if (list.rowOf(themes.markedValue())) |row| return row;
+                        if (list.rowOf(themes.markedValue()) orelse list.rowOf("fx")) |row| return row;
                     }
                 }
             }

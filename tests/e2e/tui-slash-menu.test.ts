@@ -1866,6 +1866,34 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "/theme opens on fx, whose colors show, when the saved theme does not load",
+    async () => {
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("unloaded", { theme: "gone" });
+      const s = session!;
+      await waitForSettledPane(s, () => true);
+      const start = drawnLength(tapePath);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "fx");
+      await waitForSettledPane(s, () => true);
+      // No frame showed `off`, the list's first row.
+      const drawn = drawnSince(tapePath, start);
+      expect(drawn).not.toContain("\x1b]111");
+      expect(drawn).not.toContain("\x1b[90m");
+      await s.sendKeys("Escape");
+      await s.waitForPane((pane) => !pane.includes("olive greens"), 5_000);
+      expect(savedTheme(home)).toBe("gone");
+      // Enter at once chooses fx, the colors on screen, never `off`.
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme \r");
+      await s.waitForText("theme: fx", 5_000);
+      expect(savedTheme(home)).toBe("fx");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a /theme preview shows the status line in the colors the real switch gives it",
     async () => {
       const { home, stderrPath } = await startSavedThemeSession("status", {});
