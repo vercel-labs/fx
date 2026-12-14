@@ -1376,6 +1376,7 @@ pub fn trimRetainedCommandOutputLine(
             var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
             alloc.free(raw.bytes);
             raw.bytes = bytes;
+            if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
             raw.class = .command_output;
             empty_anchor_bytes = null;
             block.pruned_ranges.appendAssumeCapacity(.{
@@ -2940,13 +2941,16 @@ fn syncCommandOutputEntry(
     const desired = projection.bytesForEntry(entry_id) orelse "";
     const entry_index = entry_indices.get(entry_id) orelse return false;
     var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+    const bytes_change = !std.mem.eql(u8, raw.bytes, desired);
+    // The copy is the only step that can fail, so it comes before the
+    // entry or its notes change.
+    const replacement: ?[]u8 = if (bytes_change) try alloc.dupe(u8, desired) else null;
     if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
-    if (std.mem.eql(u8, raw.bytes, desired)) return false;
+    const bytes = replacement orelse return false;
     derived.noteRowsAt(&shell.notebook, entry_index);
-    const replacement = try alloc.dupe(u8, desired);
     alloc.free(raw.bytes);
-    raw.bytes = replacement;
+    raw.bytes = bytes;
     return true;
 }
 
@@ -2981,6 +2985,44 @@ test "a block's change notes the first entry it shows, also one only its line or
         noteBlock(&shell, index);
         try std.testing.expectEqual(first, shell.notebook.derived.floor());
     }
+}
+
+test "a command output entry's sync that fails an allocation leaves its class, its bytes, and the dirty floor as they were" {
+    // #6413's deep review: the sync set the entry's class and noted it as
+    // changed before the copy that can fail.
+    const alloc = testing_allocator.no_resize;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            derived: derived.Derived = .{},
+        } = .{},
+    } = .{};
+    defer {
+        for (shell.notebook.entries.items) |*entry| entry.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+        shell.notebook.derived.deinit();
+    }
+    const old_bytes = try alloc.dupe(u8, "old\n");
+    shell.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = 1, .bytes = old_bytes, .class = .tool_status } }) catch |err| {
+        alloc.free(old_bytes);
+        return err;
+    };
+    var projection: CommandOutputProjection = .{};
+    defer projection.deinit(alloc);
+    try projection.bytes.appendSlice(alloc, "new\n");
+    try projection.entries.append(alloc, .{ .entry_id = 1, .byte_start = 0, .byte_end = 4 });
+    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer entry_indices.deinit(alloc);
+    try entry_indices.put(alloc, 1, 0);
+    shell.notebook.derived.settle();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, syncCommandOutputEntry(&shell, failing.allocator(), projection, 1, &entry_indices));
+    const raw = shell.notebook.entries.items[0].raw_bytes;
+    try std.testing.expectEqual(transcript_blocks.RawEntryClass.tool_status, raw.class);
+    try std.testing.expectEqualStrings("old\n", raw.bytes);
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
 }
 
 test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id is null" {
