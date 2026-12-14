@@ -12090,6 +12090,7 @@ fn processQueuedPromptLoop(
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.end_flag = config.recovery_end_flag;
+        request_recovery.model_pick_flag = config.recovery_model_pick_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;

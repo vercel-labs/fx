@@ -3453,6 +3453,13 @@ const App = struct {
         self.model_cache.markHeldModelQueryStale();
     }
 
+    /// Cancels a provider switch still preparing when the screen moves from
+    /// `leaving` to another agent, as the held `/model <name>` below is
+    /// dropped. Never fails.
+    pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
+        AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
+    }
+
     /// Drops a typed `/model <name>` still waiting for the catalog when the
     /// screen moves to another agent: the name was for the agent leaving, and
     /// the notice goes on its screen, which is still shown. Never fails.
@@ -22682,23 +22689,32 @@ test "an instance's wait is its own: a model pick for a later instance continues
 }
 
 test "a subagent's wait still continues with the model a pick chose for it" {
-    const alloc = std.testing.allocator;
-    var fixture: WorkerPickFixture = undefined;
-    try fixture.init(alloc);
-    defer fixture.deinit();
-    const app = &fixture.app;
-    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
-    const helper = try addTestChildAgent(app, "helper");
-    try giveTestPreferences(alloc, helper, "openai/gpt-5");
-    testLiveWait(app, helper, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
-    try std.testing.expect(app.requestWaitsForUser(&helper.agent));
+    // A daily limit takes no plain continue, but it takes a pick: the limit
+    // was the old model's (`recovery.Event.model_picked`).
+    const waits = [_]types.RouteRecoveryStatus{
+        testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"),
+        testWaitStatus(.daily_limit, "Usage limit reached \u{b7} resets in 1 d"),
+    };
+    for (waits) |live_wait| {
+        const alloc = std.testing.allocator;
+        var fixture: WorkerPickFixture = undefined;
+        try fixture.init(alloc);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        const helper = try addTestChildAgent(app, "helper");
+        try giveTestPreferences(alloc, helper, "openai/gpt-5");
+        testLiveWait(app, helper, live_wait);
+        try std.testing.expect(app.requestWaitsForUser(&helper.agent));
 
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
+        try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
 
-    try std.testing.expectEqualStrings("openai/gpt-5-mini", helper.agent.session_persistence.session_preferences.?.model);
-    try std.testing.expect(helper.agent.worker.recoveryContinueRequested());
-    const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
+        try std.testing.expectEqualStrings("openai/gpt-5-mini", helper.agent.session_persistence.session_preferences.?.model);
+        try std.testing.expect(helper.agent.worker.recovery_model_picked.load(.seq_cst));
+        try std.testing.expect(!helper.agent.worker.recoveryContinueRequested());
+        const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
+    }
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
