@@ -1,5 +1,4 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const experiments = @import("../config/experiments.zig");
 const mods_included = @import("../config/experiment_build.zig").native;
 const collections = @import("../shared/collections.zig");

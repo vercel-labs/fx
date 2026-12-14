@@ -2245,7 +2245,7 @@ describe("fx ask presentation", () => {
       expect(lines).toContain("GET /v1/pg Describe can execute");
       expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
-      expect(Math.max(...scrollback.split("\n").map((line) => line.trimEnd().length))).toBeLessThanOrEqual(44);
+      expect(Math.max(...scrollback.split("\n").map((line) => Bun.stringWidth(line.trimEnd())))).toBeLessThanOrEqual(44);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,

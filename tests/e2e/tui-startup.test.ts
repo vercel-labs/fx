@@ -20,6 +20,7 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import {
+  expectedBuild,
   HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -293,8 +294,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -353,8 +353,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -413,8 +412,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -648,8 +646,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({

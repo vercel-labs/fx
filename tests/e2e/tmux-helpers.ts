@@ -32,7 +32,27 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 
 let sessionCounter = 0;
 
-export const HELP_COMMAND_COUNT = process.env.FX_E2E_BUILD_CHANNEL === "dev" ? 44 : 42;
+export const buildChannel = process.env.FX_E2E_BUILD_CHANNEL ?? "stable";
+export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 44 : 42;
+
+// Protocols use the app version. Only the CLI and terminal add a dev build label.
+export function expectedBuild() {
+  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
+  const version = source.match(/pub const version = "([^"]+)";/)?.[1];
+  if (!version) throw new Error("src/version.zig version declaration not found");
+  const revision = buildChannel === "dev"
+    ? execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim()
+    : "";
+  const label = revision ? `${version}-${revision.slice(0, 7)}` : version;
+  return {
+    version,
+    cli: revision ? `${label} (dev)` : label,
+    banner: revision ? `${label} [dev]` : label,
+    upgrade: revision ? `dev ${revision} (v${version}) (changes)` : `v${version} (notes)`,
+    notes: revision ? `https://github.com/vercel-labs/fx/commit/${revision}` : `https://fx.sh/changelog#v${version}`,
+    linkLabel: revision ? "changes" : "notes",
+  };
+}
 
 export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;

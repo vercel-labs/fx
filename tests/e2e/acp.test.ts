@@ -45,6 +45,7 @@ import { ignoresFileModes } from "./file-modes";
 import { processAlive } from "./process-alive";
 import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
 import {
+  expectedBuild,
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
@@ -10059,7 +10060,9 @@ describe("acp: model-independent", () => {
         expect(resp.id).toBe(1);
         expect(resp.result.protocolVersion).toBe(1);
         expect(resp.result.agentInfo.name).toBe("fx");
-        expect(resp.result.agentInfo.version).toBe(version.stdout.trim());
+        const build = expectedBuild();
+        expect(version.stdout.trim()).toBe(build.cli);
+        expect(resp.result.agentInfo.version).toBe(build.version);
         expect(resp.result.agentCapabilities.loadSession).toBe(true);
         expect(resp.result.agentCapabilities.promptCapabilities.image).toBe(true);
         // HTTP only: fx doesn't speak HTTP+SSE or MCP over ACP.

@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import {
+  expectedBuild,
   HELP_COMMAND_COUNT,
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -101,7 +102,7 @@ function captureViewportEscapes(session: TmuxSession): string {
 }
 
 function runningBinaryTitle(workspace: string): string {
-  const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
+  const { version } = expectedBuild();
   expect(version).toMatch(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/);
   return `fx v${version} | ${basename(workspace)}`;
 }

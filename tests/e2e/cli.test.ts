@@ -35,6 +35,8 @@ import {
 } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
+  buildChannel,
+  expectedBuild,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -136,15 +138,6 @@ async function fileAppears(path: string): Promise<boolean> {
 
 function maxLineWidth(text: string): number {
   return Math.max(...text.split(/\r?\n/).map((line) => Bun.stringWidth(line)));
-}
-
-const buildChannel = process.env.FX_E2E_BUILD_CHANNEL ?? "stable";
-
-function sourceVersion(): string {
-  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
-  const match = source.match(/pub const version = "([^"]+)";/);
-  if (!match) throw new Error("src/version.zig version declaration not found");
-  return match[1];
 }
 
 function doctorSessionDiagnosticsLimit(): number {
@@ -460,7 +453,7 @@ describe("cli: help", () => {
       expect(stdout).not.toContain("\x1b]2;");
       expect(stdout).not.toContain("\x1b]9;4;");
       expect(stdout).toStartWith(
-        `𝒇x v${sourceVersion()}\nFast, native coding agent for the terminal.\n`,
+        `𝒇x v${expectedBuild().version}\nFast, native coding agent for the terminal.\n`,
       );
       expect(stdout.match(/𝒇x/g) ?? []).toHaveLength(1);
       expect(stdout).toContain("fx starts an interactive session by default.");
@@ -785,11 +778,7 @@ describe("cli: version", () => {
       async () => {
         const r = await runFx([alias]);
         expect(r.code).toBe(0);
-        const revision = buildChannel === "dev"
-          ? spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.slice(0, 7)
-          : "";
-        const suffix = buildChannel === "dev" ? `-${revision} (dev)` : "";
-        expect(r.stdout).toBe(`${sourceVersion()}${suffix}\n`);
+        expect(r.stdout).toBe(`${expectedBuild().cli}\n`);
         expect(r.stderr).toBe("");
       },
       TIMEOUT,
@@ -15879,7 +15868,7 @@ describe("fx login Token Pass status", () => {
           .filter((message) => message.role === "system")
           .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
           .join("\n");
-        expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: ${buildChannel}\nworkspace_root: `);
+        expect(system).toContain(`<fx-turn-context>\nfx_version: ${expectedBuild().version}\nfx_channel: ${buildChannel}\nworkspace_root: `);
         expect(system).toContain("marked `(dev channel only, ships in v...)`");
         expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
         expect(system).toContain("`fx upgrade --channel dev`");
