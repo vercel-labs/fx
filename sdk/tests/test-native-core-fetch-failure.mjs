@@ -16,6 +16,7 @@
 import { strict as assert } from "node:assert";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +25,6 @@ import { createFxEngine } from "../node.js";
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const addon = resolve(process.argv[2] || resolve(scriptDir, "../../zig-out/lib/libfx.node"));
 const MODEL = "native/test-model";
-const STEP_MS = 10_000;
 let timeoutId;
 let fetchCalls = 0;
 let catalogCalls = 0;
@@ -84,7 +84,11 @@ async function promptAnsweredBy(answer) {
   let modelRequests = 0;
   const answers = new Map();
   const pump = () => {
-    buffered += native.drainCore(core).toString("utf8");
+    for (;;) {
+      const drained = native.drainCore(core);
+      if (drained.length === 0) break;
+      buffered += drained.toString("utf8");
+    }
     const lines = buffered.split("\n");
     buffered = lines.pop();
     for (const line of lines) {
@@ -108,16 +112,32 @@ async function promptAnsweredBy(answer) {
       }
     }
   };
-  const waitFor = async (ready, label) => {
-    const deadline = Date.now() + STEP_MS;
-    while (Date.now() < deadline) {
-      pump();
-      const value = ready();
-      if (value) return value;
-      await new Promise((resolveWait) => setTimeout(resolveWait, 2));
-    }
-    throw new Error(`timed out waiting for ${label}`);
-  };
+  // The core writes a byte to its readiness socket when output or a fetch
+  // waits, as `sdk/node.js` reads it; each byte runs the pump.
+  const readyFd = native.takeCoreReadyFd(core);
+  const readySocket = new Socket({ fd: readyFd, readable: true, writable: false });
+  const readyClosed = new Promise((resolveClosed) => readySocket.once("close", resolveClosed));
+  const waiters = new Map();
+  readySocket.on("data", () => {
+    pump();
+    for (const look of waiters.keys()) look();
+  });
+  readySocket.on("end", () => {
+    for (const [look, label] of waiters) look(new Error(`the core ended before ${label}`));
+  });
+  if (readySocket.pending) readySocket.connect({ fd: readyFd });
+  const waitFor = (found, label) => new Promise((resolveWait, rejectWait) => {
+    const look = (ended) => {
+      const value = found();
+      if (!value && !ended) return;
+      waiters.delete(look);
+      if (value) resolveWait(value);
+      else rejectWait(ended);
+    };
+    waiters.set(look, label);
+    pump();
+    look();
+  });
   const request = async (method, params) => {
     const id = nextId++;
     native.writeCore(core, Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`));
@@ -131,6 +151,8 @@ async function promptAnsweredBy(answer) {
   } finally {
     native.closeCore(core);
     native.destroyCore(core);
+    readySocket.destroy();
+    await readyClosed;
     rmSync(root, { recursive: true, force: true });
   }
 }
