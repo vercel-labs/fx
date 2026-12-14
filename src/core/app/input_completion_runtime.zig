@@ -60,7 +60,7 @@ const render_request = @import("../../ui/render_request.zig");
 pub const FilePickerReceipt = file_completion_state.Receipt;
 pub const file_picker_completion_cap: usize = file_completion_state.capacity;
 const file_picker_match_span_cap = file_picker_completion_cap * file_index.max_path_len;
-pub const file_picker_path_storage_cap = file_picker_completion_cap * file_index.max_path_len;
+const file_picker_path_storage_cap = file_picker_completion_cap * file_index.max_path_len;
 
 pub const InlineSkillCompletion = struct {
     skill: skill_runtime.Skill,
@@ -1023,7 +1023,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             };
         }
 
-        pub fn autocompleteInlineSkillCompletion(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
+        fn autocompleteInlineSkillCompletion(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
             const completion = visibleInlineSkillCompletion(app, agent) orelse return .inactive;
             return bindInlineSkillCompletion(app, completion, max_input_len);
         }
@@ -1510,7 +1510,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// The models `query` matches. With no query, the list also holds the
         /// model in use, so the column can start on it.
-        pub fn modelPickerCompletions(app: *App, query: []const u8, out: *[32][]const u8) usize {
+        fn modelPickerCompletions(app: *App, query: []const u8, out: *[32][]const u8) usize {
             const count = app.modelCompletions(query, out);
             if (comptime !provider_runtime.supported(App)) return count;
             if (!isBlank(query)) return count;
@@ -2136,7 +2136,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         };
 
         /// The speed labels the picked model offers, from `capabilities`, the model's read by the caller.
-        pub fn speedPickerLabelsFrom(capabilities: model_capabilities.Capabilities, query: []const u8, out: *[3][]const u8) usize {
+        fn speedPickerLabelsFrom(capabilities: model_capabilities.Capabilities, query: []const u8, out: *[3][]const u8) usize {
             var options: [3][]const u8 = .{ picker_state.model_picker_speed_options[0], undefined, undefined };
             var option_count: usize = 1;
             if (capabilities.supports_fast_mode) {

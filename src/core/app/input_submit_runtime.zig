@@ -1009,7 +1009,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.input_runtime.composer_history.claimImageSnapshots(images);
         }
 
-        pub fn submitInput(app: *App, max_prompt_history: usize) !void {
+        fn submitInput(app: *App, max_prompt_history: usize) !void {
             try submit(app, max_prompt_history);
         }
 
