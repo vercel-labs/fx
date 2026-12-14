@@ -8781,6 +8781,101 @@ fn expectReplaceLeavesTail(runtime: *TranscriptRuntime, metrics: *Metrics, kept:
     try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
 }
 
+/// Runs `write` with each allocation refused in turn, on a runtime whose tail
+/// is a replaceable line and whose entries list has no spare room. A write
+/// that fails and leaves that line at the tail leaves it replaceable, as it
+/// was; one that moved the tail ends it.
+fn expectFailedWriteKeepsReplaceableLine(comptime write: fn (*TranscriptRuntime, std.mem.Allocator) anyerror!void) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var metrics = Metrics{};
+        var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+        const start = runtime.notebook.replaceable_start;
+        runtime.notebook.entries.shrinkAndFree(alloc, runtime.notebook.entries.items.len);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        write(&runtime, failing.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const entries = runtime.notebook.entries.items;
+            if (entries[entries.len - 1].id() == line) {
+                try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+                try std.testing.expectEqual(start, runtime.notebook.replaceable_start);
+            } else try std.testing.expect(!runtime.notebook.replaceable_last_line);
+            continue;
+        };
+        // A write can swallow a failed allocation that is only a spare
+        // capacity's shrink, so success after the refusal still counts.
+        try std.testing.expect(runtime.replaceableEntryId() == null);
+        if (!failing.has_induced_failure) return;
+    }
+}
+
+test "a turn's summary that fails an allocation keeps the replaceable line before it" {
+    // #6290's deep review: each append ended the line before its own write
+    // could fail.
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 61_000 });
+        }
+    }.write);
+}
+
+test "a user prompt that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            const text = try alloc.dupe(u8, "USER_PROMPT");
+            _ = try runtime.appendUserTurnOwned(alloc, .{ .text = text, .images = &.{} });
+        }
+    }.write);
+}
+
+test "a reply that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendAssistantTurnEntry(alloc);
+        }
+    }.write);
+}
+
+test "a raw line that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try transcript_store.appendRawTranscriptEntryClassified(runtime, alloc, "RAW_LINE\n", .question_resolution);
+        }
+    }.write);
+}
+
+test "a notice that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = "NOTICE_LINE" });
+        }
+    }.write);
+}
+
+test "a rewrite of the replaceable line too long for the transcript is an error, and changes nothing" {
+    // #6290's deep review: the line's start was the transcript's length less
+    // the line's, which underflowed when the cap trimmed the transcript
+    // shorter than the line.
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    runtime.notebook.max_transcript_bytes = 32;
+    const line = runtime.replaceableEntryId().?;
+    const start = runtime.notebook.replaceable_start;
+    const long = text_utils.repeat("L", 64) ++ "\n";
+    try std.testing.expectError(error.ReplaceableLineTooLong, runtime.updateRawBytesEntry(alloc, line, long));
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+    try std.testing.expectEqual(start, runtime.notebook.replaceable_start);
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") != null);
+}
+
 test "a turn's summary ends the replaceable line, so a later trailing replace leaves it as it is" {
     const alloc = std.testing.allocator;
     var metrics = Metrics{};

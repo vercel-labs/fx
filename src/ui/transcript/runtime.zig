@@ -20557,6 +20557,31 @@ fn decodedWriteKeepsNotebookOnFailure(earlier: []const u8, write: []const u8) !v
     }
 }
 
+test "a decoded command output write that fails an allocation keeps the replaceable line before it" {
+    // #6290's deep review: the write's undo gave back the entries but not
+    // the replaceable line that its append ended.
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = testCommandOutputRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+        const start = runtime.notebook.replaceable_start;
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        runtime.writeCommandOutputChunk(failing.allocator(), &metrics, test_command_output_styles, .stdout, "one\ntw", true) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+            try std.testing.expectEqual(start, runtime.notebook.replaceable_start);
+            continue;
+        };
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expect(runtime.replaceableEntryId() == null);
+        return;
+    }
+}
+
 test "a decoded command output write that fails an allocation leaves the notebook as it was" {
     try decodedWriteKeepsNotebookOnFailure("", "one\ntw");
     try decodedWriteKeepsNotebookOnFailure("one\ntw", "o\nthree\rTHREE\nfo");
