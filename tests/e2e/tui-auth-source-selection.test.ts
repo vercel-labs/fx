@@ -561,6 +561,9 @@ function startFakeOAuth(
      * authorization_pending until this approves the code, as a person does
      * in the browser. */
     approveDeviceCode?: (code: string) => boolean;
+    /** Holds every device code token answer until it settles, as a token
+     * request already on the wire. */
+    tokenGate?: Promise<void>;
   } = {},
 ) {
   const providerDetail = `provider rejected ${LOGIN_TOKEN}, ${ENV_TOKEN}, and seeded-refresh-token`;
@@ -628,6 +631,9 @@ function startFakeOAuth(
           recordedRequest.grantType = typeof grantType === "string" ? grantType : undefined;
           if (grantType === "refresh_token") {
             await options.beforeRefreshResponse?.();
+          }
+          if (options.tokenGate && grantType === "urn:ietf:params:oauth:grant-type:device_code") {
+            await options.tokenGate;
           }
           if (options.expireDeviceCode && grantType === "urn:ietf:params:oauth:grant-type:device_code") {
             return Response.json({ error: "expired_token" }, { status: 400 });
@@ -16736,6 +16742,49 @@ tmuxTest("Esc after Vercel granted a /login revokes the new login", async () => 
     await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
     await session.sendKeys("Enter");
     await cancelGrantedSignIn(() => { approved = true; }, join(home, ".fx", "auth.json"), null, release);
+  } finally {
+    release();
+  }
+}, 60_000);
+
+tmuxTest("Esc while the /login token request is on the wire ends the sign-in at once and saves nothing", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-login-cancel-held-poll-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teams: [SAVED_TEAM],
+    tokenGate: held,
+  });
+  try {
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("TEST-CODE", TIMEOUT);
+    await session.waitForPane(() => oauth!.requests.some((request) => request.path === "/oauth/token"), TIMEOUT);
+
+    // The cancel never waits for the poll; the strict input loop guard ends
+    // fx on a wait there.
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("TEST-CODE"), TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // The cancel stopped the request on the wire, so the answer Vercel sends
+    // now reaches nothing, and fx asks no more.
+    release();
+    await session.sendText("/status");
+    await session.waitForText("Auth", TIMEOUT);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(1);
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    const transcript = collapsedText(await session.captureFullScrollback());
+    expect(transcript).not.toContain("Signed in to Vercel.");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
     release();
   }
