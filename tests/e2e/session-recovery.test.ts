@@ -23,12 +23,16 @@ import {
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   shellQuote,
+  fakeGatewaySse,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { copyV1Fixture, endedLogLines, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
+import { bunSpawnFx } from "./fx-spawn";
+import { writeChatGptLogin } from "./usage-fakes";
+import { copyV1Fixture, endedLogLines, logLines, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
 
@@ -1723,4 +1727,197 @@ describe("session recovery", () => {
   // A mode that removes every permission does not stop root, or a user that
   // holds CAP_DAC_OVERRIDE, from reading the file, so the case skips for them.
   test.skipIf(ignoresFileModes()).each(["unreadable"] as const)(corruptHistoryTitle, failsClosedOnCorruptHistory, TIMEOUT);
+});
+
+/// One provider and billing mode's share of a session's usage, as the
+/// newest `set usage` value of its log saves it (D121): its settled requests
+/// and the ones still open for a later confirmation.
+type SavedUsage = {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  providers?: {
+    v: number;
+    rows: Array<{ provider: string; billing: string | null; settled: { requests: number; usage: { input_tokens: number | null } } }>;
+    open: Array<{ provider: string; billing: string | null; id: string; usage: { input_tokens: number | null } }>;
+  };
+};
+
+function savedUsage(home: string, id: string): SavedUsage | undefined {
+  return (logLines(home, id) as Array<{ kind: string; key?: string; value?: SavedUsage }>)
+    .filter((line) => line.kind === "set" && line.key === "usage")
+    .map((line) => line.value)
+    .at(-1);
+}
+
+/// The requests and input tokens a saved value counts for `provider`.
+function providerShare(usage: SavedUsage | undefined, provider: string) {
+  const record = usage?.providers;
+  const rows = record?.rows.filter((row) => row.provider === provider) ?? [];
+  const open = record?.open.filter((entry) => entry.provider === provider) ?? [];
+  return {
+    billing: rows.map((row) => row.billing),
+    requests: rows.reduce((sum, row) => sum + row.settled.requests, 0) + open.length,
+    input_tokens: rows.reduce((sum, row) => sum + (row.settled.usage.input_tokens ?? 0), 0) +
+      open.reduce((sum, entry) => sum + (entry.usage.input_tokens ?? 0), 0),
+    open_ids: open.map((entry) => entry.id),
+  };
+}
+
+describe("provider usage", () => {
+  /// A request id in AI Gateway's form.
+  const generation = (n: number) => `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}`;
+  const finish = (reason: "stop" | "tool-calls", input: number, output: number, id?: string) => ({
+    type: "finish",
+    finishReason: { unified: reason, raw: reason },
+    usage: { inputTokens: { total: input }, outputTokens: { total: output } },
+    ...(id ? { providerMetadata: { gateway: { generationId: id } } } : {}),
+  });
+  const shellStep = (callId: string, command: string, input: number, output: number, id: string) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: callId, toolName: "shell", input: { request: { action: "run", command, yield_time_ms: 60_000 } } },
+      finish("tool-calls", input, output, id),
+    ]);
+
+  test("each request survives a stop before the turn ends, a resume replays none, the same request again counts once, and older totals stay unattributed", async () => {
+    const fixture = createFixture("fx-provider-usage-");
+    // Each run's replies, in order.
+    let replies: Array<Response | (() => Promise<Response>)> = [];
+    const gateway = startDynamicFakeGateway(() => {
+      const next = replies.shift();
+      if (next === undefined) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? next() : next;
+    });
+    let releaseHeld = (_reply: Response) => {};
+    const env = gatewayEnv(fixture, gateway);
+    const settingsPath = join(fixture.home, ".fx", "settings.json");
+    try {
+      // An fx with the experiment off saves only the D92 totals.
+      replies = [fakeGatewaySse([{ type: "text-delta", id: "a", delta: "First." }, finish("stop", 500, 10)])];
+      const first = await runFx(["ask", "--yolo", "--json", "--", "Start the usage fixture."], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id as string;
+      expect(savedUsage(fixture.home, id)?.providers).toBeUndefined();
+
+      mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+      writeFileSync(settingsPath, JSON.stringify({ experimental: { provider_usage: true } }));
+
+      // Two requests, then a stop while the turn's third request waits. fx
+      // sends the third only after the second reply's tool ran, so the
+      // second reply's usage is saved by then.
+      let thirdArrived = () => {};
+      const third = new Promise<void>((resolve) => { thirdArrived = resolve; });
+      const held = new Promise<Response>((resolve) => { releaseHeld = resolve; });
+      replies = [
+        shellStep("usage_1", "true", 100, 7, generation(1)),
+        shellStep("usage_2", "true", 50, 3, generation(2)),
+        () => { thirdArrived(); return held; },
+      ];
+      const stopped = bunSpawnFx(["ask", "--yolo", "--json", "--resume", id, "--", "Run the usage steps."], {
+        cwd: fixture.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      try {
+        await third;
+        stopped.kill("SIGKILL");
+        await stopped.exited;
+      } finally {
+        if (stopped.exitCode === null) stopped.kill("SIGKILL");
+      }
+      const afterStop = savedUsage(fixture.home, id);
+      expect(afterStop?.input_tokens).toBe(650);
+      expect(providerShare(afterStop, "gateway")).toEqual({
+        billing: ["metered"],
+        requests: 2,
+        input_tokens: 150,
+        open_ids: [generation(1), generation(2)],
+      });
+
+      // The resume reads the saved record and replays none of it. Its first
+      // request is new; its second names the same request again, as a
+      // repeated confirmation does, so it counts once.
+      replies = [
+        shellStep("usage_3", "true", 20, 2, generation(3)),
+        fakeGatewaySse([{ type: "text-delta", id: "b", delta: "Done." }, finish("stop", 20, 2, generation(3))]),
+      ];
+      const resumed = await runFx(["ask", "--yolo", "--json", "--resume", id, "--", "Finish up."], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+      expect(resumed.code).toBe(0);
+      expect(replies).toHaveLength(0);
+      const afterResume = savedUsage(fixture.home, id);
+      expect(providerShare(afterResume, "gateway")).toEqual({
+        billing: ["metered"],
+        requests: 3,
+        input_tokens: 170,
+        open_ids: [generation(1), generation(2), generation(3)],
+      });
+      // The D92 totals count each request once too; the 500 tokens saved
+      // before the record began stay out of every provider's share.
+      expect(afterResume?.input_tokens).toBe(670);
+      expect(afterResume?.output_tokens).toBe(22);
+    } finally {
+      releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("AI Gateway and Codex replies in one session keep separate shares across restarts", async () => {
+    const fixture = createFixture("fx-provider-usage-codex-");
+    let gatewayReplies: Response[] = [];
+    const gateway = startDynamicFakeGateway(() => gatewayReplies.shift() ?? new Response("unexpected request", { status: 500 }));
+    const codexBodies: string[] = [];
+    const codex = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/models") {
+          return Response.json({ models: [{ slug: "gpt-5.4-mini", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "low" }], input_modalities: ["text"], context_window: 128000 }] });
+        }
+        codexBodies.push(await request.text());
+        const completed = { type: "response.completed", response: { id: "resp_usage_1", status: "completed", usage: { input_tokens: 12_000, output_tokens: 800 } } };
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Codex answered." })}\n\n` + `data: ${JSON.stringify(completed)}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const base = `http://127.0.0.1:${codex.port}`;
+    mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { provider_usage: true } }));
+    writeChatGptLogin(fixture.home);
+    const env = {
+      ...gatewayEnv(fixture, gateway),
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/responses`,
+      FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+      FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+    };
+    const ask = (args: string[]) => runFx(["ask", "--yolo", "--json", ...args], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+    try {
+      gatewayReplies = [fakeGatewaySse([{ type: "text-delta", id: "a", delta: "Gateway answered." }, finish("stop", 64_000, 2_600, generation(11))])];
+      const first = await ask(["--", "Why did the install fail?"]);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id as string;
+
+      const second = await ask(["--resume", id, "--provider", "codex", "--model", "gpt-5.4-mini", "--", "Check the setup guide."]);
+      expect(second.code).toBe(0);
+      expect(codexBodies).toHaveLength(1);
+
+      gatewayReplies = [fakeGatewaySse([{ type: "text-delta", id: "b", delta: "Gateway again." }, finish("stop", 20_000, 600, generation(12))])];
+      const third = await ask(["--resume", id, "--provider", "gateway", "--", "Back to the Gateway."]);
+      expect(third.code).toBe(0);
+      expect(gatewayReplies).toHaveLength(0);
+
+      const saved = savedUsage(fixture.home, id);
+      expect(saved?.input_tokens).toBe(96_000);
+      expect(providerShare(saved, "gateway")).toEqual({ billing: ["metered"], requests: 2, input_tokens: 84_000, open_ids: [generation(11), generation(12)] });
+      expect(providerShare(saved, "codex")).toEqual({ billing: ["subscription"], requests: 1, input_tokens: 12_000, open_ids: ["resp_usage_1"] });
+    } finally {
+      codex.stop(true);
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
