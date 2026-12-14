@@ -2964,12 +2964,18 @@ def _can_zeroextend_call(llvm: Llvm, fn, call, incompatible: tuple[int, ...]) ->
     return not _speed_optimized(llvm, caller)
 
 
-def _zeroext_calls(llvm: Llvm, fn, i16, incompatible: tuple[int, ...]) -> list:
+def _zeroext_calls(
+    llvm: Llvm, fn, i16, incompatible: tuple[int, ...], naked: int
+) -> list:
     if llvm.IsDeclaration(fn) or llvm.GetLinkage(fn) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE):
         return []
     if llvm.FunctionCallConv(fn) != FAST_CALL_CONV or llvm.GetReturnType(llvm.GlobalValueType(fn)) != i16:
         return []
-    if _speed_optimized(llvm, fn) or any(llvm.GetEnumAttrAt(fn, RETURN_INDEX, attr) for attr in incompatible):
+    if (
+        _speed_optimized(llvm, fn)
+        or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked)
+        or any(llvm.GetEnumAttrAt(fn, RETURN_INDEX, attr) for attr in incompatible)
+    ):
         return []
     calls = _users(llvm, fn)
     if not calls or not all(_can_zeroextend_call(llvm, fn, call, incompatible) for call in calls):
@@ -2986,13 +2992,14 @@ def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     i16 = llvm.Int16Ty(ctx)
     incompatible = tuple(llvm.kind(name) for name in ("signext", "noext", "inreg", "zeroext"))
-    if not all(incompatible):
+    naked = llvm.kind("naked")
+    if not all((*incompatible, naked)):
         raise PassError("LLVM does not recognize the i16 return attributes")
     attr = llvm.CreateEnumAttr(ctx, llvm.kind("zeroext"), 0)
     changed_functions = changed_calls = 0
     fn = llvm.FirstFunction(mod)
     while fn:
-        calls = _zeroext_calls(llvm, fn, i16, incompatible)
+        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked)
         if calls:
             llvm.AddAttr(fn, RETURN_INDEX, attr)
             for call in calls:

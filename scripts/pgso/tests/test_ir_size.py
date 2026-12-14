@@ -175,6 +175,20 @@ class ZeroextI16Tests(LlvmCase):
         """)
         self.assertNotIn("zeroext", ir)
 
+    def test_rejects_naked_functions(self) -> None:
+        # A naked function has no compiler-generated epilogue to zero-extend w0.
+        _, ir = self.transform("""
+            define internal fastcc i16 @naked_fn() minsize naked {
+              call void asm sideeffect "ret", ""()
+              unreachable
+            }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @naked_fn()
+              ret i16 %a
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
     def test_preserves_all_65536_values_with_dirty_high_bits(self) -> None:
         output, ir = self.transform("""
             define internal fastcc i16 @narrow(i32 %value) noinline minsize {
