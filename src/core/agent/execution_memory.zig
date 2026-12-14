@@ -756,7 +756,7 @@ fn writeRedactedJsonValue(
                         writer,
                         entry.value_ptr.*,
                         policy,
-                        shouldRedactArgumentValue(entry.key_ptr.*),
+                        shouldRedactArgumentValue(entry.key_ptr.*, entry.value_ptr.*),
                     );
                 }
             }
@@ -785,9 +785,20 @@ fn writeMaskedJsonString(
     try text_utils.writeJsonCompact(masked, writer);
 }
 
-fn shouldRedactArgumentValue(key: []const u8) bool {
+/// Whether an argument's value hides by its key: a credential name fx lists,
+/// such as `authorization` or `cookie`, or a key that fx's one key rule names
+/// with any separator (`text_utils.hasSecretKeyPart`, R1.8), such as
+/// `api_token` or `AWS_SECRET_ACCESS_KEY`. Under the key rule a flag or null
+/// holds no secret and the number of a count (`text_utils.isCountKey`)
+/// stays, as `fx ask --json` shows them.
+fn shouldRedactArgumentValue(key: []const u8, value: std.json.Value) bool {
     if (isCredentialArgumentKey(key)) return true;
-    return false;
+    if (!text_utils.hasSecretKeyPart(key)) return false;
+    return switch (value) {
+        .bool, .null => false,
+        .integer, .float, .number_string => !text_utils.isCountKey(key),
+        .string, .array, .object => true,
+    };
 }
 
 fn isCredentialArgumentKey(key: []const u8) bool {
@@ -1034,6 +1045,18 @@ test "display masking preserves benign secret-like words" {
     defer alloc.free(masked);
 
     try std.testing.expectEqualStrings(input, masked);
+}
+
+test "redactToolArgumentsJson hides values under every key that fx's key rule names, but flags and counts" {
+    const alloc = std.testing.allocator;
+    const shown = try redactToolArgumentsJson(alloc, "shell",
+        \\{"api_token":"opaque-1","x-api-key":"opaque-2","AWS_SECRET_ACCESS_KEY":"opaque-3","github_token":["opaque-4"],"database_url":"postgres://u:p@h/o5","max_tokens":5,"has_token":true,"tokens_used":null,"command":"ls"}
+    );
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+    try std.testing.expectEqualStrings(
+        \\{"api_token":"[REDACTED]","x-api-key":"[REDACTED]","AWS_SECRET_ACCESS_KEY":"[REDACTED]","github_token":"[REDACTED]","database_url":"[REDACTED]","max_tokens":5,"has_token":true,"tokens_used":null,"command":"ls"}
+    , shown);
 }
 
 test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
