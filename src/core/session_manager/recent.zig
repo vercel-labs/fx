@@ -19,6 +19,7 @@ const catalog = @import("catalog.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const storage = @import("storage.zig");
+const diag = @import("diag.zig");
 
 const Summary = catalog.Summary;
 const Filter = catalog.Filter;
@@ -514,6 +515,31 @@ fn readExact(s: storage.Storage, arena: std.mem.Allocator, file: storage.File, o
     return if (got == buffer.len) buffer else null;
 }
 
+/// Why a reader did not use the file, which `recent_file_unused` names.
+pub const Unused = enum {
+    missing,
+    damaged,
+    /// A rename replaced `index.jsonl`, as a rewrite does.
+    index_replaced,
+    index_shorter,
+    /// The index holds other bytes where the file's last folded line was.
+    last_line_differs,
+    /// More than the reader's bound of lines were appended since.
+    too_far_behind,
+    /// The file left this workspace out.
+    scope_unknown,
+    /// Rows the file never knew would fill the page.
+    page_past_boundary,
+};
+
+pub fn reportUnused(env: *const session_mod.Env, why: Unused) void {
+    diag.report(env.diagnostics, .{ .kind = .recent_file_unused, .session_id = "", .err = @tagName(why) });
+}
+
+fn reportNotWritten(env: *const session_mod.Env, err: anyerror) void {
+    diag.report(env.diagnostics, .{ .kind = .recent_file_not_written, .session_id = "", .err = @errorName(err) });
+}
+
 /// The header of the file and the file's length, or null when there is no
 /// usable file. The header borrows bytes in `arena`.
 fn readHeader(s: storage.Storage, arena: std.mem.Allocator, file: storage.File) error{OutOfMemory}!?Header {
@@ -530,21 +556,27 @@ fn readHeader(s: storage.Storage, arena: std.mem.Allocator, file: storage.File) 
     };
 }
 
-/// The index lines appended since `stamp`, whole lines only, or null when
-/// the index is not the file `stamp` names any more: a rename replaced it,
-/// it is shorter, or its last folded line differs. Null too when more than
-/// `max_delta` bytes were appended. Allocates in `arena`.
-fn readDelta(s: storage.Storage, arena: std.mem.Allocator, index: storage.File, stamp: Stamp, max_delta: u64) error{OutOfMemory}!?[]const u8 {
-    const st = s.statFile(index) catch return null;
-    if (st.inode != stamp.inode or st.size < stamp.covered) return null;
-    if (st.size - stamp.covered > max_delta) return null;
-    if (stamp.last_line_len > stamp.covered) return null;
-    const last = (try readExact(s, arena, index, stamp.covered - stamp.last_line_len, stamp.last_line_len)) orelse return null;
-    if (log_mod.crc32c(last) != stamp.last_line_crc) return null;
-    const appended = (try readExact(s, arena, index, stamp.covered, st.size - stamp.covered)) orelse return null;
-    // A writer may be in the middle of a line; it is read next time.
+const Delta = union(enum) {
+    /// Whole lines only: a writer may be in the middle of the next one.
+    lines: []const u8,
+    unused: Unused,
+};
+
+/// The index lines appended since `stamp`, unless the index is not the file
+/// `stamp` names any more (a rename replaced it, it is shorter, or its last
+/// folded line differs) or more than `max_delta` bytes were appended.
+/// Allocates in `arena`.
+fn readDelta(s: storage.Storage, arena: std.mem.Allocator, index: storage.File, stamp: Stamp, max_delta: u64) error{OutOfMemory}!Delta {
+    const st = s.statFile(index) catch return .{ .unused = .missing };
+    if (st.inode != stamp.inode) return .{ .unused = .index_replaced };
+    if (st.size < stamp.covered) return .{ .unused = .index_shorter };
+    if (st.size - stamp.covered > max_delta) return .{ .unused = .too_far_behind };
+    if (stamp.last_line_len > stamp.covered) return .{ .unused = .damaged };
+    const last = (try readExact(s, arena, index, stamp.covered - stamp.last_line_len, stamp.last_line_len)) orelse return .{ .unused = .index_shorter };
+    if (log_mod.crc32c(last) != stamp.last_line_crc) return .{ .unused = .last_line_differs };
+    const appended = (try readExact(s, arena, index, stamp.covered, st.size - stamp.covered)) orelse return .{ .unused = .index_shorter };
     const whole = if (std.mem.findScalarLast(u8, appended, '\n')) |nl| nl + 1 else 0;
-    return appended[0..whole];
+    return .{ .lines = appended[0..whole] };
 }
 
 pub const Read = struct {
@@ -559,25 +591,39 @@ pub const Read = struct {
 /// which it decodes at most `max_rows`, and the index lines appended since
 /// the file was written. Everything lives in `arena`.
 pub fn read(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filter, max_rows: usize) error{OutOfMemory}!?Read {
+    const result = try readScope(env, arena, filter, max_rows);
+    return switch (result) {
+        .read => |found| found,
+        .unused => |why| {
+            reportUnused(env, why);
+            return null;
+        },
+    };
+}
+
+fn readScope(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filter, max_rows: usize) error{OutOfMemory}!union(enum) { read: Read, unused: Unused } {
     const s = env.s;
-    const file = s.openFile(env.root, file_name, .read_only) catch return null;
+    const file = s.openFile(env.root, file_name, .read_only) catch return .{ .unused = .missing };
     defer s.closeFile(file);
-    const header = (try readHeader(s, arena, file)) orelse return null;
-    const index = s.openFile(env.root, catalog.index_name, .read_only) catch return null;
+    const header = (try readHeader(s, arena, file)) orelse return .{ .unused = .damaged };
+    const index = s.openFile(env.root, catalog.index_name, .read_only) catch return .{ .unused = .missing };
     defer s.closeFile(index);
-    const delta = (try readDelta(s, arena, index, header.stamp, max_delta_bytes)) orelse return null;
+    const delta = switch (try readDelta(s, arena, index, header.stamp, max_delta_bytes)) {
+        .lines => |lines| lines,
+        .unused => |why| return .{ .unused = why },
+    };
     var cut = false;
     const scope: Scope = switch (header.lookup(filter)) {
-        .unknown => return null,
+        .unknown => return .{ .unused = .scope_unknown },
         .none => .{ .workspace = switch (filter) {
             .all => null,
             .workspace => |w| w,
         }, .boundary = null, .rows = &.{} },
         .found => |entry| found: {
-            const bytes = (try readExact(s, arena, file, entry.rows_offset, entry.rows_len)) orelse return null;
+            const bytes = (try readExact(s, arena, file, entry.rows_offset, entry.rows_len)) orelse return .{ .unused = .damaged };
             const first = decodeFirstRows(arena, bytes, entry, max_rows) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.BadRecentFile => return null,
+                error.BadRecentFile => return .{ .unused = .damaged },
             };
             cut = first.more;
             // Rows left undecoded are rows the reader does not know, as rows
@@ -586,7 +632,7 @@ pub fn read(env: *const session_mod.Env, arena: std.mem.Allocator, filter: Filte
             break :found .{ .workspace = entry.workspace, .boundary = boundary, .rows = first.rows };
         },
     };
-    return .{ .scope = try foldDelta(arena, scope, delta), .cut = cut };
+    return .{ .read = .{ .scope = try foldDelta(arena, scope, delta), .cut = cut } };
 }
 
 /// Whether there is a file by that name, usable or not.
@@ -612,7 +658,10 @@ pub fn readRefreshed(env: *const session_mod.Env, arena: std.mem.Allocator, inde
     const file = s.openFile(env.root, file_name, .read_only) catch return null;
     defer s.closeFile(file);
     const header = (try readHeader(s, arena, file)) orelse return null;
-    const delta = (try readDelta(s, arena, index, header.stamp, max_delta)) orelse return null;
+    const delta = switch (try readDelta(s, arena, index, header.stamp, max_delta)) {
+        .lines => |lines| lines,
+        .unused => return null,
+    };
     const scopes = try arena.alloc(Scope, header.entries.len);
     for (header.entries, scopes) |entry, *scope| {
         const bytes = (try readExact(s, arena, file, entry.rows_offset, entry.rows_len)) orelse return null;
@@ -633,26 +682,28 @@ pub fn readRefreshed(env: *const session_mod.Env, arena: std.mem.Allocator, inde
 /// temporary file. It is not synced: after a power cut a damaged file fails
 /// its checksums and is ignored.
 pub fn write(env: *const session_mod.Env, stamp: Stamp, built: Built) void {
+    writeFile(env, stamp, built) catch |err| reportNotWritten(env, err);
+}
+
+fn writeFile(env: *const session_mod.Env, stamp: Stamp, built: Built) !void {
     const s = env.s;
-    const bytes = encode(env.gpa, stamp, built) catch return;
+    const bytes = try encode(env.gpa, stamp, built);
     defer env.gpa.free(bytes);
-    const tmp = s.ensureDir(env.root, tmp_folder) catch return;
+    const tmp = try s.ensureDir(env.root, tmp_folder);
     defer s.closeDir(tmp);
     var random: [8]u8 = undefined;
     s.io.random(&random);
     var name_buffer: [32]u8 = undefined;
-    const name = std.mem.print(&name_buffer, "recent-{s}", .{&std.fmt.bytesToHex(random, .lower)}) catch return;
-    const file = s.createFile(tmp, name) catch return;
-    const written = blk: {
-        s.writeAt(file, bytes, 0) catch break :blk false;
-        break :blk true;
-    };
-    s.closeFile(file);
-    if (written) {
-        if (s.rename(tmp, name, env.root, file_name)) return else |_| {}
+    const name = try std.mem.print(&name_buffer, "recent-{s}", .{&std.fmt.bytesToHex(random, .lower)});
+    const file = try s.createFile(tmp, name);
+    // Left behind by a failure below, the rebuild's sweep removes it once
+    // it is an hour old; the delete is that sweep's work done early.
+    errdefer s.deleteFile(tmp, name) catch {};
+    {
+        defer s.closeFile(file);
+        try s.writeAt(file, bytes, 0);
     }
-    // Left behind, the rebuild's sweep removes it once it is an hour old.
-    s.deleteFile(tmp, name) catch {};
+    try s.rename(tmp, name, env.root, file_name);
 }
 
 // ---------------------------------------------------------------------------

@@ -474,10 +474,13 @@ pub const Catalog = struct {
             page.next = next;
         }
         page.items = items.items;
-        // Every repair this pass made is now a line past `stamp` too, which a
-        // reader folds again to the same row. A pass whose writes the store
-        // refused leaves the file as it is (D121).
-        if (write_allowed) cat.keepRecent(&index, stamp);
+        // The file holds this pass's fold, its repairs included. A repair the
+        // index took is a line past `stamp` too, which a reader folds again
+        // to the same row; one the store refused, as while another fx holds
+        // `index.lock`, is what the session's log says, and a reader checks
+        // each row it shows against its log anyway (D107, D121). The file
+        // takes no lock, so a busy index does not keep it behind.
+        cat.keepRecent(&index, stamp);
         return page;
     }
 
@@ -556,7 +559,9 @@ pub const Catalog = struct {
             // fill the page or share its last row's time.
             if (shown.items.len < limit or boundary.updated_ms == shown.items[limit - 1].updated_ms) {
                 page.deinit();
-                return if (read.cut) .cut else null;
+                if (read.cut) return .cut;
+                recent.reportUnused(cat.env, .page_past_boundary);
+                return null;
             }
         };
         page.items = shown.items;
@@ -1903,6 +1908,84 @@ const catalog_model_tests = struct {
         const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
         defer gpa.free(after);
         try testing.expectEqualStrings(stale.items, after);
+    }
+
+    test "a listing whose index writes the store refuses still writes the recent file, whose first page shows the log's facts (D107, D121)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const id = try publish(m);
+        defer gpa.free(id);
+        const truth = (try listedFacts(m, id)).?;
+        // An entry behind its log, as a lost write leaves it.
+        var stale: std.ArrayList(u8) = .empty;
+        defer stale.deinit(gpa);
+        const line = try gpa.print(
+            "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0],\"log\":1,\"log_mtime\":1",
+            .{ id, truth.updated, truth.updated },
+        );
+        defer gpa.free(line);
+        try log_mod.appendFramed(gpa, &stale, line);
+        try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = stale.items });
+
+        // The repair's index write is refused, as a held index lock refuses it.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        page.deinit();
+        var first = (try m.recentPage(gpa, .all, 3, null)).?;
+        defer first.deinit();
+        try testing.expectEqual(@as(usize, 1), first.items.len);
+        try testing.expectEqual(truth.turns, first.items[0].turns);
+        try testing.expectEqual(truth.updated, first.items[0].updated_ms);
+    }
+
+    test "a kill while the recent file is written leaves the file it replaced, which still answers (D121)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const first_id = try publish(m);
+        defer gpa.free(first_id);
+        var page = try m.list(gpa, .all, null, 10);
+        page.deinit();
+        const before = try tmp.dir.readFileAlloc(io, "sessions/v2/" ++ recent.file_name, gpa, .limited(1 << 20));
+        defer gpa.free(before);
+        const second_id = try publish(m);
+        defer gpa.free(second_id);
+
+        // The listing needs no repair, so its first write is the recent file's,
+        // and the process dies partway through it.
+        fault.next_write = .{ .keep = 10, .then = .die };
+        if (m.list(gpa, .all, null, 10)) |listed| {
+            var owned = listed;
+            owned.deinit();
+        } else |_| {}
+        fault.restart();
+        const after = try tmp.dir.readFileAlloc(io, "sessions/v2/" ++ recent.file_name, gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+        // The old file and the line appended since give the page.
+        var first = (try m.recentPage(gpa, .all, 3, null)).?;
+        defer first.deinit();
+        try testing.expectEqual(@as(usize, 2), first.items.len);
+        try testing.expectEqualStrings(second_id, first.items[0].id);
     }
 
     /// Writes `ids` into the index as entries whose stamp names a log that no
