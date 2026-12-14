@@ -238,14 +238,18 @@ const JoinedPageStore = struct {
             if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
                 range.start -= 1;
             }
-            // The entries since the trimmed command before open this
-            // command's page too. A page anchored among them stops at that
-            // command (`full_transcript_page.weightedSourceRange`), so both
-            // pages meet there and paging up shows each command once.
-            var lead_left = @min(full_transcript_page.max_source_entries / 2, full_transcript_page.max_source_entries -| range.len());
-            while (range.start > self.trimmed and lead_left > 0 and !self.isEmptyTrimmedAt(range.start - 1)) {
+            // The entries before the command open its page too, while they
+            // fit in half the budget. A page anchored among them takes the
+            // entries before its anchor the same way
+            // (`full_transcript_page.weightedSourceRange`), so both pages
+            // stop at the same trimmed command and paging up shows each
+            // command once.
+            var lead_left: usize = @min(full_transcript_page.max_source_entries / 2, full_transcript_page.max_source_entries -| range.len());
+            while (range.start > self.trimmed) {
+                const lead_cost = self.cost(range.start - 1);
+                if (lead_cost > lead_left) break;
+                lead_left -= lead_cost;
                 range.start -= 1;
-                lead_left -= 1;
             }
         }
         while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
