@@ -468,7 +468,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/auth/browser_callback.zig", "expectResetPreconnectSurvives"),
     ("src/core/auth/google_oauth.zig", "concurrentRefreshCase"),
     ("src/core/auth/login_flow.zig", "start"),
-    ("src/core/auth/login_flow.zig", "startPreparedWithMode"),
     ("src/core/cli/doctor_probes.zig", "arm"),
     ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
     ("src/core/execution/managed_execution.zig", "admitCaptured"),
@@ -1183,15 +1182,17 @@ class Tree:
 
     def listing(self, *pathspecs: str) -> list[str]:
         """Every name git lists for `pathspecs`, tracked or untracked but not
-        ignored, as git writes it, and nothing read from the disk. The check
-        runs git only here, on this tree alone (`clean_git`): a variable such
-        as GIT_LITERAL_PATHSPECS or GIT_DIR, or a personal ignore file, would
-        make git list other files or none, and the check pass on them."""
+        ignored by a committed .gitignore, as git writes it, and nothing read
+        from the disk. The check runs git only here, on this tree alone
+        (`clean_git`): a variable such as GIT_LITERAL_PATHSPECS or GIT_DIR, or
+        a personal ignore file, such as the clone's own .git/info/exclude,
+        would make git list other files or none, and the check pass on
+        them."""
         if pathspecs in self.listings:
             return self.listings[pathspecs]
         try:
             result = child_process.run(
-                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs),
+                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-per-directory=.gitignore", "--", *pathspecs),
                 timeout_s=GIT_SECONDS,
                 env=clean_git_environment(),
             )
