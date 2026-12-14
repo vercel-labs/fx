@@ -5221,6 +5221,28 @@ test "prepared canonical command mutation stays bounded across twenty four thous
     }
 }
 
+test "a command output batch that keeps no record leaves the replaceable line after it" {
+    // #6343's deep review: a batch whose first record alone is over the
+    // command's retention cap keeps no record and appends no entry, so the
+    // tail does not change and its replaceable line stays.
+    const alloc = testing_allocator.no_resize;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    runtime.notebook.command_output_block_cap = 4096;
+    var metrics: Metrics = .{};
+    // Past the compact rows, so the next whole record goes as a batch.
+    for (0..command_output_runtime.compact_output_row_limit + 1) |_| {
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "r\n", true);
+    }
+    const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const entries_len = runtime.notebook.entries.items.len;
+    const too_big = text_utils.repeat("x", 5000) ++ "\n";
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, too_big, true);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].retention_overflow);
+    try std.testing.expectEqual(entries_len, runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+}
+
 test "oversized open command record stops growing after overflow" {
     const alloc = testing_allocator.no_resize;
     var runtime = TranscriptRuntime{
