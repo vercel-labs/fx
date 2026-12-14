@@ -156,21 +156,26 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
 /// JSON `\uXXXX` escape after any run of backslashes (so JSON inside a JSON
 /// string too), or as a URL `%XX` escape, so `\u0061pi_key` and `api%5Fkey`
 /// name a secret. An escape need not be one: `%4api_key` is a literal key in
-/// JSON, and decoding it would read `Jpi_key`. So the text is read twice,
-/// with its bytes as they are and with escapes decoded, and the earlier
+/// JSON, and decoding it would read `Jpi_key`; `%4a\u0070i_key` holds a
+/// literal `%4a` and a JSON escape at once. So the text is read once for
+/// each choice of the two encodings, each decoded or not, and the earliest
 /// line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a
 /// JSON string writes for them, so a command's JSON result cuts at its own
-/// lines. Two linear passes, no lookahead past an escape.
+/// lines. Four linear passes, no lookahead past an escape.
 fn secretLineStart(text: []const u8) ?usize {
-    const as_is = secretLineStartRead(text, .as_is);
-    const decoded = secretLineStartRead(text, .decoded);
-    if (as_is) |raw_start| return @min(raw_start, decoded orelse raw_start);
-    return decoded;
+    var earliest: ?usize = null;
+    for ([_]bool{ false, true }) |json| {
+        for ([_]bool{ false, true }) |url| {
+            const start = secretLineStartRead(text, .{ .json = json, .url = url }) orelse continue;
+            earliest = @min(start, earliest orelse start);
+        }
+    }
+    return earliest;
 }
 
-/// How `secretLineStart` reads a word byte: as it is, or with a JSON or
-/// URL escape decoded.
-const Escapes = enum { as_is, decoded };
+/// Which escapes `secretLineStart` decodes in one read of the text: JSON
+/// `\uXXXX` escapes, URL `%XX` escapes, both, or neither.
+const Escapes = struct { json: bool, url: bool };
 
 fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
     var line_start: usize = 0;
@@ -207,17 +212,17 @@ fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
 /// One byte of a word and how many bytes of the text spell it.
 const WordByte = struct { byte: u8, len: usize };
 
-/// The word byte at `at`, written as itself or, when `escapes` decodes
-/// them, escaped as `secretLineStart` says, or null when none starts there.
+/// The word byte at `at`, written as itself or with an escape that
+/// `escapes` decodes, as `secretLineStart` says, or null when none starts
+/// there.
 fn wordByteAt(text: []const u8, at: usize, escapes: Escapes) ?WordByte {
     const byte = text[at];
     if (isWordByte(byte)) return .{ .byte = byte, .len = 1 };
-    if (escapes == .as_is) return null;
-    if (byte == '%' and at + 3 <= text.len) {
+    if (escapes.url and byte == '%' and at + 3 <= text.len) {
         const value = std.fmt.parseInt(u8, text[at + 1 .. at + 3], 16) catch return null;
         return if (isWordByte(value)) .{ .byte = value, .len = 3 } else null;
     }
-    if (byte == '\\') {
+    if (escapes.json and byte == '\\') {
         const run_end = backslashRunEnd(text, at);
         if (run_end + 5 > text.len or text[run_end] != 'u') return null;
         const code = std.fmt.parseInt(u16, text[run_end + 1 .. run_end + 5], 16) catch return null;
@@ -469,6 +474,8 @@ test "free text reads a secret-named word that a JSON or URL escape spells" {
         "{\"%4api_key\": \"opaque-g\"}",
         "{\"\\u004api_key\": \"opaque-h\"}",
         "x\\\\%4api_key: opaque-i",
+        "{\"%4a\\u0070i_key\": \"opaque-j\"}",
+        "{\"output_delta\":\"{\\\"%4a\\\\u0070i_key\\\": \\\"opaque-k\\\"}\"}",
     };
     inline for (shapes) |shape| {
         const preview = try previewResult(alloc, "head: ok\n" ++ shape);
@@ -616,6 +623,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"o\":\"{\\\"\\\\u0061pi_key\\\": 1}\"}",
             "a?api%5Fkey=v&x=\\\\\\\\n",
             "{\"%4api_key\": \"v\"}\n{\"\\u004api_key\": 1}",
+            "{\"%4a\\u0070i_key\": \"v\"}",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
