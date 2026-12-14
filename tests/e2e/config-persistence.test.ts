@@ -1470,7 +1470,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
         const scrollback = await session.captureFullScrollbackEscapes();
         expect(scrollback).toContain("grok-build-0.1");
-        expect(scrollback).toContain("» Switched to xai/grok-build-0.1");
+        // The notice's bold glyph carries its own styles, so match its text without them.
+        expect(scrollback.replace(/\x1b\[[0-9;]*m/g, "")).toContain("» Switched to xai/grok-build-0.1");
         expect(gateway.requests).toHaveLength(0);
 
         await session.sendText("/quit");
