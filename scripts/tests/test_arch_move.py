@@ -281,6 +281,26 @@ class MapTest(unittest.TestCase):
                 arch_move.parse_map(text)
         self.assertEqual(arch_move.parse_map("# moves\n\n src/a.zig  ->  src/b.zig \n"), [("src/a.zig", "src/b.zig")])
 
+    def test_a_path_that_shell_or_glob_syntax_could_read_is_refused(self) -> None:
+        # The new path goes into the detectors' case arms, which bash runs
+        # while the script plans the move, and into zig's command line.
+        for path in ("src/$(touch${IFS}pwned).zig", "src/`id`.zig", "src/a;b.zig", "src/a|b.zig", "src/a)b.zig", "src/*.zig", "src/a?.zig", "src/[ab].zig", "src/-x.zig", "src/a'b.zig", 'src/a"b.zig', "src/a\\b.zig", "src/a&b.zig"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(arch_move.MoveError, "letters, digits"):
+                    arch_move.parse_map(f"src/a.zig -> {path}\n")
+                with self.assertRaisesRegex(arch_move.MoveError, "letters, digits"):
+                    arch_move.parse_map(f"{path} -> src/a.zig\n")
+
+    def test_a_refused_path_runs_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/acp/x.zig": ""})
+            marker = pathlib.Path(folder) / "pwned"
+            status, _, err = move(repo, f"src/acp/x.zig -> src/$(touch${{IFS}}{marker}).zig\n")
+            self.assertEqual(status, 1)
+            self.assertIn("letters, digits", err)
+            self.assertFalse(marker.exists())
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+
     def test_moves_that_cannot_happen_are_refused(self) -> None:
         tracked = {"src/a/x.zig", "src/a/y.zig", "src/b.zig"}
         for pairs, message in (
@@ -292,6 +312,10 @@ class MapTest(unittest.TestCase):
         ):
             with self.subTest(pairs=pairs), self.assertRaisesRegex(arch_move.MoveError, message):
                 arch_move.expand(pairs, tracked)
+        # A folder's own file names go into the case arms too.
+        for name in ("src/w/$(id).zig", "src/w/a b.zig", "src/w/-x.zig"):
+            with self.subTest(name=name), self.assertRaisesRegex(arch_move.MoveError, "may hold only letters"):
+                arch_move.expand([("src/w/", "src/v/")], {name})
 
     def test_a_tree_with_changes_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

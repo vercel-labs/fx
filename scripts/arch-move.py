@@ -68,6 +68,10 @@ WORKFLOWS = ".github/workflows/"
 SYMLINK_OR_SUBMODULE = ("120000", "160000")
 
 MAP_LINE = re.compile(r"(\S+)\s+->\s+(\S+)")
+# A new path goes into the detectors' case arms, which bash runs while the
+# move is planned, and onto zig's command line, so a map path holds no shell
+# or glob syntax, and no segment that reads as an option.
+SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 # zig fmt writes a long one over three lines, with a comma after the string.
 ZIG_PATH_BUILTIN = re.compile(r'@(import|embedFile)(\s*\(\s*")([^"\\\n]*)("\s*,?\s*\))')
 # A path segment that stands for a folder the path starts from: `.`, `..`, a
@@ -110,8 +114,11 @@ def parse_map(text: str) -> list[tuple[str, str]]:
             raise MoveError(f"map line {number}: write `old -> new`")
         old, new = match.groups()
         for path in (old, new):
-            if path.startswith("/") or any(part in ("", ".", "..") for part in path.removesuffix("/").split("/")):
+            parts = path.removesuffix("/").split("/")
+            if path.startswith("/") or any(part in ("", ".", "..") for part in parts):
                 raise MoveError(f"map line {number}: {path} must be a plain path from the repository root")
+            if not all(SAFE_SEGMENT.fullmatch(part) for part in parts):
+                raise MoveError(f"map line {number}: {path} may hold only letters, digits, `_`, `.`, `-` and `/`, and no part may start with `-`")
         if old.endswith("/") != new.endswith("/"):
             raise MoveError(f"map line {number}: a folder ends with / on both sides")
         if old == new:
@@ -136,6 +143,8 @@ def expand(pairs: list[tuple[str, str]], tracked: set[str]) -> Moves:
         else:
             raise MoveError(f"{old} is not a tracked file")
         for old_path, new_path in found:
+            if not all(SAFE_SEGMENT.fullmatch(part) for part in new_path.split("/")):
+                raise MoveError(f"{old_path}: its name may hold only letters, digits, `_`, `.`, `-` and `/`; move it by hand")
             if old_path in files:
                 raise MoveError(f"{old_path} moves twice")
             files[old_path] = new_path
