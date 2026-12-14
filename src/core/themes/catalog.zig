@@ -4,6 +4,7 @@
 //! the files that changed since the scan it starts from.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
@@ -390,7 +391,10 @@ pub const Live = struct {
         if (!task.done.load(.acquire)) return false;
         self.task = null;
         var changed = false;
-        if (task.take(gpa)) |next| {
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+        const scanned = task.take(gpa);
+        finished_wait.end();
+        if (scanned) |next| {
             var fresh = next;
             if (self.snapshot) |*old| {
                 changed = !old.sameList(&fresh);
@@ -481,6 +485,7 @@ fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]c
     const rows = try alloc.alloc(mod_registry.ArgumentCompletion, entries.len);
     for (ordered, rows) |entry, *row| {
         const description = try describe(alloc, entry);
+        // check_alloc_literals: every caller passes an arena (`next.allocator()` or `arena`).
         row.* = .{
             .full = try fmt_rt.allocPrint(alloc, "/theme {s}", .{entry.name}),
             .description = if (isCurrent(entry, current))

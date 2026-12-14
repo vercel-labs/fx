@@ -29,7 +29,7 @@ import {
   shellQuote,
   tmuxShellCommand,
 } from "./tmux-helpers";
-import { readTapeFrames } from "./render-lab/tape";
+import { readWholeTape } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
 
 const TIMEOUT_MS = 20_000;
@@ -291,7 +291,7 @@ async function captureArtifacts(
     cwd: context.artifactDir,
     stdio: "pipe",
   });
-  const markerFrame = readTapeFrames(tapePath).find(
+  const markerFrame = (await readWholeTape(tapePath, TIMEOUT_MS)).find(
     (frame) => frame.kind === 5 && frame.payload.toString("utf8") === marker,
   );
   if (!markerFrame) throw new Error(`replay marker not found: ${marker}`);

@@ -344,7 +344,7 @@ export async function getBackendInfo(value = {}) {
 }
 
 function createNativeCoreRuntime(addon, options) {
-  const { apiKey, providerName: provider, customProvider, model, effort, fast, ultrafast, gatewayChatUrl } = options;
+  const { apiKey, providerName: provider, googlePlan, customProvider, model, effort, fast, ultrafast, gatewayChatUrl } = options;
   if (ultrafast !== undefined && addon.supportsUltrafast !== true) {
     const error = new Error("native addon does not support the ultrafast option");
     error.code = "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE";
@@ -356,9 +356,15 @@ function createNativeCoreRuntime(addon, options) {
     error.code = "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE";
     throw error;
   }
+  if (googlePlan === true && addon.supportsGooglePlan !== true) {
+    const error = new Error("native addon does not support the googlePlan option");
+    error.code = "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE";
+    throw error;
+  }
   const core = addon.createCore({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(provider === undefined ? {} : { provider }),
+    ...(googlePlan === undefined ? {} : { googlePlan }),
     ...(customProvider === undefined ? {} : { configuredProviders: customProvider.json }),
     home: options.home ?? homedir(),
     workspaceRoot: options.workspaceRoot ?? process.cwd(),
@@ -412,11 +418,16 @@ function createNativeCoreRuntime(addon, options) {
     state.drainStarted = performance.now();
     state.timer = setTimeout(() => state.controller.abort(), cleanupTimeoutMs);
   }
-  const abortHostEffects = () => {
+  // Aborts the host's HTTP fetch. An abort the host made itself is no
+  // failure the core hears of: its side of the request stays open.
+  const cancelHostFetch = () => {
     if (fetchState) {
       fetchState.canceled = true;
       fetchState.controller.abort();
     }
+  };
+  const abortHostEffects = () => {
+    cancelHostFetch();
     if (!settled) { try { addon.abortCoreFetch(core); } catch {} }
   };
   const finish = (code, error) => {
@@ -596,6 +607,9 @@ function createNativeCoreRuntime(addon, options) {
   return {
     exited,
     get error() { return outputError; },
+    // A turn's cancel: the core ends its side of the request once it takes
+    // the turn's `session/cancel`.
+    cancelHostFetch,
     write(data) { addon.writeCore(core, Buffer.from(data)); },
     // The addon copies attachment bytes before returning.
     writeAttachment(id, bytes) {

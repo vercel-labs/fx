@@ -5,7 +5,20 @@ import re
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
+from scripts.tests.test_ci_modules import CI, LIST, ci_runs_the_list, listed_modules
+from scripts.tests.workflow_text import (
+    WorkflowYamlError,
+    comment_out,
+    first_code_line,
+    has_line,
+    read_workflow,
+    run_script,
+    step_index,
+    trigger_blocks,
+    workflow_files,
+    workflow_jobs,
+    workflow_step,
+)
 
 
 def named_script_tests(workflow: str) -> set[str]:
@@ -47,6 +60,9 @@ class ScriptTestsInCiTests(unittest.TestCase):
         named = set()
         for workflow in workflow_files():
             named |= named_script_tests(workflow.read_text(encoding="utf-8"))
+        # ci.yml runs the modules in scripts/tests/ci_modules.txt, one per line.
+        if ci_runs_the_list(CI.read_text(encoding="utf-8")):
+            named |= {module.removeprefix("scripts.tests.") for module in listed_modules(LIST.read_text(encoding="utf-8"))}
         modules = {path.stem for path in (pathlib.Path(__file__).parent).glob("test_*.py")}
         self.assertEqual([], sorted(modules - named))
 
@@ -139,6 +155,229 @@ class WorkflowJobsTests(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 with self.assertRaises(AssertionError):
                     workflow_jobs(workflow)
+
+    def test_a_line_left_of_the_job_keys_must_be_a_job_header(self) -> None:
+        # The deep review of #6161: `  b:#note` read as job b, which YAML
+        # does not. The gate of #6193: read as part of job a, it hid b's
+        # lines, so a check that b has a key passed on a's.
+        head = "on: push\njobs:\n  a:\n    runs-on: x\n"
+        for line in ("  b:#note", "  b :", '  "b":', "   b:", " b:", "\tb:", "  - b", "  b: {runs-on: y}"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(AssertionError, "no job header"):
+                    workflow_jobs(f"{head}{line}\n    runs-on: y\n")
+        workflow = f"{head}  # b:#note\n  c: # note\n    runs-on: y\n  d:"
+        self.assertEqual(["a", "c", "d"], list(workflow_jobs(workflow)))
+        self.assertEqual("  # b:#note\n", workflow_jobs(workflow)["a"][-len("  # b:#note\n") :])
+
+
+class TriggerBlocksTests(unittest.TestCase):
+    def test_each_trigger_maps_to_the_lines_below_its_header(self) -> None:
+        workflow = (
+            "on:\n  workflow_call:\n    secrets:\n      TOKEN:\n        required: false\n"
+            "  # A comment at the trigger indent stays in the block above.\n"
+            "  workflow_dispatch: {}\n    # deeper workflow_dispatch:\npermissions: {}\n"
+        )
+        blocks = trigger_blocks(workflow)
+        self.assertEqual(["workflow_call", "workflow_dispatch"], list(blocks))
+        self.assertIn("      TOKEN:\n", blocks["workflow_call"])
+        self.assertNotIn("TOKEN", blocks["workflow_dispatch"])
+
+    def test_a_trigger_it_cannot_read_raises(self) -> None:
+        for on in ("on: push\n", "on:\n  push:\n  push:\n", "on:\n    push:\n", "on:\n  push: [main]\n", "on:\n  push:{}\n"):
+            with self.subTest(on=on), self.assertRaises(AssertionError):
+                trigger_blocks(on + "jobs:\n")
+
+
+class WorkflowStepTests(unittest.TestCase):
+    STEP = "      - name: Build\n"
+
+    def test_a_deeper_name_line_is_not_the_step(self) -> None:
+        # The deep review of #5903: a step was found anywhere its name line
+        # was a substring, so a deeper copy in a block scalar came first.
+        workflow = (
+            "    steps:\n"
+            "      - name: Note\n"
+            "        run: |\n"
+            "          echo one\n"
+            "        - name: Build\n"
+            "          - name: Build\n"
+            "      - name: Build\n"
+            "        run: make\n"
+        )
+        self.assertEqual("        run: make\n", workflow_step(workflow, self.STEP))
+
+    def test_only_a_deeper_name_line_is_no_step(self) -> None:
+        workflow = "    steps:\n      - name: Note\n        run: |\n          - name: Build\n"
+        with self.assertRaises(ValueError):
+            workflow_step(workflow, self.STEP)
+
+    def test_step_index_finds_the_whole_line_or_raises(self) -> None:
+        workflow = "    steps:\n      - name: Note\n        run: |\n          - name: Build\n"
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            step_index(workflow, self.STEP)
+        real = workflow + self.STEP
+        self.assertEqual(len(workflow), step_index(real, self.STEP))
+
+
+class RunScriptTests(unittest.TestCase):
+    def test_it_reads_the_block_under_the_whole_run_line(self) -> None:
+        step = (
+            "        env:\n"
+            "          A: b\n"
+            "        run: |\n"
+            "          echo one\n"
+            "\n"
+            "            echo two\n"
+            "      - name: Next\n"
+        )
+        self.assertEqual("echo one\n\n  echo two", run_script(step, "        "))
+
+    def test_a_deeper_or_commented_run_line_is_not_the_block(self) -> None:
+        # A step whose `run:` became another key keeps a deeper copy of the
+        # line in that key's block, and a commented-out line is no key.
+        for step in (
+            "        with:\n          script: |\n            run: |\n              echo one\n",
+            "        # run: |\n          echo one\n",
+        ):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "no step line"):
+                run_script(step, "        ")
+
+    def test_a_run_line_may_end_in_a_comment(self) -> None:
+        self.assertEqual("echo one", run_script("        run: |  # note\n          echo one\n", "        "))
+        self.assertEqual("echo one", run_script("        run: | \n          echo one\n", "        "))
+
+    def test_a_hash_glued_to_the_bar_is_no_comment(self) -> None:
+        # YAML reads a `#` with no whitespace before it as part of the value,
+        # and so does has_line, so this is no `run: |` line.
+        step = "        run: |#note\n          echo one\n"
+        self.assertFalse(has_line(step, "run: |", "        "))
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            run_script(step, "        ")
+
+    def test_a_line_left_of_the_block_indent_is_refused(self) -> None:
+        # YAML refuses this block; the old reads stopped at the line, so the
+        # script is never read with it shifted.
+        step = "        run: |\n          echo one\n         echo two\n"
+        with self.assertRaisesRegex(ValueError, "left of the run block's indent"):
+            run_script(step, "        ")
+
+
+class FirstCodeLineTests(unittest.TestCase):
+    TEXT = (
+        "      - name: Early\n"
+        "        # scripts/sign.sh runs later\n"
+        "        run: |\n"
+        "          # scripts/sign.sh is not run here\n"
+        "          ./scripts/sign.sh x\n"
+        "      - name: Sign\n"
+        "        run: scripts/sign.sh y\n"
+    )
+
+    def test_a_comment_line_does_not_count_and_any_other_line_does(self) -> None:
+        self.assertEqual(self.TEXT.index("          ./scripts"), first_code_line(self.TEXT, "scripts/sign.sh"))
+
+    def test_an_offset_inside_a_line_is_refused(self) -> None:
+        # The deep review of #6122: a start inside a line skipped that line.
+        with self.assertRaisesRegex(ValueError, "not a line start"):
+            first_code_line("foo bar\n", "bar", 4)
+        with self.assertRaisesRegex(ValueError, "not a line start"):
+            first_code_line("foo bar\nbaz\n", "baz", 0, 3)
+        self.assertEqual(0, first_code_line("foo bar\n", "bar", 0, 8))
+
+    def test_an_offset_outside_the_text_is_refused(self) -> None:
+        # The deep review of #6161: -1, which step_start returns for a missing
+        # step, wrapped around to the text's end, and an offset past the end
+        # raised IndexError.
+        for start, end in ((-1, None), (0, -1), (99, None), (0, 99), (-9, None)):
+            with self.subTest(start=start, end=end):
+                with self.assertRaisesRegex(ValueError, "not a line start"):
+                    first_code_line("foo\n\n", "foo", start, end)
+        self.assertEqual(-1, first_code_line("foo\n\n", "foo", 5))
+
+    def test_it_reads_only_between_start_and_end(self) -> None:
+        sign = self.TEXT.index("      - name: Sign")
+        self.assertEqual(self.TEXT.index("        run: scripts"), first_code_line(self.TEXT, "scripts/sign.sh", sign))
+        self.assertEqual(-1, first_code_line(self.TEXT, "scripts/sign.sh", 0, self.TEXT.index("          ./scripts")))
+
+
+class ReadWorkflowTests(unittest.TestCase):
+    def test_it_reads_mappings_sequences_and_scalars(self) -> None:
+        text = (
+            "name: Release  # a comment\n"
+            "on:\n"
+            "  push:\n"
+            "    branches: [main, v1]\n"
+            "  workflow_dispatch:\n"
+            "\n"
+            "jobs:\n"
+            "  build:\n"
+            "    needs: [check]\n"
+            "    if: needs.check.outputs.ok == 'true'\n"
+            "    steps:\n"
+            "      - name: Pick main's newest commit\n"
+            "        run: |\n"
+            "          echo a\n"
+            "\n"
+            "            echo b  # kept\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: \"x: y\"\n"
+            "      -   run: |-\n"
+            "            echo c\n"
+            "    outputs:\n"
+            "    - one\n"
+            "    - two\n"
+        )
+        self.assertEqual(read_workflow(text), {
+            "name": "Release",
+            "on": {"push": {"branches": ["main", "v1"]}, "workflow_dispatch": None},
+            "jobs": {"build": {
+                "needs": ["check"],
+                "if": "needs.check.outputs.ok == 'true'",
+                "steps": [
+                    {"name": "Pick main's newest commit", "run": "echo a\n\n  echo b  # kept\n"},
+                    {"uses": "actions/checkout@v4", "with": {"ref": "x: y"}},
+                    {"run": "echo c"},
+                ],
+                "outputs": ["one", "two"],
+            }},
+        })
+
+    def test_it_refuses_what_yaml_refuses_or_it_does_not_read(self) -> None:
+        good = "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a\n"
+        self.assertIsInstance(read_workflow(good), dict)
+        cases = {
+            "a tab in an indent": good.replace("    runs-on", "\truns-on"),
+            "a line deeper than its block": good.replace("    steps:", "      steps:"),
+            "a dedent that fits no block": good.replace("    steps:", "   steps:"),
+            "a repeated key": good + "jobs:\n",
+            "a repeated job key": good.replace("    steps:", "    runs-on: macos-15\n    steps:"),
+            "an unclosed quote": good.replace("ubuntu-latest", "'ubuntu-latest"),
+            "text after a quoted scalar": good.replace("ubuntu-latest", "'ubuntu' latest"),
+            "`: ` in a plain scalar": good.replace("echo a", "echo a: b"),
+            "a line that is not key: value": good.replace("    runs-on: ubuntu-latest", "    runs-on ubuntu-latest"),
+            "a sequence item inside a mapping": good.replace("    steps:", "    - x\n    steps:"),
+            "an unclosed flow list": good.replace("ubuntu-latest", "[ubuntu-latest"),
+            "an alias": good.replace("ubuntu-latest", "*runner"),
+            "a flow mapping": good.replace("ubuntu-latest", "{a: b}"),
+            "a quoted flow list item": good.replace("ubuntu-latest", "['a']"),
+            "a folded scalar": good.replace("run: echo a", "run: >\n          echo a"),
+            "a second document": good + "---\nname: x\n",
+            "a plain scalar over two lines": good.replace("echo a", "echo a\n          echo b"),
+            "an empty block scalar": good.replace("run: echo a", "run: |"),
+            "a block scalar line left of its indent": good.replace(
+                "run: echo a", "run: |\n            echo a\n          echo b"
+            ),
+        }
+        cases["a document that is a sequence"] = "- run: echo a\n"
+        cases["a document that does not start at column 0"] = "  " + good.replace("\n", "\n  ")
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(WorkflowYamlError):
+                read_workflow(text)
+        with self.assertRaisesRegex(WorkflowYamlError, "line 3: a tab in an indent"):
+            read_workflow(cases["a tab in an indent"])
+        with self.assertRaisesRegex(WorkflowYamlError, "line 3: a tab in an indent"):
+            read_workflow(good.replace("    runs-on", "  \t  runs-on"))
 
 
 if __name__ == "__main__":

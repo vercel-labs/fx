@@ -126,6 +126,17 @@ describe("toolbox A/B helpers", () => {
     expect(config.timeoutMs).toBe(400000);
   });
 
+  test("a credential that the task sets itself wins over the shell's, for the TUI task as for fx ask", () => {
+    const shell = { PATH: "/usr/bin", AI_GATEWAY_API_KEY: "shell-key", VERCEL_OIDC_TOKEN: "shell-oidc", FX_TEST_RUNNER_CANARY: "1" };
+    const env = taskEnvs({ HOME: "/tmp/example", AI_GATEWAY_API_KEY: "own-key" }, shell);
+    expect(env.tui.AI_GATEWAY_API_KEY).toBe("own-key");
+    expect(env.ask.AI_GATEWAY_API_KEY).toBe("own-key");
+    // A credential the task does not set still comes from the shell.
+    expect(env.tui.VERCEL_OIDC_TOKEN).toBe("shell-oidc");
+    expect(env.ask.VERCEL_OIDC_TOKEN).toBe("shell-oidc");
+    expect(env.tui.FX_PERMISSION_MODE).toBe("auto");
+  });
+
   test("the TUI task's launch script holds only the task's own names, and fx ask's env is fxChildEnv's", () => {
     const shell = {
       PATH: "/usr/bin",
