@@ -518,6 +518,7 @@ fn startV2Session(
         server.prepareCredentialForProvider(state, plan.provider) catch |err|
             return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
+    try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
@@ -527,7 +528,14 @@ fn startV2Session(
         credential.deinit(alloc);
         staged_credential = null;
     };
-    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    // The wait asks for the server provider's catalog, so it carries the
+    // credential this session takes for that provider, not the one that
+    // another provider's saved chat or a switch left the server.
+    const session_credential: ?*const credentials.Credential = if (staged_credential) |*credential|
+        if (plan.provider.same_authority(state.provider)) credential else null
+    else
+        null;
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam(), session_credential);
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;

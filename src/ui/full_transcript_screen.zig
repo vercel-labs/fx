@@ -1765,7 +1765,7 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
 test "a pending key stops the rows while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     // More marks than the checkpoint's work between two polls.
-    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    const marks = try alloc.alloc(u8, 2 * build_checkpoint.work_quota * "\u{301}".len);
     defer alloc.free(marks);
     for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
     for ([_]bool{ true, false }) |one_piece| {
@@ -3267,7 +3267,7 @@ test "a pending key stops a bounded command source while it renders a record's m
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
     try content.appendSlice(alloc, "\u{65e5}");
-    for (0..2 * 4096) |_| try content.appendSlice(alloc, "\u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try content.appendSlice(alloc, "\u{301}");
     try content.appendSlice(alloc, "x\n");
     const handle = "fx-command-artifact-marks-after-wide.bin";
     var artifact = try capability.createExclusiveFile(alloc, .command_artifacts, handle);
@@ -3321,7 +3321,8 @@ const MergedCommandResultFixture = struct {
         errdefer capability.deinit();
 
         // Each body is longer than the checkpoint's work between two polls,
-        // so each reader's open polls while it finds the streams' ranges.
+        // so the first reader's open polls while it finds the streams' ranges,
+        // and the five readers poll again while they read the bodies.
         var content: std.ArrayList(u8) = .empty;
         defer content.deinit(alloc);
         try content.appendSlice(alloc, "exit_code=0\n");
@@ -3354,7 +3355,7 @@ const MergedCommandResultFixture = struct {
 
     fn append(alloc: Allocator, self: *MergedCommandResultFixture, checkpoint: ?*BuildCheckpoint) !bool {
         var walker = ProjectionRowWalker.initMeasure(80, checkpoint);
-        return appendMergedCommandSource(alloc, &walker, &self.capability, .{}, self.stored());
+        return appendMergedCommandSource(alloc, &walker, &self.capability, .{}, self.stored(), null);
     }
 
     fn appendDiscardingResult(alloc: Allocator, self: *MergedCommandResultFixture) !void {
@@ -3404,7 +3405,8 @@ test "the merged command source frees each reader it opened when a key is pendin
             try std.testing.expectEqual(error.InputPending, err);
         }
     }
-    // Five readers each poll while they find the ranges.
+    // The first reader polls while it finds the ranges, and the five readers
+    // poll while they read the bodies.
     try std.testing.expect(at > 5);
 }
 
@@ -4116,6 +4118,113 @@ test "a Ctrl+O scan of a command result's envelope steps over it a window at a t
     // A step reads a window of `build_checkpoint.work_quota` bytes, less a
     // tag's length where it moves on.
     try std.testing.expect(steps <= content.items.len / (build_checkpoint.work_quota / 2) + 8);
+}
+
+/// An envelope scan's cursor over `quotas` checkpoint quotas of bytes with no
+/// tag in them, and the checkpoint it counts its work on.
+const EnvelopeScanFixture = struct {
+    const tag = "\n</stdout>\n";
+    const quotas = 64;
+
+    reader: StoredResultReader,
+    probe: PendingAtPollProbe,
+    checkpoint: BuildCheckpoint = undefined,
+    cursor: PagedReaderCursor = undefined,
+
+    fn init(self: *EnvelopeScanFixture, alloc: Allocator, pending_at_poll: usize) !void {
+        const content = try alloc.alloc(u8, quotas * build_checkpoint.work_quota);
+        defer alloc.free(content);
+        @memset(content, 'a');
+        self.* = .{ .reader = try testCommandResultReader(alloc, content), .probe = .{ .at = pending_at_poll } };
+        self.checkpoint = BuildCheckpoint.init(&self.probe, PendingAtPollProbe.pending);
+        self.cursor = .{ .reader = &self.reader, .checkpoint = &self.checkpoint };
+    }
+
+    fn deinit(self: *EnvelopeScanFixture, alloc: Allocator) void {
+        self.cursor.deinit(alloc);
+        self.reader.deinit();
+    }
+};
+
+// From #6196's review (FXC-4594): no test gave the envelope scan a
+// checkpoint, so a scan that counted none of its bytes as work passed every
+// test (R2.1).
+test "a Ctrl+O envelope scan polls for input once for each quota of bytes it reads" {
+    const alloc = std.testing.allocator;
+    const tag = EnvelopeScanFixture.tag;
+    var missing: EnvelopeScanFixture = undefined;
+    try missing.init(alloc, std.math.maxInt(usize));
+    defer missing.deinit(alloc);
+    try std.testing.expectEqual(@as(?usize, null), try missing.cursor.findFrom(alloc, 0, tag));
+    try std.testing.expectEqual(@as(usize, EnvelopeScanFixture.quotas), missing.probe.polls);
+
+    var found: EnvelopeScanFixture = undefined;
+    try found.init(alloc, std.math.maxInt(usize));
+    defer found.deinit(alloc);
+    const at = EnvelopeScanFixture.quotas / 2 * build_checkpoint.work_quota + 5;
+    @memcpy(found.reader.command_result.source.bytes.data[at..][0..tag.len], tag);
+    try std.testing.expectEqual(@as(?usize, at), try found.cursor.findFrom(alloc, 0, tag));
+    try std.testing.expectEqual(@as(usize, EnvelopeScanFixture.quotas / 2), found.probe.polls);
+}
+
+test "a pending key stops a Ctrl+O envelope scan within a window of its poll" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 2, EnvelopeScanFixture.quotas / 2 }) |pending_at_poll| {
+        errdefer std.debug.print("pending at poll {d}\n", .{pending_at_poll});
+        var fixture: EnvelopeScanFixture = undefined;
+        try fixture.init(alloc, pending_at_poll);
+        defer fixture.deinit(alloc);
+        const before = test_cursor_find_steps;
+        try std.testing.expectError(error.InputPending, fixture.cursor.findFrom(alloc, 0, EnvelopeScanFixture.tag));
+        try std.testing.expectEqual(pending_at_poll, fixture.probe.polls);
+        // A step reads one quota, less a tag's length, or up to a page's
+        // end, so poll N comes in step N + 1 at most, plus one for each page
+        // edge before it.
+        const page_edges = pending_at_poll * build_checkpoint.work_quota / result_store.full_read_chunk_bytes;
+        const steps = test_cursor_find_steps - before;
+        errdefer std.debug.print("{d} steps\n", .{steps});
+        try std.testing.expect(steps <= pending_at_poll + 1 + page_edges);
+    }
+}
+
+// From #6196's review (FXC-4594): a stored result can end before the size
+// its reader took, as when the file shrank after it was opened. A page too
+// short to hold the tag must fail the scan, since the next step would start
+// where this one did.
+test "a Ctrl+O envelope scan fails when a page ends before a tag fits and before the result's size" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io, "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io);
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
+    defer capability.deinit();
+
+    const page = result_store.full_read_chunk_bytes;
+    const content = try alloc.alloc(u8, page + 1024);
+    defer alloc.free(content);
+    @memset(content, 'a');
+    const handle = try result_store.storeLargeResultManaged(alloc, &capability, "short-page", "run_command", content);
+    defer alloc.free(handle);
+    var reader: StoredResultReader = .{ .command_result = try result_store.openReaderManaged(alloc, &capability, handle) };
+    defer reader.deinit();
+    try std.testing.expectEqual(content.len, reader.size());
+
+    // Cut the file to one page after the reader took its size, so the page
+    // read where the scan's last step starts holds fewer bytes than the tag.
+    const path = try std.Io.Dir.path.join(alloc, &.{ "session", "tool-results", handle });
+    defer alloc.free(path);
+    var file = try tmp.dir.openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setLength(io, page);
+
+    var cursor = PagedReaderCursor{ .reader = &reader, .checkpoint = null };
+    defer cursor.deinit(alloc);
+    try std.testing.expectError(error.UnexpectedEndOfResult, cursor.findFrom(alloc, 0, EnvelopeScanFixture.tag));
 }
 
 test "paged command result removes an envelope split across source pages" {
@@ -5508,27 +5617,35 @@ fn appendCommandStoredResultContent(
     styles: transcript_blocks.Styles,
     stored: StoredResult,
 ) !bool {
-    if (try appendBoundedCommandSource(alloc, walker, capability, styles, stored)) |keep_scanning| {
-        return keep_scanning;
-    }
-    return appendMergedCommandSource(alloc, walker, capability, styles, stored);
+    return switch (try appendBoundedCommandSource(alloc, walker, capability, styles, stored)) {
+        .drawn => |keep_scanning| keep_scanning,
+        .too_large => |known_ranges| appendMergedCommandSource(alloc, walker, capability, styles, stored, known_ranges),
+    };
 }
 
-/// Returns null when canonical content exceeds the bounded scratch budget.
+const BoundedCommandOutcome = union(enum) {
+    /// Whether the walk goes on after the rows it drew.
+    drawn: bool,
+    /// The canonical content exceeds the bounded scratch budget. Holds the
+    /// bodies the bounded source found, so the merged source does not scan
+    /// the whole result again (FXC-4598).
+    too_large: ?CommandBodyRanges,
+};
+
 fn appendBoundedCommandSource(
     alloc: Allocator,
     walker: *ProjectionRowWalker,
     capability: ?*session_child_store.SessionChildCapability,
     styles: transcript_blocks.Styles,
     stored: StoredResult,
-) !?bool {
+) !BoundedCommandOutcome {
     if (stored.kind == .command_replay and
         stored.framed_bytes > command_projection_scratch_bytes)
     {
-        return null;
+        return .{ .too_large = null };
     }
     const scratch = alloc.alloc(u8, command_projection_scratch_bytes) catch |err| switch (err) {
-        error.OutOfMemory => return null,
+        error.OutOfMemory => return .{ .too_large = null },
     };
     defer alloc.free(scratch);
     var scratch_alloc = std.heap.FixedBufferAllocator.init(scratch);
@@ -5541,11 +5658,11 @@ fn appendBoundedCommandSource(
     while (try source.next(alloc)) |frame| {
         defer alloc.free(frame.payload);
         output.append(scratch_alloc.allocator(), frame.stream, frame.payload) catch |err| switch (err) {
-            error.OutOfMemory => return null,
+            error.OutOfMemory => return .{ .too_large = source.bodyRanges() },
         };
     }
     output.finish(scratch_alloc.allocator()) catch |err| switch (err) {
-        error.OutOfMemory => return null,
+        error.OutOfMemory => return .{ .too_large = source.bodyRanges() },
     };
 
     const end_record = stored.end_record orelse output.records.items.len;
@@ -5566,12 +5683,12 @@ fn appendBoundedCommandSource(
             walker.build_checkpoint,
         );
         defer alloc.free(rendered);
-        if (!try walker.append(rendered)) return false;
+        if (!try walker.append(rendered)) return .{ .drawn = false };
         if (!std.mem.endsWith(u8, rendered, "\n")) {
-            if (!try walker.append("\n")) return false;
+            if (!try walker.append("\n")) return .{ .drawn = false };
         }
     }
-    return true;
+    return .{ .drawn = true };
 }
 
 /// How many units `PagedLiteralCommandRecord.appendUnits` has stepped over in
@@ -6526,7 +6643,7 @@ test "a paged command record keeps no entry for the tabs past a row's end, alone
 test "a paged command record takes no more memory through its end for 4 MiB of tabs among zero-width characters than for 1 MiB" {
     const shapes = [_][]const u8{ "\t\u{200b}", "\t\u{301}", "\t\t\t\u{fe0f}", "\t\u{200d}\t" };
     // As Ctrl+O's readers hand the decoder a stored record.
-    const piece_bytes = 4096;
+    const piece_bytes = command_record_piece_bytes;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     for (shapes) |unit| {
@@ -6773,7 +6890,7 @@ test "a pending key stops a paged command record while it drops the marks after 
         .red_style = "",
     };
     // More marks than the checkpoint's work between two polls.
-    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    const marks = try alloc.alloc(u8, 2 * build_checkpoint.work_quota * "\u{301}".len);
     defer alloc.free(marks);
     for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
     const Case = enum { one_piece, next_piece, exact_record };
@@ -6830,7 +6947,7 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
         .red_style = "",
     };
     // More units than the checkpoint's work between two polls.
-    const record = try alloc.alloc(u8, 4 * 4096);
+    const record = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(record);
     @memset(record, 'x');
     const result = try std.mem.concat(alloc, u8, &.{ "exit_code=0\n<stdout>\n", record, "\n</stdout>\n" });
@@ -6886,10 +7003,10 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
     // between two polls.
     var diff: std.ArrayList(u8) = .empty;
     defer diff.deinit(alloc);
-    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    for (0..build_checkpoint.work_quota) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(alloc);
-    for (0..4096) |index| try body.print(alloc, "word {d} ", .{index});
+    for (0..build_checkpoint.work_quota) |index| try body.print(alloc, "word {d} ", .{index});
     const Case = enum { diff, notice };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case {t}\n", .{case});
@@ -7160,7 +7277,7 @@ test "a pending key stops each Ctrl+O command record in memory in a run of empty
         .red_style = "",
     };
     // More lines than the checkpoint's work between two polls.
-    const line_count = 2 * 4096;
+    const line_count = 2 * build_checkpoint.work_quota;
     var blocks = [_]command_output_runtime.CommandOutputBlock{.{ .entry_id = 1 }};
     defer blocks[0].deinit(alloc);
     for (0..line_count) |_| try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, ""), .terminated = true });
@@ -7214,7 +7331,7 @@ test "a pending key stops a command fallback while it copies a block's entries o
         .red_style = "",
     };
     // More units than the checkpoint's work between two polls.
-    const big = try alloc.alloc(u8, 4 * 4096);
+    const big = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(big);
     @memset(big, 'x');
     // The block lists an entry that it holds no line for, so its output
@@ -7234,7 +7351,7 @@ test "a pending key stops a command fallback while it copies a block's entries o
             .many_entries, .large_entry => blk: {
                 // Entries of other blocks come first, more than the work
                 // between two polls.
-                if (case == .many_entries) for (0..2 * 4096) |index| try entries.append(alloc, .{ .raw_bytes = .{
+                if (case == .many_entries) for (0..2 * build_checkpoint.work_quota) |index| try entries.append(alloc, .{ .raw_bytes = .{
                     .id = @intCast(100 + index),
                     .created_at_ms = 0,
                     .bytes = @constCast("│ other\n"),
@@ -7390,9 +7507,10 @@ const RecordOrderReader = struct {
         alloc: Allocator,
         capability: ?*session_child_store.SessionChildCapability,
         stored: StoredResult,
+        known_ranges: ?CommandBodyRanges,
         checkpoint: ?*BuildCheckpoint,
     ) !RecordOrderReader {
-        return .{ .bytes = try CommandByteReader.init(alloc, capability, stored, null, checkpoint) };
+        return .{ .bytes = try CommandByteReader.init(alloc, capability, stored, known_ranges, checkpoint) };
     }
 
     fn deinit(self: *RecordOrderReader, alloc: Allocator) void {
@@ -7778,9 +7896,9 @@ const CommandReaderFixture = struct {
         const capability, const stored = self.source(which);
         var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
         defer walker.deinit();
-        const whole = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored);
+        const whole = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored, null);
         var measure = ProjectionRowWalker.initMeasure(cols, null);
-        _ = try appendMergedCommandSource(alloc, &measure, capability, .{}, stored);
+        _ = try appendMergedCommandSource(alloc, &measure, capability, .{}, stored, null);
         return .{ .total = walker.totalRows(), .measured = measure.totalRows(), .whole = whole, .bytes = try walker.toOwnedSlice() };
     }
 };
@@ -7802,7 +7920,7 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
         const capability, const stored = fixture.source(which);
         var walker = ProjectionRowWalker.initMeasure(80, null);
         const before = test_command_byte_reader_steps;
-        _ = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored);
+        _ = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored, null);
         const steps = test_command_byte_reader_steps - before;
         errdefer std.debug.print("{d} reader steps for {d} bytes\n", .{ steps, text.items.len });
         // Five readers, each a piece of up to 4 KiB at a time.
@@ -7833,7 +7951,7 @@ test "the Ctrl+O command readers poll for input once for each 4 KiB that they re
         while (try reader.nextRecord(alloc)) |_| {}
         const polls = probe.polls - opened;
         errdefer std.debug.print("{d} polls for {d} bytes\n", .{ polls, text.items.len });
-        try std.testing.expect(polls + 1 >= text.items.len / 4096);
+        try std.testing.expect(polls + 1 >= text.items.len / build_checkpoint.work_quota);
     }
 }
 
@@ -7921,18 +8039,52 @@ test "a Ctrl+O pass scans a command result for its bodies once, and draws the ro
         var merged = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
         defer merged.deinit();
         const before = test_command_body_scans;
-        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored);
+        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored, null);
         try std.testing.expectEqual(@as(usize, 1), test_command_body_scans - before);
         // The bounded source reads the same envelope whole, with one scan.
         var bounded = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
         defer bounded.deinit();
-        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != null);
+        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != .too_large);
         const merged_rows = try merged.toOwnedSlice();
         defer alloc.free(merged_rows);
         const bounded_rows = try bounded.toOwnedSlice();
         defer alloc.free(bounded_rows);
         try std.testing.expectEqualStrings(bounded_rows, merged_rows);
     }
+}
+
+// From #6184's deep review (FXC-4598): a result too large for the bounded
+// source reaches the merged source only after the bounded source scanned it,
+// and the merged source scanned it again.
+test "a Ctrl+O pass scans a command result too large for the bounded source once" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var line: usize = 0;
+    while (text.items.len <= command_projection_scratch_bytes) : (line += 1) {
+        try text.print(alloc, "stdout line {d:0>6} with words that wrap\n", .{line});
+    }
+    const fixture = try CommandReaderFixture.initStdout(alloc, text.items);
+    defer fixture.deinit(alloc);
+    const capability, const stored = fixture.source(.result);
+    var bounded = ProjectionRowWalker.initWindow(alloc, 80, 0, std.math.maxInt(u16), null);
+    defer bounded.deinit();
+    try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) == .too_large);
+
+    var pass = ProjectionRowWalker.initWindow(alloc, 80, 0, std.math.maxInt(u16), null);
+    defer pass.deinit();
+    const before = test_command_body_scans;
+    try std.testing.expect(try appendCommandStoredResultContent(alloc, &pass, capability, .{}, stored));
+    try std.testing.expectEqual(@as(usize, 1), test_command_body_scans - before);
+    var merged = ProjectionRowWalker.initWindow(alloc, 80, 0, std.math.maxInt(u16), null);
+    defer merged.deinit();
+    try std.testing.expect(try appendMergedCommandSource(alloc, &merged, capability, .{}, stored, null));
+    const pass_rows = try pass.toOwnedSlice();
+    defer alloc.free(pass_rows);
+    const merged_rows = try merged.toOwnedSlice();
+    defer alloc.free(merged_rows);
+    try std.testing.expect(std.mem.find(u8, pass_rows, "stdout line 000000") != null);
+    try std.testing.expectEqualStrings(merged_rows, pass_rows);
 }
 
 // FXC-4309: the projection sink holds a piece's text until the piece ends, so
@@ -7979,11 +8131,11 @@ test "a Ctrl+O command reader hands on all of a piece that decodes to more text 
         const capability, const stored = fixture.source(which);
         var merged = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
         defer merged.deinit();
-        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored);
+        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored, null);
         // The bounded source decodes the record whole, past any sink.
         var bounded = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
         defer bounded.deinit();
-        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != null);
+        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != .too_large);
         const merged_rows = try merged.toOwnedSlice();
         defer alloc.free(merged_rows);
         const bounded_rows = try bounded.toOwnedSlice();
@@ -8046,11 +8198,13 @@ fn appendMergedCommandSource(
     capability: ?*session_child_store.SessionChildCapability,
     styles: transcript_blocks.Styles,
     stored: StoredResult,
+    known_ranges: ?CommandBodyRanges,
 ) !bool {
-    var order = try RecordOrderReader.init(alloc, capability, stored, walker.build_checkpoint);
+    var order = try RecordOrderReader.init(alloc, capability, stored, known_ranges, walker.build_checkpoint);
     defer order.deinit(alloc);
-    // The first open found where a command result's bodies are, and the other
-    // readers take them from it rather than scan the whole result again.
+    // The first open found where a command result's bodies are, or took them
+    // from the bounded source, and the other readers take them from it rather
+    // than scan the whole result again.
     const body_ranges = order.bytes.source.bodyRanges();
     // Each reader holds an open file, and the next one's open can fail, so
     // each takes its own defer as soon as it opens (FXC-4151).

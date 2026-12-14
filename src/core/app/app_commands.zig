@@ -979,7 +979,7 @@ pub fn Handlers(comptime App: type) type {
                         } },
                     );
                     debug_trace.logf("permission", "event=rule_management_prompt_published", .{});
-                    app.shell.render_requests.request(.footer);
+                    showNewApprovalPrompt(app);
                     return true;
                 }
 
@@ -1021,9 +1021,18 @@ pub fn Handlers(comptime App: type) type {
                         .expected_generation = rule.generation,
                     } },
                 );
-                app.shell.render_requests.request(.footer);
+                showNewApprovalPrompt(app);
                 return true;
             }
+        }
+
+        /// A rule prompt is a new approval: what a frame showed of an
+        /// earlier one, whose id can be the same number, says nothing about
+        /// it, and its Confirm waits for its own frame
+        /// (`render_request.reasonsAffectApproval`).
+        fn showNewApprovalPrompt(app: *App) void {
+            if (comptime @hasField(App, "approval_screen")) app.approval_screen.clear();
+            app.shell.render_requests.request(.modal);
         }
 
         const PermissionWord = struct {
