@@ -4319,5 +4319,19 @@ class CleanGitTests(unittest.TestCase):
             self.assertEqual(["src/probe/mine.zig"], check_boundaries.Tree(repo.path).files(check_boundaries.pathspec("src/probe")))
 
 
+class RepositoryExcludeTests(unittest.TestCase):
+    """The check reads a file that only the clone's own .git/info/exclude
+    hides: that file is personal to one clone, so a rule would pass there on
+    a file it never read (#6308's review). A committed .gitignore still
+    applies."""
+
+    def test_a_file_only_the_clone_s_own_exclude_hides_is_read(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/hidden.zig": "", "src/probe/ignored.zig": "", "src/probe/.gitignore": "ignored.zig\n"})
+        (repo.path / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        (repo.path / ".git" / "info" / "exclude").write_text("hidden.zig\n")
+        self.assertEqual(["src/probe/hidden.zig"], check_boundaries.Tree(repo.path).files(check_boundaries.pathspec("src/probe")))
+
+
 if __name__ == "__main__":
     unittest.main()

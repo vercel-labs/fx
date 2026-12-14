@@ -8,6 +8,8 @@ import ast
 import contextlib
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -132,6 +134,73 @@ class GitDoorTests(unittest.TestCase):
         self.assertEqual("gh api", command_name(["gh", "api", "x"]))
 
 
+# The shell twin of DOOR, and git in command position in a shell line: at
+# its start, after a separator or an opening, or after a word that runs the
+# next one.
+SHELL_DOOR = "scripts/clean-git.sh"
+SHELL_GIT = re.compile(r"(?:^|[;&|({!`]|\$\(|\b(?:then|do|else|if|elif|while|until|exec|command|time|xargs|env)\s)\s*git(?=\s|$)")
+# The bare git commands a shell script may run, by script and command. Each
+# fetches from origin, which can need the developer's or the runner's
+# credentials: GIT_ASKPASS, GIT_SSH_COMMAND, or a credential helper in the
+# global config, which the clean environment drops.
+SHELL_ALLOWED = {
+    ("scripts/ci-diff-base.sh", "git fetch"),
+    ("scripts/sdk-package-size-base.sh", "git fetch"),
+}
+
+
+def shell_sites(name: str, text: str) -> list[str]:
+    """Each line of the shell script `name` that runs git on its own, and
+    the command, unless SHELL_ALLOWED names it."""
+    found = []
+    for number, line in enumerate(text.split("\n"), 1):
+        code = "" if line.lstrip().startswith("#") else re.sub(r"\s#.*$", "", line)
+        for match in SHELL_GIT.finditer(code):
+            command = " ".join(code[match.end() - 3 :].split()[:2])
+            if (name, command) not in SHELL_ALLOWED:
+                found.append(f"{name}:{number}: {command}")
+    return found
+
+
+class ShellGitDoorTests(unittest.TestCase):
+    def shell_scripts(self) -> list[str]:
+        listed = run_git(ROOT, "ls-files", "-z", "--", "scripts/*.sh").split("\0")
+        return [name for name in listed if name and name != SHELL_DOOR]
+
+    def test_no_shell_script_runs_git_but_through_clean_git(self) -> None:
+        names = self.shell_scripts()
+        self.assertIn("scripts/check-public-surface.sh", names)
+        found = [site for name in names for site in shell_sites(name, (ROOT / name).read_text(encoding="utf-8", errors="surrogateescape"))]
+        self.assertEqual([], found)
+
+    def test_each_allowed_command_is_still_there(self) -> None:
+        # An allowed command that a script no longer runs would let a new
+        # bare call of the same words pass unseen.
+        for name, command in sorted(SHELL_ALLOWED):
+            with self.subTest(name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertTrue(any(SHELL_GIT.search(line) and command in line for line in text.split("\n")))
+
+    def test_a_script_that_runs_clean_git_sources_it(self) -> None:
+        for name in self.shell_scripts():
+            text = (ROOT / name).read_text(encoding="utf-8", errors="surrogateescape")
+            if re.search(r"(?:^|[\s;&|(!{])clean_git\s", text):
+                with self.subTest(name):
+                    self.assertRegex(text, r'\nsource "\$\{[a-z_]+%/\*\}/clean-git\.sh"\n')
+
+    def test_the_shell_guard_reads_git_in_command_position(self) -> None:
+        for line in ('git status', 'x="$(git rev-parse HEAD)"', 'if ! git diff a b; then', '{ git show a; git show b; }', 'printf x | git hash-object --stdin', 'command git log', 'exec git log', 'y=`git log`'):
+            with self.subTest(line):
+                self.assertNotEqual([], shell_sites("x.sh", line))
+        self.assertEqual(["x.sh:1: git show", "x.sh:1: git show"], shell_sites("x.sh", '{ git show a; git show b; }'))
+        for line in ("printf 'error: git diff failed'", "# git status", "clean_git . status", "gitk", "echo digit", "x=git-thing"):
+            with self.subTest(line):
+                self.assertEqual([], shell_sites("x.sh", line))
+        self.assertEqual([], shell_sites("scripts/ci-diff-base.sh", 'git fetch --quiet origin "$base"'))
+        self.assertEqual(["scripts/ci-diff-base.sh:1: git log"], shell_sites("scripts/ci-diff-base.sh", 'git log "$base"'))
+        self.assertEqual(["scripts/other.sh:1: git fetch"], shell_sites("scripts/other.sh", 'git fetch origin'))
+
+
 class CleanGitScriptTests(unittest.TestCase):
     """A script that runs git lists, reads, and copies its own repository,
     whatever the shell set."""
@@ -158,6 +227,33 @@ class CleanGitScriptTests(unittest.TestCase):
     def test_green_main_names_the_git_command_that_failed(self) -> None:
         with contextlib.chdir(self.temp), self.assertRaisesRegex(green_main.GreenMainError, "^git rev-list failed with status 128"):
             green_main.first_parent_history("HEAD", green_main.run_child)
+
+    def public_surface(self, files: dict[str, str], **variables: str) -> subprocess.CompletedProcess[bytes]:
+        """check-public-surface.sh run in a repository of `files` with
+        `variables` set; the script and its helpers come from this tree."""
+        repo = self.temp / "repo"
+        repository(repo, files)
+        for name in ("check-public-surface.sh", "zig_imports.py", "clean-git.sh"):
+            shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
+        # The render fixture the check audits, as this tree has it.
+        capture = "tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz"
+        (repo / capture).parent.mkdir(parents=True)
+        shutil.copy(ROOT / capture, repo / capture)
+        run_git(repo, "add", "-A")
+        return subprocess.run(["bash", "scripts/check-public-surface.sh"], cwd=repo, env={**os.environ, **variables}, capture_output=True)
+
+    def test_the_public_surface_check_reads_its_own_repository_with_git_dir_set(self) -> None:
+        # With GIT_DIR at another repository it read that one, and passed.
+        repository(self.temp / "other", {"a.txt": "nothing"})
+        result = self.public_surface({"scripts/a.txt": "", "notes.txt": "see " + "/Users" + "/alice/work\n"}, GIT_DIR=str(self.temp / "other" / ".git"))
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"notes.txt", result.stderr)
+
+    def test_the_public_surface_check_leaves_itself_out_with_literal_pathspecs_set(self) -> None:
+        # GIT_LITERAL_PATHSPECS read `:(exclude)...` as a file name, so the
+        # check read its own patterns and failed a clean tree.
+        result = self.public_surface({"scripts/a.txt": "", "notes.txt": "clean\n"}, GIT_LITERAL_PATHSPECS="1")
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_the_platform_check_reads_its_own_repository_with_git_dir_set(self) -> None:
         mine = repository(self.temp / "mine", {"a.txt": "mine"})
