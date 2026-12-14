@@ -63,23 +63,34 @@ pub fn classify(alloc: std.mem.Allocator, workspace_root: []const u8, written: ?
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var settings = false;
     if (try fxFolder(arena)) |folder| {
-        if (written) |path| {
-            if (placeUnder(folder.raw, path)) |control| return control;
+        if (written) |path| switch (placeUnder(folder.raw, path) orelse .none) {
+            .none => {},
+            .settings => settings = true,
+            else => |control| return control,
+        };
+        switch (placeUnder(folder.resolved, target) orelse .none) {
+            .none => {},
+            .settings => settings = true,
+            else => |control| return control,
         }
-        if (placeUnder(folder.resolved, target)) |control| return control;
         for (person_only_files) |parts| {
             if (try resolvesTo(arena, folder.resolved, parts, target)) return .person_only;
         }
-        if (try resolvesTo(arena, folder.resolved, &.{"settings.json"}, target)) return .settings;
-        if (try isResolvedProfileFile(arena, folder.resolved, target)) return .person_only;
+        if (try resolvesTo(arena, folder.resolved, &.{"settings.json"}, target)) settings = true;
+        switch (try checkAgents(arena, folder.resolved, target)) {
+            .profile => return .person_only,
+            .unchecked => return .agents_unchecked,
+            .none => {},
+        }
     }
     if (written) |path| {
         if (isProjectHooksFile(path)) return .person_only;
     }
     if (isProjectHooksFile(target)) return .person_only;
     if (workspace_root.len > 0 and try resolvesTo(arena, workspace_root, &.{ ".fx", "hooks.json" }, target)) return .person_only;
-    return .none;
+    return if (settings) .settings else .none;
 }
 
 /// What `path` is by its place under fx's folder `root`, or null when it is not a control file's place.
@@ -107,69 +118,98 @@ fn resolvesTo(arena: std.mem.Allocator, base: []const u8, parts: []const []const
 /// resolve, such as a link loop the resolver refuses too. Out of memory is returned: the unresolved path would not
 /// name a target that resolves through a symlink, so the change would pass.
 fn resolvedPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return (try resolvedOrNull(arena, path)) orelse path;
+}
+
+/// `path` resolved as `resolvedPath` does, or null when it does not resolve.
+fn resolvedOrNull(arena: std.mem.Allocator, path: []const u8) !?[]const u8 {
     const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return path,
+        else => return null,
     };
     return std.mem.trimEnd(u8, value, "/");
 }
 
+/// What the `agents` folder says about a target: a profile file, nothing, or that fx could not check all of it.
+const AgentsCheck = union(enum) {
+    profile,
+    none,
+    /// The first folder or file fx could not check, as an absolute path.
+    unchecked: []const u8,
+};
+
 /// Whether `target` is a profile file reached through a symlinked `agents` folder, or straight at the file an agent's
 /// symlinked folder or symlinked profile file points to. Inside the resolved `agents` folder, `<name>/<file>` counts
 /// by its place. Past that, every entry of the folder is listed, with no limit: a symlinked entry has its two files
-/// resolved, and a plain folder has its two files checked with `lstat`, resolved only when one is a symlink. An entry
-/// fx cannot check, such as a folder it may not search, is skipped and the listing goes on: fx cannot load a profile
-/// from it either. When the folder itself cannot be listed to the end, a target named `profile.json` or `prompt.md`
-/// counts, so such a failure never lets that change pass. Out of memory is returned, so the file tool fails.
-fn isResolvedProfileFile(arena: std.mem.Allocator, root: []const u8, target: []const u8) !bool {
+/// resolved, and a plain folder has its two files checked with `lstat`, resolved only when one is a symlink.
+///
+/// When fx cannot check the folder, an entry, or a profile file in it, such as a folder it may not search, it cannot
+/// tell which file a profile's link leads to, and a link can lead anywhere: the result is `unchecked`, and every
+/// target counts until the folder can be checked again. One such entry does not stop the listing, so a profile file
+/// behind a later entry is still found. Out of memory is returned, so the file tool fails.
+fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !AgentsCheck {
     const agents_path = try std.Io.Dir.path.join(arena, &.{ root, "agents" });
     const agents = try resolvedPath(arena, agents_path);
-    if (isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return true;
-    return linkedProfileFile(arena, agents, target) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => hasProfileName(target),
-    };
-}
-
-/// Whether `target` is the resolved file of an entry of `agents` whose folder or profile file is a symlink. A failure
-/// to open or read the folder is returned, and the caller fails closed; an entry that cannot be checked is skipped.
-fn linkedProfileFile(arena: std.mem.Allocator, agents: []const u8, target: []const u8) !bool {
+    if (target.len > 0 and isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return .profile;
     const io = io_mod.getIo();
     var dir = std.Io.Dir.openDirAbsolute(io, agents, .{ .iterate = true }) catch |err| switch (err) {
         // No agents folder: no agent's file can be behind a link.
-        error.FileNotFound, error.NotDir => return false,
-        else => return err,
+        error.FileNotFound, error.NotDir => return .none,
+        else => return .{ .unchecked = agents },
     };
     defer dir.close(io);
+    var unchecked: ?[]const u8 = null;
+    var sub_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        const kind = if (entry.kind == .unknown)
-            (io_mod.statFile(dir, entry.name, .{ .follow_symlinks = false }) catch continue).kind
-        else
-            entry.kind;
-        switch (kind) {
-            .sym_link => for (profile_files) |file| {
-                if (try resolvesTo(arena, agents, &.{ entry.name, file }, target)) return true;
-            },
-            .directory => for (profile_files) |file| {
-                const sub = try std.Io.Dir.path.join(arena, &.{ entry.name, file });
-                // A missing file, or a folder fx may not search, holds no profile fx loads.
-                const stat = io_mod.statFile(dir, sub, .{ .follow_symlinks = false }) catch continue;
-                if (stat.kind == .sym_link and try resolvesTo(arena, agents, &.{ entry.name, file }, target)) return true;
-            },
-            else => {},
+    while (true) {
+        const next = it.next(io) catch return .{ .unchecked = unchecked orelse agents };
+        const entry = next orelse break;
+        const kind = if (entry.kind == .unknown) kind: {
+            const stat = io_mod.statFile(dir, entry.name, .{ .follow_symlinks = false }) catch {
+                if (unchecked == null) unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                continue;
+            };
+            break :kind stat.kind;
+        } else entry.kind;
+        if (kind != .sym_link and kind != .directory) continue;
+        for (profile_files) |file| {
+            if (kind == .directory) {
+                // Most agent folders hold plain files: one lstat each, with no allocation.
+                var sub: std.Io.Writer = .fixed(&sub_buffer);
+                sub.print("{s}/{s}", .{ entry.name, file }) catch {
+                    if (unchecked == null) unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                    continue;
+                };
+                const stat = io_mod.statFile(dir, sub.buffered(), .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    // No such profile file: nothing behind it to find.
+                    error.FileNotFound, error.NotDir => continue,
+                    else => {
+                        if (unchecked == null) unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                        continue;
+                    },
+                };
+                if (stat.kind != .sym_link) continue;
+            }
+            // A symlinked entry is resolved whole, also when its link dangles, so a file it would lead to counts.
+            const file_path = try std.Io.Dir.path.join(arena, &.{ agents, entry.name, file });
+            const resolved = (try resolvedOrNull(arena, file_path)) orelse {
+                if (unchecked == null) unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                continue;
+            };
+            if (target.len > 0 and std.ascii.eqlIgnoreCase(resolved, target)) return .profile;
         }
     }
-    return false;
+    if (unchecked) |path| return .{ .unchecked = path };
+    return .none;
 }
 
-/// Whether `path` names a profile file, `profile.json` or `prompt.md`.
-fn hasProfileName(path: []const u8) bool {
-    const name = std.Io.Dir.path.basename(path);
-    for (profile_files) |file| {
-        if (std.ascii.eqlIgnoreCase(name, file)) return true;
-    }
-    return false;
+/// The first agent folder or file fx cannot check, for the refusal's words, or null when it can check them all.
+fn uncheckedAgentFolder(arena: std.mem.Allocator) !?[]const u8 {
+    const folder = (try fxFolder(arena)) orelse return null;
+    return switch (try checkAgents(arena, folder.resolved, "")) {
+        .unchecked => |path| path,
+        else => null,
+    };
 }
 
 /// fx's folder, as written (`~/.fx`, or `$FX_HOME`) and resolved through its nearest folder that exists.
@@ -334,7 +374,15 @@ fn valueEqual(a: std.json.Value, b: std.json.Value) bool {
 pub fn noPersonRefusal(alloc: std.mem.Allocator, target: []const u8) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const shown = try displayTarget(arena_state.allocator(), target);
+    const arena = arena_state.allocator();
+    const shown = try displayTarget(arena, target);
+    if (try uncheckedAgentFolder(arena)) |folder| {
+        const shown_folder = try displayTarget(arena, folder);
+        return alloc.print(
+            "fx cannot check {f}, so it cannot tell which file an agent profile leads to, and until it can, only you can allow a change to any file. No one can answer a permission prompt here, so fx did not change {f}. Make {f} readable again, for example with chmod u+rwx, or make this change yourself.",
+            .{ text_utils.terminalSafe(shown_folder), text_utils.terminalSafe(shown), text_utils.terminalSafe(shown_folder) },
+        );
+    }
     return alloc.print(
         "{f} is one of fx's control files, so only you can allow a change to it, and no one can answer a permission prompt here. fx did not change it. Make this change yourself.",
         .{text_utils.terminalSafe(shown)},
@@ -590,7 +638,7 @@ test "every agent folder is listed, however many, so a symlinked one after them 
     try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/dotfiles/helper/notes.md"));
 }
 
-test "an agent folder fx may not search is skipped, and a renamed profile file behind a later folder still counts" {
+test "an agent folder fx may not search makes every target count, and a profile file behind a later folder is still found" {
     const alloc = std.testing.allocator;
     var fx: SymlinkFixture = undefined;
     try fx.init(alloc);
@@ -613,10 +661,11 @@ test "an agent folder fx may not search is skipped, and a renamed profile file b
     try fx.write("home/dotfiles/writer-voice.md");
     try fx.link(alloc, "home/dotfiles/writer-voice.md", "home/.fx/agents/writer/prompt.md", false);
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/writer-voice.md"));
-    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/dotfiles/notes.md"));
+    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/notes.md"));
+    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
 }
 
-test "an agents folder that cannot be listed makes every profile-named target a control file" {
+test "an agents folder that cannot be listed makes every target count, and the refusal names it" {
     const alloc = std.testing.allocator;
     var fx: SymlinkFixture = undefined;
     try fx.init(alloc);
@@ -631,7 +680,41 @@ test "an agents folder that cannot be listed makes every profile-named target a 
         dir.close(io);
         return error.SkipZigTest;
     } else |_| {}
-    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/anything/prompt.md"));
-    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/anything/PROFILE.json"));
-    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/dotfiles/anything/notes.md"));
+    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/prompt.md"));
+    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/notes.md"));
+    // The places of the control files still count as themselves.
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
+    const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });
+    defer alloc.free(target);
+    const refusal = try noPersonRefusal(alloc, target);
+    defer alloc.free(refusal);
+    try std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/.fx/agents,") != null);
+    try std.testing.expect(std.mem.find(u8, refusal, "Make ~/.fx/agents readable again") != null);
+}
+
+test "a plain agent folder fx may not search, whose profile links to a file outside, makes every target count" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/.fx/agents/helper");
+    try fx.link(alloc, "home/dotfiles/real-prompt.txt", "home/.fx/agents/helper/prompt.md", false);
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
+    try fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", .fromMode(0o000), .{});
+    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/helper", .fromMode(0o700), .{}) catch {};
+    if (fx.tmp.dir.openDir(io, "home/.fx/agents/helper", .{ .iterate = true })) |opened| {
+        var dir = opened;
+        dir.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    // The link's file, missing or not, and any other file: fx cannot tell which one the profile leads to.
+    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
+    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/other.txt"));
+    const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/dotfiles/real-prompt.txt" });
+    defer alloc.free(target);
+    const refusal = try noPersonRefusal(alloc, target);
+    defer alloc.free(refusal);
+    try std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/.fx/agents/helper,") != null);
+    try std.testing.expect(std.mem.find(u8, refusal, "fx did not change ~/dotfiles/real-prompt.txt") != null);
 }

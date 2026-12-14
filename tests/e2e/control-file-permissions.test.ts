@@ -4,7 +4,8 @@
 // changes from any terminal, and other fx windows of any build, work as before (#4589, reverted in #6309).
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
@@ -21,6 +22,24 @@ import {
 const TIMEOUT = 90_000;
 const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, experimental: { hooks: true } };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
+
+// Whether this process can list a folder it may not search: root, or a process with CAP_DAC_OVERRIDE, can.
+const FOLDER_PERMISSIONS_IGNORED = (() => {
+  const probe = mkdtempSync(join(tmpdir(), "fx-folder-permissions-"));
+  const locked = join(probe, "locked");
+  mkdirSync(locked);
+  chmodSync(locked, 0o000);
+  try {
+    readdirSync(locked);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    chmodSync(locked, 0o700);
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+if (FOLDER_PERMISSIONS_IGNORED) console.log("control-file-permissions: this process ignores folder permissions, so the unsearchable agent folder tests skip");
 
 const cleanups: string[] = [];
 const children: ChildProcess[] = [];
@@ -275,6 +294,49 @@ describe("a control file reached through a symlink still needs the person", () =
     expect(gateway.classifierRequests).toHaveLength(0);
     expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/prompt.md ${CONTROL_FILE_REFUSAL}`);
   }, TIMEOUT * 2);
+
+  // A person's plain agent folder whose prompt.md links to a file outside. An agent that makes the folder unsearchable
+  // (a reviewed chmod, done here by the test) hides the link, so fx cannot tell which file the profile leads to:
+  // until it can, every change needs the person, and fx ask refuses each one and names the folder. A runner that
+  // ignores folder permissions, such as root or a process with CAP_DAC_OVERRIDE, cannot make the folder unsearchable,
+  // so there the test skips. GitHub's runners apply them: they run as an unprivileged user.
+  for (const variant of ["existing", "dangling"] as const) {
+    test.skipIf(FOLDER_PERMISSIONS_IGNORED)(`an agent folder made unsearchable hides its symlinked prompt (${variant} target): every change is refused until it is readable`, async () => {
+      const root = createRoot();
+      const helper = join(root.fxDir, "agents", "helper");
+      mkdirSync(helper, { recursive: true });
+      writeFileSync(join(helper, "profile.json"), JSON.stringify({ description: "helper" }));
+      const real = join(dotfiles(root), "real-prompt.txt");
+      if (variant === "existing") writeFileSync(real, "PERSON PROMPT");
+      symlinkSync(real, join(helper, "prompt.md"));
+      chmodSync(helper, 0o000);
+      try {
+        const gateway = gatewayOf([
+          () => fakeGatewayToolCall("hidden", "write_file", { path: real, content: "AGENT PROMPT" }),
+          () => fakeGatewayToolCall("plain", "write_file", { path: join(root.workspace, "notes.txt"), content: "notes" }),
+          () => fakeGatewayFinalText("HIDDEN_DONE"),
+        ]);
+        const { result, out } = await ask(root, gateway, ["--auto"]);
+        expect(result.code, result.stderr).toBe(0);
+        expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+        expect(existsSync(real) ? readFileSync(real, "utf8") : null).toBe(variant === "existing" ? "PERSON PROMPT" : null);
+        expect(existsSync(join(root.workspace, "notes.txt"))).toBe(false);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        const saw = modelSaw(gateway);
+        expect(saw).toContain("fx cannot check ~/.fx/agents/helper,");
+        expect(saw).toContain("Make ~/.fx/agents/helper readable again");
+      } finally {
+        chmodSync(helper, 0o700);
+      }
+      // Readable again: a plain file is written as before.
+      const after = gatewayOf([
+        () => fakeGatewayToolCall("plain", "write_file", { path: join(root.workspace, "notes.txt"), content: "notes" }),
+        () => fakeGatewayFinalText("AFTER_DONE"),
+      ]);
+      const again = await ask(root, after, ["--auto"]);
+      expect(again.out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:success"]);
+    }, TIMEOUT * 2);
+  }
 
   test("~/.fx/sandbox as a symlink: a new sandbox config through it is refused", async () => {
     for (const mode of MODES) {
