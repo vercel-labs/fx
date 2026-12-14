@@ -9,12 +9,13 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
-import { endedLogLines, holdChildAnswer, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
+import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
+import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -587,23 +588,27 @@ describe("configured providers", () => {
     const childModel = mode === "inherited" ? "local-model" : mode === "override" ? "child-model" : "unknown-model";
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
-      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "parent reply");
+      if (body.messages.some((message: any) => message.role === "tool")) {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      hold.message();
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "helper", message: "child-marker", ...(mode === "inherited" ? {} : { model: childModel }) } });
     });
     // The child answers only once the parent has saved the turn that sent its
     // message, so its report starts the next turn instead of joining that one.
-    const hold = holdChildAnswer(f.home);
+    const hold = holdChildAnswerInOrder(f.home);
     f.settings.providers.local.model_metadata["local-model"].max_output_tokens = 512;
     (f.settings.providers.local.model_metadata as any)["child-model"] = { context_window: 32768, max_output_tokens: 1024, supports_tool_use: true };
     f.save();
     try {
       const result = await runFx(["ask", "--json", "Delegate a task"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
-      hold.check();
+      hold.check(1);
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       // The parent's turn ends with the receipt; the child's report starts its next one.
       const output = JSON.parse(result.stdout).output;
@@ -622,18 +627,25 @@ describe("configured providers", () => {
     let callId = 0;
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
-      if (body.messages.at(-1)?.role === "tool") return completion(body.model, "parent reply");
-      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${++callId}`);
+      if (body.messages.at(-1)?.role === "tool") {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      callId += 1;
+      // The third run's child cannot reach its endpoint and never asks (see
+      // below), so only the first two messages get an answer.
+      if (callId <= 2) hold.message();
+      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${callId}`);
     });
     // Each run's child answers only once the parent has saved the turn that
     // sent its message, so its report starts the next turn instead of joining
     // that one.
-    const hold = holdChildAnswer(f.home);
+    const hold = holdChildAnswerInOrder(f.home);
     f.settings.models.local = "shared-model";
     f.settings.models.remote = "shared-model";
     (f.settings.providers.local as any).model_metadata = { "shared-model": { context_window: 32768, max_output_tokens: 512, supports_tool_use: true } };
@@ -641,15 +653,13 @@ describe("configured providers", () => {
     f.save();
     try {
       const first = await runFx(["ask", "--json", "Create the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "remote" }, timeoutMs: 30000 });
-      hold.check();
+      hold.check(1);
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       // Parent call, the child and the parent after its receipt, then the report turn.
       expect(f.requests.map(request => request.body.max_tokens)).toEqual([1024, 1024, 1024, 1024]);
-      // The resumed run's child waits for a turn past the ones the first run saved.
-      hold.mark();
       const resumed = await runFx(["ask", "--json", "--resume", id, "Continue the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, timeoutMs: 30000 });
-      hold.check();
+      hold.check(2);
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       const resumedRequests = f.requests.slice(4);
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
@@ -1038,7 +1048,7 @@ describe("configured providers", () => {
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
       expect(status.connected_providers).toContain("local");
       expect(status.connected_providers).not.toContain("shadow");
-      expect(result.stderr).toContain("malformed_settings");
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
     } finally { f.close(); }
   });
 
@@ -1056,7 +1066,7 @@ describe("configured providers", () => {
       expect(result.code).toBe(0);
       const status = JSON.parse(result.stdout);
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
-      expect(result.stderr).toContain("malformed_settings");
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
     } finally { f.close(); }
   });
 
@@ -1230,6 +1240,33 @@ describe("custom connection options", () => {
         expect(place).not.toContain("own-provider-token");
         expect(place).not.toContain("org-fixture-123");
       }
+    } finally { f.close(); }
+  }, 20000);
+
+  test("request: a key that a Responses error event quotes across the detail's cut shows none of its bytes", async () => {
+    // The detail keeps its first 253 bytes, then "...". The key starts at
+    // byte 236 of it, so the cut takes all of the key but its last byte.
+    const detailPrefix = "invalid_api_key: ";
+    const keyStart = 236;
+    const message = `${"x".repeat(keyStart - detailPrefix.length - 1)} own-provider-token ${"y".repeat(40)}`;
+    const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event)}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const notices = JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n");
+      const routeFailure = readFileSync(tracePath, "utf8").split("\n").find(line => line.includes("event=route_failure")) ?? "";
+      expect(result.code).toBe(1);
+      // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+      const cutKey = ` ${"*".repeat("own-provider-token".length - 1)}...`;
+      expect(notices).toContain(cutKey);
+      expect(result.stderr).toContain(cutKey);
+      expect(routeFailure).toContain("detail=invalid_api_key: x");
+      for (const place of [result.stdout, result.stderr, routeFailure]) expect(place).not.toContain("own-");
     } finally { f.close(); }
   }, 20000);
 
@@ -1836,6 +1873,59 @@ describe("automatic permission review on a custom connection", () => {
       f.close();
     }
   }, 45000);
+
+  // The trace's error message is the provider's words with the held key masked
+  // over the whole body before it is decoded and cut (RULES.md R4.8). The key's
+  // first byte is a JSON escape, so only the decoded message spells it: once
+  // across the 200 bytes a trace keeps of the message, once across the 600 the
+  // message is clipped to.
+  test.skipIf(!tmuxAvailable())("the trace shows no piece of a JSON-escaped key that a refusal quotes across its cuts", async () => {
+    // No four bytes in a row of it are words a trace writes.
+    const key = "QZJX0VWKY7HQ8PMB3RTFLNC5";
+    const escaped = `\\u00${key.charCodeAt(0).toString(16)}${key.slice(1)}`;
+    const pieces = Array.from({ length: key.length - 3 }, (_, at) => key.slice(at, at + 4));
+    for (const start of [190, 590]) {
+      const f = fixture(() => new Response(`{"error":{"message":"${"x".repeat(start)}${escaped} refused"}}`, { status: 401, headers: { "content-type": "application/json" } }));
+      const traceDir = join(f.home, "traces");
+      mkdirSync(traceDir);
+      const stderrPath = join(f.home, "trace-key-stderr.log");
+      writeFileSync(stderrPath, "");
+      const traceLog = join(f.home, "trace.log");
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: f.workspace,
+          env: { ...f.env, FX_PROVIDER: "remote", FX_TEST_PROVIDER_TOKEN: key, TMPDIR: traceDir, FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "gateway,agent" },
+          stderrPath,
+          width: 120,
+          height: 40,
+        });
+        await tui.waitForComposer(30000);
+        await tui.sendText("Trigger the refusal");
+        expect(await waitForCondition(() => f.requests.some(request => request.path === "/v1/chat/completions"), 30000)).toBe(true);
+        await tui.waitForText("401", 30000);
+        await tui.waitForComposer(30000);
+        await tui.sendText("/trace");
+        const report = await waitForNewTraceReport(traceDir);
+        const refused = report.all("network_call").filter(call => call.status === 401) as Array<{ gateway_error?: string }>;
+        expect(refused.length).toBeGreaterThan(0);
+        for (const call of refused) expect(call.gateway_error ?? "").toContain("HTTP 401");
+        expect(f.requests.at(-1)!.authorization).toBe(`Bearer ${key}`);
+        const traceText = existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "";
+        for (const piece of pieces) {
+          expect(report.text).not.toContain(piece);
+          expect(traceText).not.toContain(piece);
+          expect(readFileSync(stderrPath, "utf8")).not.toContain(piece);
+        }
+        await tui.sendText("/quit");
+        expect(await tui.waitForSessionEnd()).toBe(true);
+      } finally {
+        await tui?.kill();
+        f.close();
+      }
+    }
+  }, 90000);
 });
 
 // What a person reads when a custom connection's settings are wrong: the file,
@@ -2390,17 +2480,10 @@ describe("custom connection command auth", () => {
         stderr: "pipe",
       });
 
-      const pidAppeared = await waitForCondition(() => {
-        if (!existsSync(pidFile)) return false;
-        const parsed = Number(readFileSync(pidFile, "utf8").trim());
-        if (Number.isInteger(parsed) && parsed > 0) {
-          helperPid = parsed;
-          return true;
-        }
-        return false;
-      }, 5000);
-      expect(pidAppeared).toBe(true);
-      expect(helperPid).not.toBeNull();
+      // The shell creates the file before it writes the pid: wait for the
+      // whole line (FXC-4311).
+      helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
+      expect(processAlive(helperPid)).toBe(true);
 
       child.kill("SIGINT");
       const exitPromise = child.exited;
@@ -2413,19 +2496,10 @@ describe("custom connection command auth", () => {
         throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
       }
 
-      const helperGone = await waitForCondition(() => {
-        try {
-          process.kill(helperPid!, 0);
-          return false;
-        } catch {
-          return true;
-        }
-      }, 3000);
+      const helperGone = await waitForCondition(() => !processAlive(helperPid!), 3000);
       expect(helperGone).toBe(true);
     } finally {
-      if (helperPid !== null) {
-        try { process.kill(helperPid, "SIGKILL"); } catch {}
-      }
+      if (helperPid !== null && processAlive(helperPid)) signalProcess(helperPid, "SIGKILL");
       f.close();
     }
   }, 25000);
@@ -3367,15 +3441,34 @@ describe("a custom connection as a run's choice", () => {
   // Two providers that name the same model, each counting input tokens its
   // own way: by default `local` many more than fx estimates. Each reply names
   // the question it answers, and a summary request gets a summary.
-  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number } = {}) {
+  // A model list the test can hold: a request that comes while it is held
+  // gets its answer only once the test releases it.
+  function heldModelList() {
+    let open: Promise<void> = Promise.resolve();
+    let release = () => {};
+    return {
+      hold() { open = new Promise<void>((resolve) => (release = resolve)); },
+      release() { release(); },
+      async answer() {
+        await open;
+        return Response.json({ object: "list", data: [{ id: "shared-model", object: "model" }] });
+      },
+    };
+  }
+
+  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number; modelList?: ReturnType<typeof heldModelList> } = {}) {
     const inflates = options.inflates ?? ((provider: string) => provider === "local");
+    // With a model list, `local` also lists its models from the server.
+    const modelList = options.modelList;
+    const routes: Record<string, () => Promise<Response>> = modelList ? { "/v1/models": () => modelList.answer() } : {};
     const f = fixture((body) => {
       const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
       const last = String((body.messages as Array<{ content?: unknown }>).at(-1)?.content ?? "");
       const question = /question \d/.exec(last)?.[0];
       const reply = completion(body.model, question ? `ANSWERED ${question}` : "SUMMARY", inflates(provider, question) ? 15_000 : 100);
       return options.reasoning ? withReasoning(reply, { reasoning_content: `${provider.toUpperCase()}_REASONING ${question ?? "summary"}` }) : reply;
-    });
+    }, routes);
+    if (modelList) (f.settings.providers.local as any).fetch_models = true;
     for (const name of ["local", "remote"] as const) {
       (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: options.contextWindow ?? 16384, max_output_tokens: 1024, supports_tool_use: true } };
     }
@@ -3484,9 +3577,16 @@ describe("a custom connection as a run's choice", () => {
   // `/compact` runs outside a turn, so it takes the calibration the history
   // saved for its provider and model itself, as a turn's first request does:
   // after a resume, and after a switch back from another provider.
-  test.skipIf(!tmuxAvailable())("a /compact after a resume or a switch back scales its room by the provider's own token count", async () => {
+  // A catalog that lists the models from the server can still be loading
+  // when the compaction starts, so the compaction waits for it, as a turn
+  // does.
+  test.skipIf(!tmuxAvailable()).each([
+    ["from settings", false],
+    ["from a server that answers only while fx waits for it", true],
+  ] as const)("a /compact after a resume or a switch back scales its room by the provider's own token count, with models %s", async (_label, fromServer) => {
+    const modelList = fromServer ? heldModelList() : undefined;
     // A window large enough that `local`'s count never makes a turn due.
-    const f = twoCountingProviders({ contextWindow: 262144 });
+    const f = twoCountingProviders({ contextWindow: 262144, modelList });
     const tracePath = join(f.home, "trace.log");
     let tui: TmuxSession | null = null;
     try {
@@ -3508,15 +3608,31 @@ describe("a custom connection as a run's choice", () => {
         }
       };
       const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
-      // The token count the compaction scaled its room by.
-      const measuredBy = async (session: TmuxSession) => {
+      // The room the compaction chose, and the token count it scaled it by.
+      const roomOf = async (session: TmuxSession, holdList = false) => {
         const trace = await traceDuring(tracePath, async () => {
           const before = commits();
+          if (holdList) modelList!.hold();
           await session.sendText("/compact");
+          if (holdList) {
+            // The list answers once the compaction waits for it.
+            const waits = await waitForCondition(() => readFileSync(tracePath, "utf8").includes("manual compaction resolves capabilities"), 10000);
+            modelList!.release();
+            expect(waits).toBe(true);
+          }
           expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
           await session.waitForComposer(15000);
         });
-        return /room after compaction .*?measured_tokens=(\S+)/.exec(trace)?.[1];
+        const line = /room after compaction .*/.exec(trace)?.[0] ?? "";
+        const field = (name: string) => new RegExp(`\\b${name}=(\\S+)`).exec(line)?.[1];
+        return { measured: field("measured_tokens"), after: Number(field("after_tokens")), compacted: Number(field("compacted_tokens")) };
+      };
+      // `local` counts about three times what fx estimates, so its calibration
+      // makes the compacted part's room smaller than the room after it.
+      const expectScaledRoom = (room: { measured?: string; after: number; compacted: number }) => {
+        expect(room.measured).toBe("15000");
+        expect(Number.isSafeInteger(room.after)).toBe(true);
+        expect(room.compacted).toBeLessThan(room.after);
       };
 
       tui = await launch("--provider local");
@@ -3526,7 +3642,8 @@ describe("a custom connection as a run's choice", () => {
       await tui.kill();
 
       tui = await launch("--resume last");
-      expect(await measuredBy(tui)).toBe("15000");
+      const resumed = await roomOf(tui);
+      expectScaledRoom(resumed);
 
       await askAll(tui, [4, 5, 6]);
       await tui.sendText("/provider remote");
@@ -3534,7 +3651,11 @@ describe("a custom connection as a run's choice", () => {
       await askAll(tui, [7]);
       await tui.sendText("/provider local");
       await tui.waitForText("Switched to local", 10000);
-      expect(await measuredBy(tui)).toBe("15000");
+      // Right after the switch no request reached `local` yet, so the
+      // compaction finds its context window itself.
+      const switched = await roomOf(tui, fromServer);
+      expectScaledRoom(switched);
+      expect(switched.after).toBe(resumed.after);
     } finally {
       await (tui as TmuxSession | null)?.kill();
       f.close();

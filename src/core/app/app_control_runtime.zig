@@ -48,18 +48,26 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const secret = @import("../auth/secret.zig");
 const types = @import("../shared/types.zig");
 const permissions = @import("../permissions/permissions.zig");
 const continuation = @import("../continuation/continuation.zig");
+const session_codec = @import("../session/session_codec.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
+const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
+const agents = @import("../agents/agents.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -266,11 +274,11 @@ fn handoffField(word: ?[]const u8, name: []const u8) error{ControlKeyInvalid}!u6
 /// the handoff line, and `seen`'s digests. The caller owns the result and
 /// zeroes it before it frees it.
 fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_id: u64, seen: *const SeenSet) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer {
-        std.crypto.secureZero(u8, out.writer.buffer);
-        out.deinit();
-    }
+    // The writer gives back each block it grows out of, and the key is in
+    // each, so every block is wiped (R4.8). The result comes from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+    errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll(&std.fmt.bytesToHex(key.*, .lower));
     try w.print("\n{s} wait_seq={d} next_request_id={d} seen={d}\n", .{ handoff_label, wait_seq, next_request_id, seen.count() });
@@ -720,24 +728,24 @@ fn answersResumedCall(cmd: Command, open_call_id: []const u8) bool {
     return std.mem.eql(u8, want, open_call_id);
 }
 
-/// The `ask_user_question` call a stopped turn left open. Replay answers
-/// such a call as one that may have partly run, as the last step of the turn.
+/// The `ask_user_question` call a stopped turn left open
+/// (`session_codec.isStoppedQuestion`), with the question's own arguments,
+/// also when `toolbox` ran it.
 const OpenAskCall = struct {
     result: *types.PersistedToolResult,
     arguments_json: []const u8,
 };
 
-fn openAskCall(execution: *types.ExecutionMemory) ?OpenAskCall {
+/// Allocates in `scratch`, which owns the returned arguments of a call that
+/// `toolbox` ran.
+fn openAskCall(scratch: Allocator, execution: *types.ExecutionMemory) Allocator.Error!?OpenAskCall {
     if (execution.tool_steps.len == 0) return null;
     const step = &execution.tool_steps[execution.tool_steps.len - 1];
     for (step.tool_results) |*result| {
-        if (!std.mem.eql(u8, result.tool_name, "ask_user_question")) continue;
-        if (result.status != .failure) continue;
-        if (!std.mem.eql(u8, result.output, continuation.unfinished_call_output)) continue;
         for (step.tool_calls) |call| {
-            if (std.mem.eql(u8, call.id, result.tool_call_id)) {
-                return .{ .result = result, .arguments_json = call.arguments_json };
-            }
+            if (!try session_codec.isStoppedQuestion(scratch, call, result.*)) continue;
+            const carried = try toolbox.carriedCall(scratch, call.name, call.arguments_json);
+            return .{ .result = result, .arguments_json = if (carried) |run| run.arguments_json else call.arguments_json };
         }
     }
     return null;
@@ -1079,6 +1087,7 @@ pub fn Runtime(comptime App: type) type {
         const QuestionRt = input_question_runtime.QuestionRuntime(App);
         const ApprovalRt = input_approval_runtime.ApprovalRuntime(App);
         const SubmitRt = input_submit_runtime.SubmitRuntime(App);
+        const AgentsRt = app_agents_runtime.Runtime(App);
         const AppAgent = @FieldType(App, "main_agent");
 
         pub fn tick(app: *App) void {
@@ -1248,6 +1257,12 @@ pub fn Runtime(comptime App: type) type {
             defer arena_state.deinit();
             const names = inboxNames(arena_state.allocator(), dirs.inbox);
             for (names) |name| {
+                // Every command runs on main's screen (`applyCommand`), so
+                // the rest wait in inbox/ for a later poll while it cannot.
+                if (!AgentsRt.mainReachable(app)) {
+                    debug_trace.logf("control", "inbox_poll_deferred reason=scrollback_handoff_pending", .{});
+                    break;
+                }
                 processInboxFile(app, dirs, name);
                 if (app.should_exit) break;
             }
@@ -1389,14 +1404,14 @@ pub fn Runtime(comptime App: type) type {
         /// control dir is off, no call is open, or no signed answer waits for it.
         pub fn takeResumedAnswer(app: *App, agent: *AppAgent, execution: *types.ExecutionMemory) ?ResumedAnswer {
             if (!app.control.enabled() or agent != &app.main_agent) return null;
-            const open = openAskCall(execution) orelse return null;
+            var arena_state = std.heap.ArenaAllocator.init(app.alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const open = (openAskCall(arena, execution) catch return null) orelse return null;
             const session_id = SessionRt.activeSessionId(agent) orelse return null;
             if (!ensureSessionReady(app, session_id)) return null;
             const dirs = app.control.dirs orelse return null;
 
-            var arena_state = std.heap.ArenaAllocator.init(app.alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             for (inboxNames(arena, dirs.inbox)) |name| {
                 // A refused file is the poll's to ack and keep.
                 const cmd = switch (verifyInboxFile(app, arena, dirs.inbox, name) orelse continue) {
@@ -1417,23 +1432,52 @@ pub fn Runtime(comptime App: type) type {
                     .request = WaitingAnswers.request,
                 }) catch |err| {
                     const reason = if (err == error.AnswerCountMismatch) "answer_count_mismatch" else "submit_failed";
-                    writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
-                    keepRejected(dirs, name, reason);
+                    refuseResumedAnswer(app, dirs, cmd, name, reason);
+                    return null;
+                };
+                defer app.alloc.free(output);
+                // From here the command is seen, so a later poll would take
+                // it for a replay: every failure acks it now (RULES.md R3.8).
+                const answered = answeredResult(app, agent, arena, open, output) catch |err| {
+                    debug_trace.logf("control", "resumed_answer_unsaved id={s} err={s}", .{ cmd.id, @errorName(err) });
+                    refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
                 const taken = dupeResumedAnswer(app.alloc, name, cmd.id) catch {
-                    app.alloc.free(output);
+                    types.freePersistedToolResult(app.alloc, answered);
+                    refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
-                app.alloc.free(open.result.output);
-                open.result.output = output;
-                open.result.status = .success;
-                open.result.output_bytes = output.len;
-                open.result.stored_output_bytes = output.len;
+                types.freePersistedToolResult(app.alloc, open.result.*);
+                open.result.* = answered;
                 debug_trace.logf("control", "resumed_answer_taken id={s} answers={d}", .{ cmd.id, q.answers.len });
                 return taken;
             }
             return null;
+        }
+
+        /// Acks a waiting answer `takeResumedAnswer` could not apply as
+        /// rejected and keeps its file in rejected/, so the controller learns
+        /// of it and the open question is asked again.
+        fn refuseResumedAnswer(app: *App, dirs: SessionDirs, cmd: Command, name: []const u8, reason: []const u8) void {
+            writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
+            keepRejected(dirs, name, reason);
+        }
+
+        /// The result `output`, the answer that waited for `open`, gives, as
+        /// a live answer's result is made: within the turn's
+        /// `max_tool_result_bytes`, its whole body in the session behind a
+        /// preview's handle when it is larger (RULES.md R3.7). Owned by
+        /// `app.alloc`.
+        fn answeredResult(app: *App, agent: *AppAgent, arena: Allocator, open: OpenAskCall, output: []const u8) !types.PersistedToolResult {
+            const settings = try agent.worker.turnSettingsCopy(arena);
+            const call: types.ToolCall = .{
+                .id = open.result.tool_call_id,
+                .name = types.user_question_tool_name,
+                .arguments_json = open.arguments_json,
+            };
+            const prepared = try runtime_execution_memory.prepareHostAnswer(arena, SessionRt.childCapability(agent), settings.max_tool_result_bytes, call, output);
+            return execution_memory.makePersistedToolResult(app.alloc, open.result.tool_call_id, open.result.tool_name, .success, prepared.model_output, prepared.memory);
         }
 
         /// Acks the answer `takeResumedAnswer` took and removes its file once
@@ -1462,8 +1506,29 @@ pub fn Runtime(comptime App: type) type {
             exit_now: bool = false,
         };
 
+        /// Applies `cmd` to main with main's own transcript and pacer on the
+        /// screen, even while a subagent's screen is shown, so the lines it
+        /// writes, such as a question's answer or its cancel's "Cancelling…",
+        /// are main's, and settle there (`tui-control-dir.test.ts` "while a
+        /// subagent's screen is shown, main's answer and cancel from the
+        /// inbox go to main's transcript, and main's cancel line settles
+        /// there").
         fn applyCommand(app: *App, cmd: Command) Outcome {
-            const agent = &app.main_agent;
+            const Apply = struct {
+                cmd: Command,
+                outcome: *Outcome,
+
+                fn run(self: @This(), visited: *App, agent: *agents.Agent) anyerror!void {
+                    self.outcome.* = applyOnMain(visited, agent, self.cmd);
+                }
+            };
+            var outcome: Outcome = undefined;
+            // Apply.run returns no error, and only its error can end a visit.
+            AgentsRt.onMainScreen(app, Apply{ .cmd = cmd, .outcome = &outcome }, Apply.run) catch unreachable;
+            return outcome;
+        }
+
+        fn applyOnMain(app: *App, agent: *AppAgent, cmd: Command) Outcome {
             switch (cmd.op) {
                 .answer_question => |q| {
                     if (askMismatch(q.wait_id, q.call_id, .{ .wait_id = app.control.active_wait_id })) |why| {
@@ -1502,10 +1567,16 @@ pub fn Runtime(comptime App: type) type {
                     if (approvalMismatch(answer, shown, open)) |why| {
                         return .{ .status = .rejected, .reason = why };
                     }
-                    const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
+                    const outcome = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
                     };
-                    return if (applied) .{ .status = .applied } else .{ .status = .rejected, .reason = "no_active_approval" };
+                    return switch (outcome) {
+                        .applied => .{ .status = .applied },
+                        // A file allow also needs the TUI to have shown it; it
+                        // waits, and the controller sends it again.
+                        .not_shown => .{ .status = .busy, .reason = "approval_not_shown" },
+                        .no_active_approval => .{ .status = .rejected, .reason = "no_active_approval" },
+                    };
                 },
                 .answer_recovery => |r| {
                     if (!agent.question_prompt.isActive() or
@@ -1711,6 +1782,22 @@ test "the key reads once from its fd as 64 hex digits, and the fd is closed afte
     const open = try writeKeySocket(hex, false);
     defer _ = std.c.close(open[1]);
     try std.testing.expectError(error.ControlKeyUnreadable, testReadKey(open[0], 50));
+}
+
+test "an upgrade relaunch's handoff gives back no block that still holds the key" {
+    const key = testKey(0xab);
+    const hex = std.fmt.bytesToHex(key, .lower);
+    // The key is written first and the seen ids after it, so the writer grows after it holds the key.
+    var seen: SeenSet = .empty;
+    defer seen.deinit(std.testing.allocator);
+    var digest: u64 = 0;
+    while (digest < 512) : (digest += 1) try seen.put(std.testing.allocator, digest, {});
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = &hex };
+    const bytes = try encodeHandoff(scan.allocator(), &key, 7, 42, &seen);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, &hex));
+    secret.zeroAndFree(scan.allocator(), bytes);
+    try scan.expectWiped();
 }
 
 test "an upgrade relaunch hands the same key, the counts, and the seen ids to the next fx through one close-on-exec socket" {
@@ -2005,16 +2092,24 @@ test "openAskCall finds only the ask_user_question call a stopped turn left open
     };
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     var execution: types.ExecutionMemory = .{ .tool_steps = &steps };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const open = openAskCall(&execution).?;
+    const open = (try openAskCall(arena, &execution)).?;
     try std.testing.expectEqualStrings("call_ask", open.result.tool_call_id);
     try std.testing.expectEqualStrings(ask_args, open.arguments_json);
 
+    // A question `toolbox` ran is open with the question's own arguments.
+    calls[1] = .{ .id = "call_ask", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}" };
+    results[1] = unfinishedResult("call_ask", "toolbox");
+    try std.testing.expectEqualStrings(ask_args, (try openAskCall(arena, &execution)).?.arguments_json);
+
     // An answered call is not open.
     results[1].status = .success;
-    try std.testing.expect(openAskCall(&execution) == null);
+    try std.testing.expect(try openAskCall(arena, &execution) == null);
     var empty: types.ExecutionMemory = .{};
-    try std.testing.expect(openAskCall(&empty) == null);
+    try std.testing.expect(try openAskCall(arena, &empty) == null);
 }
 
 test "a waiting answer gives the open call the result a live answer gives" {

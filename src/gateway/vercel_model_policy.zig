@@ -39,6 +39,15 @@ pub fn singleSystemMessage(model: []const u8) bool {
     return std.mem.startsWith(u8, model, "alibaba/");
 }
 
+pub fn namesAlias(model: []const u8) bool {
+    for (alias_prefixes) |prefix| {
+        if (std.mem.startsWith(u8, model, prefix)) return true;
+    }
+    return false;
+}
+
+const alias_prefixes = [_][]const u8{ "vercel/", "vmc/", "router/" };
+
 pub const ProviderCompaction = model_capabilities.ProviderCompaction;
 
 /// The provider whose own on-demand compaction writes `model`'s compaction
@@ -597,7 +606,7 @@ test "fallback context window gives 1M to Claude Opus, Sonnet, and Fable 4.6 and
         "anthropic/claude-sonnet-5.5",
         "anthropic/claude-sonnet-5.5-fast",
     }) |model| {
-        errdefer std.debug.print("failed 1M model: {s}\n", .{model});
+        errdefer std.debug.print("failed case: {s}, 1M context\n", .{model});
         try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize(model));
     }
     for ([_][]const u8{
@@ -613,7 +622,18 @@ test "fallback context window gives 1M to Claude Opus, Sonnet, and Fable 4.6 and
         "anthropic/claude-beta",
         "anthropic/claude-opus-test-5.5",
     }) |model| {
-        errdefer std.debug.print("failed 200K model: {s}\n", .{model});
+        errdefer std.debug.print("failed case: {s}, 200K context\n", .{model});
         try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize(model));
+    }
+}
+
+test "a Vercel-managed model, a team's virtual model and a team's router are aliases" {
+    for ([_][]const u8{ "vercel/v0-1.5-md", "vmc/team-alias", "router/coding" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(namesAlias(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.8", "openai/gpt-5", "vercel", "vmc", "router", "Vercel/v0-1.5-md", "fixture/vercel/model", "" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!namesAlias(model));
     }
 }

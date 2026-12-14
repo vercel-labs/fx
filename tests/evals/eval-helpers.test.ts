@@ -115,6 +115,33 @@ describe("eval helpers", () => {
     expect(fxPaneEnvArgs({ FX_MODEL: "runner/model" })).toContain("'FX_MODEL=runner/model'");
   });
 
+  test("fxChildEnv, fxEnvChanges, and fxPaneEnvArgs refuse fxChildEnv output as an own env", () => {
+    const refused = (name: string) => `${name} env is fxChildEnv(...) output, a copy of the whole shell environment.`;
+    // A marked env holds the whole shell, credentials kept: as `own`, each
+    // name would reach fx, or a pane's command line, as if the test set it.
+    const kept = fxChildEnv({}, {
+      keepCredentials: true,
+      inherited: { PATH: "/usr/bin", VERCEL_TOKEN: "vercel-token-sentinel", EXTRA_SHELL_VAR: "v", FX_TEST_RUNNER_CANARY: "1" },
+    });
+    const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+    expect(() => fxChildEnv(kept, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(() => fxChildEnv({ ...kept, HOME: "/tmp/fx-home" }, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(() => fxEnvChanges(kept)).toThrow(refused("fxEnvChanges"));
+    expect(() => fxPaneEnvArgs(kept)).toThrow(refused("fxPaneEnvArgs"));
+    expect(() => fxPaneEnvArgs(Object.assign({}, kept))).toThrow(refused("fxPaneEnvArgs"));
+    expect(fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited })).not.toHaveProperty("VERCEL_TOKEN");
+  });
+
+  test("Object.assign copies one fxChildEnv output onto another, and the mark stays", () => {
+    const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+    const first = fxChildEnv({ FIRST: "1" }, { inherited });
+    const second = fxChildEnv({ SECOND: "2" }, { inherited });
+    expect(() => Object.assign(first, second)).not.toThrow();
+    expect(first.SECOND).toBe("2");
+    expect(isFxChildEnv(first)).toBe(true);
+    expect(isFxChildEnv({ ...first })).toBe(true);
+  });
+
   test("passes the selected eval model to fx through FX_MODEL", () => {
     const previous = process.env.FX_MODEL;
     process.env.FX_MODEL = "ambient/model";
@@ -233,14 +260,29 @@ describe("eval helpers", () => {
         );
       });
 
+      let setupHome: string | undefined;
+      let requestsAtSetup: number | undefined;
+      let settingsAtSetup = false;
+      const homeSetup = async (home: string) => {
+        setupHome = home;
+        requestsAtSetup = modelRequests;
+        settingsAtSetup = existsSync(join(home, ".fx", "settings.json"));
+      };
+
       try {
         await expect(
           Promise.race([
-            runEval("hello", { model: "fake/model", timeoutSec: 1 }),
+            runEval("hello", { model: "fake/model", timeoutSec: 1, homeSetup }),
             deadline,
           ]),
         ).rejects.toThrow("fx ask did not finish within 1s");
         expect(modelRequests).toBeGreaterThan(0);
+        // homeSetup gets the eval's own home, after its settings exist and
+        // before fx sends anything.
+        expect(basename(setupHome ?? "")).toStartWith("fx-eval-home-");
+        expect(settingsAtSetup).toBe(true);
+        expect(requestsAtSetup).toBe(0);
+        expect(existsSync(setupHome!)).toBe(false);
         expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
       } finally {
         clearTimeout(deadlineTimer);
@@ -257,6 +299,30 @@ describe("eval helpers", () => {
     },
     15_000,
   );
+
+  test("a homeSetup that throws fails the eval before setup or fx runs, and removes its home", async () => {
+    const homesBefore = evalHomes();
+    const cwd = mkdtempSync(join(tmpdir(), "fx-eval-helpers-home-setup-"));
+    let setupRan = false;
+    try {
+      await expect(
+        runEval("hello", {
+          cwd,
+          model: "fake/model",
+          homeSetup: async () => {
+            throw new Error("home setup failed");
+          },
+          setup: async () => {
+            setupRan = true;
+          },
+        }),
+      ).rejects.toThrow("home setup failed");
+      expect(setupRan).toBe(false);
+      expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);

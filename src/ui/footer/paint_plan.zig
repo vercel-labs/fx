@@ -23,6 +23,7 @@ const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const menu_frame = @import("menu_frame.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
@@ -77,6 +78,9 @@ pub const FooterPlannerInput = struct {
     place_mid_line_active: bool,
     input_extra: u16,
     input_visible: bool = true,
+    /// The composer column draws the sign-in flow's key field, which takes
+    /// the keys (`surface_frame`).
+    key_field_shows: bool = false,
     composer_top_chrome_rows: u16 = 1,
     picker_rows: u16,
     footer_gap_active: bool = false,
@@ -649,6 +653,15 @@ fn pushSteeringRows(
     }
 }
 
+/// Whether the footer draws the sign-in picker or its key field, which the
+/// hint row names. The picker shows when it is the menu block's top surface
+/// (`composer_menu.Surface`), and the key field with the composer. A prompt
+/// over either hides it here as it takes its keys (`modalPromptShows`).
+fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
+    const shown = input.key_field_shows or (input.show_picker and input.picker_kind == .auth);
+    return if (shown) .shown else .hidden;
+}
+
 pub fn composeFooterFrame(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -768,6 +781,20 @@ pub fn composeFooterFrame(
             const menu_rows = try mcp_host_menu_presentation.composeRows(
                 alloc,
                 ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
+            }
+        } else if (input.picker_kind == .monitors and ctx.monitor_menu.active()) {
+            const menu_rows = try monitor_menu_presentation.composeRows(
+                alloc,
+                ctx.monitor_menu,
                 shell.layout.cols,
                 input.picker_rows,
             );
@@ -994,6 +1021,7 @@ pub fn composeFooterFrame(
     try pushFooterBandRow(alloc, &frame, plan, rows.bottom_divider, &bottom_row);
 
     var danger_status_visible = false;
+    var hint_row_is_status_line = false;
     var hint_row = if (approval_active)
         try approval_ui.composeInlineApprovalHintRow(
             alloc,
@@ -1016,10 +1044,19 @@ pub fn composeFooterFrame(
             ctx.ctrl_c_pending,
             mcp_host_menu_presentation.hintVariants(ctx.mcp_host_menu),
         )
+    else if (input.show_picker and input.picker_kind == .monitors and ctx.monitor_menu.active())
+        try input_presentation.composeVariantHintRow(
+            alloc,
+            shell.layout.cols,
+            ctx.ctrl_c_pending,
+            monitor_menu_presentation.hintVariants(ctx.monitor_menu),
+        )
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.folder_question_hint_variants)
+    else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.selection_failure == .open_elsewhere)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.busy_row_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions)
         try input_presentation.composeResumeMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)
@@ -1040,6 +1077,7 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
     else blk: {
+        hint_row_is_status_line = true;
         danger_status_visible = input_presentation.dangerStatusText(
             approval_active,
             ctx,
@@ -1049,10 +1087,16 @@ pub fn composeFooterFrame(
             alloc,
             approval_active,
             ctx,
+            signInOnScreen(input),
             shell.layout.cols,
         );
     };
+    // The frame takes the row when it is pushed and leaves it empty, so this frees it only on an error before that.
+    defer hint_row.deinit(alloc);
     frame.danger_status_visible = danger_status_visible;
+    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits.
+    const keep_hint_row = approval_active or ctx.ctrl_c_pending;
+    if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
     if (input.input_visible) {
@@ -1102,6 +1146,10 @@ fn composeTranscriptViewerFooterFrame(
         try row_text.appendSingleLineEllipsized(alloc, &keys_row, keys, width - 2);
         try keys_row.appendSlice(alloc, ui_render.reset_style);
     }
+    // A status note says what happened to input the transcript did not
+    // take, such as a key a hidden key field dropped, so it shows here too
+    // (R3.8). An armed Ctrl+C keeps its row.
+    try input_presentation.addStatusNote(alloc, &keys_row, input.ctx, width, input.ctx.ctrl_c_pending);
     try pushFooterBandRow(
         alloc,
         &frame,
@@ -1336,6 +1384,24 @@ fn expectFrameCellForeground(frame: *const footer_viewport.ComposedFooterFrame, 
     return error.TestUnexpectedResult;
 }
 
+/// The cell at `col` holds `codepoint` with no style at all, so a color,
+/// attribute, or link that leaks onto plain text fails, not only a wrong
+/// foreground.
+fn expectFrameCellPlain(frame: *const footer_viewport.ComposedFooterFrame, row_number: u16, width: u16, col: u16, codepoint: u21) !void {
+    for (frame.rows.items) |row| {
+        if (row.row == row_number) {
+            var grid = try vt_emulator.Grid.init(std.testing.allocator, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.text.items);
+
+            const cell = grid.cellAt(1, col) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(cell.codepoint == codepoint and cell.style.eql(.{}));
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "transcript viewer footer is its keys alone on one row" {
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
@@ -1393,6 +1459,103 @@ test "transcript viewer footer is its keys alone on one row" {
     try expectFrameRowTextTrimmed(
         &armed_frame,
         armed_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  press ctrl+c again to exit",
+    );
+}
+
+test "transcript viewer footer shows the status note beside its keys" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 12,
+            .cols = 80,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 8,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+    var ctx = testContext(&input);
+    ctx.transcript_depth = .full;
+    ctx.status_note = "typing not added while a sign-in field is open";
+    var planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = false,
+        .composer_top_chrome_rows = 0,
+        .picker_rows = 0,
+        .banner_active = false,
+        .allocated_rows = footer_layout.transcript_viewer_rows,
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), frame.rows.items.len);
+    try expectFrameRowTextTrimmed(
+        &frame,
+        frame_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  esc close · pgup/pgdn scroll    typing not added while a sign-in field is open",
+    );
+    try std.testing.expect(std.mem.find(u8, frame.rows.items[0].text.items, ui_render.red_style) == null);
+
+    // A note that warns is red, as on the composer's hint row.
+    planner_input.ctx.status_note = "Failed to copy to clipboard.";
+    planner_input.ctx.status_note_warns = true;
+    const warn_plan = planFooterPaint(&shell, planner_input);
+    var warn_frame = try composeFooterFrame(alloc, &shell, planner_input, warn_plan.paint);
+    defer warn_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &warn_frame,
+        warn_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  esc close · pgup/pgdn scroll                      Failed to copy to clipboard.",
+    );
+    try std.testing.expect(std.mem.find(u8, warn_frame.rows.items[0].text.items, ui_render.red_style) != null);
+
+    // An armed Ctrl+C shows the note beside its prompt.
+    planner_input.ctx.status_note = "typing not added while a sign-in field is open";
+    planner_input.ctx.status_note_warns = false;
+    planner_input.ctx.ctrl_c_pending = true;
+    const armed_plan = planFooterPaint(&shell, planner_input);
+    var armed_frame = try composeFooterFrame(alloc, &shell, planner_input, armed_plan.paint);
+    defer armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &armed_frame,
+        armed_plan.paint.footer.hint,
+        shell.layout.cols,
+        "  press ctrl+c again to exit      typing not added while a sign-in field is open",
+    );
+
+    // On a narrow terminal the note takes the keys' place for its few
+    // seconds, but an armed Ctrl+C keeps its row.
+    shell.layout.cols = 40;
+    planner_input.ctx.ctrl_c_pending = false;
+    const narrow_plan = planFooterPaint(&shell, planner_input);
+    var narrow_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_plan.paint);
+    defer narrow_frame.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), narrow_frame.rows.items.len);
+    try expectFrameRowContains(&narrow_frame, narrow_plan.paint.footer.hint, shell.layout.cols, "typing not added");
+    try std.testing.expect(std.mem.find(u8, narrow_frame.rows.items[0].text.items, "esc close") == null);
+
+    planner_input.ctx.ctrl_c_pending = true;
+    const narrow_armed_plan = planFooterPaint(&shell, planner_input);
+    var narrow_armed_frame = try composeFooterFrame(alloc, &shell, planner_input, narrow_armed_plan.paint);
+    defer narrow_armed_frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(
+        &narrow_armed_frame,
+        narrow_armed_plan.paint.footer.hint,
         shell.layout.cols,
         "  press ctrl+c again to exit",
     );
@@ -1491,8 +1654,11 @@ test "a footer row that runs out of memory before its push is freed" {
         .banner_active = false,
         .allocated_rows = footer_layout.transcript_viewer_rows,
     };
-    // The transcript viewer's keys row.
+    // The transcript viewer's keys row, alone and with a status note.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, planner_input });
+    var noted_input = planner_input;
+    noted_input.ctx.status_note = "typing not added while a sign-in field is open";
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, noted_input });
 
     // A question panel's rows. The writer of the panel's text reports a failed
     // allocation as WriteFailed, which `checkAllAllocationFailures` does not
@@ -1755,7 +1921,7 @@ test "current composer renders a white connected rail across its rows" {
     try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 1, .{ .indexed = 255 });
     try expectFrameCellForeground(&frame, first_input_row + 1, shell.layout.cols, 1, .{ .indexed = 255 });
     try expectFrameCellForeground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols, 1, .{ .indexed = 255 });
-    try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 3, .default);
+    try expectFrameCellPlain(&frame, first_input_row, shell.layout.cols, 3, 'o');
     try expectFrameRowDefaultBackground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols);
     try expectFrameRowTextTrimmed(&frame, frame_plan.paint.footer.bottom_divider, shell.layout.cols, "");
     try std.testing.expectEqual(@as(u16, 8), frame.cursor.col);
@@ -1855,6 +2021,99 @@ test "footer generic picker selection reaches bottom before scrolling" {
 test "footer generic picker selection moves up before reverse scrolling" {
     try expectGenericPickerSelectionAtRow(.model_stage, 5, 1, 4);
     try expectGenericPickerSelectionAtRow(.file, 5, 1, 4);
+}
+
+/// The screen for a menu footer test at `cols` columns.
+fn armedMenuShell(cols: u16) TranscriptRuntime {
+    return .{
+        .layout = .{
+            .rows = 24,
+            .cols = cols,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 10,
+        .cursor_col = 1,
+    };
+}
+
+fn armedMenuInput(input: *const InputRuntime, note: []const u8, warns: bool) FooterPlannerInput {
+    var ctx = testContext(input);
+    ctx.ctrl_c_pending = true;
+    ctx.status_note = note;
+    ctx.status_note_warns = warns;
+    return .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .picker_rows = 3,
+        .banner_active = false,
+        .show_picker = true,
+        .picker_kind = .help,
+        .picker_items = &.{ "help item 0", "help item 1", "help item 2" },
+    };
+}
+
+test "a narrow menu keeps its pending ctrl+c cue whole when a status note shows" {
+    const display_width = @import("../../core/shared/display_width.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const cue = "press ctrl+c again to exit";
+    const note = "No assistant reply to copy right now.";
+    // The cue takes 26 columns, and a note beside it takes a 4-column gap and at least 16 columns: 46 in all.
+    const cases = [_]struct { cols: u16, shows_cue: bool, shows_note: bool }{
+        .{ .cols = 20, .shows_cue = false, .shows_note = false },
+        .{ .cols = 40, .shows_cue = true, .shows_note = false },
+        .{ .cols = 45, .shows_cue = true, .shows_note = false },
+        .{ .cols = 46, .shows_cue = true, .shows_note = true },
+        .{ .cols = 80, .shows_cue = true, .shows_note = true },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |warns| {
+            var shell = armedMenuShell(case.cols);
+            defer shell.deinit(alloc);
+            const planner_input = armedMenuInput(&input, note, warns);
+            const frame_plan = planFooterPaint(&shell, planner_input);
+            try frame_plan.paint.validate();
+            var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+            defer frame.deinit(alloc);
+            var hint_text: []const u8 = "";
+            for (frame.rows.items) |row| {
+                if (row.row == frame_plan.paint.footer.hint) hint_text = row.text.items;
+            }
+            errdefer std.debug.print("cols={d} warns={} row={s}\n", .{ case.cols, warns, hint_text });
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(hint_text) <= case.cols);
+            try std.testing.expectEqual(case.shows_cue, std.mem.find(u8, hint_text, cue) != null);
+            // Too narrow for the whole cue, the row shows its start, never the note.
+            if (!case.shows_cue) try std.testing.expect(std.mem.find(u8, hint_text, "press") != null);
+            try std.testing.expectEqual(case.shows_note, std.mem.find(u8, hint_text, "No assistant") != null);
+            if (case.shows_note) try std.testing.expectEqual(warns, std.mem.find(u8, hint_text, ui_render.red_style) != null);
+        }
+    }
+}
+
+test "a menu's hint row that runs out of memory beside a status note is freed" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    // A note long enough to grow the row's list when it is added, on a row wide enough to show it.
+    const long_note = "Trace saved. Review and redact it before sharing, since it can hold the prompts, the tool results, and the paths of the files the session read or wrote.";
+    for ([_]u16{ 40, 80, 240 }) |cols| {
+        var shell = armedMenuShell(cols);
+        defer shell.deinit(std.testing.allocator);
+        // Armed, the note waits or shows beside the cue; not armed, a narrow note takes the row's place.
+        var armed = armedMenuInput(&input, long_note, false);
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, armed });
+        armed.ctx.ctrl_c_pending = false;
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, armed });
+    }
 }
 
 test "footer picker status frame owns unused reserved picker rows" {

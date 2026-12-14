@@ -2,12 +2,15 @@
 //! and the session's bridge (`bridge.zig`), over one Unix socket
 //! connection per call.
 //!
-//! The client sends one request line, a call or a lookup:
+//! The client sends one request line, a call, a lookup, or a question about
+//! its own session:
 //!
 //!   {"v":1,"token":"<64 hex digits>","op":"call","tool":"mcp_linear_list_issues","arguments":{...}}
 //!   {"v":1,"token":"<64 hex digits>","op":"list","server":"linear"}
 //!   {"v":1,"token":"<64 hex digits>","op":"search","query":"open issues"}
 //!   {"v":1,"token":"<64 hex digits>","op":"help","tool":"mcp_linear_list_issues"}
+//!   {"v":1,"token":"<64 hex digits>","op":"hello"}
+//!   {"v":1,"token":"<64 hex digits>","op":"info"}
 //!
 //! and the bridge answers with one header line and the bytes it announces:
 //!
@@ -15,7 +18,9 @@
 //!
 //! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
 //! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
-//! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
+//! `reason` naming the refusal. The format is pure, with no I/O, so it is
+//! tested on bytes. One function here does I/O: `openLiveFile`, the open of
+//! the bridge's live file that the socket sweep and the client share.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("capability.zig");
@@ -24,6 +29,7 @@ const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const child_env = @import("../child_env/child_env.zig");
+const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,6 +50,27 @@ pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
     fmt_rt.print(&writer, "{s}/{s}", .{ dir, live_file }) catch return null;
     return writer.buffered();
+}
+
+/// Opens the live file `sub_path` in `dir` in one step, without following a
+/// link and without waiting, and keeps it only when it is a regular file with
+/// no other name. A FIFO that no process writes would make a plain open wait
+/// forever (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck), and a link or
+/// a second name would lead its reader to the lock of a file outside the
+/// folder (`HostileUntouched`). The kind and the links are read from the open
+/// file itself, so no swap of the name between a check and the open gets past
+/// them. A bridge's own live file has one name, from its create until its
+/// stop removes it.
+pub fn openLiveFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    var flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true };
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+    const fd = try io_mod.openat(dir.handle, sub_path, flags, 0);
+    const live: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer live.close(io);
+    const stat = try live.stat(io);
+    if (stat.kind != .file) return error.NotRegularFile;
+    if (stat.nlink != 1) return error.OtherNames;
+    return live;
 }
 
 /// The longest request line the bridge reads.
@@ -78,14 +105,31 @@ pub const Operation = union(enum) {
     list: []const u8,
     search: []const u8,
     help: []const u8,
+    /// The protocol, this fx's version, and the operations and limits of
+    /// the token (`mcp_call.ContextOp.hello`).
+    hello,
+    /// `hello`'s answer and the session and agent the token's command acts
+    /// for (`mcp_call.ContextOp.info`).
+    info,
 
-    /// The lookup this operation is, or null for a call.
+    /// The lookup this operation is, or null for a call or a context op.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
-            .call => null,
+            .call, .hello, .info => null,
             .list => |server| .{ .list = server },
             .search => |query| .{ .search = query },
             .help => |tool| .{ .help = tool },
+        };
+    }
+
+    /// The context request this operation is, or null: it asks about the
+    /// token's own session, and the bridge answers it at once
+    /// (`tests/tla/mcp_call/spec/McpCall.tla` ContextNeverWaits).
+    pub fn context(self: Operation) ?mcp_call.ContextOp {
+        return switch (self) {
+            .hello => .hello,
+            .info => .info,
+            .call, .list, .search, .help => null,
         };
     }
 
@@ -94,6 +138,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .call => |value| value.tool,
             .list, .search, .help => |text| text,
+            .hello, .info => "",
         };
     }
 };
@@ -134,6 +179,8 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .list => .{ .list = try nonEmptyString(object, "server") },
         .search => .{ .search = try nonEmptyString(object, "query") },
         .help => .{ .help = try nonEmptyString(object, "tool") },
+        .hello => .hello,
+        .info => .info,
     };
     return .{
         .version = @intCast(version.integer),
@@ -162,6 +209,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
         .list => |server| try writeField(writer, "server", server),
         .search => |query| try writeField(writer, "query", query),
         .help => |tool| try writeField(writer, "tool", tool),
+        .hello, .info => {},
     }
     try writer.writeAll("}\n");
 }
@@ -286,6 +334,29 @@ test "a request line round-trips, and a bad token parses as no token" {
     try std.testing.expect(forged.token == null);
 }
 
+test "hello and info round-trip with no fields, and are context requests, not lookups" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x02);
+    for ([_]Operation{ .hello, .info }, [_]mcp_call.ContextOp{ .hello, .info }) |operation, op| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, operation);
+        const line = out.written();
+        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"v\":1,\"token\":\"", &tokenHex(token), "\",\"op\":\"", @tagName(op), "\"}\n" }), line);
+        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        try std.testing.expectEqual(op, parsed.operation.context().?);
+        try std.testing.expect(parsed.operation.lookup() == null);
+    }
+    // Calls and lookups are not context requests.
+    for ([_]Operation{ .{ .list = "linear" }, .{ .call = .{ .tool = "t", .arguments_json = "{}" } } }) |operation| {
+        try std.testing.expect(operation.context() == null);
+    }
+    // A field a context request does not take is not read.
+    const extra = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"info\",\"tool\":\"x\"}");
+    try std.testing.expectEqual(mcp_call.ContextOp.info, extra.operation.context().?);
+}
+
 test "each lookup round-trips with its text, quotes included" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -398,6 +469,8 @@ test "fx mcp call's request and reply lines parse or are refused on fuzzed bytes
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"list\",\"server\":\"linear\"}",
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"search\",\"query\":\"open issues\"}",
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"help\",\"tool\":\"mcp_s_t\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"hello\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"info\"}",
             callLine(nestedArguments(128)),
             callLine(nestedArguments(300)),
             callLine(nestedArguments(129)),

@@ -23,13 +23,14 @@ import unittest
 import zipfile
 
 from scripts.tests.git_env import PlainGitModule
-from scripts.tests.workflow_text import comment_out, has_line, workflow_job, workflow_step
+from scripts.tests.workflow_text import comment_out, has_line, step_or_empty, step_start, workflow_job, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
 BASE_SCRIPT = REPO_ROOT / "scripts" / "sdk-package-size-base.sh"
 DIFF_BASE_SCRIPT = REPO_ROOT / "scripts" / "ci-diff-base.sh"
+CLEAN_GIT_SCRIPT = REPO_ROOT / "scripts" / "clean-git.sh"
 
 JOB = "sdk-package-guards"
 PERMISSIONS = ("contents: read", "actions: read", "pull-requests: read")
@@ -42,7 +43,7 @@ SIZES_FILE = "$RUNNER_TEMP/package-sizes.json"
 
 def permissions_block(job: str) -> str:
     """The lines under the job's `permissions:` key, or an empty string."""
-    found = re.search(r"(?m)^    permissions:[ \t]*(?:#.*)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
+    found = re.search(r"(?m)^    permissions:(?:[ \t]+(?:#.*)?)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
     return "" if found is None else found.group(1)
 
 
@@ -61,10 +62,10 @@ def problems(ci: str, dev_release: str) -> list[str]:
     if not set(PERMISSIONS) <= granted(permissions_block(gate)):
         found.append(f"dev-release.yml's gate must grant {', '.join(PERMISSIONS)}, or ci.yml cannot start")
 
-    if RULES_STEP not in job or not has_line(workflow_step(job, RULES_STEP), "run: node sdk/tests/test-package-size-rules.mjs"):
+    if not has_line(step_or_empty(job, RULES_STEP), "run: node sdk/tests/test-package-size-rules.mjs"):
         found.append("a step must run sdk/tests/test-package-size-rules.mjs")
 
-    base = workflow_step(job, BASE_STEP) if BASE_STEP in job else ""
+    base = step_or_empty(job, BASE_STEP)
     if not has_line(base, "if: github.event_name == 'pull_request' || github.event_name == 'merge_group'"):
         found.append("the base sizes must be looked up only on pull_request and merge_group")
     if not has_line(base, "GH_TOKEN: ${{ github.token }}"):
@@ -72,7 +73,7 @@ def problems(ci: str, dev_release: str) -> list[str]:
     if not has_line(base, 'run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"'):
         found.append("the base lookup must run scripts/sdk-package-size-base.sh")
 
-    check = workflow_step(job, CHECK_STEP) if CHECK_STEP in job else ""
+    check = step_or_empty(job, CHECK_STEP)
     if not has_line(check, "GH_TOKEN: ${{ github.token }}"):
         found.append("the size check needs GH_TOKEN to read the labels")
     if not has_line(check, "PR_NUMBER: ${{ github.event.pull_request.number }}"):
@@ -84,7 +85,7 @@ def problems(ci: str, dev_release: str) -> list[str]:
     if 'test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"' not in check:
         found.append("the size check must pass its arguments to test-package-size.mjs")
 
-    upload = workflow_step(job, UPLOAD_STEP) if UPLOAD_STEP in job else ""
+    upload = step_or_empty(job, UPLOAD_STEP)
     if not has_line(upload, "if: ${{ !cancelled() && github.event_name == 'push' }}"):
         found.append("the sizes must be uploaded only on push")
     if not has_line(upload, "uses: actions/upload-artifact@v4"):
@@ -95,7 +96,8 @@ def problems(ci: str, dev_release: str) -> list[str]:
         found.append("the artifact must hold the sizes the check wrote")
     if not has_line(upload, "retention-days: 30"):
         found.append("the artifact must be kept 30 days")
-    if UPLOAD_STEP in job and CHECK_STEP in job and job.index(UPLOAD_STEP) < job.index(CHECK_STEP):
+    upload_start, check_start = step_start(job, UPLOAD_STEP), step_start(job, CHECK_STEP)
+    if upload_start != -1 and check_start != -1 and upload_start < check_start:
         found.append("the sizes must be uploaded after the check writes them")
     return found
 
@@ -126,6 +128,42 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(line):
                 broken = self.ci.replace(job, comment_out(job, line))
                 self.assertNotEqual([], problems(broken, self.dev_release))
+
+    def test_a_permissions_header_with_a_glued_hash_has_no_block(self) -> None:
+        # The deep review of #6161: `permissions:#note` read its lines as the
+        # job's permissions, but YAML reads no such key there.
+        job = workflow_job(self.ci, JOB)
+        self.assertIn("    permissions:\n", job)
+        broken = self.ci.replace(job, job.replace("    permissions:\n", "    permissions:#note\n", 1))
+        self.assertEqual("", permissions_block(workflow_job(broken, JOB)))
+        self.assertNotEqual([], problems(broken, self.dev_release))
+        spaced = self.ci.replace(job, job.replace("    permissions:\n", "    permissions: # note\n", 1))
+        self.assertEqual([], problems(spaced, self.dev_release))
+
+    def test_a_deeper_copy_of_a_step_line_does_not_stand_for_a_renamed_step(self) -> None:
+        # The deep review of #5976: with the real step renamed, a deeper copy
+        # of its name line, as in a block scalar, made problems() raise.
+        job = workflow_job(self.ci, JOB)
+        for step in (RULES_STEP, BASE_STEP, CHECK_STEP, UPLOAD_STEP):
+            with self.subTest(step):
+                renamed = job.replace(step, "  " + step + step.replace("- name: ", "- name: Renamed ", 1), 1)
+                broken = self.ci.replace(job, renamed)
+                self.assertNotEqual(self.ci, broken)
+                self.assertNotEqual([], problems(broken, self.dev_release))
+
+    def test_a_deeper_copy_of_the_upload_line_does_not_move_the_upload(self) -> None:
+        job = workflow_job(self.ci, JOB)
+        early = job.replace(CHECK_STEP, "  " + UPLOAD_STEP + CHECK_STEP, 1)
+        broken = self.ci.replace(job, early)
+        self.assertNotEqual(self.ci, broken)
+        self.assertEqual([], problems(broken, self.dev_release))
+
+    def test_an_upload_before_the_check_is_caught(self) -> None:
+        job = workflow_job(self.ci, JOB)
+        upload = UPLOAD_STEP + workflow_step(job, UPLOAD_STEP)
+        moved = job.replace(upload, "", 1).replace(CHECK_STEP, upload + CHECK_STEP, 1)
+        broken = self.ci.replace(job, moved)
+        self.assertIn("the sizes must be uploaded after the check writes them", problems(broken, self.dev_release))
 
     def test_an_upload_on_every_event_is_caught(self) -> None:
         broken = self.ci.replace("if: ${{ !cancelled() && github.event_name == 'push' }}", "if: ${{ !cancelled() }}")
@@ -225,7 +263,7 @@ class BaseScriptTests(unittest.TestCase):
         self.assertEqual(self.base, git(self.checkout, "rev-parse", "HEAD^1"))
         scripts = self.checkout / "scripts"
         scripts.mkdir()
-        for script in (BASE_SCRIPT, DIFF_BASE_SCRIPT):
+        for script in (BASE_SCRIPT, DIFF_BASE_SCRIPT, CLEAN_GIT_SCRIPT):
             (scripts / script.name).write_bytes(script.read_bytes())
             (scripts / script.name).chmod(0o755)
         self.gh_dir = root / "gh"

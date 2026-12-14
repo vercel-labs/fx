@@ -35,7 +35,7 @@ pub const Name = enum {
     /// The words the activity row shows for this wait.
     pub fn words(name: Name) []const u8 {
         return switch (name) {
-            .starting_turn => "Starting",
+            .starting_turn => "Working",
             .reading_keychain => "Reading saved sign-in",
             .refreshing_sign_in => "Refreshing sign-in",
             .switching_provider => "Switching provider",
@@ -96,7 +96,7 @@ pub fn nextChangeMs(waits: []const ?Wait, now_ms: i64) ?i64 {
 }
 
 /// What a running turn waits for: its own start, from its begin until its
-/// first request goes out, and a wait that takes over the row for a while,
+/// first step begins, and a wait that takes over the row for a while,
 /// such as the model list, which callers on several threads can hold at
 /// once. Once the turn is cancelled, it shows no wait until the next turn
 /// begins. Its owner keeps it under one lock.
@@ -119,7 +119,8 @@ pub const TurnWait = struct {
         self.* = .{ .own = .{ .name = .starting_turn, .started_ms = now_ms }, .generation = self.generation +% 1 };
     }
 
-    /// The turn's first request goes out, so it no longer waits to start.
+    /// The turn's first step begins and says the turn works, so it no
+    /// longer waits to start.
     pub fn settle(self: *TurnWait) void {
         self.own = null;
     }
@@ -214,7 +215,7 @@ test "every wait has fixed words in sentence case" {
     try std.testing.expectEqualStrings("Checking Token Pass", Name.checking_token_pass.words());
     try std.testing.expectEqualStrings("Loading models", Name.loading_models.words());
     try std.testing.expectEqualStrings("Loading MCP config", Name.loading_mcp_config.words());
-    try std.testing.expectEqualStrings("Starting", Name.starting_turn.words());
+    try std.testing.expectEqualStrings("Working", Name.starting_turn.words());
     try std.testing.expectEqualStrings("Switching provider", Name.switching_provider.words());
     try std.testing.expectEqualStrings("Switching team", Name.switching_team.words());
 }

@@ -92,6 +92,8 @@ for (const [options, message] of [
   [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://localhost/chat" }, /gatewayChatUrl/],
   [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://127.0.0.1/chat" }, /gatewayChatUrl/],
   [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://[::1]/chat" }, /gatewayChatUrl/],
+  [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", googlePlan: true }, /googlePlan/],
+  [{ provider: "google", home: "/tmp", workspaceRoot: "/tmp", googlePlan: "yes" }, /googlePlan/],
 ]) {
   assert.throws(() => addon.createCore(options), message);
 }

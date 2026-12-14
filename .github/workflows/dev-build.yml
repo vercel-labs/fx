@@ -4,6 +4,12 @@ name: Dev build
 # artifacts. Dev Release calls it for main's head beside the dev gate, and
 # again for main's newest green commit only when the gate fails. Each call's
 # artifacts start with its prefix, so the publish job downloads one set.
+#
+# The Zig cache key holds the Zig version, the job, and the hash of the
+# commit's build files, and save-zig-cache saves it only on main and only when
+# main has no entry for that key. So neither call saves an entry per run: the
+# green commit's call saves at most once for build files that main's head
+# does not share.
 on:
   workflow_call:
     inputs:
@@ -48,14 +54,22 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
+          cache-key: dev-release-${{ matrix.name }}
 
       - name: Build dev binary
         env:
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Package
         run: |
@@ -83,12 +97,20 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
+          cache-key: dev-release-web
 
       - name: Build terminal WASM
         run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Package web artifacts
         run: |

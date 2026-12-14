@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const host = @import("host.zig");
 const native_secret_store = @import("native_secret_store.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
@@ -15,6 +16,7 @@ pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
     .copy_file_fn = copy_file_to_clipboard,
     .read_text_fn = read_clipboard_text,
+    .starts_child = clipboardCommand(builtin.target.os.tag) != null and clipboardReadCommand(builtin.target.os.tag) != null,
 };
 
 pub const secret_store = native_secret_store.provider;
@@ -276,6 +278,9 @@ const ClipboardReadResult = struct {
 
 // Both pipes are drained before the child is waited on: a child that fills a
 // pipe cannot exit until it is read, so waiting first would time out large text.
+// The text may be a key the person copied (`RULES.md` R4.8), so the buffers
+// grow through `secret.Wiping`: every block they give back is wiped first. The
+// caller frees `text` with `secret.zeroAndFree`.
 fn collect_clipboard_read_output(
     alloc: std.mem.Allocator,
     child: *std.process.Child,
@@ -284,7 +289,8 @@ fn collect_clipboard_read_output(
 ) !ClipboardReadOutput {
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
-    multi_reader.init(alloc, io_mod.getIo(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    var wiping: secret.Wiping = .init(alloc);
+    multi_reader.init(wiping.allocator(), io_mod.getIo(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer multi_reader.deinit();
 
     const stdout_reader = multi_reader.reader(0);
@@ -299,7 +305,7 @@ fn collect_clipboard_read_output(
     try multi_reader.checkAnyError();
 
     const text = try multi_reader.toOwnedSlice(0);
-    errdefer alloc.free(text);
+    errdefer secret.zeroAndFree(alloc, text);
     return .{ .text = text, .stderr = try multi_reader.toOwnedSlice(1) };
 }
 
@@ -322,7 +328,7 @@ fn run_clipboard_read(
 
     const output = try collect_clipboard_read_output(alloc, &child, deadline, max_stdout_bytes);
     errdefer {
-        alloc.free(output.text);
+        secret.zeroAndFree(alloc, output.text);
         alloc.free(output.stderr);
     }
     const term = try child_wait.waitWithDeadline(&child, deadline);
@@ -342,8 +348,9 @@ fn noTextTarget(term: std.process.Child.Term, stderr: []const u8) bool {
         std.mem.endsWith(u8, message, " not available");
 }
 
-/// Runs a read command. Returns the stdout bytes, owned by the caller, or null
-/// when the read worked but found no text. Every failed read is an error.
+/// Runs a read command. Returns the stdout bytes, owned by the caller, who
+/// frees them with `secret.zeroAndFree`, or null when the read worked but
+/// found no text. Every failed read is an error.
 fn runClipboardTextRead(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -361,16 +368,16 @@ fn runClipboardTextRead(
     };
     defer alloc.free(result.stderr);
     if (noTextTarget(result.term, result.stderr)) {
-        alloc.free(result.text);
+        secret.zeroAndFree(alloc, result.text);
         return null;
     }
     if (!copySucceeded(result.term)) {
-        alloc.free(result.text);
+        secret.zeroAndFree(alloc, result.text);
         logUnsuccessfulTerm("text read", result.term);
         return error.ReadFailed;
     }
     if (result.text.len == 0) {
-        alloc.free(result.text);
+        secret.zeroAndFree(alloc, result.text);
         return null;
     }
     return result.text;
@@ -471,6 +478,30 @@ test "native clipboard read returns stdout bytes unchanged" {
     )).?;
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("a\r\nb", text);
+}
+
+test "native clipboard read gives back no buffer that held the clipboard text, on success or failure" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // The text may be a key the person copied (`RULES.md` R4.8). It is long,
+    // so the reader's buffer grows while it reads.
+    const print_key = "printf 'sk-NATIVE-CLIPBOARD-6089'; head -c 16384 /dev/zero | tr '\\0' x";
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "sk-NATIVE-CLIPBOARD-6089" };
+        const text = (try runClipboardTextRead(scan.allocator(), &.{ "sh", "-c", print_key }, testReadDeadline(5000), max_clipboard_text_bytes)).?;
+        try std.testing.expect(std.mem.startsWith(u8, text, "sk-NATIVE-CLIPBOARD-6089"));
+        secret.zeroAndFree(scan.allocator(), text);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "sk-NATIVE-CLIPBOARD-6089" };
+        try std.testing.expectError(error.ReadFailed, runClipboardTextRead(
+            scan.allocator(),
+            &.{ "sh", "-c", print_key ++ "; exit 3" },
+            testReadDeadline(5000),
+            max_clipboard_text_bytes,
+        ));
+        try scan.expectWiped();
+    }
 }
 
 test "native clipboard read treats xclip's no-text message as an empty clipboard" {

@@ -66,9 +66,11 @@ fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions
 
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
-/// starts. Their stdin closes when the program exits. Safe from any thread.
+/// starts. Their stdin closes when the program exits. Each server gets one
+/// SIGTERM, however many of the exit's steps ask for it. Safe from any
+/// thread.
 pub fn signalAllForExit(io: std.Io) void {
-    everyone.exiting.store(true, .seq_cst);
+    if (everyone.exiting.swap(true, .seq_cst)) return;
     everyone.mutex.lockUncancelable(io);
     defer everyone.mutex.unlock(io);
     var it = everyone.list.first;

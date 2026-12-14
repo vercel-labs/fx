@@ -57,6 +57,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
             action: approval_decision.Action,
             max_len: ?usize,
         ) !edit_contract.ByteResult {
+            const shown_choice = agent.approval_prompt.decision.choice_index;
             const event = try applyDecisionAction(app, agent, action, max_len);
             switch (event) {
                 .none => return .ignored,
@@ -65,7 +66,13 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .decision => |decision| {
-                    try submitPermissionChoice(app, agent, decision);
+                    // A digit that picks and answers at once moves the choice
+                    // first; a yes the gate drops leaves the choice the
+                    // person saw.
+                    const picked = agent.approval_prompt.decision.choice_index;
+                    if (try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys) == .blocked) {
+                        agent.approval_prompt.decision.choice_index = shown_choice;
+                    }
                     return .consumed;
                 },
                 .limit_exceeded => return .limit_exceeded,
@@ -187,71 +194,101 @@ pub fn ApprovalRuntime(comptime App: type) type {
             requestActiveSurfaceFrame(app);
         }
 
-        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !bool {
-            if (!agent.approval_prompt.isActive()) return false;
-            try submitPermissionChoice(app, agent, decision);
-            return true;
+        pub const ExternalOutcome = enum { applied, not_shown, no_active_approval };
+
+        /// An answer from the control channel, whose caller already proved
+        /// what its controller saw: the signed wait it answers matches the
+        /// open approval (`approvalMismatch`). A command needs no TUI frame on
+        /// top of that; a file still needs one, as before.
+        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !ExternalOutcome {
+            if (!agent.approval_prompt.isActive()) return .no_active_approval;
+            // An answer from another surface names its decision, not a key:
+            // the choice it grants is the one whose label must have shown.
+            const shown = agent.approval_prompt.decision.choice_index;
+            const picked: u8 = switch (decision) {
+                .once => 0,
+                .always => 1,
+                else => shown,
+            };
+            return switch (try submitPermissionChoice(app, agent, decision, shown, picked, .signed_wait)) {
+                .submitted => .applied,
+                .blocked => .not_shown,
+            };
         }
 
-        fn submitPermissionChoice(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !void {
+        /// Where an answer came from, which says what proves the person saw
+        /// the approval: a TUI frame for keys, the matched signed wait for the
+        /// control channel.
+        const AnswerSource = enum { keys, signed_wait };
+
+        const ChoiceOutcome = enum { submitted, blocked };
+
+        /// Whether a committed frame showed `approval` the way a yes needs,
+        /// for a command and a file alike. An App with no terminal has no
+        /// frame of its own; there only a file's footer rows can show it.
+        fn approvalShownForAffirmative(app: *App, shown: approval_prompt.Projection, shown_choice: u8, picked_choice: u8) bool {
+            var approval = shown;
+            approval.choice_index = picked_choice;
+            if (comptime @hasField(App, "terminal")) {
+                return approval_screen.approvalAffirmativeReadyFrom(&app.shell, approval, shown_choice, &app.approval_screen);
+            }
+            if (approval.request.file == null) return false;
+            return approval_ui.fileApprovalAffirmativeReady(&app.shell, approval);
+        }
+
+        fn traceBlockedAnswer(request_id: u64, decision: ToolPermissionDecision, reason: []const u8) void {
             debug_trace.logf(
                 "permission",
-                "approval response submitted request_id={d} decision={s}",
-                .{ agent.approval_prompt.request.?.id, @tagName(decision) },
+                "approval_answer_blocked request_id={d} decision={s} reason={s}",
+                .{ request_id, @tagName(decision), reason },
             );
-            if (agent.approval_prompt.rule_management != null) {
-                try submitRuleManagementChoice(app, agent, decision);
-                return;
-            }
+        }
+
+        /// `shown_choice` is the choice the prompt held when the answer came;
+        /// `picked_choice` is the choice the answer grants.
+        fn submitPermissionChoice(
+            app: *App,
+            agent: *AppAgent,
+            decision: ToolPermissionDecision,
+            shown_choice: u8,
+            picked_choice: u8,
+            source: AnswerSource,
+        ) !ChoiceOutcome {
+            const request_id = agent.approval_prompt.request.?.id;
+            const file_request = agent.approval_prompt.request.?.file != null;
+            // An answer that grants needs the approval on screen, a saved
+            // permission change's confirmation included; No, Esc, and Ctrl+C
+            // go in the safe direction at any time.
             var affirmative_claimed = false;
-            if (decision != .deny and
-                agent.approval_prompt.request.?.file != null)
-            {
+            const needs_frame = source == .keys or file_request;
+            if (needs_frame and (decision == .once or decision == .always)) {
                 admitPendingApprovalResize(app);
-                const approval = agent.approval_prompt.projection().?;
-                const ready = if (comptime @hasField(App, "terminal"))
-                    approval_screen.fileApprovalAffirmativeReady(
-                        &app.shell,
-                        approval,
-                        &app.approval_screen,
-                    )
-                else
-                    approval_ui.fileApprovalAffirmativeReady(
-                        &app.shell,
-                        approval,
-                    );
-                if (!ready) {
+                if (!approvalShownForAffirmative(app, agent.approval_prompt.projection().?, shown_choice, picked_choice)) {
                     requestActiveSurfaceFrame(app);
-                    debug_trace.logf(
-                        "permission",
-                        "file_approval_confirmation_blocked request_id={d} decision={s}",
-                        .{
-                            agent.approval_prompt.request.?.id,
-                            @tagName(decision),
-                        },
-                    );
-                    return;
+                    traceBlockedAnswer(request_id, decision, "not_shown");
+                    return .blocked;
                 }
                 if (comptime @hasDecl(App, "beforeApprovalAffirmativeClaim")) {
                     app.beforeApprovalAffirmativeClaim();
                 }
                 if (!claimApprovalAffirmative(app)) {
-                    debug_trace.logf(
-                        "permission",
-                        "file_approval_confirmation_blocked request_id={d} decision={s} reason=resize_interlock",
-                        .{
-                            agent.approval_prompt.request.?.id,
-                            @tagName(decision),
-                        },
-                    );
-                    return;
+                    traceBlockedAnswer(request_id, decision, "resize_interlock");
+                    return .blocked;
                 }
                 affirmative_claimed = true;
             }
             defer if (affirmative_claimed) {
                 releaseApprovalAffirmative(app);
             };
-            const request_id = agent.approval_prompt.request.?.id;
+            debug_trace.logf(
+                "permission",
+                "approval response submitted request_id={d} decision={s}",
+                .{ request_id, @tagName(decision) },
+            );
+            if (agent.approval_prompt.rule_management != null) {
+                try submitRuleManagementChoice(app, agent, decision);
+                return .submitted;
+            }
             var response = try agent.approval_prompt.decision.materializeResponse(
                 app.alloc,
                 decision,
@@ -285,6 +322,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 },
                 .stale, .no_pending => {},
             }
+            return .submitted;
         }
 
         fn submitRuleManagementChoice(
@@ -444,7 +482,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
             self.agent().approval_prompt.deinit(self.alloc);
         }
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -467,10 +505,12 @@ test "approval wheel keeps scrolling a committed command review after review syn
         .request_id = request.id,
         .rows = app.shell.layout.rows,
         .cols = app.shell.layout.cols,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = false,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
 
     try std.testing.expect(!app.agent().approval_prompt.adoptReview(alloc, null, null, null));

@@ -144,6 +144,14 @@ pub const UserSettingsPatch = struct {
     experimental_monitor: ?bool = null,
     /// `experimental.mods`, the secret switch in `experiments.zig`.
     experimental_mods: ?bool = null,
+    /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
+    experimental_inline_tool_images: ?bool = null,
+    /// `experimental.child_cooperation`, the secret switch in `experiments.zig`.
+    experimental_child_cooperation: ?bool = null,
+    /// `experimental.remove_env_secrets`, the secret switch in `experiments.zig`.
+    experimental_remove_env_secrets: ?bool = null,
+    /// `experimental.provider_usage`, the secret switch in `experiments.zig`.
+    experimental_provider_usage: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -194,6 +202,10 @@ pub const UserSettingsPatch = struct {
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
             self.experimental_mods == null and
+            self.experimental_inline_tool_images == null and
+            self.experimental_child_cooperation == null and
+            self.experimental_remove_env_secrets == null and
+            self.experimental_provider_usage == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -414,6 +426,10 @@ pub const Tightened = struct {
     }
 };
 
+/// The path a failed save could not use: fx's folder, the lock that keeps two saves apart, or the settings file. A
+/// failure to write the temporary file that replaces the settings file counts as the settings file.
+pub const SavePath = enum { folder, lock, file };
+
 pub const Store = struct {
     durable_home: ?io_mod.VerifiedDir,
     display_root: []u8,
@@ -428,6 +444,8 @@ pub const Store = struct {
     fail_parent_sync_after_rename: bool = false,
     fail_migration_snapshot: bool = false,
     last_failure_cleanup: LegacyCleanup = .{},
+    /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
+    last_failed_path: SavePath = .file,
 
     fn initReadOnlyAbsent(alloc: Allocator, home_path: []const u8) !Store {
         return .{
@@ -582,6 +600,7 @@ pub const Store = struct {
     ) !CommitOutcome {
         self.last_failure_cleanup.deinit(alloc);
         self.last_failure_cleanup = .{};
+        self.last_failed_path = .file;
         const operation = mutation.operation();
         const mutation_mode = mutation.mutationMode();
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
@@ -612,10 +631,13 @@ pub const Store = struct {
             return .unchanged;
         }
 
-        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
-            error.LockBusy => return error.SettingsLockBusy,
-            error.LockUnsupported => return error.SettingsLockUnsupported,
-            else => return err,
+        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, profile_paths.settings_lock_file_name, lock_deadline_ms) catch |err| {
+            self.last_failed_path = .lock;
+            return switch (err) {
+                error.LockBusy => error.SettingsLockBusy,
+                error.LockUnsupported => error.SettingsLockUnsupported,
+                else => err,
+            };
         };
         defer lock.release();
 
@@ -666,7 +688,10 @@ pub const Store = struct {
                 alloc,
                 application.migration_fields,
                 existing,
-            ) catch return error.SettingsMigrationSnapshotFailed;
+            ) catch {
+                self.last_failed_path = .folder;
+                return error.SettingsMigrationSnapshotFailed;
+            };
             var recovery_paths_owned = recovery_paths.len > 0;
             defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
 
@@ -747,6 +772,10 @@ pub const Store = struct {
             } };
         }
         return error.SettingsConcurrentModification;
+    }
+
+    pub fn failedPath(self: *const Store) SavePath {
+        return self.last_failed_path;
     }
 
     pub fn takeFailureCleanup(self: *Store) LegacyCleanup {
@@ -876,7 +905,7 @@ pub const Store = struct {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
-        return .{ .bytes = try io_mod.readFileToEnd(alloc, &file, max_settings_bytes + 1) };
+        return .{ .bytes = try io_mod.readFileToEndPassingCancel(alloc, &file, max_settings_bytes + 1) };
     }
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
@@ -1495,6 +1524,10 @@ fn applyUserPatchToRoot(
 
     for ([_]struct { name: []const u8, enabled: ?bool }{
         .{ .name = "mods", .enabled = patch.experimental_mods },
+        .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
+        .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
+        .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
+        .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
     }) |secret| {
         const enabled = secret.enabled orelse continue;
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {
@@ -2406,6 +2439,16 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         },
         .number_string => |number| try writer.writeAll(number),
     }
+}
+
+test "the settings writer keeps an explicit zero step limit, a result cap, and a tool choice" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}", .{});
+    defer parsed.deinit();
+
+    const json = try serializeJson(alloc, parsed.value);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}\n", json);
 }
 
 fn validateCandidate(

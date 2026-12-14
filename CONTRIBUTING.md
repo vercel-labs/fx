@@ -84,15 +84,16 @@ Zig unit tests sit in `test` blocks inside the source file they cover, and `zig 
 
 ### Add an end-to-end test file
 
-Every root `tests/e2e/*.test.ts` file needs an entry in the first three files below, and in the last two only when it branches on the platform. CI fails when a required entry is missing or stale:
+Every root `tests/e2e/*.test.ts` file needs an entry in the first three files below, a PGSO weight when the corpus trains or verifies it, and an entry in the last two only when it branches on the platform. CI fails when a required entry is missing or stale:
 
 | File | Entry |
 | --- | --- |
 | `scripts/pgso/corpus.json` | Exactly one classification: training, verification-only, or intentional exclusion |
 | `scripts/pgso/tests/test_corpus.py` | The same file in the matching training, verification, or exclusion list, in `corpus.json` order |
 | `tests/e2e/ci-shard-weights.json` | A weight that balances the eight CI shards: the file's run time on CI in seconds |
+| `scripts/pgso/shard-weights.json` | Needed only for a training or verification scenario: its run time in a PGSO shard in seconds, under `scenarios`. Until a PGSO run measures it, use its weight in `ci-shard-weights.json` |
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
-| `tests/e2e/macos-shard-weights.json` | Needed only for a file listed in `macos-platform-tests.json`: the file's macOS run time on CI in seconds, which balances the three macOS shards; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
+| `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the three pull request macOS shards, for the files in `macos-platform-tests.json`, and the six shards of the scheduled full macOS run (`.github/workflows/macos-e2e.yml`), for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
 The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 
@@ -120,7 +121,10 @@ A fuzz test is a `test` block that calls `std.testing.fuzz`. `tests/fuzz/targets
 ```bash
 zig build fuzz -Dfuzz-target=sse_framing               # replay the saved inputs
 zig build fuzz -Dfuzz-target=sse_framing --fuzz=200K   # try 200,000 new inputs
+zig build fuzz -Dfuzz-target=sse_framing -Dfuzz-extra-input=/tmp/input   # and one more input
 ```
+
+`-Dfuzz-extra-input` replays one file from outside `tests/fuzz/corpus/` as one more saved input of the target, so you can try an input without saving it. The nightly run confirms each failing input this way.
 
 When the search finds a failure, Zig 0.17 prints `error: test '...'` but still exits with status 0, so read the output. Without a limit, `--fuzz` runs until you stop it and opens Zig's web interface.
 
@@ -217,7 +221,7 @@ These five checks must pass before a pull request merges:
 | Check | What it runs |
 | --- | --- |
 | `Build & Test` | Formatting, the PGSO corpus, the public-surface, compactor-boundary, and indexer-boundary checks, the ReleaseSafe unit tests, the TLA+ model checks and drivers that run on every pull request, and the SDK package jobs, including the libfx durable-session model check when the change needs it |
-| `E2E (deterministic)` | Every end-to-end file, split across eight weighted shards, plus the MCP conformance baseline |
+| `E2E (deterministic)` | Every end-to-end file, split across twelve weighted shards, plus the MCP conformance baseline |
 | `Shellcheck` | `bash -n` and `shellcheck` on the scripts listed in the job, such as `benchmarks/startup.sh` and `scripts/detect-macos-need.sh` |
 | `Startup Latency` | The benchmarked CLI commands on a ReleaseSafe build, each held to 2 ms, plus the interactive performance test in `tests/e2e/tui-performance.test.ts` |
 | `macOS arm64` | The macOS checks when the change needs them, and otherwise a pass without starting a macOS runner |
@@ -226,12 +230,14 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 
 `scripts/detect-macos-need.sh` decides whether a change needs macOS. It runs the macOS checks when the change touches:
 
-- A Zig file with a macOS, BSD, or Linux code path
-- `build.zig`
+- A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
+- `build.zig` or `build.zig.zon`
 - The macOS signing script
 - The native SDK addon
 - An end-to-end file listed in `tests/e2e/macos-platform-tests.json`
 - A shared end-to-end helper that reads the platform
+- A TLA+ driver that only macOS runs, one that `.github/workflows/macos.yml` names, or a local file it imports or a model it checks
+- The macOS checks themselves: `.github/workflows/macos.yml`, `scripts/detect-macos-need.sh`, and the scripts and E2E runner files they use, such as `scripts/ci-diff-base.sh`, `scripts/download-tla2tools.sh`, and `tests/e2e/ci-run-files.sh`
 
 When the detector can't read the change, the `macOS arm64` check fails instead of passing.
 
@@ -250,7 +256,7 @@ The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP
 - `src/mcp/`, `src/core/mcp_host/`, `src/core/mcp/`, or `src/core/tool_bridge/`
 - The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, or their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`
 - The shared TLC code in `tests/tla/lib/`, which the MCP driver's bridge runs
-- The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, `tests/e2e/render-lab/tape.ts`, `tests/e2e/mcp-rules-paths.ts`, and `tests/e2e/conditional-guidance-oracle.ts`
+- The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, `tests/e2e/render-lab/tape.ts`, `tests/e2e/mcp-rules-paths.ts` and the `tests/e2e/fx-spawn.ts` it imports, and `tests/e2e/conditional-guidance-oracle.ts`
 - `src/core/app/app_mcp_runtime.zig`, `src/builtins/mcp.zig`, `src/core/hosts/native_keychain.zig`, or `src/core/shared/net_connect.zig`, which the host models check
 
 The `TLA+ transcript window model` job takes about 4 minutes and runs its checks when the change touches:
@@ -260,11 +266,11 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 - The driver code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/drivers/graph.mjs`
 - The helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, and `tests/evals/eval-helpers.ts`
 
-The `TLA+ subagent and session-write models` job takes a few minutes and runs its checks when the change touches:
+The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel, take 10 to 14 minutes, and run their checks when the change touches:
 
-- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, or `src/core/agent/runtime/parallel_execution.zig`
-- The models in `tests/tla/subagent/`, the session-write and live sessions models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`
-- The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/fixtures/mcp-modern-http.ts`
+- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/session_manager/log.zig`, or `src/core/session_manager/storage.zig`
+- The models in `tests/tla/subagent/` and `tests/tla/turn_cancel/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
+- The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`
 
 The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:
 
@@ -276,9 +282,9 @@ The `TLA+ ACP models and drivers` job takes about 5 minutes and runs its checks 
 
 - `src/acp/`
 - The models in `tests/tla/acp/` or their drivers in `tests/tla/drivers/acp/`
-- The code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/lib/`, or the helpers they load: the fake Gateway in `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, and `tests/evals/eval-helpers.ts`
+- The code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/lib/`, or the helpers they load: the fake Gateway in `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and the saved-session helpers in `tests/e2e/saved-sessions.ts`
 
-All six run when the change touches `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
+All six run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
 
 Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark when the shell tool or the command runner changes. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
 

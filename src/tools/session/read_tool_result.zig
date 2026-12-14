@@ -9,6 +9,7 @@ const model_context_encoding = @import("../../core/shared/model_context_encoding
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const compactor = @import("../../core/compactor/compactor.zig");
 const read_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
@@ -46,14 +47,20 @@ pub const Input = struct {
     }
 };
 
+/// The fields read_tool_result takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" };
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_tool_result" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
+    if (try besideRequestFailure(ctx.allocator, parsed.value.object)) |failure| return .{ .failure = failure };
     // The row reads the request the same way (read_tool_result_presentation.zig).
     const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse {
         return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"request\" must be an object") };
     };
+    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     if (args.get("search")) |value| {
         // search reads saved history and ignores a handle, so a call that
         // sends both meant to look inside the handle's output.
@@ -97,6 +104,19 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     if (query) |value| input.selector = .{ .query = try ctx.allocator.dupe(u8, value) };
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
+}
+
+/// A call that wraps its fields in `request` sends nothing beside it, since
+/// unwrapping reads only `request`. Returns the refusal, owned by the caller,
+/// or null when the call has no wrapper or nothing beside it.
+fn besideRequestFailure(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    const request = args.get("request") orelse return null;
+    if (request == .null) return null;
+    const name = tool_args.firstUnknownField(args, &.{"request"}) orelse return null;
+    return try alloc.print(
+        "read_tool_result has no field {f} beside \"request\"; its fields are {s}, all inside \"request\" or all without it",
+        .{ std.json.fmt(name, .{}), comptime tool_args.fieldList(&fields) },
+    );
 }
 
 fn decodeSearch(alloc: Allocator, value: std.json.Value) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
@@ -168,9 +188,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             .failure = try ctx.allocator.dupe(u8, "Nothing is saved: this session has no tool-result store."),
         };
         const queries: []const []const u8 = input.selector.search;
-        const output = compactor.search(ctx.allocator, result_store.compactorStore(capability), queries) catch |err| return .{
-            .failure = try fmt_rt.allocPrint(ctx.allocator, "Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
-        };
+        const output = compactor.search(ctx.allocator, result_store.compactorStore(capability), queries) catch |err| return tool_result_errors.failureForError(
+            ctx,
+            try fmt_rt.allocPrint(ctx.allocator, "Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
+            err,
+        );
         return .{ .success = output };
     }
     if (result_store.isImageHandle(input.handle)) {
@@ -295,14 +317,14 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
 
 fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u8, err: anyerror) !tool_dispatch.ToolResult {
     const safe_handle = model_context_encoding.scalar(handle);
-    if (err == error.ResultHandleNotFound) {
-        return tool_dispatch.failureWithScalar(
-            ctx,
+    const model_text = if (err == error.ResultHandleNotFound)
+        try ctx.allocator.print(
             "read_tool_result failed for handle {f}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
             .{safe_handle},
-        );
-    }
-    return tool_dispatch.failureWithScalar(ctx, "read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+        )
+    else
+        try ctx.allocator.print("read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+    return tool_result_errors.failureForError(ctx, model_text, err);
 }
 
 fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
@@ -322,7 +344,8 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 pub const presentation = read_result_presentation.presentation;
 
 test "read_tool_result decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"handle\":\"result-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"handle\":\"result-1\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -432,6 +455,36 @@ test "read_tool_result decodes nested model requests" {
         .range => return error.TestUnexpectedDecodeFailure,
         .search => return error.TestUnexpectedDecodeFailure,
     }
+}
+
+test "read_tool_result refuses a field beside its request wrapper, even one it takes inside" {
+    const fields_text = "its fields are handle, query, start_byte, byte_count, search, all inside \"request\" or all without it";
+    try expectDecodeFailure(
+        "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":10}",
+        "read_tool_result has no field \"byte_cout\" beside \"request\"; " ++ fields_text,
+    );
+    try expectDecodeFailure(
+        "{\"query\":\"x\",\"request\":{\"handle\":\"T1\"}}",
+        "read_tool_result has no field \"query\" beside \"request\"; " ++ fields_text,
+    );
+    try expectDecodeFailure(
+        "{\"request\":\"{\\\"handle\\\":\\\"T1\\\"}\",\"a\\u001b[2J\":1}",
+        "read_tool_result has no field \"a\\u001b[2J\" beside \"request\"; " ++ fields_text,
+    );
+    // A null request is refused for what it is, not for the fields beside it.
+    try expectDecodeFailure("{\"request\":null,\"handle\":\"T1\"}", request_refusal);
+
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":null}");
+    const input = switch (decoded) {
+        .input => |value| value,
+        .failure => |failure| {
+            alloc.free(failure);
+            return error.TestUnexpectedDecodeFailure;
+        },
+    };
+    defer input.deinit(alloc);
+    try std.testing.expectEqualStrings("T1", input.as(Input).handle);
 }
 
 const request_refusal = "read_tool_result field \"request\" must be an object";
@@ -822,7 +875,7 @@ test "large web_search result is previewed and available through read_tool_resul
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(alloc);
     try output.appendSlice(alloc, "search preview\nneedle from full search result\n");
-    try output.appendNTimes(alloc, 'x', result_store.large_result_threshold_bytes + 64);
+    try output.appendNTimes(alloc, 'x', 64 * 1024 + 64);
 
     const prepared = try result_store.prepare(alloc, dir, "call_search", "web_search", output.items.len, output.items, 1024);
     defer alloc.free(@constCast(prepared.model_output));

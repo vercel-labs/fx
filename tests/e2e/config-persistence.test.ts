@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readStatusPanel } from "./info-panel";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -423,18 +424,18 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("Enter");
         await session.waitForText("» Switched to anthropic/claude-opus-4.7", TIMEOUT);
         await session.sendText("/fast");
-        await session.waitForText("» fast: on", TIMEOUT);
+        await session.waitForText("fast: on", TIMEOUT);
         await session.sendText("/fast off");
-        await session.waitForText("» fast: off", TIMEOUT);
+        await session.waitForText("fast: off", TIMEOUT);
         await session.sendText("/fast on");
         await session.sendText("/fast sometimes");
         await session.waitForText("usage: /fast [on|off]", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("» statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.sendText("/statusline session");
-        await session.waitForText("» statusline: session:", TIMEOUT);
+        await session.waitForText("statusline: session:", TIMEOUT);
         await session.sendText("/statusline workspace");
-        await session.waitForText("» statusline: workspace:", TIMEOUT);
+        await session.waitForText("statusline: workspace:", TIMEOUT);
         await disablePromptHistory(session, join(home, ".fx", "settings.json"));
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -709,7 +710,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("C-u");
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("» statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
         await session.waitForStableComposer(TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
@@ -1532,7 +1533,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("» statusline: context: on", TIMEOUT);
+        await session.waitForText("statusline: context: on", TIMEOUT);
         await session.sendLiteral("/model new-reasoning");
         await session.waitForText("provider/new-reasoning-model", TIMEOUT);
         await session.sendKeys("Enter");
@@ -1623,6 +1624,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     "settings persistence remains available when session storage is unavailable",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-config-first-write-"));
+      let gateway: ReturnType<typeof startFakeGateway> | null = null;
       try {
         const home = join(root, "home");
         const workspace = join(root, "workspace");
@@ -1634,31 +1636,41 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         mkdirSync(workspace);
         const workspaceRoot = realpathSync(workspace);
 
+        // A local gateway, so the public catalog and its saved copy come from it and not from the network.
+        gateway = startFakeGateway([]);
         session = await TmuxSession.create({
           cwd: workspaceRoot,
           env: {
             ...NO_AUTH,
             HOME: home,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
           },
           stderrPath,
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
-        await session.waitForText("» statusline: context:", TIMEOUT);
+        await session.waitForText("statusline: context:", TIMEOUT);
+        const copies = join(home, ".fx", "model-catalog");
+        const copySaved = await waitForCondition(() => existsSync(copies) && readdirSync(copies).some((name) => name.endsWith(".json")), TIMEOUT);
+        expect(copySaved).toBe(true);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
 
-        expect(tree(home)).toEqual([
+        expect(tree(home).map((path) => path.replace(/^\.fx\/model-catalog\/[0-9a-f]{64}\.json$/, ".fx/model-catalog/<sha256>.json"))).toEqual([
           ".fx",
           ".fx/diagnostics",
           ".fx/diagnostics/last-shutdown.json",
           ".fx/history.jsonl",
           ".fx/history.lock",
+          ".fx/model-catalog",
+          ".fx/model-catalog/<sha256>.json",
           ".fx/sessions",
           ".fx/settings.json",
           ".fx/settings.lock",
         ]);
+        expect(statSync(copies).mode & 0o777).toBe(0o700);
+        for (const name of readdirSync(copies)) expect(statSync(join(copies, name)).mode & 0o777).toBe(0o600);
         expect(statSync(join(home, ".fx")).mode & 0o777).toBe(0o700);
         expect(statSync(join(home, ".fx", "diagnostics")).mode & 0o777).toBe(0o700);
         expect(statSync(join(home, ".fx", "diagnostics", "last-shutdown.json")).mode & 0o777).toBe(0o600);
@@ -1668,6 +1680,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(statSync(join(home, ".fx", "settings.lock")).mode & 0o777).toBe(0o600);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
+        gateway?.stop();
         rmSync(root, { recursive: true, force: true });
       }
     },
@@ -1769,10 +1782,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         writeFileSync(settingsPath, JSON.stringify({ sandbox_team: "bad team", sandbox_project: "bad/proj" }) + "\n", { mode: 0o600 });
         const badTeamGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
         expect([badTeamGet.code, badTeamGet.stdout]).toEqual([1, ""]);
-        expect(badTeamGet.stderr).toContain("malformed_settings");
+        expect(badTeamGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
         const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
         expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
-        expect(badProjGet.stderr).toContain("malformed_settings");
+        expect(badProjGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -1797,7 +1810,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(malformedStatus.code).toBe(0);
-      expect(malformedStatus.stderr).toContain("malformed_settings");
+      expect(malformedStatus.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
       expect(readFileSync(settingsPath, "utf8")).toBe(malformed);
 
       const malformedStatusLine = "{\"status_line\":{\"context\":1}}\n";
@@ -1807,7 +1820,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(malformedStatusLineStatus.code).toBe(0);
-      expect(malformedStatusLineStatus.stderr).toContain("malformed_settings");
+      expect(malformedStatusLineStatus.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
       expect(readFileSync(settingsPath, "utf8")).toBe(malformedStatusLine);
 
       const inertOutputSettings =
@@ -1856,7 +1869,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       });
       expect(oversizedDoctor.code).toBe(1);
       expect(failedDoctorChecks(oversizedDoctor.stdout)).toEqual(["config", "auth"]);
-      expect(oversizedDoctor.stdout).toContain("settings_too_large");
+      expect(oversizedDoctor.stdout).toContain("~/.fx/settings.json is ignored: it is too large to read");
+      expect(oversizedDoctor.stdout).not.toContain("settings_too_large");
       expect(readFileSync(settingsPath, "utf8")).toBe(oversized);
 
       const external = join(root, "external-settings.json");
@@ -1868,7 +1882,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(unsafeStatus.code).toBe(0);
-      expect(unsafeStatus.stderr).toContain("durable_path_unsafe");
+      expect(unsafeStatus.stderr).toContain("~/.fx/settings.json is ignored: it is not a regular file");
       expect(readFileSync(external, "utf8")).toBe("{\"model\":\"external\"}\n");
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -1920,8 +1934,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
           secondSession.sendText("/statusline context"),
         ]);
         await Promise.all([
-          session.waitForText("» statusline: session:", TIMEOUT),
-          secondSession.waitForText("» statusline: context:", TIMEOUT),
+          session.waitForText("statusline: session:", TIMEOUT),
+          secondSession.waitForText("statusline: context:", TIMEOUT),
         ]);
         await Promise.all([
           session.sendText("/quit"),

@@ -35,6 +35,7 @@ const text_scalar = @import("text_scalar.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const ImageBlocks = kill_ring.ImageBlocks;
 
 /// A model picker that borrows the composer as its query box: Ctrl+P, whose
@@ -45,6 +46,10 @@ const ImageBlocks = kill_ring.ImageBlocks;
 /// the same way for its `/provider google api-key` line
 /// (`provider_picker_runtime.openGoogleApiKeyPrompt`).
 pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
+
+/// The footer panels a typed command opens in the composer's place:
+/// `/statusline`, the info panel, and `/workspace`.
+pub const CompactCommandMenu = enum { statusline, info_panel, workspace };
 
 /// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {
@@ -65,6 +70,8 @@ pub const Runtime = struct {
     workspace_menu: workspace_menu.State = .{},
     composer_history: composer_history.State = .{},
     paste: paste_framing.State = .{},
+    /// What a stalled paste still sends, which fx drops (`paste_framing.LateRest`).
+    late_paste: paste_framing.LateRest = .{},
     entities: registered_entities.State = .{},
     text_scalar: text_scalar.State = .{},
     gestures: gesture_state.State = .{},
@@ -92,6 +99,19 @@ pub const Runtime = struct {
     /// them keeps, and borrows the composer as its query box
     /// (`setDraftAsideForQueryMenu`).
     query_menu_draft: ?composer_stash.State = null,
+    /// Set when one of the menus above gives the person's draft back
+    /// (`giveBack`), until the app takes it to make the `$` list follow that
+    /// draft as if it were typed (`app_input_runtime.syncSkillListToGivenBackDraft`).
+    draft_given_back: bool = false,
+
+    /// The compact command menu that shows, if any. Each draws in the
+    /// composer's place and takes no text.
+    pub fn activeCompactCommandMenu(self: *const Runtime) ?CompactCommandMenu {
+        if (self.statusline_menu.active) return .statusline;
+        if (self.info_panel.active) return .info_panel;
+        if (self.workspace_menu.active) return .workspace;
+        return null;
+    }
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -105,6 +125,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         input_reset.resetPendingTextScalarWithTrace(&self.text_scalar, "shutdown");
         self.paste.deinit(alloc);
+        if (self.late_paste.active()) _ = self.late_paste.end(.shutdown);
         self.info_panel.close();
         self.effort_menu.close(alloc);
         self.usage_menu.close();
@@ -147,7 +168,7 @@ pub const Runtime = struct {
         self.inputResetState().clearCurrent(alloc);
         pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
         if (self.help_menu_draft) |*draft| {
-            draft.restore(alloc, self.composerStashView());
+            self.giveBack(alloc, draft);
             self.help_menu_draft = null;
         }
         return true;
@@ -186,7 +207,7 @@ pub const Runtime = struct {
         self.inputResetState().clearCurrent(alloc);
         pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
         if (self.effort_menu_draft) |*draft| {
-            draft.restore(alloc, self.composerStashView());
+            self.giveBack(alloc, draft);
             self.effort_menu_draft = null;
         }
         return true;
@@ -206,14 +227,6 @@ pub const Runtime = struct {
         return set_aside.picker;
     }
 
-    /// As `giveBackModelPickerDraft`, only when `picker` set the draft aside:
-    /// the end of one picker's choice never gives back a draft a newer
-    /// picker set aside, which would land in that picker's query box.
-    pub fn giveBackModelPickerDraftOf(self: *Runtime, alloc: Allocator, picker: ModelPicker) bool {
-        if (self.modelPickerHoldingDraft() != picker) return false;
-        return self.giveBackModelPickerDraft(alloc);
-    }
-
     /// Gives the set-aside draft back verbatim, text, cursor and selection,
     /// and drops whatever the picker left in the composer. False when no
     /// draft waits.
@@ -221,7 +234,7 @@ pub const Runtime = struct {
         var set_aside = self.model_picker_draft orelse return false;
         self.model_picker_draft = null;
         self.inputResetState().clearCurrent(alloc);
-        set_aside.draft.restore(alloc, self.composerStashView());
+        self.giveBack(alloc, &set_aside.draft);
         return true;
     }
 
@@ -239,7 +252,7 @@ pub const Runtime = struct {
         var draft = self.query_menu_draft orelse return false;
         self.query_menu_draft = null;
         self.inputResetState().clearCurrent(alloc);
-        draft.restore(alloc, self.composerStashView());
+        self.giveBack(alloc, &draft);
         return true;
     }
 
@@ -259,7 +272,7 @@ pub const Runtime = struct {
     pub fn restoreUsageDraft(self: *Runtime, alloc: Allocator) bool {
         var draft = self.usage_draft orelse return false;
         self.usage_draft = null;
-        draft.restore(alloc, self.composerStashView());
+        self.giveBack(alloc, &draft);
         return true;
     }
 
@@ -276,10 +289,23 @@ pub const Runtime = struct {
         self.inputResetState().clearCurrent(alloc);
         pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
         if (self.usage_draft) |*draft| {
-            draft.restore(alloc, self.composerStashView());
+            self.giveBack(alloc, draft);
             self.usage_draft = null;
         }
         return true;
+    }
+
+    /// Moves a draft a menu set aside back into the composer, and records
+    /// that it came back. Every menu above gives its draft back here.
+    fn giveBack(self: *Runtime, alloc: Allocator, draft: *composer_stash.State) void {
+        draft.restore(alloc, self.composerStashView());
+        self.draft_given_back = true;
+    }
+
+    /// Whether a menu gave a draft back since the last call.
+    pub fn takeDraftGivenBack(self: *Runtime) bool {
+        defer self.draft_given_back = false;
+        return self.draft_given_back;
     }
 
     pub fn hasStashedDraft(self: *const Runtime) bool {
@@ -445,6 +471,210 @@ test "runtime owns product input state without terminal mechanics" {
     try std.testing.expect(!@hasField(Runtime, "terminal_cursor_probe"));
 }
 
+test "fx's exit traces the drop of a stalled paste's late rest that is still going on" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        runtime.late_paste.begin(.composer, 0);
+        // `part2` was dropped, and one byte waits for the decoder.
+        for (0..5) |_| runtime.late_paste.noteByte(1);
+        runtime.late_paste.dropEvent();
+        runtime.late_paste.noteByte(2);
+    }
+
+    debug_trace.shutdown();
+    const zio = io_mod.getIo();
+    var trace_file = try std.Io.Dir.openFileAbsolute(zio, trace_path, .{});
+    defer trace_file.close(zio);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste late input dropped bytes=6 reason=shutdown"));
+}
+
+fn setDraftWithSeparatedImage(runtime: *Runtime, alloc: Allocator, before: []const u8, after: []const u8) !void {
+    const draft = try std.mem.concat(alloc, u8, &.{ before, "[Image #1] ", after });
+    defer alloc.free(draft);
+    try runtime.edit_state.setText(alloc, draft);
+    _ = runtime.edit_state.setCursor(before.len + "[Image #1] ".len);
+    runtime.entities.image_tokens.clearRetainingCapacity();
+    try runtime.entities.image_tokens.append(alloc, .{
+        .id = 1,
+        .span = .{ .raw_start = before.len, .raw_end = before.len + "[Image #1]".len },
+        .owns_trailing_separator = true,
+    });
+}
+
+test "the space after a pasted image counts as the first space typed after it, also after an undo" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try setDraftWithSeparatedImage(&runtime, alloc, "", "");
+
+    try runtime.insertionState().insertByte(alloc, 'a');
+    try std.testing.expectEqualStrings("[Image #1] a", runtime.edit_state.input.items);
+    try std.testing.expect(try runtime.undoState().undo(alloc));
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+
+    try runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+    try runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
+}
+
+/// Inserts `inserted` at `cursor` into `@AGENTS.md ` with a completion's
+/// pending separator and a remembered column, and checks that an insert that
+/// cannot allocate leaves all three as they were.
+fn insertChangesNothingWhenItCannotAllocate(alloc: Allocator, inserted: []const u8, cursor: usize) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    _ = runtime.edit_state.setCursor(cursor);
+    runtime.vertical_navigation.preferred_column = 4;
+
+    runtime.insertionState().insertSlice(alloc, inserted) catch |err| {
+        try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+        try std.testing.expect(runtime.entities.pending_auto_separator != null);
+        try std.testing.expectEqual(@as(?usize, 4), runtime.vertical_navigation.preferredColumn());
+        return err;
+    };
+}
+
+test "an insert that cannot allocate, at any allocation, changes nothing" {
+    // Longer than the draft buffer's first capacity, so the insert must grow it.
+    const long_text: [4096]u8 = @splat('x');
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ @as([]const u8, &long_text), "@AGENTS.md ".len });
+}
+
+test "a typed space away from a completion's separator that cannot allocate leaves the separator pending" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, insertChangesNothingWhenItCannotAllocate, .{ " ", 0 });
+}
+
+/// Pastes 4096 bytes, more than the draft buffer's first capacity, at the
+/// end of `@AGENTS.md ` with a completion's pending separator and a
+/// remembered column, and checks that a paste that cannot allocate leaves
+/// them as they were.
+fn pasteChangesNothingWhenItCannotAllocate(alloc: Allocator) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    runtime.vertical_navigation.preferred_column = 4;
+    const pasted: [4096]u8 = @splat('x');
+
+    _ = runtime.replacementState(null).replaceSelectionOrInsertPastedSliceBounded(alloc, &pasted, 8192) catch |err| {
+        try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+        try std.testing.expect(runtime.entities.pending_auto_separator != null);
+        try std.testing.expectEqual(@as(?usize, 4), runtime.vertical_navigation.preferredColumn());
+        return err;
+    };
+}
+
+test "a paste that cannot allocate, at any allocation, changes nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pasteChangesNothingWhenItCannotAllocate, .{});
+}
+
+/// Pastes 4096 bytes inside the skill token of `$review rest` and checks
+/// that a paste that cannot allocate leaves the token registered.
+fn pasteInsideSkillTokenKeepsItWhenItCannotAllocate(alloc: Allocator) !void {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "$review rest");
+    {
+        // The token list owns the name and path once the append succeeds.
+        const name = try alloc.dupe(u8, "review");
+        errdefer alloc.free(name);
+        const path = try alloc.dupe(u8, "/skills/review/SKILL.md");
+        errdefer alloc.free(path);
+        try runtime.entities.skill_tokens.append(alloc, .{ .raw_start = 0, .raw_end = "$review".len, .name = name, .path = path });
+    }
+    _ = runtime.edit_state.setCursor("$rev".len);
+    const pasted: [4096]u8 = @splat('x');
+
+    _ = runtime.replacementState(null).replaceSelectionOrInsertPastedSliceBounded(alloc, &pasted, 8192) catch |err| {
+        try std.testing.expectEqualStrings("$review rest", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), runtime.entities.skill_tokens.items.len);
+        return err;
+    };
+}
+
+test "a paste inside a skill token that cannot allocate, at any allocation, keeps the token" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pasteInsideSkillTokenKeepsItWhenItCannotAllocate, .{});
+}
+
+test "an insert that fails to allocate leaves a completion's pending separator in place" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try runtime.edit_state.setText(std.testing.allocator, "@AGENTS.md ");
+    runtime.entities.markFileCompletionSeparator(runtime.edit_state.input.items, runtime.edit_state.cursor, "@AGENTS.md".len);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), "x"));
+
+    try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.pending_auto_separator != null);
+}
+
+test "an insert that fails to allocate leaves the image's separator its own" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    try setDraftWithSeparatedImage(&runtime, std.testing.allocator, "", "");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+
+    try std.testing.expectError(error.OutOfMemory, runtime.insertionState().insertSlice(failing.allocator(), " x"));
+
+    try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
+    try std.testing.expect(runtime.entities.image_tokens.items[0].owns_trailing_separator);
+}
+
+test "deleting a pasted image takes the space fx added after it, from either side and from after it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const Case = struct { kind: composer_deletion.Kind, cursor: usize };
+    for ([_]Case{
+        .{ .kind = .character_left, .cursor = "look [Image #1]".len },
+        .{ .kind = .word_left, .cursor = "look [Image #1]".len },
+        .{ .kind = .character_right, .cursor = "look ".len },
+        .{ .kind = .word_right, .cursor = "look ".len },
+    }) |case| {
+        try setDraftWithSeparatedImage(&runtime, alloc, "look ", "tail");
+        _ = runtime.edit_state.setCursor(case.cursor);
+        try std.testing.expect(runtime.deletionState(null).delete(alloc, case.kind));
+        try std.testing.expectEqualStrings("look tail", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "look ".len), runtime.edit_state.cursor);
+    }
+
+    try setDraftWithSeparatedImage(&runtime, alloc, "look:", "tail");
+    _ = runtime.edit_state.setCursor("look:[Image #1]".len);
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expectEqualStrings("look: tail", runtime.edit_state.input.items);
+
+    // Backspace right after the paste removes the image, as before fx added the space.
+    try setDraftWithSeparatedImage(&runtime, alloc, "look ", "tail");
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expectEqualStrings("look tail", runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), runtime.entities.image_tokens.items.len);
+
+    // A space the person claimed is theirs, and Backspace takes only it.
+    try setDraftWithSeparatedImage(&runtime, alloc, "", "");
+    try runtime.insertionState().insertByte(alloc, ' ');
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expectEqualStrings("[Image #1]", runtime.edit_state.input.items);
+}
+
 test "closing /usage gives back a draft that history browsing set aside behind the empty composer" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
@@ -464,6 +694,42 @@ test "closing /usage gives back a draft that history browsing set aside behind t
     const browsed = runtime.composer_history.draftView();
     try std.testing.expect(browsed != null);
     try std.testing.expectEqualStrings("kept draft", browsed.?.text);
+}
+
+test "every menu that gives a draft back records it once, and a close with no draft records nothing" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, effort, model_picker, query_menu, usage_close, usage_error };
+    for (std.enums.values(Menu)) |menu| {
+        for ([_]bool{ true, false }) |had_draft| {
+            var runtime: Runtime = .{};
+            defer runtime.deinit(alloc);
+            if (had_draft) try runtime.insertionState().insertSlice(alloc, "use $de");
+            switch (menu) {
+                .help => runtime.openHelpMenu(),
+                .effort => try runtime.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto),
+                .model_picker => runtime.setDraftAsideForModelPicker(.ctrl_p),
+                .query_menu => runtime.setDraftAsideForQueryMenu(),
+                .usage_close, .usage_error => {
+                    runtime.stashUsageDraft();
+                    runtime.usage_menu.active = true;
+                },
+            }
+            try std.testing.expect(!runtime.takeDraftGivenBack());
+            switch (menu) {
+                .help => _ = runtime.closeHelpMenu(alloc, "test"),
+                .effort => _ = runtime.cancelEffortMenu(alloc, "test"),
+                .model_picker => _ = runtime.giveBackModelPickerDraft(alloc),
+                .query_menu => _ = runtime.giveBackQueryMenuDraft(alloc),
+                .usage_close => _ = runtime.closeUsageMenuClearingQuery(alloc, "test"),
+                .usage_error => _ = runtime.restoreUsageDraft(alloc),
+            }
+            if (had_draft) try std.testing.expectEqualStrings("use $de", runtime.edit_state.input.items);
+            // `/effort` and the model picker set aside an empty composer too.
+            const set_aside = had_draft or menu == .effort or menu == .model_picker;
+            try std.testing.expectEqual(set_aside, runtime.takeDraftGivenBack());
+            try std.testing.expect(!runtime.takeDraftGivenBack());
+        }
+    }
 }
 
 test "runtime initInto preserves defaults without copying file picker scratch buffers" {

@@ -396,6 +396,7 @@ pub const DispatchContext = struct {
     command_result_json_sink: ?*?[]const u8 = null,
     result_commit_sink: ?*?result_commit.Token = null,
     display_output_sink: ?*?[]u8 = null,
+    status_detail_sink: ?*?[]u8 = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -463,6 +464,8 @@ pub const LabelArgKind = enum {
     server,
     selector,
     session_id,
+    /// A monitor's `id`, which names the monitor, not a shell session.
+    id,
     open,
     run,
     search,
@@ -666,6 +669,16 @@ pub fn recordFailureDisplayOutput(ctx: DispatchContext, text: ?[]u8) void {
     }
 }
 
+pub fn recordFailureStatusDetail(ctx: DispatchContext, text: ?[]u8) void {
+    const detail = text orelse return;
+    if (ctx.status_detail_sink) |sink| {
+        if (sink.*) |old| ctx.allocator.free(old);
+        sink.* = detail;
+    } else {
+        ctx.allocator.free(detail);
+    }
+}
+
 pub fn failureWithScalar(
     ctx: DispatchContext,
     comptime fmt: []const u8,
@@ -844,7 +857,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .path => tool_args.optionalStringArg(args, "path"),
         .pattern => tool_args.optionalStringArg(args, "pattern"),
         .url => tool_args.optionalStringArg(args, "url"),
-        .command => tool_args.optionalStringArg(args, "command"),
+        // The shell and the monitor tool drop a null placeholder such as
+        // "null" before they run, so a row names no command for it.
+        .command => tool_args.nullablePlaceholderStringArg(args, "command"),
         .description => tool_args.optionalStringArg(args, "description"),
         .source => tool_args.optionalStringArg(args, "source"),
         .resource => tool_args.optionalStringArg(args, "resource"),
@@ -852,7 +867,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .query => tool_args.optionalStringArg(args, "query"),
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
-        .session_id => tool_args.optionalStringArg(args, "session_id"),
+        // The shell drops a null placeholder session_id before it runs.
+        .session_id => tool_args.nullablePlaceholderStringArg(args, "session_id"),
+        .id => tool_args.optionalStringArg(args, "id"),
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
@@ -1106,6 +1123,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     var captured_model_content_kind: ModelContentKind = .ordinary;
     var captured_command_result_json: ?[]const u8 = null;
     var captured_display_output: ?[]u8 = null;
+    var captured_status_detail: ?[]u8 = null;
     var call_ctx = ctx;
     if (call_ctx.inner_usage_sink == null) call_ctx.inner_usage_sink = &captured_usage;
     if (call_ctx.web_search_completion_sink == null) call_ctx.web_search_completion_sink = &captured_web_search_completion;
@@ -1117,6 +1135,9 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     const own_display_sink = call_ctx.display_output_sink == null;
     if (own_display_sink) call_ctx.display_output_sink = &captured_display_output;
     errdefer if (own_display_sink) if (captured_display_output) |plain| ctx.allocator.free(plain);
+    const own_status_detail_sink = call_ctx.status_detail_sink == null;
+    if (own_status_detail_sink) call_ctx.status_detail_sink = &captured_status_detail;
+    errdefer if (own_status_detail_sink) if (captured_status_detail) |detail| ctx.allocator.free(detail);
 
     const admission = try admitToolCall(call_ctx, registry, call);
     switch (admission) {
@@ -1142,6 +1163,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
             const tool_result_memory = if (admitted.context.tool_result_memory_sink) |slot| slot.* else captured_tool_result_memory;
             const command_result_json = if (admitted.context.command_result_json_sink) |slot| slot.* else captured_command_result_json;
             const display_output = if (own_display_sink) captured_display_output else null;
+            const status_detail = if (own_status_detail_sink) captured_status_detail else null;
             const output = result.intoAuthorized();
             return .{
                 .status = output.status,
@@ -1151,6 +1173,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
                     .ordinary,
                 .body = output.body,
                 .images = output.images,
+                .status_detail = status_detail,
                 .inner_usage = inner_usage,
                 .web_search_completion = web_search_completion,
                 .web_fetch_completion = web_fetch_completion,
@@ -1314,7 +1337,7 @@ pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCal
     const query_value = parsed.value.object.get("query") orelse return;
     if (query_value != .string) return;
 
-    const masked = text_utils.maskSecrets(arena, query_value.string) catch "<redaction-error>";
+    const masked = text_utils.maskSecretsCutShort(arena, query_value.string) catch "<redaction-error>";
     var preview_buf: [160]u8 = undefined;
     const query_preview = debug_trace.terminalPreview(&preview_buf, masked);
     debug_trace.eventf("permission", "web_search_denied", ctx, "call_id={s} tool_name={s} query={s} query_bytes={d} reason={s}", .{ call.id, call.name, query_preview, query_value.string.len, @tagName(reason) });
@@ -1511,6 +1534,10 @@ test "toolLabelValue reads the label field named by registered metadata" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("zig build", toolLabelValue(labeled_tool, parsed.value.object).?);
     try std.testing.expect(toolLabelValue(mock_tool, parsed.value.object) == null);
+
+    var placeholder = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"command\":\" null \"}", .{});
+    defer placeholder.deinit();
+    try std.testing.expect(toolLabelValue(labeled_tool, placeholder.value.object) == null);
 }
 
 test "validateRegisteredToolCall distinguishes unregistered valid and rejected calls without execution" {
@@ -1771,6 +1798,36 @@ test "dispatchToolCall traces denied web_search query without secrets or executi
     try std.testing.expect(std.mem.find(u8, trace, "query=latest AI_GATEWAY_API_KEY=[redacted] news") != null);
     try std.testing.expect(std.mem.find(u8, trace, "secret-value") == null);
     try std.testing.expect(std.mem.find(u8, trace, "result body") == null);
+}
+
+test "the denied web_search trace masks a key the query cut short" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why is ghp_SplitSecret123456... rejected\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    const styled: message.ToolCall = .{ .id = "c2", .name = "web_search", .arguments_json = "{\"query\":\"\\u001b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m\"}" };
+    traceDeniedWebSearch(.{}, styled, .user_denied);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "query=why is [redacted]... rejected") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c2") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
 }
 
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {

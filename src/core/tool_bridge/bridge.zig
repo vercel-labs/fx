@@ -100,6 +100,23 @@ fn parseTurnWaitMs(text: ?[]const u8) u32 {
     return if (ms > 0) ms else mcp_call.turn_wait_ms;
 }
 
+/// What a command's `hello` and `info` requests answer about it, from the
+/// shell that started it. `register` copies the strings it borrows;
+/// `fx_version` must outlive the process.
+pub const Facts = struct {
+    /// The chat's id (`FX_SESSION_ID`), or null for a run with no chat.
+    chat: ?[]const u8 = null,
+    /// The subagent's name (`FX_AGENT`), or null for the chat's main agent.
+    agent: ?[]const u8 = null,
+    /// The folder the agent works in.
+    workspace_root: ?[]const u8 = null,
+    /// The version of the fx that runs the session.
+    fx_version: []const u8 = "",
+    /// Whether the session has MCP tools, so `call`, `list`, `search`, and
+    /// `help` can find one.
+    mcp_tools: bool = false,
+};
+
 /// One running command, registered as an owner. It ends when the command
 /// has ended, no shell call follows it, and no request uses it
 /// (`finishLocked`, `endUnusedLocked`). Only a follower's `unfollow` waits,
@@ -130,6 +147,8 @@ pub const Registration = struct {
     prompt: std.Io.Mutex = .init,
     token_hex: [wire.token_hex_len]u8,
     variables: [2]command_runner.EnvironmentVariable = undefined,
+    /// What `hello` and `info` answer, with owned copies of the strings.
+    facts: Facts = .{},
 
     /// The variables a command needs to reach the bridge as this owner.
     /// Valid while the command runs or a shell call follows it.
@@ -178,9 +197,15 @@ const Bridge = struct {
     listener: ?std.Io.net.Server = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
-    /// The task that stopped the bridge after a request's task ended its last
-    /// registration (`endUnusedLocked`), awaited by the next start.
+    /// The task that stops the bridge after its last registration went
+    /// (`stopLocked`), awaited by the next start or by the end of the
+    /// bridge's owner (`leaveStopForExit`).
     closer: ?std.Io.Future(void) = null,
+    /// Whether the bridge's owner has collected its stop (`leaveStopForExit`)
+    /// since the last registration. A registration that ends after that
+    /// starts no stop, since nothing would collect its task (`stopLocked`).
+    /// The next registration clears it, and its owner collects at its own end.
+    owner_ended: bool = false,
     /// One task per open connection, cancelled and awaited when the bridge
     /// stops. Only the accept loop adds to it.
     connection_tasks: std.Io.Group = .init,
@@ -228,7 +253,7 @@ var bridge_state: mcp_call.State = .{ .capacity = 0, .entry_limit = 0 };
 /// waits for the requests that use it. The caller must `unfollow` when it
 /// returns, and `commandEnded` must follow the command's end
 /// (`managed_execution` `EndNotice`).
-pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, chat: ?[]const u8) !*Registration {
+pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -239,7 +264,9 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
     try bridge.registrations.ensureUnusedCapacity(gpa, 1);
     const intent = try gpa.dupe(u8, root_user_intent_context);
     errdefer gpa.free(intent);
-    const session = try sessionLocked(chat orelse "");
+    const owned = try ownFacts(facts);
+    errdefer freeFacts(owned);
+    const session = try sessionLocked(facts.chat orelse "");
     const registration = try gpa.create(Registration);
     var token: mcp_call.Token = undefined;
     io.random(&token);
@@ -249,14 +276,34 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .row = row,
         .root_user_intent_context = intent,
         .token_hex = wire.tokenHex(token),
+        .facts = owned,
     };
     registration.variables = .{
         .{ .name = wire.socket_env, .value = bridge.socket_path.? },
         .{ .name = wire.token_env, .value = &registration.token_hex },
     };
     bridge.registrations.appendAssumeCapacity(registration);
+    bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
     return registration;
+}
+
+fn ownFacts(facts: Facts) !Facts {
+    var owned = facts;
+    owned.chat = null;
+    owned.agent = null;
+    owned.workspace_root = null;
+    errdefer freeFacts(owned);
+    if (facts.chat) |text| owned.chat = try gpa.dupe(u8, text);
+    if (facts.agent) |text| owned.agent = try gpa.dupe(u8, text);
+    if (facts.workspace_root) |text| owned.workspace_root = try gpa.dupe(u8, text);
+    return owned;
+}
+
+fn freeFacts(facts: Facts) void {
+    for ([_]?[]const u8{ facts.chat, facts.agent, facts.workspace_root }) |text| {
+        if (text) |owned| gpa.free(owned);
+    }
 }
 
 /// The session id of `chat`: the same one each time while the bridge runs,
@@ -427,6 +474,92 @@ pub fn agentEnded(agent_id: u32) void {
     bridge.mutex.unlock(io);
 }
 
+/// How long a clean end with no exit deadline of its own, such as `fx ask`'s,
+/// gives the bridge's stop (`leaveStopForExit`).
+pub const clean_end_stop_ms: i64 = 2_000;
+
+/// The end of the bridge's owner, after its agents ended (`agentEnded`) and
+/// its commands' ends came: the terminal app's exit and `App.deinit`, the end
+/// of `fx ask` and of an ACP server, and each test that registered a command.
+/// Any end of a registration can stop the bridge after its last one, in a
+/// task of the bridge's own (`stopLocked`), so this is the one place that
+/// collects that task (RULES.md R3.9). It waits until every registration
+/// whose command ended and that no shell call follows is gone, as its last
+/// request ends it, and until a stop has closed the listener and removed the
+/// socket, or until `deadline_ms` on the awake clock, then awaits the task,
+/// which has ended. Returns false when the deadline came first: the stop is
+/// left, the next start awaits it, and its sweep removes the folder
+/// (`sweep.zig`). A bridge that still runs a command is left as it is, and
+/// that command's end starts no stop (`owner_ended`): the bridge stays open
+/// with no command until the next registration uses it or the process ends.
+/// Never called on the terminal's input loop.
+pub fn leaveStopForExit(deadline_ms: i64) bool {
+    return collectStop(deadline_ms, .owner_end);
+}
+
+/// Whose end `collectStop` serves: the bridge's owner's, after which no end
+/// starts a stop (`owner_ended`), or a test's wait for its command's end
+/// (`settle`), after which the test can end another command.
+const CollectFor = enum { owner_end, test_wait };
+
+/// `leaveStopForExit`'s wait and collect, for `collect_for`.
+fn collectStop(deadline_ms: i64, collect_for: CollectFor) bool {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    const owner_end = collect_for == .owner_end;
+    const settled = while (true) {
+        if (settledLocked()) break true;
+        const remaining = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (remaining <= 0) break false;
+        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => {
+                if (owner_end) bridge.owner_ended = true;
+                bridge.mutex.unlock(io);
+                io.recancel();
+                return false;
+            },
+        };
+    };
+    // A registration that ends from here on, such as a command whose thread
+    // a bounded join at exit missed and the exit's stop of every child ends
+    // later, starts no stop: its task would outlive its owner.
+    if (owner_end) bridge.owner_ended = true;
+    if (!settled) {
+        bridge.mutex.unlock(io);
+        debug_trace.logf("mcp-call", "the bridge's stop did not end by its owner's deadline; the next start awaits it and removes its folder", .{});
+        return false;
+    }
+    var closer = bridge.closer;
+    bridge.closer = null;
+    bridge.mutex.unlock(io);
+    // The bridge is not stopping, so a closer has ended: the await only
+    // collects it.
+    if (closer) |*task| task.await(io);
+    return true;
+}
+
+/// Whether the bridge's owner has nothing left to wait for: no registration
+/// whose command ended and that no shell call follows, which its last
+/// request still ends, and no stop in progress. Called with `bridge.mutex`
+/// held.
+fn settledLocked() bool {
+    for (bridge.registrations.items) |item| {
+        if (!item.command_running and !item.followed) return false;
+    }
+    return bridge.phase != .stopping;
+}
+
+/// Tests only: whether a stop's task is left for `leaveStopForExit` to
+/// collect.
+pub fn closerLeftForTest() bool {
+    if (comptime !builtin.is_test) @compileError("closerLeftForTest is for tests");
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    return bridge.closer != null;
+}
+
 /// Whether a request of a command of agent `agent_id` still uses the agent's
 /// capability. Called with `bridge.mutex` held.
 fn agentInUseLocked(agent_id: u32) bool {
@@ -455,26 +588,34 @@ fn finishLocked(io: std.Io, registration: *Registration) void {
         bridge.mutex.unlock(io);
         return;
     }
-    if (!removeLocked(registration)) {
-        bridge.mutex.unlock(io);
-        return;
-    }
-    beginStopLocked(io);
-    const accept_task = bridge.accept_task;
-    bridge.accept_task = null;
+    if (removeLocked(registration)) stopLocked(io);
     bridge.mutex.unlock(io);
-    completeStop(io, accept_task);
 }
 
 /// Ends `registration` when its last request ends after its command ended
-/// and no shell call follows it. That request's task is one of the bridge's
-/// connections, so it cannot stop the bridge, which waits for every
-/// connection: when it was the last registration, a task of the bridge's own
-/// stops it (`closeBridge`). Called with `bridge.mutex` held.
+/// and no shell call follows it, and stops the bridge after the last one.
+/// Called with `bridge.mutex` held.
 fn endUnusedLocked(io: std.Io, registration: *Registration) void {
-    if (!removeLocked(registration)) return;
+    if (removeLocked(registration)) stopLocked(io);
+}
+
+/// Stops the bridge after its last registration went, in a task of the
+/// bridge's own (`closeBridge`) that the next start or its owner's end
+/// (`leaveStopForExit`) awaits, since the stop waits for the accept loop and
+/// every connection. No caller can wait for
+/// them: a request's task is one of those connections, and an agent that
+/// closes on the terminal's input loop ends its commands' registrations
+/// there (`agentEnded`, RULES.md R2.1). When that task cannot start, or the
+/// bridge's owner has collected its stop already (`owner_ended`), so nothing
+/// would collect a new one, the bridge stays open with no command, and the
+/// next registration uses it; a folder the process's end leaves is removed
+/// by the next start's sweep (`sweep.zig`). Called with `bridge.mutex` held.
+fn stopLocked(io: std.Io) void {
+    if (bridge.owner_ended) {
+        debug_trace.logf("mcp-call", "the bridge stays open with no command: its owner has ended, so no task may stop it", .{});
+        return;
+    }
     const closer = std.Io.concurrent(io, closeBridge, .{}) catch |err| {
-        // The next command's registration reuses the open bridge.
         debug_trace.logf("mcp-call", "the bridge stays open with no command: its stop could not start err={s}", .{@errorName(err)});
         return;
     };
@@ -493,13 +634,14 @@ fn removeLocked(registration: *Registration) bool {
         }
     }
     gpa.free(registration.root_user_intent_context);
+    freeFacts(registration.facts);
     registration.* = undefined;
     gpa.destroy(registration);
     return bridge.registrations.items.len == 0;
 }
 
 /// Marks the bridge stopping after its last registration went. `register`
-/// waits until `completeStop` makes it idle. Called with `bridge.mutex` held.
+/// waits until `closeBridge` makes it idle. Called with `bridge.mutex` held.
 fn beginStopLocked(io: std.Io) void {
     _ = step(.stopped);
     bridge.phase = .stopping;
@@ -508,15 +650,20 @@ fn beginStopLocked(io: std.Io) void {
     bridge.changed.broadcast(io);
 }
 
-/// Stops a stopping bridge: its accept loop, its connections, and its
-/// listener. Called without `bridge.mutex`, and never from a connection's task.
-fn completeStop(io: std.Io, accept_task: ?std.Io.Future(void)) void {
+/// The bridge's own task that stops a stopping bridge (`stopLocked`): its
+/// accept loop, its connections, and its listener. The next start awaits it
+/// (`startLocked`).
+fn closeBridge() void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    var accept_task = bridge.accept_task;
+    bridge.accept_task = null;
+    bridge.mutex.unlock(io);
     // The wake byte ends the accept loop's wait at once; after it ends nothing adds
     // a connection. No owner is left, so the connections still open are
     // unadmitted ones, or a request's that is ending; cancelling ends their
     // wait for a request line.
-    var task = accept_task;
-    if (task) |*value| value.await(io);
+    if (accept_task) |*task| task.await(io);
     bridge.connection_tasks.cancel(io);
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -524,17 +671,6 @@ fn completeStop(io: std.Io, accept_task: ?std.Io.Future(void)) void {
     bridge.stop.store(false, .release);
     bridge.phase = .idle;
     bridge.changed.broadcast(io);
-}
-
-/// The bridge's own task that stops it after a request's task ended its last
-/// registration. The next start awaits it (`startLocked`).
-fn closeBridge() void {
-    const io = io_mod.getIo();
-    bridge.mutex.lockUncancelable(io);
-    const accept_task = bridge.accept_task;
-    bridge.accept_task = null;
-    bridge.mutex.unlock(io);
-    completeStop(io, accept_task);
 }
 
 fn nextOwnerLocked() mcp_call.OwnerId {
@@ -673,7 +809,7 @@ fn closeListenerLocked(io: std.Io) void {
 fn applyLocked(out: mcp_call.Output, event: []const u8) void {
     var changed = out.len == 0;
     for (out.effects()) |effect| switch (effect) {
-        .refuse => {},
+        .refuse, .answer => {},
         .log => |log| if (log.drop != .stale) {
             changed = true;
         },
@@ -698,7 +834,10 @@ fn applyLocked(out: mcp_call.Output, event: []const u8) void {
         .authorize => |work| if (liveLocked(work.id)) |live| {
             live.recheck = true;
         },
-        .refuse => {},
+        // The task that sent a refused request or a context request writes
+        // its answer; no other task waits on it. The wire takes no context
+        // request yet (`tests/tla/mcp_call/design/FINISH.md` F3).
+        .refuse, .answer => {},
     };
     if (changed) bridge.changed.broadcast(io_mod.getIo());
 }
@@ -1054,13 +1193,87 @@ fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted
     return null;
 }
 
+/// Answers a context request, `hello` or `info`, at once. The core checks it
+/// as a request but takes no entry, so it never waits, takes no room, and
+/// starts no check or call (`tests/tla/mcp_call/spec/McpCall.tla`
+/// ContextNeverWaits, ContextNeverActs), and the answer names the token's own
+/// command (ContextNamesOwnSession).
+fn answerContext(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, request: wire.Request, op: mcp_call.ContextOp) void {
+    const token: mcp_call.Token = request.token orelse @splat(0);
+    bridge.mutex.lockUncancelable(io);
+    const out = step(.{ .context_request = .{ .token = token, .version = request.version, .op = op } });
+    for (out.effects()) |effect| switch (effect) {
+        .refuse => |refusal| {
+            bridge.mutex.unlock(io);
+            refuse(stream, request.operation, refusal);
+            return;
+        },
+        .answer => |answer| {
+            const registration = registrationLocked(answer.owner) orelse {
+                bridge.mutex.unlock(io);
+                // Only the bridge's own owner has no registration, and no command holds its token.
+                debug_trace.logf("mcp-call", "bridge op={s} not answered: no command holds the token of owner={d}", .{ @tagName(op), @backingInt(answer.owner) });
+                _ = writeReply(stream, .failed, null, "fx has no command for this token.");
+                return;
+            };
+            const bytes = contextJson(arena, op, registration.facts) catch {
+                bridge.mutex.unlock(io);
+                debug_trace.logf("mcp-call", "bridge op={s} not answered: no memory for the reply", .{@tagName(op)});
+                _ = writeReply(stream, .failed, null, "fx could not answer: out of memory.");
+                return;
+            };
+            bridge.mutex.unlock(io);
+            debug_trace.logf("mcp-call", "bridge answered op={s} owner={d}", .{ @tagName(op), @backingInt(answer.owner) });
+            _ = writeReply(stream, .ok, null, bytes);
+            return;
+        },
+        else => {},
+    };
+    bridge.mutex.unlock(io);
+    debug_trace.logf("mcp-call", "bridge op={s} dropped: the core neither answered nor refused it", .{@tagName(op)});
+}
+
+fn registrationLocked(owner: mcp_call.OwnerId) ?*Registration {
+    for (bridge.registrations.items) |item| {
+        if (item.owner == owner) return item;
+    }
+    return null;
+}
+
+/// The limits a command's requests meet, which `hello` reports.
+const ContextLimits = struct { request_bytes: usize, calls_in_flight: u8, entries: u8 };
+
+/// `hello`'s answer, and `info`'s with the command's own facts after it.
+/// The result borrows nothing from `facts`.
+fn contextJson(arena: Allocator, op: mcp_call.ContextOp, facts: Facts) Allocator.Error![]u8 {
+    const all_ops = [_][]const u8{ "hello", "info", "call", "list", "search", "help" };
+    const ops: []const []const u8 = if (facts.mcp_tools) &all_ops else all_ops[0..2];
+    const limits: ContextLimits = .{ .request_bytes = wire.max_request_bytes, .calls_in_flight = bridge_state.capacity, .entries = bridge_state.entry_limit };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = true };
+    const written = switch (op) {
+        .hello => std.json.Stringify.value(.{ .protocol = mcp_call.protocol_version, .fx_version = facts.fx_version, .ops = ops, .limits = limits }, options, &out.writer),
+        .info, .status => std.json.Stringify.value(.{
+            .protocol = mcp_call.protocol_version,
+            .fx_version = facts.fx_version,
+            .ops = ops,
+            .limits = limits,
+            .session_id = facts.chat,
+            .agent = facts.agent,
+            .workspace_root = facts.workspace_root,
+        }, options, &out.writer),
+    };
+    written catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
 /// Answers a request the core refused, and logs why.
 fn refuse(stream: std.Io.net.Stream, operation: wire.Operation, refusal: mcp_call.Refusal) void {
     debug_trace.logf("mcp-call", "bridge refused op={s} reason={s}", .{ @tagName(operation), @tagName(refusal) });
     _ = writeReply(stream, .refused, wire.Reason.fromRefusal(refusal), refusalText(refusal));
 }
 
-// `completeStop` awaits this task before closeListenerLocked closes wake_read.
+// `closeBridge` awaits this task before closeListenerLocked closes wake_read.
 fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const io = io_mod.getIo();
     defer finishConnection(io, stream);
@@ -1080,6 +1293,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         return;
     };
 
+    if (request.operation.context()) |op| return answerContext(io, arena, stream, request, op);
     const admitted = admit(io, stream, request) orelse return;
     const registration = admitted.registration;
     const work = admitted.work;
@@ -1319,15 +1533,20 @@ const Check = struct {
             else
                 fmt_rt.allocPrint(arena, "fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
         };
-        return .{ .capability = capability, .authorization = switch (operation) {
-            .call => |value| blk: {
-                registration.prompt.lockUncancelable(io);
-                defer registration.prompt.unlock(io);
-                break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
-                    .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
+        return .{
+            .capability = capability,
+            .authorization = switch (operation) {
+                .call => |value| blk: {
+                    registration.prompt.lockUncancelable(io);
+                    defer registration.prompt.unlock(io);
+                    break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
+                        .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
+                },
+                .list, .search, .help => .{ .allow = .{} },
+                // `serve` answers a context request before it is admitted.
+                .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
             },
-            .list, .search, .help => .{ .allow = .{} },
-        } };
+        };
     }
 
     fn decision(self: Check) mcp_call.Decision {
@@ -1534,27 +1753,12 @@ fn endCommandAndUnfollow(registration: *Registration) void {
     settle() catch |err| std.debug.panic("the bridge did not settle after a command's end: {t}", .{err});
 }
 
-/// Waits, for at most 5 s, until every registration whose command ended and
-/// that no shell call follows is gone, as its last request ends it after
-/// `commandEnded` or `unfollow` returned, and, with none left, until the
-/// bridge has stopped. Then collects the task that stopped it, so the next
-/// test starts with nothing of this one left.
+/// The end of a test's command: waits, for at most 5 s, until the bridge
+/// settles and collects the task that stopped it, as `leaveStopForExit`
+/// does, so the next test starts with nothing of this one left. It is no
+/// owner's end, since the test can end another command after it.
 fn settle() !void {
-    try waitOnBridge(&bridge, struct {
-        fn done(value: *Bridge) bool {
-            for (value.registrations.items) |item| {
-                if (!item.command_running and !item.followed) return false;
-            }
-            return value.registrations.items.len > 0 or value.phase == .idle;
-        }
-    }.done);
-    const io = io_mod.getIo();
-    bridge.mutex.lockUncancelable(io);
-    var closer = bridge.closer;
-    bridge.closer = null;
-    bridge.mutex.unlock(io);
-    // An idle bridge's closer holds nothing more: the await only collects it.
-    if (closer) |*task| task.await(io);
+    if (!collectStop(io_mod.awakeMilliTimestamp() + 5_000, .test_wait)) return error.TestTimedOut;
 }
 
 test "a shell call's command reaches its MCP tool, and a forged token reaches nothing" {
@@ -1563,7 +1767,7 @@ test "a shell call's command reaches its MCP tool, and a forged token reaches no
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     try std.testing.expectEqualStrings(wire.socket_env, variables[0].name);
@@ -1630,7 +1834,7 @@ test "a reply that waits for its client holds one copy of its result, and nothin
     bridge.request_allocator = counted.allocator();
     defer bridge.request_allocator = gpa;
     var tool: FakeTool = .{ .result_bytes = result_bytes, .work_bytes = 8 * result_bytes };
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     const token = wire.parseToken(variables[1].value).?;
@@ -1669,7 +1873,7 @@ test "a denied call does not run" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{ .allow = false };
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     const reply = try client.call(arena, std.testing.io, variables[0].value, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
@@ -1684,7 +1888,7 @@ test "a failed permission check names the tool as visible escapes, not raw bytes
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{ .fail = true };
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     // The name is a word from a command line, so it can hold any byte.
@@ -1703,7 +1907,7 @@ test "a lookup answers without a permission check, and a forged token gets none"
     var tool: FakeTool = .{ .allow = false };
     tool.gate.store(true, .release);
     defer tool.gate.store(false, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     const token = wire.parseToken(variables[1].value).?;
@@ -1716,6 +1920,48 @@ test "a lookup answers without a permission check, and a forged token gets none"
     }
     try std.testing.expect(!tool.authorizing.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "hello and info answer at once for the token's own command, with no check, and a forged token or an ended command gets none" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A permission check would wait forever, and would deny.
+    var tool: FakeTool = .{ .allow = false };
+    tool.gate.store(true, .release);
+    defer tool.gate.store(false, .release);
+    const main_chat = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a", .workspace_root = "/w/a", .fx_version = "9.9.9", .mcp_tools = true });
+    defer endCommandAndUnfollow(main_chat);
+    const subagent = try register(tool.agentCapability(), null, "", .{ .chat = "chat-b", .agent = "reviewer", .fx_version = "9.9.9" });
+    var subagent_running = true;
+    defer if (subagent_running) endCommandAndUnfollow(subagent);
+    const socket_path = try arena.dupe(u8, main_chat.environment()[0].value);
+    const main_token = wire.parseToken(main_chat.environment()[1].value).?;
+    const sub_token = wire.parseToken(subagent.environment()[1].value).?;
+    const limits = try arena.print(",\"limits\":{{\"request_bytes\":{d},\"calls_in_flight\":{d},\"entries\":{d}}}", .{ wire.max_request_bytes, mcp_call.default_capacity, mcp_call.max_entries });
+
+    // Each command hears about its own chat and agent, and only a session with MCP tools lists them.
+    const info = try client.call(arena, std.testing.io, socket_path, main_token, .info);
+    try std.testing.expectEqual(wire.Status.ok, info.header.status);
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\",\"call\",\"list\",\"search\",\"help\"]", limits, ",\"session_id\":\"chat-a\",\"agent\":null,\"workspace_root\":\"/w/a\"}" }), info.bytes);
+    const sub_info = try client.call(arena, std.testing.io, socket_path, sub_token, .info);
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\"]", limits, ",\"session_id\":\"chat-b\",\"agent\":\"reviewer\",\"workspace_root\":null}" }), sub_info.bytes);
+    const hello = try client.call(arena, std.testing.io, socket_path, sub_token, .hello);
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\"]", limits, "}" }), hello.bytes);
+
+    const forged = try client.call(arena, std.testing.io, socket_path, @splat(7), .info);
+    try std.testing.expectEqual(wire.Status.refused, forged.header.status);
+    try std.testing.expectEqual(wire.Reason.unauthorized, forged.header.reason.?);
+    try std.testing.expect(!tool.authorizing.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+
+    // A command's end takes its token's answers with it.
+    endCommandAndUnfollow(subagent);
+    subagent_running = false;
+    const ended = try client.call(arena, std.testing.io, socket_path, sub_token, .info);
+    try std.testing.expectEqual(wire.Status.refused, ended.header.status);
+    try std.testing.expectEqual(wire.Reason.unauthorized, ended.header.reason.?);
 }
 
 /// The session the core keeps for `registration`'s command.
@@ -1733,11 +1979,11 @@ fn sessionOf(registration: *const Registration) !mcp_call.SessionId {
 test "two chats in one process get two sessions, and a chat keeps its own" {
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{};
-    const first = try register(tool.agentCapability(), null, "", "chat-a");
+    const first = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a" });
     defer endCommandAndUnfollow(first);
-    const second = try register(tool.agentCapability(), null, "", "chat-b");
+    const second = try register(tool.agentCapability(), null, "", .{ .chat = "chat-b" });
     defer endCommandAndUnfollow(second);
-    const again = try register(tool.agentCapability(), null, "", "chat-a");
+    const again = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a" });
     defer endCommandAndUnfollow(again);
     try std.testing.expectEqual(try sessionOf(first), try sessionOf(again));
     try std.testing.expect(try sessionOf(first) != try sessionOf(second));
@@ -1748,10 +1994,10 @@ test "a bridge that stopped numbers the chats from 1 again" {
     var tool: FakeTool = .{};
     // A failed check must still end both commands, or the bridge stays open
     // and the test never returns.
-    const first = try register(tool.agentCapability(), null, "", "chat-a");
+    const first = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a" });
     var first_running = true;
     defer if (first_running) endCommandAndUnfollow(first);
-    const second = try register(tool.agentCapability(), null, "", "chat-b");
+    const second = try register(tool.agentCapability(), null, "", .{ .chat = "chat-b" });
     var second_running = true;
     defer if (second_running) endCommandAndUnfollow(second);
     try std.testing.expectEqual(@as(u32, 2), @backingInt(try sessionOf(second)));
@@ -1760,7 +2006,7 @@ test "a bridge that stopped numbers the chats from 1 again" {
     // The last command's end stops the bridge, which forgets its chats.
     endCommandAndUnfollow(second);
     second_running = false;
-    const later = try register(tool.agentCapability(), null, "", "chat-b");
+    const later = try register(tool.agentCapability(), null, "", .{ .chat = "chat-b" });
     defer endCommandAndUnfollow(later);
     try std.testing.expectEqual(@as(u32, 1), @backingInt(try sessionOf(later)));
 }
@@ -1771,8 +2017,8 @@ test "a call after its command ended says why" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{};
-    const first = try register(tool.agentCapability(), null, "", null);
-    const second = try register(tool.agentCapability(), null, "", null);
+    const first = try register(tool.agentCapability(), null, "", .{});
+    const second = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(second);
     const socket_path = try arena.dupe(u8, first.environment()[0].value);
     const token = wire.parseToken(first.environment()[1].value).?;
@@ -1805,7 +2051,7 @@ test "a command that leaves while its call waits for permission runs nothing" {
     const io = std.testing.io;
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const variables = registration.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
@@ -1828,8 +2074,8 @@ test "the bridge removes its socket after the last command ends" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var tool: FakeTool = .{};
-    const first = try register(tool.agentCapability(), null, "", null);
-    const second = try register(tool.agentCapability(), null, "", null);
+    const first = try register(tool.agentCapability(), null, "", .{});
+    const second = try register(tool.agentCapability(), null, "", .{});
     const id1 = commandId(first);
     const id2 = commandId(second);
     const socket_path = try arena_state.allocator().dupe(u8, first.environment()[0].value);
@@ -1840,6 +2086,31 @@ test "the bridge removes its socket after the last command ends" {
     commandEnded(id1);
     try std.Io.Dir.cwd().access(io, socket_path, .{});
     commandEnded(id2);
+    // The bridge's own task removes it.
+    try settle();
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
+}
+
+test "a command that ends after its owner collected the bridge's stop starts no stop, and the next command uses the open bridge" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tool: FakeTool = .{};
+    // A command still runs at its owner's end, as one whose thread a bounded
+    // join at exit missed.
+    const late = try register(tool.agentCapability(), null, "", .{});
+    const late_id = commandId(late);
+    const socket_path = try arena_state.allocator().dupe(u8, late.environment()[0].value);
+    unfollow(late);
+    try std.testing.expect(leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000));
+    // The exit's stop of every child ends it after the collect.
+    commandEnded(late_id);
+    try std.testing.expect(!closerLeftForTest());
+    try std.Io.Dir.cwd().access(io, socket_path, .{});
+    const next = try register(tool.agentCapability(), null, "", .{});
+    try std.testing.expectEqualStrings(socket_path, next.environment()[0].value);
+    endCommandAndUnfollow(next);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }
 
@@ -1863,7 +2134,7 @@ test "the bridge ends its accept loop when it stops, not at the loop's safety po
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     // The stop below must be the one that would sit out a full safety poll,
     // so wait until the accept loop has begun its wait.
     waitForCount(io, &bridge.accept_waits) catch |err| {
@@ -1881,7 +2152,7 @@ test "the bridge stops at once, and ends a silent client's connection with it" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const address = try std.Io.net.UnixAddress.init(registration.environment()[0].value);
     const stream = try address.connect(io);
     defer stream.close(io);
@@ -1906,7 +2177,7 @@ test "a client that stays connected after its lookup does not hold the bridge's 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     var stopped = false;
     errdefer if (!stopped) endCommandAndUnfollow(registration);
     const variables = registration.environment();
@@ -1978,7 +2249,7 @@ test "a command's call runs after its shell call returns, and only a shell call 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     errdefer commandEnded(id);
     const socket_path = try arena.dupe(u8, registration.environment()[0].value);
@@ -2017,7 +2288,7 @@ test "a shell call that follows a command returns at once while the command's ca
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{};
     tool.hold.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
@@ -2054,7 +2325,7 @@ test "a check that needs a person waits for a turn of its agent, and runs once t
     const io = std.testing.io;
     var tool: FakeTool = .{};
     tool.needs_turn.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     unfollow(registration);
     var calls: [1]PendingCall = undefined;
@@ -2095,7 +2366,7 @@ test "a request whose wait for a turn runs out hears that it needed a person, in
     defer test_turn_wait_ms.store(prev_limit, .release);
     var tool: FakeTool = .{};
     tool.needs_turn.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     unfollow(registration);
     var calls: [1]PendingCall = undefined;
@@ -2125,7 +2396,7 @@ test "a request that waits for a turn runs nothing when its command ends or its 
     var tool: FakeTool = .{};
     tool.needs_turn.store(true, .release);
 
-    const ending = try register(tool.agentCapability(), null, "", null);
+    const ending = try register(tool.agentCapability(), null, "", .{});
     unfollow(ending);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
@@ -2133,7 +2404,7 @@ test "a request that waits for a turn runs nothing when its command ends or its 
     try waitForCount(io, &bridge.turn_waits);
     // The bridge stops with the last command, so a second one keeps it open.
     var other: FakeTool = .{ .agent_id = 2 };
-    const keeper = try register(other.agentCapability(), null, "", null);
+    const keeper = try register(other.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(keeper);
     commandEnded(commandId(ending));
     for (threads) |thread| thread.join();
@@ -2142,7 +2413,7 @@ test "a request that waits for a turn runs nothing when its command ends or its 
     try std.testing.expectEqual(wire.Reason.closed, calls[0].reply.?.header.reason.?);
     try std.testing.expectEqualStrings("The command that ran this call ended while the call waited for a turn of its agent. Nothing ran.", calls[0].reply.?.bytes);
 
-    const leaving = try register(tool.agentCapability(), null, "", null);
+    const leaving = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(leaving);
     const variables = leaving.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
@@ -2179,11 +2450,11 @@ test "an agent that ends before its commands lets their requests go, refuses lat
     var running: FakeTool = .{ .agent_id = 7 };
     running.long_call.store(true, .release);
     var other: FakeTool = .{ .agent_id = 8 };
-    const keeper = try register(other.agentCapability(), null, "", null);
+    const keeper = try register(other.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(keeper);
-    const first = try register(waiting.agentCapability(), null, "", null);
+    const first = try register(waiting.agentCapability(), null, "", .{});
     unfollow(first);
-    const second = try register(running.agentCapability(), null, "", null);
+    const second = try register(running.agentCapability(), null, "", .{});
     unfollow(second);
     const first_id = commandId(first);
     const second_id = commandId(second);
@@ -2255,7 +2526,7 @@ test "a command that ends while its request is in its check returns at once, and
     defer arena_state.deinit();
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     const socket_path = try arena_state.allocator().dupe(u8, registration.environment()[0].value);
     var calls: [1]PendingCall = undefined;
@@ -2285,7 +2556,7 @@ test "a shell call that stops following its ended command waits for the command'
     var tool: FakeTool = .{};
     tool.long_call.store(true, .release);
     tool.linger.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const socket_path = try arena_state.allocator().dupe(u8, registration.environment()[0].value);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
@@ -2319,7 +2590,7 @@ test "a shell call that stops following an ended command returns at once while t
     defer arena_state.deinit();
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const socket_path = try arena_state.allocator().dupe(u8, registration.environment()[0].value);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
@@ -2373,7 +2644,7 @@ test "an agent that ends while a request of its ended command is in its check re
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{ .agent_id = 9 };
     tool.gate.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
@@ -2404,7 +2675,7 @@ test "an agent that ends while its command's request waits in its review stops t
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{ .agent_id = 11, .cancel_stops_check = true };
     tool.gate.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
@@ -2432,7 +2703,7 @@ test "an agent that ends while a shell call follows its command waits for the co
     for (0..20) |_| {
         var tool: FakeTool = .{ .agent_id = 10 };
         tool.gate.store(true, .release);
-        const registration = try register(tool.agentCapability(), null, "", null);
+        const registration = try register(tool.agentCapability(), null, "", .{});
         var calls: [1]PendingCall = undefined;
         var threads: [1]std.Thread = undefined;
         try startCalls(&calls, &threads, registration);
@@ -2474,7 +2745,7 @@ test "each check of a command's request is given the user's requests that its sh
     const arena = arena_state.allocator();
     var tool: FakeTool = .{};
     var intent_buffer = "current_request: post the summary\n".*;
-    const registration = try register(tool.agentCapability(), null, &intent_buffer, null);
+    const registration = try register(tool.agentCapability(), null, &intent_buffer, .{});
     defer endCommandAndUnfollow(registration);
     // The bridge keeps its own copy.
     @memset(&intent_buffer, 'x');
@@ -2593,7 +2864,7 @@ test "an allowed request past the calls in flight waits its turn and runs when o
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{};
     tool.hold.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     var calls: [mcp_call.default_capacity + 1]PendingCall = undefined;
     var threads: [calls.len]std.Thread = undefined;
@@ -2626,7 +2897,7 @@ test "a request that waits past the queue's limit hears busy, with the limit, an
     defer test_room_wait_ms.store(prev_limit, .release);
     var tool: FakeTool = .{};
     tool.hold.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     var calls: [mcp_call.default_capacity + 1]PendingCall = undefined;
     var threads: [calls.len]std.Thread = undefined;
@@ -2658,7 +2929,7 @@ test "a client past the most connections the bridge serves waits until one ends,
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
@@ -2694,7 +2965,7 @@ test "a reply its client stops reading is given up after the stall limit, and fr
     test_reply_stall_ms.store(150, .release);
     defer test_reply_stall_ms.store(prev_stall, .release);
     var tool: FakeTool = .{ .result_bytes = 8 * 1024 * 1024 };
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
@@ -2714,7 +2985,7 @@ test "a queued request its command's end lets go hears that it ended, and runs n
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{};
     tool.hold.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     var calls: [mcp_call.default_capacity + 1]PendingCall = undefined;
     var threads: [calls.len]std.Thread = undefined;
@@ -2753,7 +3024,7 @@ test "a queued request whose client leaves gives up its place and never runs" {
     const io = std.testing.io;
     var tool: FakeTool = .{};
     tool.hold.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     var calls: [mcp_call.default_capacity]PendingCall = undefined;
     var threads: [calls.len]std.Thread = undefined;
@@ -2792,7 +3063,7 @@ test "a queued call let go after the core starts it, but before its task runs it
     const io = std.testing.io;
     var tool: FakeTool = .{};
     tool.hold.store(true, .release);
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     var calls: [mcp_call.default_capacity]PendingCall = undefined;
     var threads: [calls.len]std.Thread = undefined;
@@ -2833,7 +3104,7 @@ test "the bridge holds the lock on its live file while it runs, and removes the 
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
     var tool: FakeTool = .{};
-    const registration = try register(tool.agentCapability(), null, "", null);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     var ended = false;
     defer if (!ended) endCommandAndUnfollow(registration);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;

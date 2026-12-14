@@ -16,6 +16,7 @@ import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import { gifFrameCount, pngPixelSize, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
 const MODEL = "openai/gpt-5";
@@ -330,7 +331,7 @@ async function runFirstCallToolScenario(args: {
     expect(gateway.requests[0].body).not.toContain(args.id);
     expect(gateway.requests[0].body).not.toContain("target outside workspace");
     expect(gateway.remainingResponseCount()).toBe(0);
-    expect(json.tool_calls).toEqual([{ name: args.name, status: "success" }]);
+    expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: args.name, status: "success" }]);
     const progressLines = result.stderr.split("\n").filter((line) =>
       line.length > 0 && !line.startsWith("[notice]")
     );
@@ -342,10 +343,11 @@ async function runFirstCallToolScenario(args: {
 }
 
 /// Runs one `fx ask` turn whose model calls each tool in `calls` in order,
-/// one per step, and returns each tool result's text.
+/// one per step, and returns each tool result's text. Each call must end
+/// with its `status`, success unless it says otherwise.
 async function runToolSequence(
   root: ReturnType<typeof createIsolatedRoot>,
-  calls: Array<{ name: string; input: object }>,
+  calls: Array<{ name: string; input: object; status?: "success" | "error" }>,
 ): Promise<string[]> {
   const outputs: string[] = [];
   const responses: GatewayResponse[] = calls.map((call, index) => (body: string) => {
@@ -365,7 +367,7 @@ async function runToolSequence(
     const json = parseFxJson(result);
     expect(gateway.requests).toHaveLength(calls.length + 1);
     expect(gateway.remainingResponseCount()).toBe(0);
-    expect(json.tool_calls).toEqual(calls.map((call) => ({ name: call.name, status: "success" })));
+    expect(withoutCallDetails(json.tool_calls)).toEqual(calls.map((call) => ({ name: call.name, status: call.status ?? "success" })));
     return outputs;
   } finally {
     gateway.stop();
@@ -409,7 +411,7 @@ async function runTerminalToolScenario(args: {
     for (const expected of args.expectedResultRequest) {
       expect(gateway.requests[1].body).toContain(expected);
     }
-    expect(json.tool_calls).toEqual([{ name: args.name, status: "error" }]);
+    expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: args.name, status: "error" }]);
   } finally {
     gateway.stop();
   }
@@ -463,7 +465,7 @@ describe("filesystem path handling", () => {
             },
           );
           const json = parseFxJson(result);
-          expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+          expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
           expect(gateway.requests).toHaveLength(2);
           const request = JSON.parse(gateway.requests[1].body) as {
             prompt: Array<{ content?: unknown }>;
@@ -547,7 +549,7 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("gif inspected");
-        expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
         expect(gateway.requests).toHaveLength(2);
       } finally {
         gateway.stop();
@@ -714,7 +716,7 @@ describe("filesystem path handling", () => {
         );
         expect(result.code, result.stderr).toBe(0);
         const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
         ]);
@@ -831,7 +833,7 @@ describe("filesystem path handling", () => {
           },
         );
         const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
@@ -885,7 +887,7 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
         expect(json.tool_calls).toHaveLength(21);
-        expect(json.tool_calls).toEqual(
+        expect(withoutCallDetails(json.tool_calls)).toEqual(
           Array.from({ length: 21 }, () => ({ name: "read_file", status: "success" })),
         );
         expect(gateway.requests).toHaveLength(2);
@@ -1454,7 +1456,7 @@ describe("filesystem path handling", () => {
               expect(reviewBody).toContain("deletions: 1");
               expect(reviewBody).toContain("CLASSIFIED_CONTENT");
             }
-            expect(classifiedJson.tool_calls).toEqual([
+            expect(withoutCallDetails(classifiedJson.tool_calls)).toEqual([
               { name: "write_file", status: "success" },
             ]);
             expect(classified.stderr.match(/^Writing /gm)).toHaveLength(1);
@@ -1550,7 +1552,7 @@ describe("filesystem path handling", () => {
           Buffer.byteLength(gateway.classifierRequests[0]!.body),
         ).toBeGreaterThan(16 * 1024);
         expect(gateway.remainingResponseCount()).toBe(0);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
         ]);
         expect(json.output).toContain("large reviewed write blocked");
@@ -1616,11 +1618,11 @@ describe("filesystem path handling", () => {
           "external_file_mutation",
         );
         expect(result.stdout).toContain("write safely skipped");
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
         ]);
         expect(result.stdout).not.toContain("NonInteractivePermissionRequired");
-        expect(result.stderr).not.toContain("permission required");
+        expect(result.stderr).not.toContain("fx ask can't ask you");
         expect(readFileSync(target, "utf8")).toBe("before");
       } finally {
         gateway.stop();
@@ -1683,7 +1685,7 @@ describe("filesystem path handling", () => {
           expect(gateway.requests[2]!.body).not.toContain(
             "unexpected typed file callback",
           );
-          expect(json.tool_calls).toEqual(
+          expect(withoutCallDetails(json.tool_calls)).toEqual(
             expect.arrayContaining([
               { name: "write_file", status: "success" },
               { name: "edit_file", status: "success" },
@@ -1760,7 +1762,7 @@ describe("filesystem path handling", () => {
           const json = parseFxJson(result);
 
           expect(gateway.requests).toHaveLength(3);
-          expect(json.tool_calls).toEqual([
+          expect(withoutCallDetails(json.tool_calls)).toEqual([
             { name: "edit_file", status: "error" },
             { name: "edit_file", status: "error" },
           ]);
@@ -1908,6 +1910,113 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "read_file and grep_files never answer a misspelled or unknown count with the default page",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const rows = Array.from({ length: 300 }, (_, index) => `row-${String(index + 1).padStart(3, "0")}`);
+        writeFileSync(join(root.workspace, "rows.txt"), `${rows.join("\n")}\n`);
+        const read = { path: "rows.txt" };
+        const grep = { pattern: "row-", path: "rows.txt" };
+        const outputs = await runToolSequence(root, [
+          { name: "read_file", input: { ...read, limit: 1 } },
+          { name: "read_file", input: { ...read, line_cout: 1 }, status: "error" },
+          { name: "read_file", input: { ...read, line_count: 2, limit: 1 }, status: "error" },
+          { name: "read_file", input: { ...read, offset: 5 }, status: "error" },
+          { name: "read_file", input: { ...read, start_line: "3", line_count: "2" } },
+          { name: "read_file", input: { ...read, start_line: 0, line_count: 0 } },
+          { name: "grep_files", input: { ...grep, limit: 1 } },
+          { name: "grep_files", input: { ...grep, head_limt: 1 }, status: "error" },
+          { name: "grep_files", input: { ...grep, head_limit: 2, limit: 1 }, status: "error" },
+          { name: "grep_files", input: { ...grep, head_limit: "2", offset: "2" } },
+          { name: "grep_files", input: { ...grep, head_limit: 0 }, status: "error" },
+        ]);
+        const [
+          readAlias,
+          readTypo,
+          readConflict,
+          readOffset,
+          readQuoted,
+          readZero,
+          grepAlias,
+          grepTypo,
+          grepConflict,
+          grepQuoted,
+          grepZero,
+        ] = outputs;
+
+        // `limit` is the one count alias, read as line_count or head_limit.
+        expect(readAlias).toContain("row-001");
+        expect(readAlias).not.toContain("row-002");
+        expect(grepAlias).toContain("row-001");
+        expect(grepAlias).not.toContain("row-002");
+
+        // A typo, an alias beside its field, and an offset of unknown base
+        // are refused before anything is read, naming the field to send.
+        for (const [output, field, correct] of [
+          [readTypo, "line_cout", "line_count"],
+          [readConflict, "limit", "line_count"],
+          [readOffset, "offset", "start_line"],
+          [grepTypo, "head_limt", "head_limit"],
+          [grepConflict, "limit", "head_limit"],
+        ] as const) {
+          expect(output).toContain(`"${field}"`);
+          expect(output).toContain(correct);
+          expect(output).not.toContain("row-");
+        }
+
+        // Quoted integers, valid paging, and read's zero-as-absent stay.
+        expect(readQuoted).toContain("row-003");
+        expect(readQuoted).toContain("row-004");
+        expect(readQuoted).not.toContain("row-002");
+        expect(readQuoted).not.toContain("row-005");
+        expect(readZero).toContain("row-001");
+        expect(readZero).toContain("row-300");
+        expect(grepQuoted).toContain("row-003");
+        expect(grepQuoted).toContain("row-004");
+        expect(grepQuoted).not.toContain("row-002");
+        expect(grepQuoted).not.toContain("row-005");
+        // grep's head_limit has no zero-as-absent.
+        expect(grepZero).toContain("head_limit");
+        expect(grepZero).not.toContain("row-");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files, edit_file, and write_file refuse a field they do not take before they act",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "old old\n");
+        for (const name of ["a.py", "b.py", "c.py"]) writeFileSync(join(root.workspace, name), "\n");
+        const outputs = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
+          { name: "glob_files", input: { pattern: "*.py", mode: null } },
+        ]);
+        expect(outputs.slice(0, 3)).toEqual([
+          'glob_files has no field "head_limit"; its fields are pattern, path, mode',
+          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'write_file has no field "mode"; its fields are path, content',
+        ]);
+        // Nothing ran: the file keeps both words and no file was made.
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
+        expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
+        // A null asks for nothing, so the search still runs.
+        expect(outputs[3]).toContain("a.py");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();
@@ -1990,7 +2099,7 @@ describe("filesystem path handling", () => {
           expect(editGateway.requests).toHaveLength(3);
           expect(editGateway.classifierRequests).toHaveLength(0);
           expect(editGateway.remainingResponseCount()).toBe(0);
-          expect(json.tool_calls).toEqual([
+          expect(withoutCallDetails(json.tool_calls)).toEqual([
             { name: "read_file", status: "success" },
             { name: "edit_file", status: "success" },
           ]);
@@ -2131,7 +2240,7 @@ describe("filesystem path handling", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.classifierRequests).toHaveLength(1);
         expect(gateway.remainingResponseCount()).toBe(0);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           expect.objectContaining({ name: "shell", status: "success" }),
         ]);
       } finally {

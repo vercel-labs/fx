@@ -11,7 +11,8 @@
 //! `no-socket-check`). Holding the lock, the sweep removes the socket, then
 //! the live file, then the folder, as a stop does. It opens the live file
 //! without following a link and without waiting, and leaves a folder whose
-//! live file is not a regular file (`HostileUntouched`, `NeverStuck`).
+//! live file is not a regular file with one name (`wire.openLiveFile`,
+//! `HostileUntouched`, `NeverStuck`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,7 +27,9 @@ pub const socket_name = "s";
 const hex_len = 16;
 
 /// Sweeps the folders in `base` and returns how many it removed. A folder it
-/// leaves is logged with the reason; nothing here fails the start.
+/// leaves is logged with the reason, but a running fx's folder, whose lock is
+/// held, is left quietly, since every start would log it; nothing here fails
+/// the start.
 pub fn sweep(io: std.Io, base: []const u8) usize {
     var base_dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch |err| {
         debug_trace.logf("mcp-call", "socket sweep skipped: base not opened err={s}", .{@errorName(err)});
@@ -41,13 +44,21 @@ pub fn sweep(io: std.Io, base: []const u8) usize {
             break;
         }) orelse break;
         if (!isFolderName(entry.name)) continue;
-        if (entry.kind != .directory) {
+        if (!mayBeFolder(entry.kind)) {
             debug_trace.logf("mcp-call", "socket sweep left name={s}: not a folder", .{entry.name});
             continue;
         }
         if (sweepFolder(io, base_dir, entry.name)) removed += 1;
     }
     return removed;
+}
+
+/// Whether a listing's entry of this kind can be a folder to look at. A file
+/// system that does not record kinds in its listing, such as XFS without
+/// `ftype` or some network mounts, says `unknown`; the open in `sweepFolder`
+/// then refuses what is not a real folder, and a link too.
+fn mayBeFolder(kind: std.Io.File.Kind) bool {
+    return kind == .directory or kind == .unknown;
 }
 
 /// Whether `name` is `fx-mcp-` and 16 lowercase hex digits, as a start names its folder.
@@ -79,7 +90,7 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
         debug_trace.logf("mcp-call", "socket sweep left name={s}: its socket is not one", .{name});
         return false;
     }
-    const live = openLiveFile(io, folder) catch |err| {
+    const live = wire.openLiveFile(io, folder, wire.live_file) catch |err| {
         debug_trace.logf("mcp-call", "socket sweep left name={s}: live file not opened err={s}", .{ name, @errorName(err) });
         return false;
     };
@@ -97,22 +108,6 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     return true;
 }
 
-/// Opens a folder's live file in one step, without following a link and
-/// without waiting, and keeps it only when it is a regular file. A FIFO that
-/// no process writes would make a plain open wait forever, under the
-/// bridge's lock (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck), and a
-/// link would lead the sweep to the lock of a file outside
-/// (`HostileUntouched`). The kind is read from the open file itself, so no
-/// swap of the name between a check and the open can get past it.
-fn openLiveFile(io: std.Io, folder: std.Io.Dir) !std.Io.File {
-    const fd = try std.posix.openat(folder.handle, wire.live_file, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    const live: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    errdefer live.close(io);
-    const stat = try live.stat(io);
-    if (stat.kind != .file) return error.NotRegularFile;
-    return live;
-}
-
 fn leftAfter(name: []const u8, what: []const u8, err: anyerror) bool {
     debug_trace.logf("mcp-call", "socket sweep left name={s}: {s} not removed err={s}", .{ name, what, @errorName(err) });
     return false;
@@ -124,11 +119,11 @@ fn ownPrivateFolder(folder: std.Io.Dir) bool {
         const linux = std.os.linux;
         var buf = std.mem.zeroes(linux.Statx);
         if (linux.errno(linux.statx(folder.handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
-        return buf.uid == linux.getuid() and buf.mode & 0o077 == 0;
+        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
     } else {
         var buf = std.mem.zeroes(std.c.Stat);
         if (std.c.fstat(folder.handle, &buf) != 0) return false;
-        return buf.uid == std.c.getuid() and buf.mode & 0o077 == 0;
+        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
     }
 }
 
@@ -302,6 +297,37 @@ test "the socket sweep leaves a folder whose live file is a link" {
     try testing.expect(exists(io, folder, socket_name));
     try testing.expect(exists(io, folder, wire.live_file));
     try testing.expect(exists(io, base.dir, "outside"));
+}
+
+// A live file that is a second name of a file outside would lead the sweep to
+// lock that file and then remove the folder (`HostileUntouched`).
+test "the socket sweep leaves a folder whose live file has another name" {
+    if (comptime !(builtin.target.os.tag == .linux or builtin.target.os.tag.isDarwin())) return error.SkipZigTest;
+    const io = testing.io;
+    var base: Base = .{};
+    try base.make(io);
+    defer base.cleanup(io);
+
+    const outside = try base.dir.createFile(io, "outside", .{});
+    outside.close(io);
+    const name = "fx-mcp-0000000000000a03";
+    var listener = (try makeFolder(io, &base, name, true)).?;
+    listener.deinit(io);
+    var folder = try base.dir.openDir(io, name, .{});
+    defer folder.close(io);
+    try folder.deleteFile(io, wire.live_file);
+    try base.dir.hardLink("outside", folder, wire.live_file, io, .{});
+
+    try testing.expectEqual(@as(usize, 0), sweep(io, base.path));
+    try testing.expect(exists(io, folder, socket_name));
+    try testing.expect(exists(io, folder, wire.live_file));
+}
+
+test "a listing's entry may be a folder when it is one or its kind is not recorded" {
+    try testing.expect(mayBeFolder(.directory));
+    try testing.expect(mayBeFolder(.unknown));
+    try testing.expect(!mayBeFolder(.file));
+    try testing.expect(!mayBeFolder(.sym_link));
 }
 
 test "a bridge folder's name is the prefix and 16 lowercase hex digits" {

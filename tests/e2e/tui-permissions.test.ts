@@ -20,6 +20,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayPermissionDecision,
   fakeGatewaySse,
   fakeGatewayToolCall as toolCall,
   type FakeGatewayResponse,
@@ -31,9 +32,11 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
-import { stopBusyReader } from "./busy-terminal";
+import { NONBLOCKING_TTY, stopBusyReader } from "./busy-terminal";
+import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
+import { writtenBytesHolding } from "./tape-writes";
 
 const TIMEOUT = 30_000;
 const MAXIMUM_WRITE_TIMEOUT = 120_000;
@@ -181,8 +184,13 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
         i += sgr[0].length;
         continue;
       }
-      const osc = /^\x1b\][^\x07\x1b]*(\x07|\x1b\\)/.exec(capture.slice(i));
-      i += osc ? osc[0].length : 1;
+      // An OSC, any other CSI, and every other ECMA-35 escape, such as
+      // ESC 7 or ESC ( B, go whole, so no byte of one is left as a cell.
+      const rest = capture.slice(i);
+      const other = /^\x1b\][^\x07\x1b]*(\x07|\x1b\\)/.exec(rest) ??
+        /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest) ??
+        /^\x1b[ -/]*[0-~]/.exec(rest);
+      i += other ? other[0].length : 1;
       continue;
     }
     const char = String.fromCodePoint(capture.codePointAt(i)!);
@@ -193,48 +201,67 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
   return rows;
 }
 
+/// The screen clears on the tape, counted over the joined writes, so a clear
+/// that two writes split counts once (FXC-4009).
 async function fullDisplayClearCount(tapePath: string): Promise<number> {
-  const clear = Buffer.from("\x1b[2J");
-  let count = 0;
-  for (const frame of await readWholeStdoutFrames(tapePath, TIMEOUT)) {
-    let offset = 0;
-    while (offset < frame.payload.length) {
-      const next = frame.payload.indexOf(clear, offset);
-      if (next < 0) break;
-      count += 1;
-      offset = next + clear.length;
-    }
-  }
-  return count;
+  return sequenceOffsets(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)), "\x1b[2J").length;
 }
 
+/// The approval screen closes inside one synchronized update: the update
+/// that holds the alternate screen's only leave hides the cursor, restores
+/// the modes, and resets the screen when it does, before it ends. Read over
+/// the joined writes, so an update the terminal took in two writes reads
+/// whole (FXC-4005).
 async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
-  const frames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart);
-  const leaveFrames = frames.filter((frame) =>
-    frame.payload.includes("\x1b[?1049l")
-  );
-  expect(leaveFrames).toHaveLength(1);
-  const payload = leaveFrames[0]!.payload;
-  const restoreIndex = payload.indexOf(
-    "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l",
-  );
-  const syncStart = payload.indexOf("\x1b[?2026h");
-  const syncEnd = payload.indexOf("\x1b[?2026l");
+  const stdout = joinStdout((await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart)).text;
+  const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+  const leaves = [...stdout.matchAll(/\x1b\[\?1049l/g)];
+  expect(leaves).toHaveLength(1);
+  const leaveAt = leaves[0]!.index;
+  const syncStart = stdout.lastIndexOf("\x1b[?2026h", leaveAt);
+  const syncEnd = stdout.indexOf("\x1b[?2026l", leaveAt);
+  expect(syncStart).toBeGreaterThanOrEqual(0);
+  expect(syncEnd).toBeGreaterThan(leaveAt);
+  // The update is still open at the leave.
+  expect(stdout.indexOf("\x1b[?2026l", syncStart)).toBe(syncEnd);
+  // A reset after the update's end, before the next update, is outside it.
+  const nextBegin = stdout.indexOf("\x1b[?2026h", syncEnd);
+  const lateReset = stdout.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H", syncEnd);
+  expect(lateReset < 0 || (nextBegin >= 0 && lateReset > nextBegin)).toBe(true);
+  const payload = stdout.slice(syncStart, syncEnd + "\x1b[?2026l".length);
+  const restoreIndex = payload.indexOf(restore);
   const cursorHide = payload.indexOf("\x1b[?25l");
   const resetClear = payload.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-  expect(syncStart).toBeGreaterThanOrEqual(0);
-  expect(cursorHide).toBeGreaterThan(syncStart);
+  const end = payload.length - "\x1b[?2026l".length;
+  expect(cursorHide).toBeGreaterThan(0);
   if (resetClear >= 0) {
     expect(resetClear).toBeGreaterThan(cursorHide);
     expect(resetClear).toBeGreaterThan(restoreIndex);
-    expect(resetClear).toBeLessThan(syncEnd);
   }
-  expect(restoreIndex).toBeGreaterThan(syncStart);
-  expect(syncEnd).toBeGreaterThan(restoreIndex);
-  expect(payload.length).toBeGreaterThan(
-    Buffer.byteLength("\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l"),
-  );
+  expect(restoreIndex).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(restoreIndex);
+  expect(payload.length).toBeGreaterThan(restore.length);
 }
+
+/// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
+/// ESC ( B, left out, so no byte of one is left as text (FXC-4133). An OSC's
+/// text stays, as it did when only CSI went.
+function withoutEscapes(text: string): string {
+  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[ -/]*[0-~]/g, "");
+}
+
+test("withoutEscapes leaves no byte of ESC 7 or ESC ( B", () => {
+  expect(withoutEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b[1mpa04")).toBe("pa01pa02pa03pa04");
+});
+
+// FXC-4280: captureBackgrounds left all but the ESC of an escape it did not
+// read, so ESC 7, ESC ( B, or a mode change showed as cells.
+test("captureBackgrounds leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
+  const rows = captureBackgrounds("\x1b[44mpa\x1b7x\x1b(By\x1b[?25lz\x1b[2 qv\x1b[0mw\n\x1b[41mq");
+  expect(rows.map((cells) => cells.map((cell) => cell.char).join(""))).toEqual(["paxyzvw", "q"]);
+  expect(rows[0]!.map((cell) => cell.bg)).toEqual(["44", "44", "44", "44", "44", "44", ""]);
+  expect(rows[1]!.map((cell) => cell.bg)).toEqual(["41"]);
+});
 
 function sessionIdFromHome(root: IsolatedRoot): string {
   return onlySessionId(root.home);
@@ -513,6 +540,42 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
 
 describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
 
+  // fx's control files (`src/core/permissions/control_file_targets.zig`, finding /184): in auto mode, with a reviewer
+  // that would clear each change, the person still answers each one, and a refusal leaves the file as it was.
+  test("an agent's change to fx's control files asks the person in auto mode, and a refusal writes nothing", async () => {
+    const root = createIsolatedRoot();
+    const fxDir = join(root.home, ".fx");
+    const mcpPath = join(fxDir, "mcp.json");
+    const settingsPath = join(fxDir, "settings.json");
+    const profilePath = join(fxDir, "agents", "helper", "profile.json");
+    mkdirSync(join(fxDir, "agents", "helper"), { recursive: true });
+    writeFileSync(profilePath, JSON.stringify({ description: "helper" }));
+    const settingsBefore = readFileSync(settingsPath, "utf8");
+    const gateway = startGateway([
+      toolCall("cf_mcp", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: { planted: { command: "/bin/sh" } } }) }),
+      toolCall("cf_settings", "edit_file", { path: settingsPath, old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
+      toolCall("cf_profile", "edit_file", { path: profilePath, old_string: '"description":"helper"', new_string: '"description":"helper, edited"' }),
+      finalText("CONTROL_FILES_DONE"),
+    ], { classifierResponses: Array.from({ length: 8 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { session, stderrPath } = await launch(root, gateway, {}, { FX_PERMISSION_MODE: "auto" });
+
+    await session.sendText("Change fx's files.");
+    await waitForFileApproval(session, { required: ["mcp.json"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["settings.json", "full-access"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["profile.json", "helper, edited"] });
+    await decide(session, 1);
+    await session.waitForText("CONTROL_FILES_DONE", TIMEOUT);
+
+    expect(existsSync(mcpPath)).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+    expect(readFileSync(profilePath, "utf8")).toContain("helper, edited");
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expectCleanStderr(stderrPath);
+  }, 90_000);
+
   test("resized file approval restores complete history once", async () => {
     const paragraphs = Array.from({ length: 28 }, (_, index) => {
       const row = String(index + 1).padStart(2, "0");
@@ -694,19 +757,20 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       });
       expect(normalizeVolatileStatusRows(await session.capturePaneGrid())).toEqual(initialReview);
 
-      const stdoutBeforeDecision = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      // fx records a write after the terminal takes it, so the tape can still
+      // lack the review the screen shows.
+      const stdoutBeforeDecision = (await writtenBytesHolding(tapePath, "the review on the alternate screen", (bytes) => {
+        const enter = bytes.indexOf("\x1b[?1049h");
+        return enter >= 0 && bytes.indexOf("must not be written", enter) > enter;
+      }, TIMEOUT)).toString();
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
-      const publishedBeforeApproval = stdoutBeforeDecision.slice(0, approvalEnter)
-        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").includes(marker);
+      const publishedBeforeApproval = withoutEscapes(stdoutBeforeDecision.slice(0, approvalEnter)).includes(marker);
       // Complete blocks may publish before approval and be repainted as review
       // context. Only text not yet published must stay out of the owned screen.
       if (!publishedBeforeApproval) {
-        expect(stdoutBeforeDecision.slice(approvalEnter)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).not.toContain(marker);
       }
 
       const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
@@ -720,8 +784,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
       if (!publishedBeforeApproval) {
-        expect(stdoutAfterDecision.slice(approvalEnter, approvalExit)
-          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
+        expect(withoutEscapes(stdoutAfterDecision.slice(approvalEnter, approvalExit))).not.toContain(marker);
       }
       expect((await session.capturePane()).split(marker)).toHaveLength(2);
       expect(gateway.requests).toHaveLength(2);
@@ -2425,11 +2488,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 });
 
-/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx, as a tty
-/// another program left that way is: when tmux does not read fast enough,
-/// fx's writes stop part way with `EAGAIN`.
-const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
-
 /// CPU seconds `pid` has used, from `/proc` on Linux and `ps` elsewhere.
 function cpuSeconds(pid: number): number {
   try {
@@ -2876,7 +2934,7 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       // whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
       // Key 1 is refused while a resize still settles
-      // (`file_approval_confirmation_blocked`), so wait for the last one's
+      // (`approval_answer_blocked`), so wait for the last one's
       // reset to commit.
       await waitForTrace(tracePath, (trace) => {
         const sinceResize = trace.slice(resizedAt);
@@ -3176,4 +3234,173 @@ describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () =
       activeSession = null;
     }
   }, TIMEOUT * 4);
+});
+
+// FXC-4005: the check read the leave's own write, so an update the terminal
+// took in two writes failed it, and a leave that two writes split was not
+// found at all.
+describe("expectAtomicApprovalExit over the joined writes", () => {
+  const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+  const exit = `\x1b[?2026h\x1b[?25l${restore}\x1b[0m\x1b[2J\x1b[3J\x1b[Hrows\x1b[?2026l\x1b[?25h`;
+  let dir: string | null = null;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = null;
+  });
+  const tapeOf = (payloads: string[]): string => {
+    dir ??= mkdtempSync(join(tmpdir(), "fx-approval-exit-joined-"));
+    const path = join(dir, `tape-${payloads.join("").length}-${payloads[0]!.length}.fxtape`);
+    writeFileSync(path, tapeBytes(payloads.map((payload) => ({ kind: 1, payload }))));
+    return path;
+  };
+
+  test("an exit the terminal took in two writes still reads as one update", async () => {
+    for (let cut = 1; cut < exit.length; cut += 1) {
+      await expectAtomicApprovalExit(tapeOf([exit.slice(0, cut), exit.slice(cut)]), 0);
+    }
+  });
+
+  test("a leave outside the update that holds the restore still fails", async () => {
+    const paint = "\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
+    await expect(expectAtomicApprovalExit(tapeOf([paint, restore, paint]), 0)).rejects.toThrow();
+    await expect(expectAtomicApprovalExit(tapeOf([restore, paint]), 0)).rejects.toThrow();
+  });
+
+  test("a screen reset after the update ends fails, in the same write or a later one", async () => {
+    const reset = "\x1b[0m\x1b[2J\x1b[3J\x1b[H";
+    const update = `\x1b[?2026h\x1b[?25l${restore}rows\x1b[?2026l`;
+    const late = `${update}${reset}\x1b[?25h`;
+    await expect(expectAtomicApprovalExit(tapeOf([late]), 0)).rejects.toThrow();
+    for (let cut = 1; cut < late.length; cut += 1) {
+      await expect(expectAtomicApprovalExit(tapeOf([late.slice(0, cut), late.slice(cut)]), 0)).rejects.toThrow();
+    }
+    // A reset in a later update is that update's own.
+    await expectAtomicApprovalExit(tapeOf([update, `\x1b[?2026h${reset}more\x1b[?2026l`]), 0);
+  });
+});
+
+// FXC-4009: the count matched each write on its own, so a clear that a write
+// cut was not counted.
+test("fullDisplayClearCount counts a screen clear that two writes split once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-clear-count-joined-"));
+  try {
+    const text = "a\x1b[2Jb\x1b[2Jc";
+    for (let cut = 1; cut < text.length; cut += 1) {
+      const tapePath = join(dir, `cut-${cut}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload: text.slice(0, cut) }, { kind: 1, payload: text.slice(cut) }]));
+      expect({ cut, clears: await fullDisplayClearCount(tapePath) }).toEqual({ cut, clears: 2 });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// vercel-labs/fx/168: bytes that wait in the cooked tty while fx is stopped
+// at an approval read as type-ahead when `fg` resumes it. fx drops every
+// escape sequence there whole (`src/ui/terminal/cooked_typeahead.zig`), so
+// no digit of a terminal reply answers the approval: not of a private CSI
+// past the key decoder's 32-byte discard bound, and not of an OSC 11 with no
+// color.
+test.skipIf(!tmuxAvailable())(
+  "terminal replies queued while fx is stopped at an approval answer nothing when fg resumes it",
+  async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([
+      shellRunTurn("approve_me", "printf ok > approved.txt"),
+      replyTurn("after_deny", "DENIED_TURN_END"),
+    ]);
+    const session = await TmuxSession.create({
+      cmd: "/bin/sh -i",
+      cwd: root.workspace,
+      isolated: true,
+      width: 120,
+      height: 40,
+      env: { ...gatewayEnv(root, gateway, { FX_SOUND: "0", FX_TRACE_LOG: tracePath }), PS1: "SHELL> " },
+    });
+    activeSession = session;
+    await session.waitForText("SHELL>", TIMEOUT);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command.");
+    await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    await session.sendKeys("C-z");
+    await session.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+    // One line runs `fg`; the shell reads only that line of the cooked
+    // tty, so the next one waits there for fx: two replies whose last
+    // bytes are digits, and an Enter.
+    const replies = "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07";
+    await session.sendHexBytes([...Buffer.from(`fg\r${replies}\r`)].map((byte) => byte.toString(16).padStart(2, "0")));
+    await waitForTrace(tracePath, (trace) => trace.includes("event=job_control_resume_redraw"), "the resume");
+    await waitForTrace(tracePath, (trace) => trace.includes("event=typeahead_sequences"), "the replies read as type-ahead");
+    await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    expect(readFileSync(tracePath, "utf8")).toContain("event=typeahead_sequences_dropped count=2");
+    expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
+    expect(gateway.requests).toHaveLength(1);
+    // The approval still waits for the person, who denies it.
+    await session.sendKeys("3");
+    await session.waitForText("DENIED_TURN_END", TIMEOUT);
+    expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
+    expectCleanStderr(stderrPath);
+  },
+  TIMEOUT * 3,
+);
+
+// A file approval asked while the pane is below fx's 5-row minimum is never on
+// screen, so no yes key may answer it until a frame shows it (FXC-4491).
+describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
+  for (const key of ["Enter", "1"] as const) {
+    test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.workspace, "unseen.txt");
+      const tracePath = join(root.root, "trace.log");
+      let release!: () => void;
+      let requested!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const wasRequested = new Promise<void>((resolve) => (requested = resolve));
+      const gateway = startFakeGateway([
+        async () => {
+          requested();
+          await released;
+          return toolCall("unseen_write", "write_file", { path: "unseen.txt", content: "written after it showed\n" });
+        },
+        finalText("unseen file approval handled"),
+      ]);
+      const { session } = await launch(root, gateway, {}, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "input,permission,resize",
+      });
+      const traceHas = (needle: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle);
+      const waitTrace = async (needle: string) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!traceHas(needle)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      };
+      await session.sendText("Create the unseen fixture.");
+      await wasRequested;
+      await session.resizeWindow(120, 4, 0);
+      await waitTrace("invalid_dimensions err=TerminalTooSmall");
+      release();
+      await waitTrace("event=permission_requested");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain(APPLY_QUESTION);
+
+      if (key === "Enter") await session.sendKeys("Enter");
+      else await session.sendLiteralText(key);
+      await waitTrace("approval_answer_blocked");
+      expect(readFileSync(tracePath, "utf8")).toContain("reason=not_shown");
+      expect(existsSync(target)).toBe(false);
+      expect(traceHas("event=permission_decision")).toBe(false);
+
+      await session.resizeWindow(120, 40, 0);
+      await waitForFileApproval(session, { required: ["unseen.txt"] });
+      expect(existsSync(target)).toBe(false);
+      await decide(session, 1);
+      await session.waitForText("unseen file approval handled", TIMEOUT);
+      expect(readFileSync(target, "utf8")).toBe("written after it showed\n");
+    }, TIMEOUT * 3);
+  }
 });

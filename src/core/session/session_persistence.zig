@@ -4,6 +4,8 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const draft_saver = @import("draft_saver.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -28,6 +30,7 @@ const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -39,7 +42,7 @@ pub const BackgroundSessionPolicy = enum {
 /// The id of the session whose log holds a switch's recorded input ids, kept
 /// without an allocation, so it is known whenever the ids are: a session id
 /// has at most 255 bytes (`session_layout.validateSessionId`).
-pub const SwitchInputsSession = struct {
+const SwitchInputsSession = struct {
     bytes: [255]u8 = undefined,
     len: u8 = 0,
 
@@ -140,6 +143,12 @@ pub const SessionPicker = struct {
         return summary.id;
     }
 
+    /// Whether the selected row says its session is open in another fx,
+    /// which `f` forks and Enter retries.
+    pub fn offersFork(self: *const SessionPicker) bool {
+        return self.active and self.selection_failure == .open_elsewhere;
+    }
+
     pub fn isLoading(self: *const SessionPicker) bool {
         return self.active and self.load_state == .loading;
     }
@@ -221,9 +230,11 @@ pub const SessionPicker = struct {
     }
 };
 
-/// `/fork`'s menu: the open session's prompts, oldest first (D58).
+/// `/fork`'s menu: the open session's prompts, oldest first (D58), and below
+/// the newest one a row that forks the session as it stands (D119).
 pub const ForkMenu = struct {
     points: []const session_adapter.Session.ForkPoint = &.{},
+    /// A prompt's index, or `points.len` for the row below the newest one.
     selected: usize = 0,
     /// The first menu line shown. It starts past the end, which shows the
     /// newest prompts, and moves only as far as keeps the selection whole.
@@ -232,6 +243,10 @@ pub const ForkMenu = struct {
     /// had there, while the menu asks whether the fork takes copies of the
     /// ones it can (D97). Null while the prompts show.
     question: ?[]session_adapter.Child = null,
+    /// Once Enter chose the row below the newest prompt: the line where the
+    /// session stood then, so the question's subagents and the fork come
+    /// from that one point while the session grows (D119).
+    pinned: ?u64 = null,
 
     pub fn active(self: *const ForkMenu) bool {
         return self.points.len > 0;
@@ -241,12 +256,32 @@ pub const ForkMenu = struct {
         return self.question != null;
     }
 
-    /// Moves the selection, stopping at the oldest and the newest prompt.
-    /// The question keeps the chosen prompt.
+    /// Moves the selection, stopping at the oldest prompt and at the row
+    /// below the newest one. The question keeps the chosen row.
     pub fn move(self: *ForkMenu, delta: i32) void {
         if (self.points.len == 0 or self.asking()) return;
         const next = @as(i64, @intCast(self.selected)) + delta;
-        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len - 1))));
+        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len))));
+    }
+
+    /// Whether the row below the newest prompt is selected.
+    pub fn forksAsItStands(self: *const ForkMenu) bool {
+        return self.selected >= self.points.len;
+    }
+
+    /// Where Enter forks: before the selected prompt, or the session as it
+    /// stands on the row below the newest prompt, as it stood when Enter
+    /// pinned it.
+    pub fn target(self: *const ForkMenu) session_adapter.Session.ForkAt {
+        if (!self.forksAsItStands()) return .{ .before_turn = self.points[self.selected].turn };
+        return if (self.pinned) |line| .{ .pinned = line } else .now;
+    }
+
+    /// Back to the rows: the question and the point it pinned go.
+    pub fn dropQuestion(self: *ForkMenu, alloc: Allocator) void {
+        if (self.question) |children| session_adapter.freeChildren(alloc, children);
+        self.question = null;
+        self.pinned = null;
     }
 
     pub fn close(self: *ForkMenu, alloc: Allocator) void {
@@ -255,6 +290,24 @@ pub const ForkMenu = struct {
         self.* = .{};
     }
 };
+
+test "the fork menu moves from the oldest prompt to the row below the newest, which forks the session as it stands (D119)" {
+    const alloc = std.testing.allocator;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 2);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    points[1] = .{ .turn = 3, .prompt = try alloc.dupe(u8, "second") };
+    var menu: ForkMenu = .{ .points = points, .selected = points.len };
+    defer menu.close(alloc);
+    try std.testing.expect(menu.target() == .now);
+    menu.move(1);
+    try std.testing.expectEqual(points.len, menu.selected);
+    menu.move(-1);
+    try std.testing.expectEqual(@as(u64, 3), menu.target().before_turn);
+    menu.move(-5);
+    try std.testing.expectEqual(@as(u64, 1), menu.target().before_turn);
+    menu.move(5);
+    try std.testing.expect(menu.target() == .now);
+}
 
 test "the fork menu's question keeps the chosen prompt, and closing frees it (D97)" {
     const alloc = std.testing.allocator;
@@ -797,6 +850,10 @@ pub const SessionPickerOpen = struct {
         /// The person chose to open the session here though it works in
         /// another folder, so the read does not ask again.
         stay_here: bool = false,
+        /// Another fx has the session open, so the read forks it first,
+        /// without its lock (`session_adapter.forkSession`), and opens the
+        /// fork instead.
+        fork: bool = false,
 
         pub fn init(session_id: []const u8, workspace_root: []const u8) !Request {
             const id = try Task.alloc.dupe(u8, session_id);
@@ -851,19 +908,41 @@ pub const SessionPickerOpen = struct {
         /// read stopped before it opened the session, so the person can
         /// choose where it works (D112).
         other_folder: ?[]u8 = null,
+        /// The fork a `fork` request made, which the read opens. The worker
+        /// writes it during the read; the UI thread reads it once the task
+        /// is done.
+        forked_id: ?[]u8 = null,
         failure: ?anyerror = null,
         started_ns: i128,
         read_ns: i128 = 0,
         finalize_ns: i128 = 0,
+        /// Set once an ended owner handed the running task off (`handed_off`).
+        hand_off: HandOff = undefined,
 
         const alloc = std.heap.c_allocator;
+
+        const hand_off_ops: HandOff.Ops = .{ .ended = handOffEnded, .free = handOffFree };
+
+        fn handOffEnded(link: *HandOff) bool {
+            const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+            return self.done.load(.acquire);
+        }
+
+        fn handOffFree(link: *HandOff) void {
+            const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+            self.await();
+            self.destroy();
+        }
 
         fn cancelled(self: *const Task) bool {
             return self.cancel_requested.load(.acquire);
         }
 
         fn run(self: *Task) void {
+            // After `done`: wakes an exit that waits for handed-off tasks.
+            defer noteHandedOffTaskEnded();
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) CloseTestHold.pause();
             switch (self.stage) {
                 .read => {
                     const started = io_mod.nanoTimestamp();
@@ -888,10 +967,25 @@ pub const SessionPickerOpen = struct {
             }
         }
 
+        /// The session the read opens: the fork a `fork` request made, or
+        /// the one the picker chose. Only the worker calls it before `done`.
+        pub fn openId(self: *const Task) []const u8 {
+            return self.forked_id orelse self.request.session_id;
+        }
+
         fn read(self: *Task) !void {
             if (self.cancelled()) return error.Cancelled;
+            if (self.request.fork) {
+                const forked = try session_adapter.forkSession(self.store, alloc, self.request.session_id);
+                alloc.free(forked.workspace_root);
+                self.forked_id = forked.id;
+                debug_trace.logf("session", "event=picker_fork session={s} fork={s}", .{ self.request.session_id, forked.id });
+                // A cancel from here on leaves the fork saved and closed, as
+                // `fx session fork` leaves one.
+                if (self.cancelled()) return error.Cancelled;
+            }
             if (try self.asksForFolder()) return;
-            const id = self.request.session_id;
+            const id = self.openId();
             const workspace = self.request.workspace_root;
             // A session open in another fx shows as busy at once (D38). A
             // conversion tells this task, never the store's hook, which
@@ -924,7 +1018,7 @@ pub const SessionPickerOpen = struct {
         /// for the install.
         fn asksForFolder(self: *Task) !bool {
             const here = self.request.workspace_root;
-            const saved = session_adapter.sessionFolder(self.store, alloc, self.request.session_id) catch |err| switch (err) {
+            const saved = session_adapter.sessionFolder(self.store, alloc, self.openId()) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     // The open reports a session it cannot read.
@@ -941,7 +1035,7 @@ pub const SessionPickerOpen = struct {
                 .here => return false,
                 .elsewhere => |folder| {
                     if (!self.request.stay_here) {
-                        if (self.store.sessionBusy(self.request.session_id)) return error.SessionBusy;
+                        if (self.store.sessionBusy(self.openId())) return error.SessionBusy;
                         self.other_folder = try alloc.dupe(u8, folder);
                         return true;
                     }
@@ -1000,6 +1094,7 @@ pub const SessionPickerOpen = struct {
             for (self.notices.items) |text| alloc.free(text);
             self.notices.deinit(alloc);
             if (self.other_folder) |folder| alloc.free(folder);
+            if (self.forked_id) |id| alloc.free(id);
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
@@ -1009,8 +1104,15 @@ pub const SessionPickerOpen = struct {
             alloc.destroy(self);
         }
 
+        /// Every await of the task goes through here. One whose task has set
+        /// `done`, its last step, returns at once, so on the input loop it
+        /// is a finished wait; one that has not is reported as any other.
         fn await(self: *Task) void {
-            if (self.future) |*future| future.await(io_mod.getIo());
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
             self.future = null;
         }
 
@@ -1100,12 +1202,13 @@ pub const SessionPickerOpen = struct {
 
     /// The finished read asks where the session works: its request and
     /// folder move to the question, and the task, which holds nothing
-    /// else, is freed.
+    /// else, is freed. A fork's question is about the fork, which works
+    /// where the session it copies does.
     pub fn ask(self: *SessionPickerOpen) !void {
         const task = self.task.?;
         std.debug.assert(task.future == null and task.stage == .read and self.pending == null);
         const folder = task.other_folder.?;
-        var request = try Request.init(task.request.session_id, task.request.workspace_root);
+        var request = try Request.init(task.openId(), task.request.workspace_root);
         errdefer request.deinit();
         task.other_folder = null;
         self.question = .{ .request = request, .folder = folder };
@@ -1263,13 +1366,20 @@ pub const SessionPickerOpen = struct {
         }
     }
 
-    /// Teardown: stops the open and waits for its worker, whose last step
-    /// may be one it cannot stop midway, such as a v1 conversion.
+    /// The owner's end, such as an agent's close on the input loop: stops
+    /// the open, frees it if its worker ended, and otherwise hands it to
+    /// `handed_off` with the store it reads through, since its last step may
+    /// be one it cannot stop midway, such as a v1 conversion. The end never
+    /// waits for the worker (R2.1).
     pub fn deinit(self: *SessionPickerOpen) void {
         self.cancel("shutdown");
         if (self.task) |task| {
-            task.await();
-            task.destroy();
+            if (task.done.load(.acquire)) {
+                task.await();
+                task.destroy();
+            } else {
+                handed_off.takeTask(&task.hand_off, task.store, &Task.hand_off_ops);
+            }
         }
         self.* = .{};
     }
@@ -1293,15 +1403,16 @@ pub const FolderRelaunch = struct {
     /// or for none: fx prints it before the restart instead of sending it.
     /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
-    /// Whether the launch named the session `unsent_prompt` was for. A bare
-    /// `fx --resume` named none (D112).
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
     unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
     /// A waiting launch prompt for the restart, whether it is for the
-    /// session the restart opens, and whether the launch named a session.
+    /// session the restart opens, and whether it had a session of its own.
     pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
 
     /// Why fx prints `unsent_prompt` and does not send it.
@@ -1420,6 +1531,14 @@ test "the folder restart passes the launch's waiting first prompt on after --" {
     try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
 }
 
+test "the folder restart says why it prints a launch prompt: it was for another session, or the launch named none (D112)" {
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    // A prompt kept for a restart is for another session unless the launch named none.
+    try std.testing.expectEqualStrings("the first prompt of the launch was for another session, so it was not sent", relaunch.unsentReason());
+    relaunch.unsent_named_session = false;
+    try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
+}
+
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
     const alloc = std.testing.allocator;
     var relaunch = try FolderRelaunch.init("/a/b", "abc123");
@@ -1444,6 +1563,10 @@ test "the folder restart starts fx with the launch's flags and the mode the pers
 
 pub const TitleGenerationLoad = struct {
     task: ?*session_title_generation.Task = null,
+    /// The request a bare `/rename` started, which names the session again
+    /// from its newest messages. Kept apart from `task`, so neither request
+    /// drops the other.
+    rename_task: ?*session_title_generation.Task = null,
     last: LastResult = .{},
     /// The session whose title request started. The gate checks it, because
     /// a first turn the next prompt interrupts reaches the history only after
@@ -1493,11 +1616,36 @@ pub const TitleGenerationLoad = struct {
             debug_trace.logf("session", "event=title_generation_dropped reason=deinit", .{});
             task.destroy();
         }
+        self.dropRename("deinit");
         self.* = .{};
     }
 
     pub fn requestStop(self: *TitleGenerationLoad) void {
         if (self.task) |task| task.cancel();
+        if (self.rename_task) |task| task.cancel();
+    }
+
+    /// Holds the task a bare `/rename` spawned; the caller checks first that
+    /// none runs (`rename_task == null`).
+    pub fn startRename(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
+        std.debug.assert(self.rename_task == null);
+        self.rename_task = task;
+    }
+
+    /// Cancels and frees a `/rename` request that has not been applied, such
+    /// as when the person types a title of their own first.
+    pub fn dropRename(self: *TitleGenerationLoad, reason: []const u8) void {
+        const task = self.rename_task orelse return;
+        debug_trace.logf("session", "event=title_rename_dropped reason={s} session={s}", .{ reason, task.session_id });
+        self.rename_task = null;
+        task.destroy();
+    }
+
+    pub fn takeCompletedRename(self: *TitleGenerationLoad) ?*session_title_generation.Task {
+        const task = self.rename_task orelse return null;
+        if (!task.isDone()) return null;
+        self.rename_task = null;
+        return task;
     }
 
     pub fn start(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
@@ -1734,6 +1882,10 @@ pub const TranscriptArchiveBoundaries = struct {
 /// `std.heap.c_allocator`, which any thread can free with.
 pub const TranscriptArchiveRead = struct {
     task: ?*Task = null,
+    /// Reads a newer load or a drop asked to stop, which may still run. The
+    /// main thread frees each once it ended (`reapRetired`), and `deinit`
+    /// awaits the rest, so a cancel never waits on the input loop (R2.1).
+    retired_head: ?*Task = null,
 
     /// What a read is for, which the main thread checks when it finishes.
     pub const Request = struct {
@@ -1746,8 +1898,15 @@ pub const TranscriptArchiveRead = struct {
         generation: u64,
     };
 
+    /// Once the read runs, its thread owns `turns`, `damaged`, `failure`,
+    /// and `read_ns` until `done`: the input loop reads them only after the
+    /// task's await (`completed`, `reapRetired`, `deinit`). The loop owns the
+    /// rest, and `request` never changes after `start`; `done` and
+    /// `cancel_requested` are the two sides' sync points. A cancel that
+    /// retires a running read touches only what the loop owns.
     pub const Task = struct {
-        /// The read's `std.Io` task, which `completed` and `cancel` await.
+        /// The read's `std.Io` task, which `completed`, `reapRetired`, and
+        /// `deinit` await.
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
@@ -1764,6 +1923,10 @@ pub const TranscriptArchiveRead = struct {
         /// turns per loop turn so no frame waits for the whole cycle. The
         /// app owns its state and frees it through `deinit_fn`.
         replay: ?Replay = null,
+        /// The next read on `retired_head`.
+        next: ?*Task = null,
+        /// Set once an ended owner handed the running read off (`handed_off`).
+        hand_off: HandOff = undefined,
 
         pub const Replay = struct {
             state: *anyopaque,
@@ -1773,13 +1936,20 @@ pub const TranscriptArchiveRead = struct {
         const alloc = std.heap.c_allocator;
 
         fn run(self: *Task) void {
+            // Runs after `done` is set, so a test that waits for it sees the
+            // read ended.
+            defer if (comptime builtin.is_test) ArchiveReadHold.noteEnded();
+            // After `done`: wakes an exit that waits for handed-off tasks.
+            defer noteHandedOffTaskEnded();
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) ArchiveReadHold.pause();
             const Visitor = struct {
                 task: *Task,
 
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancel_requested.load(.acquire)) return error.TranscriptArchiveReadCancelled;
                     try visitor.task.turns.ensureUnusedCapacity(alloc, 1);
+                    if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
             };
@@ -1789,6 +1959,23 @@ pub const TranscriptArchiveRead = struct {
                 break :blk false;
             };
             self.read_ns = io_mod.nanoTimestamp() - self.started_ns;
+        }
+
+        const hand_off_ops: HandOff.Ops = .{ .ended = handOffEnded, .free = handOffFree };
+
+        fn handOffEnded(link: *HandOff) bool {
+            const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+            return self.done.load(.acquire);
+        }
+
+        fn handOffFree(link: *HandOff) void {
+            const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(true);
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
+            self.deinit();
         }
 
         pub fn deinit(self: *Task) void {
@@ -1815,6 +2002,7 @@ pub const TranscriptArchiveRead = struct {
     /// any read already running. Without threads the read runs here.
     pub fn start(self: *TranscriptArchiveRead, reader: session_adapter.CycleReader, request: Request) !void {
         self.cancel();
+        self.reapRetired();
         var owned_reader = reader;
         const task = Task.alloc.create(Task) catch |err| {
             owned_reader.deinit();
@@ -1835,9 +2023,14 @@ pub const TranscriptArchiveRead = struct {
     /// The finished read, which stays here, and busy, while the main thread
     /// replays its turns; `finish` frees it.
     pub fn completed(self: *TranscriptArchiveRead) ?*Task {
+        self.reapRetired();
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         task.future = null;
         return task;
     }
@@ -1861,17 +2054,247 @@ pub const TranscriptArchiveRead = struct {
         task.deinit();
     }
 
-    /// Stops a running read and waits for its task. The turns it read are
-    /// dropped; the log keeps them.
+    /// Asks a running read to stop and returns at once. The turns it read
+    /// are dropped, the log keeps them, and the task goes on `retired_head`
+    /// until it ended. Nothing reads its result: `completed` sees only the
+    /// newer read.
     pub fn cancel(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
-        if (task.future) |*future| future.await(io_mod.getIo());
-        debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
-        task.deinit();
+        if (comptime builtin.is_test) ArchiveReadHold.noteCancelled();
+        if (task.future == null) {
+            // It ran here, or `completed` awaited it: its turns are this thread's.
+            debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
+            return task.deinit();
+        }
+        // It may still run, so its turns are its own until it ended: `reapRetired` counts them then.
+        debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled", .{task.request.back});
+        task.next = self.retired_head;
+        self.retired_head = task;
+    }
+
+    /// Frees each retired read that ended. The await finds its task done.
+    pub fn reapRetired(self: *TranscriptArchiveRead) void {
+        var prev: ?*Task = null;
+        var curr = self.retired_head;
+        while (curr) |task| {
+            const next = task.next;
+            if (task.done.load(.acquire)) {
+                if (prev) |p| p.next = next else self.retired_head = next;
+                if (task.future) |*future| {
+                    const finished_wait = input_loop_guard.beginFinishedWait(true);
+                    future.await(io_mod.getIo());
+                    finished_wait.end();
+                }
+                debug_trace.logf("full_transcript_cache", "archive_read_retired_ended back={d} turns={d}", .{ task.request.back, task.turns.items.len });
+                task.deinit();
+            } else {
+                prev = task;
+            }
+            curr = next;
+        }
+    }
+
+    /// The owner's end, such as an agent's close on the input loop: stops
+    /// every read, frees each that ended, and hands each that still runs to
+    /// `handed_off` with the store it reads through, so the end never waits
+    /// for one (R2.1).
+    pub fn deinit(self: *TranscriptArchiveRead) void {
+        self.cancel();
+        self.reapRetired();
+        while (self.retired_head) |task| {
+            self.retired_head = task.next;
+            handed_off.takeTask(&task.hand_off, task.reader.store, &Task.hand_off_ops);
+        }
     }
 };
+
+/// A task whose owner ended while it still ran: the Ctrl+O archive read,
+/// the picker's open, or the pending-input restore of an agent that closed.
+/// Each such task embeds one, which `handed_off` lists.
+pub const HandOff = struct {
+    next: ?*HandOff = null,
+    /// The store the task reads through.
+    store: *session_adapter.Store,
+    /// That store, once its owner ended too: it goes with the last listed
+    /// task that reads through it.
+    store_to_free: ?OwnedStore = null,
+    ops: *const Ops,
+
+    pub const Ops = struct {
+        /// Whether the task ended: its `done`, with acquire.
+        ended: *const fn (*HandOff) bool,
+        /// Awaits the ended task, a finished wait, and frees it.
+        free: *const fn (*HandOff) void,
+    };
+};
+
+/// A session store and the allocator that frees it.
+pub const OwnedStore = struct {
+    store: *session_adapter.Store,
+    alloc: Allocator,
+
+    fn free(owned: OwnedStore) void {
+        owned.store.deinit(owned.alloc);
+        owned.alloc.destroy(owned.store);
+    }
+};
+
+/// The tasks that ended owners handed off while they still ran, each asked
+/// to stop, and the stores they read through whose owners ended too. A store
+/// lives exactly as long as a listed task reads through it: it rides on one
+/// such task (`HandOff.store_to_free`), moves to another when that one is
+/// freed, and goes with the last. The input loop frees the tasks that ended
+/// (`reapHandedOffTasks`), each of whose awaits finds its task done, and the
+/// exit awaits the rest (`awaitHandedOffTasks`), so no task is detached
+/// (R3.9). The process has one list, as it has one list of retired MCP
+/// hosts, since a closed agent's tasks outlive their owner.
+const HandedOffTasks = struct {
+    mutex: std.Io.Mutex = .init,
+    head: ?*HandOff = null,
+
+    /// Takes a task that still runs, which reads through `store`.
+    fn takeTask(self: *HandedOffTasks, link: *HandOff, store: *session_adapter.Store, ops: *const HandOff.Ops) void {
+        link.* = .{ .store = store, .ops = ops };
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        link.next = self.head;
+        self.head = link;
+        debug_trace.logf("session", "event=task_handed_off listed={d}", .{self.countLocked()});
+    }
+
+    /// Frees `owned` now when no listed task reads through it, or gives it
+    /// to one that does.
+    fn takeStore(self: *HandedOffTasks, owned: OwnedStore) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.placeStoreLocked(owned);
+    }
+
+    fn placeStoreLocked(self: *HandedOffTasks, owned: OwnedStore) void {
+        var curr = self.head;
+        while (curr) |link| : (curr = link.next) {
+            if (link.store != owned.store) continue;
+            std.debug.assert(link.store_to_free == null);
+            link.store_to_free = owned;
+            return;
+        }
+        owned.free();
+        if (comptime builtin.is_test) _ = handed_off_stores_freed.fetchAdd(1, .seq_cst);
+    }
+
+    /// Whether no listed task holds `store` any more, so it was freed.
+    fn storeFreedLocked(self: *const HandedOffTasks, store: *session_adapter.Store) bool {
+        var curr = self.head;
+        while (curr) |link| : (curr = link.next) {
+            if (link.store == store) return false;
+        }
+        return true;
+    }
+
+    fn countLocked(self: *const HandedOffTasks) usize {
+        var count: usize = 0;
+        var curr = self.head;
+        while (curr) |link| : (curr = link.next) count += 1;
+        return count;
+    }
+
+    /// Frees each listed task that ended, and the store of the last one that
+    /// read through it. Returns how many tasks are left.
+    fn reap(self: *HandedOffTasks) usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var left: usize = 0;
+        var prev: ?*HandOff = null;
+        var curr = self.head;
+        while (curr) |link| {
+            const next = link.next;
+            if (!link.ops.ended(link)) {
+                left += 1;
+                prev = link;
+                curr = next;
+                continue;
+            }
+            if (prev) |p| p.next = next else self.head = next;
+            const owned = link.store_to_free;
+            link.ops.free(link);
+            // After the task: no listed task that ended before it can still hold the store.
+            if (owned) |store| self.placeStoreLocked(store);
+            debug_trace.logf("session", "event=handed_off_task_freed store_freed={}", .{owned != null and self.storeFreedLocked(owned.?.store)});
+            curr = next;
+        }
+        return left;
+    }
+};
+
+var handed_off: HandedOffTasks = .{};
+
+/// Raised each time a task that can be handed off ends, for `awaitHandedOffTasks`.
+var handed_off_tasks_ended: std.atomic.Value(u32) = .init(0);
+
+fn noteHandedOffTaskEnded() void {
+    _ = handed_off_tasks_ended.fetchAdd(1, .seq_cst);
+    io_mod.getIo().futexWake(u32, &handed_off_tasks_ended.raw, std.math.maxInt(u32));
+}
+
+/// Test-only: the stores `handed_off` freed.
+var handed_off_stores_freed: std.atomic.Value(u32) = .init(0);
+
+/// Test-only: the handed-off tasks listed now.
+pub fn handedOffTasksForTest() usize {
+    if (comptime !builtin.is_test) @compileError("handedOffTasksForTest is test-only");
+    const io = io_mod.getIo();
+    handed_off.mutex.lockUncancelable(io);
+    defer handed_off.mutex.unlock(io);
+    return handed_off.countLocked();
+}
+
+/// Test-only: for a test's end. A handed-off task still listed would outlive
+/// its test, and a later test's reap would free it and its store with the
+/// wrong test's allocator, so this panics. A test that ends a persistence
+/// with a running task awaits it first (`awaitHandedOffTasks`), as
+/// `App.deinit` does.
+pub fn expectNoHandedOffTasksForTest() void {
+    const left = handedOffTasksForTest();
+    if (left != 0) std.debug.panic("{d} handed-off task(s) outlived their test: await them with awaitHandedOffTasks before the test ends", .{left});
+}
+
+/// For each pass of the input loop: frees the handed-off tasks that ended,
+/// and the stores no task reads through any more. Never waits.
+pub fn reapHandedOffTasks() void {
+    _ = handed_off.reap();
+}
+
+/// For the app's end, after the agents' persistence ended: awaits the
+/// handed-off tasks, each of which a cancel asked to stop, until
+/// `deadline_ms` on the awake clock, or with no limit when null, and frees
+/// them and their stores. Past the deadline, the tasks still running are
+/// left to the exiting process with the stores they read through. Never on
+/// the input loop.
+pub fn awaitHandedOffTasks(deadline_ms: ?i64) void {
+    const io = io_mod.getIo();
+    while (true) {
+        const seen = handed_off_tasks_ended.load(.seq_cst);
+        const left = handed_off.reap();
+        if (left == 0) return;
+        const timeout: std.Io.Timeout = if (deadline_ms) |deadline| timeout: {
+            const left_ms = deadline - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) {
+                debug_trace.logf("session", "event=handed_off_tasks_left_at_exit count={d}", .{left});
+                return;
+            }
+            break :timeout .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } };
+        } else .none;
+        io.futexWaitTimeout(u32, &handed_off_tasks_ended.raw, seen, timeout) catch |err| switch (err) {
+            // The loop looks at the list again either way.
+            error.Canceled => {},
+        };
+    }
+}
 
 /// Scans a resumed session's log for undelivered `input_accepted` records and
 /// verifies their snapshot files off the main thread; the main loop owns
@@ -1899,9 +2322,27 @@ pub const PendingInputRestore = struct {
         image_verified: [][]bool = &.{},
         failure: ?anyerror = null,
         next: ?*Task = null,
+        /// Set once an ended owner handed the running task off (`handed_off`).
+        hand_off: HandOff = undefined,
+
+        const hand_off_ops: HandOff.Ops = .{ .ended = handOffEnded, .free = handOffFree };
+
+        fn handOffEnded(link: *HandOff) bool {
+            const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+            return self.done.load(.acquire);
+        }
+
+        fn handOffFree(link: *HandOff) void {
+            const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+            self.await();
+            self.deinit();
+        }
 
         fn run(self: *Task) void {
+            // After `done`: wakes an exit that waits for handed-off tasks.
+            defer noteHandedOffTaskEnded();
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) CloseTestHold.pause();
             var pending = self.reader.read(alloc, &self.cancel_requested) catch |err| {
                 self.failure = err;
                 return;
@@ -1913,6 +2354,18 @@ pub const PendingInputRestore = struct {
             };
             self.image_verified = verified;
             self.pending = pending;
+        }
+
+        /// Every await of the task goes through here: a finished wait on the
+        /// input loop once the task has set `done`, its last step, and one
+        /// the guard reports while it runs.
+        fn await(self: *Task) void {
+            if (self.future) |*future| {
+                const finished_wait = input_loop_guard.beginFinishedWait(self.done.load(.acquire));
+                future.await(io_mod.getIo());
+                finished_wait.end();
+            }
+            self.future = null;
         }
 
         pub fn deinit(self: *Task) void {
@@ -2034,7 +2487,7 @@ pub const PendingInputRestore = struct {
             const next = task.next;
             if (task.done.load(.acquire)) {
                 if (prev) |p| p.next = next else self.retired_head = next;
-                if (task.future) |*future| future.await(io_mod.getIo());
+                task.await();
                 task.deinit();
             } else {
                 prev = task;
@@ -2052,8 +2505,7 @@ pub const PendingInputRestore = struct {
             .idle, .queued => return null,
         };
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
-        task.future = null;
+        task.await();
         self.state = .idle;
         return task;
     }
@@ -2070,18 +2522,27 @@ pub const PendingInputRestore = struct {
                 if (!task.done.load(.acquire)) {
                     debug_trace.logf("session", "event=pending_input_restore_dropped reason=deinit session={s}", .{task.session_id});
                 }
-                task.cancel_requested.store(true, .release);
-                if (task.future) |*future| future.await(io_mod.getIo());
-                task.deinit();
+                endOrHandOff(task);
             },
         }
         self.state = .idle;
         while (self.retired_head) |task| {
             self.retired_head = task.next;
-            task.cancel_requested.store(true, .release);
-            if (task.future) |*future| future.await(io_mod.getIo());
-            task.deinit();
+            endOrHandOff(task);
         }
+    }
+
+    /// For the owner's end, which never waits for a task that still runs
+    /// (R2.1): frees an ended one, and hands a running one to `handed_off`
+    /// with the store its reader reads through.
+    fn endOrHandOff(task: *Task) void {
+        task.cancel_requested.store(true, .release);
+        if (task.done.load(.acquire)) {
+            task.await();
+            task.deinit();
+            return;
+        }
+        handed_off.takeTask(&task.hand_off, task.reader.store, &Task.hand_off_ops);
     }
 
     fn verifyAcceptedImages(
@@ -2201,15 +2662,21 @@ pub const Persistence = struct {
     /// record in the previous session's log, from an unsaved session or a
     /// failed write, which the switch drops for good, for the same notice.
     switch_unsaved_queued_prompts: usize = 0,
+    /// The steering the last switch took from the worker once it was idle, which the session it left still
+    /// owes (`WorkerRuntime.takeStrandedSteering`): named in the session it opens when the left session's log
+    /// does not keep it, or given back when the switch failed and the person stays in that session.
+    switch_stranded_steering: worker_runtime.StrandedSteering = .{},
     /// The session log's input ids of the prompts `switch_kept_queued_prompts`
-    /// counts, from `std.heap.c_allocator`, so a switch that fails after it
-    /// cleared the queue withdraws them and they do not come back later.
+    /// counts, from the allocator `deinit` takes, so a switch that fails after
+    /// it cleared the queue withdraws them and they do not come back later.
     switch_recorded_input_ids: std.ArrayList(u64) = .empty,
-    /// The session whose log holds those ids: a withdrawal is written there
-    /// only while the person is still in it.
+    /// The saved session the switch began in, whose log holds those ids: a
+    /// withdrawal is written there only while the person is still in it, and
+    /// a switch that failed after it closed that session says so, whatever
+    /// the ids.
     switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
-    /// no session log keeps, for its notice in the opened session.
+    /// the switch withdrew from the session log, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
     /// How many prompts the last switch's stopped subagents' workers had
     /// queued and not started, for the same notice. A subagent's session does
@@ -2234,6 +2701,8 @@ pub const Persistence = struct {
     transcript_archive_read: TranscriptArchiveRead = .{},
     /// The deferred, off-main-thread restore of undelivered accepted prompts.
     pending_input_restore: PendingInputRestore = .{},
+    /// The input box's unsent text, kept in the session's draft file.
+    draft: draft_saver.DraftSaver = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -2264,7 +2733,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 57) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2299,6 +2768,7 @@ pub const Persistence = struct {
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
         storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_stranded_steering = .{};
         storage.switch_recorded_input_ids = .empty;
         storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
@@ -2312,6 +2782,7 @@ pub const Persistence = struct {
         storage.resumed_archive_boundary = null;
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
+        storage.draft = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
@@ -2384,8 +2855,8 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_awaited err={s}", .{@errorName(err)});
-            task.finish();
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            task.leave();
         };
     }
 
@@ -2393,6 +2864,9 @@ pub const Persistence = struct {
     /// freeing thousands of cached sessions one by one only delays exit.
     pub fn deinitForProcessExit(self: *Persistence, alloc: Allocator) void {
         self.deinitWithCatalog(alloc, .abandon);
+        // The fork copies still running, this session's and those closed
+        // agents left, each end within their own deadline.
+        turn_capture.finishLeftForkCopies();
     }
 
     fn deinitWithCatalog(self: *Persistence, alloc: Allocator, catalog: enum { free, abandon }) void {
@@ -2419,8 +2893,11 @@ pub const Persistence = struct {
         // Before the session closes: a start capture still running uses it.
         self.turn_capture.deinit();
         self.tool_identities.deinit(std.heap.c_allocator);
+        self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
-        for (self.fork_copies.items) |copy| copy.finish();
+        // An agent's close runs this on the input loop: a fork copy still
+        // running is left, never waited for (`ForkCopy.leave`).
+        for (self.fork_copies.items) |copy| copy.leave();
         self.fork_copies.deinit(alloc);
         if (self.workspace_preferences) |*preferences| preferences.deinit(alloc);
         if (self.session_preferences) |*preferences| preferences.deinit(alloc);
@@ -2435,15 +2912,14 @@ pub const Persistence = struct {
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
         self.title_generation.deinit();
-        // Before the store, which the readers read through.
-        self.transcript_archive_read.cancel();
+        // Before the store, which the readers read through: a read that
+        // still runs takes the store with it (`handed_off`).
+        self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
-        // After the picker thread, which lists through it, has joined.
-        if (self.v2_store) |store| {
-            store.deinit(alloc);
-            alloc.destroy(store);
-        }
+        // After the picker thread, which lists through it, has joined, and
+        // after the open, which reads through it.
+        if (self.v2_store) |store| handed_off.takeStore(.{ .store = store, .alloc = alloc });
         self.* = undefined;
     }
 
@@ -2504,13 +2980,42 @@ test "persistence in-place initialization preserves empty ownership" {
     try std.testing.expect(persistence.resume_handoff_intent == .none);
 }
 
+test "a switch's recorded input ids that no withdrawal took are freed with the persistence" {
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    defer persistence.deinit(std.testing.allocator);
+    try persistence.switch_recorded_input_ids.appendSlice(std.testing.allocator, &.{ 7, 8 });
+    persistence.switch_recorded_session.keep("session-1");
+}
+
+test "a switch's session is kept once, from 1 to 255 bytes, and the first one stays" {
+    var session: SwitchInputsSession = .{};
+    session.keep("");
+    try std.testing.expect(!session.kept());
+    const longest: [255]u8 = @splat('a');
+    const too_long: [256]u8 = @splat('b');
+    session.keep(&too_long);
+    try std.testing.expect(!session.kept());
+    session.keep(&longest);
+    try std.testing.expect(session.kept());
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is(longest[0..254]));
+    session.keep("another");
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is("another"));
+}
+
 /// A saved session with `turns` turns in one compaction cycle, for the
 /// Ctrl+O archive read tests.
 const ArchiveReadTestHome = struct {
     tmp: std.testing.TmpDir,
     home: []u8,
-    store: session_adapter.Store,
+    /// On the heap, as `Persistence` keeps its store, so a test can hand it
+    /// off as an agent's close does (`closeAgent`).
+    store: *session_adapter.Store,
     session: *session_adapter.Session,
+    session_closed: bool = false,
+    store_handed_off: bool = false,
     model: [1]u8 = "m".*,
 
     fn init(self: *ArchiveReadTestHome, turns: usize) !void {
@@ -2519,9 +3024,11 @@ const ArchiveReadTestHome = struct {
         errdefer self.tmp.cleanup();
         self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
         errdefer alloc.free(self.home);
-        self.store = try session_adapter.Store.open(alloc, self.home);
+        self.store = try alloc.create(session_adapter.Store);
+        errdefer alloc.destroy(self.store);
+        self.store.* = try session_adapter.Store.open(alloc, self.home);
         errdefer self.store.deinit(alloc);
-        self.session = try session_adapter.Session.create(alloc, &self.store, "/w", .ask, .{
+        self.session = try session_adapter.Session.create(alloc, self.store, "/w", .ask, .{
             .preferences = .{ .model = &self.model, .effort = .auto, .fast_mode = false },
             .language = types.ConversationLanguage.default(),
             .permission_state = .{},
@@ -2535,9 +3042,35 @@ const ArchiveReadTestHome = struct {
         }
     }
 
-    fn deinit(self: *ArchiveReadTestHome) void {
+    /// The session closes, as an agent's close closes it first.
+    fn closeSession(self: *ArchiveReadTestHome) void {
+        if (self.session_closed) return;
         self.session.close();
-        self.store.deinit(std.testing.allocator);
+        self.session_closed = true;
+    }
+
+    /// As an agent's close ends its persistence: the session closes, its
+    /// tasks end or go to `handed_off`, then the store does.
+    fn closeAgent(self: *ArchiveReadTestHome, read: *TranscriptArchiveRead) void {
+        self.closeSession();
+        read.deinit();
+        self.handOffStore();
+    }
+
+    fn handOffStore(self: *ArchiveReadTestHome) void {
+        self.store_handed_off = true;
+        handed_off.takeStore(.{ .store = self.store, .alloc = std.testing.allocator });
+    }
+
+    fn deinit(self: *ArchiveReadTestHome) void {
+        self.closeSession();
+        // A failed test can leave a handed-off task running on the store.
+        awaitHandedOffTasks(null);
+        expectNoHandedOffTasksForTest();
+        if (!self.store_handed_off) {
+            self.store.deinit(std.testing.allocator);
+            std.testing.allocator.destroy(self.store);
+        }
         std.testing.allocator.free(self.home);
         self.tmp.cleanup();
     }
@@ -2560,7 +3093,7 @@ test "a finished Ctrl+O archive read at an older generation is dropped, and one 
     try home.init(2);
     defer home.deinit();
     var read: TranscriptArchiveRead = .{};
-    defer read.cancel();
+    defer read.deinit();
 
     try home.start(&read, 4);
     const task = try waitForArchiveRead(&read);
@@ -2580,7 +3113,7 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
     try home.init(300);
     defer home.deinit();
     var read: TranscriptArchiveRead = .{};
-    defer read.cancel();
+    defer read.deinit();
 
     // Cancelled right after it starts, mostly while it still reads.
     try home.start(&read, 1);
@@ -2594,6 +3127,583 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
     try std.testing.expectEqual(@as(usize, 300), task.turns.items.len);
     read.finish();
     try std.testing.expect(!read.busy());
+}
+
+/// Tests only: holds each archive read before it reads, while armed, until
+/// the test lets it go or `hold_ms` passed, as a read that waits on the disk.
+const ArchiveReadHold = struct {
+    var armed: std.atomic.Value(bool) = .init(false);
+    /// Holds the read inside its next append, before it writes the turn, as
+    /// `armed` holds it before it reads.
+    var armed_in_append: std.atomic.Value(bool) = .init(false);
+    /// 1 while a held read is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    /// 1 once the test let it go.
+    var gate: std.atomic.Value(u32) = .init(0);
+    const hold_ms: i64 = 3_000;
+
+    fn arm() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed.store(true, .seq_cst);
+    }
+
+    fn armInAppend() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed_in_append.store(true, .seq_cst);
+    }
+
+    fn pauseInAppend() void {
+        if (!armed_in_append.swap(false, .seq_cst)) return;
+        hold();
+    }
+
+    fn pause() void {
+        if (!armed.swap(false, .seq_cst)) return;
+        hold();
+    }
+
+    fn hold() void {
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + hold_ms;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+
+    /// The cancels of a read, raised by `TranscriptArchiveRead.cancel`.
+    var cancels: std.atomic.Value(u32) = .init(0);
+
+    fn noteCancelled() void {
+        _ = cancels.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &cancels.raw, std.math.maxInt(u32));
+    }
+
+    /// Lets the held read go once a cancel came after `seen`, and returns
+    /// true; after 5 s with none, lets it go anyway and returns false.
+    fn letGoOnceCancelled(seen: u32) bool {
+        defer letGo();
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (cancels.load(.seq_cst) == seen) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            io.futexWaitTimeout(u32, &cancels.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+        return true;
+    }
+
+    /// The reads that ended, held or not.
+    var ended: std.atomic.Value(u32) = .init(0);
+
+    fn noteEnded() void {
+        _ = ended.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &ended.raw, std.math.maxInt(u32));
+    }
+
+    /// Returns once `count` reads ended in all, or after 5 s.
+    fn waitEnded(count: u32) !void {
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (true) {
+            const now = ended.load(.seq_cst);
+            if (now >= count) return;
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return error.TestArchiveReadNeverEnded;
+            io.futexWaitTimeout(u32, &ended.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+};
+
+/// Tests only: holds the next session open or pending input restore before it
+/// works, while armed, until the test lets it go or `hold_ms` passed, so an
+/// agent's close finds it still running.
+const CloseTestHold = struct {
+    var armed: std.atomic.Value(bool) = .init(false);
+    /// 1 while a held task is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    /// 1 once the test let it go.
+    var gate: std.atomic.Value(u32) = .init(0);
+    /// A bound for a test that fails before it lets the task go; each test lets it go itself.
+    const hold_ms: i64 = 10_000;
+
+    fn arm() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed.store(true, .seq_cst);
+    }
+
+    fn pause() void {
+        if (!armed.swap(false, .seq_cst)) return;
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + hold_ms;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        armed.store(false, .seq_cst);
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+};
+
+test "a Ctrl+O archive read cancelled on the input loop returns while the read still runs, and its turns never reach the newer read" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.cancel();
+    const still_reading = ArchiveReadHold.inside.load(.seq_cst) == 1;
+    // A newer load starts beside the stopped read, which stays retired.
+    home.start(&read, 2) catch |err| {
+        input_loop_guard.leave();
+        return err;
+    };
+    input_loop_guard.leave();
+    try std.testing.expect(still_reading);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(read.retired_head != null);
+
+    ArchiveReadHold.letGo();
+    const task = try waitForArchiveRead(&read);
+    try std.testing.expectEqual(@as(u64, 2), task.request.generation);
+    try std.testing.expectEqual(@as(usize, 3), task.turns.items.len);
+    read.finish();
+
+    // Once the stopped read ended, the loop frees it without a wait the
+    // guard reports.
+    try ArchiveReadHold.waitEnded(ended_before + 2);
+    input_loop_guard.enter();
+    read.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(read.completed() == null);
+}
+
+test "closing an agent while its Ctrl+O archive read runs returns at once, and the read and its store go once it ended" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+    const freed_before = handed_off_stores_freed.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+
+    // The close on the input loop: the guard counts no wait, and the read still runs.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    home.closeAgent(&read);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(u32, 1), ArchiveReadHold.inside.load(.seq_cst));
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.retired_head == null);
+    // The store the read reads through stays while the read runs.
+    input_loop_guard.enter();
+    reapHandedOffTasks();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(freed_before, handed_off_stores_freed.load(.seq_cst));
+
+    // Once the read ended, the loop frees it and its store, with no wait the guard counts.
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    input_loop_guard.enter();
+    reapHandedOffTasks();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(freed_before + 1, handed_off_stores_freed.load(.seq_cst));
+    try std.testing.expect(handed_off.head == null);
+}
+
+test "the exit awaits a handed-off task until it ends, then frees it and its store" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const freed_before = handed_off_stores_freed.load(.seq_cst);
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    home.closeAgent(&read);
+
+    // Past its deadline, the exit leaves the task that still runs, and its store.
+    awaitHandedOffTasks(io_mod.awakeMilliTimestamp());
+    try std.testing.expect(handed_off.head != null);
+    try std.testing.expectEqual(freed_before, handed_off_stores_freed.load(.seq_cst));
+    // Within it, the exit returns once the task ended, with the task and its store freed.
+    ArchiveReadHold.letGo();
+    awaitHandedOffTasks(io_mod.awakeMilliTimestamp() + 10_000);
+    try std.testing.expect(handed_off.head == null);
+    try std.testing.expectEqual(freed_before + 1, handed_off_stores_freed.load(.seq_cst));
+}
+
+/// Test-only: marks each listed task that never ran as ended, so a check
+/// that failed leaves no task for the cleanup's await to wait on.
+fn endUnrunHandedOffTasks() void {
+    const io = io_mod.getIo();
+    handed_off.mutex.lockUncancelable(io);
+    defer handed_off.mutex.unlock(io);
+    var curr = handed_off.head;
+    while (curr) |link| : (curr = link.next) {
+        if (link.ops == &TranscriptArchiveRead.Task.hand_off_ops) {
+            const task: *TranscriptArchiveRead.Task = @alignCast(@fieldParentPtr("hand_off", link));
+            if (task.future == null) task.done.store(true, .release);
+        } else if (link.ops == &SessionPickerOpen.Task.hand_off_ops) {
+            const task: *SessionPickerOpen.Task = @alignCast(@fieldParentPtr("hand_off", link));
+            if (task.future == null) task.done.store(true, .release);
+        } else if (link.ops == &PendingInputRestore.Task.hand_off_ops) {
+            const task: *PendingInputRestore.Task = @alignCast(@fieldParentPtr("hand_off", link));
+            if (task.future == null) task.done.store(true, .release);
+        }
+    }
+}
+
+/// A Ctrl+O read that never runs, whose end the test sets, on `home`'s session.
+fn unrunArchiveRead(home: *ArchiveReadTestHome) !*TranscriptArchiveRead.Task {
+    const task = try TranscriptArchiveRead.Task.alloc.create(TranscriptArchiveRead.Task);
+    errdefer TranscriptArchiveRead.Task.alloc.destroy(task);
+    task.* = .{ .reader = try home.session.cycleReader(std.heap.c_allocator), .request = .{ .back = 1, .start = null, .generation = 1 }, .started_ns = 0, .cancel_requested = .init(true) };
+    return task;
+}
+
+test "a handed-off store goes only after every handed-off task that reads through it ended" {
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const freed_before = handed_off_stores_freed.load(.seq_cst);
+    // Two closed agents' reads on one store, such as a subagent's read through its instance's store.
+    const first = try unrunArchiveRead(&home);
+    const second = try unrunArchiveRead(&home);
+    home.closeSession();
+    handed_off.takeTask(&first.hand_off, home.store, &TranscriptArchiveRead.Task.hand_off_ops);
+    handed_off.takeTask(&second.hand_off, home.store, &TranscriptArchiveRead.Task.hand_off_ops);
+    defer endUnrunHandedOffTasks();
+    home.handOffStore();
+    try std.testing.expectEqual(@as(usize, 2), handed_off.reap());
+    try std.testing.expectEqual(freed_before, handed_off_stores_freed.load(.seq_cst));
+
+    // The task that carries the store ends first: the store moves to the other.
+    const carrier, const other = if (first.hand_off.store_to_free != null) .{ first, second } else .{ second, first };
+    try std.testing.expect(carrier.hand_off.store_to_free != null);
+    carrier.done.store(true, .release);
+    try std.testing.expectEqual(@as(usize, 1), handed_off.reap());
+    try std.testing.expectEqual(freed_before, handed_off_stores_freed.load(.seq_cst));
+    try std.testing.expect(other.hand_off.store_to_free != null);
+
+    other.done.store(true, .release);
+    try std.testing.expectEqual(@as(usize, 0), handed_off.reap());
+    try std.testing.expectEqual(freed_before + 1, handed_off_stores_freed.load(.seq_cst));
+}
+
+test "a store handed off with no task that reads through it goes at once" {
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const freed_before = handed_off_stores_freed.load(.seq_cst);
+    var read: TranscriptArchiveRead = .{};
+    home.closeAgent(&read);
+    try std.testing.expectEqual(freed_before + 1, handed_off_stores_freed.load(.seq_cst));
+}
+
+test "closing an agent whose picker open still runs hands the open off with its store, and the loop frees both once it ended" {
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const freed_before = handed_off_stores_freed.load(.seq_cst);
+    // An open whose worker still runs, which the test ends by hand.
+    const task = try SessionPickerOpen.Task.alloc.create(SessionPickerOpen.Task);
+    errdefer SessionPickerOpen.Task.alloc.destroy(task);
+    task.* = .{ .request = try .init("picked-session", "/w"), .store = home.store, .started_ns = 0 };
+    var open: SessionPickerOpen = .{ .task = task };
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    home.closeSession();
+    open.deinit();
+    home.handOffStore();
+    input_loop_guard.leave();
+    defer endUnrunHandedOffTasks();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+    try std.testing.expect(task.cancel_requested.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handed_off.reap());
+    try std.testing.expectEqual(freed_before, handed_off_stores_freed.load(.seq_cst));
+
+    task.done.store(true, .release);
+    input_loop_guard.enter();
+    reapHandedOffTasks();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(handed_off.head == null);
+    try std.testing.expectEqual(freed_before + 1, handed_off_stores_freed.load(.seq_cst));
+}
+
+test "closing an agent whose pending-input restore still runs hands it off with its store, and the loop frees both once it ended" {
+    if (comptime !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const freed_before = handed_off_stores_freed.load(.seq_cst);
+    // A restore whose worker still runs, and one a session change retired, which the test ends by hand.
+    var tasks: [2]*PendingInputRestore.Task = undefined;
+    for (&tasks) |*slot| {
+        const task = try PendingInputRestore.alloc.create(PendingInputRestore.Task);
+        task.* = .{ .session_id = try PendingInputRestore.alloc.dupe(u8, home.session.id()), .reader = home.session.pendingInputsReader() };
+        slot.* = task;
+    }
+    var restore: PendingInputRestore = .{ .state = .{ .running = tasks[0] }, .retired_head = tasks[1] };
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    home.closeSession();
+    restore.deinit();
+    home.handOffStore();
+    input_loop_guard.leave();
+    defer endUnrunHandedOffTasks();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
+    for (tasks) |task| try std.testing.expect(task.cancel_requested.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), handed_off.reap());
+    try std.testing.expectEqual(freed_before, handed_off_stores_freed.load(.seq_cst));
+
+    for (tasks) |task| task.done.store(true, .release);
+    input_loop_guard.enter();
+    reapHandedOffTasks();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(handed_off.head == null);
+    try std.testing.expectEqual(freed_before + 1, handed_off_stores_freed.load(.seq_cst));
+}
+
+test "cancelling a Ctrl+O archive read while it appends turns reads none of them, with tracing on" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "full_transcript_cache");
+    defer debug_trace.resetForTest();
+
+    // Held inside its first append, before it writes the turn. A task of its
+    // own lets it go, so nothing orders that write against the cancel below,
+    // which TSan sees as a race if the cancel reads the turns.
+    ArchiveReadHold.armInAppend();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(ArchiveReadHold.letGo, .{});
+    input_loop_guard.enter();
+    read.cancel();
+    input_loop_guard.leave();
+    letter.await(io);
+
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    read.reapRetired();
+    try std.testing.expect(read.retired_head == null);
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_dropped back=1 reason=cancelled\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_retired_ended back=1 turns=") != null);
+}
+
+test "several retired Ctrl+O archive reads that ended are freed in one pass, with no wait the guard counts" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    // The first read is held, so the start of the second leaves it retired.
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    try home.start(&read, 2);
+    read.cancel();
+    try std.testing.expect(read.retired_head != null);
+    try std.testing.expect(read.retired_head.?.next != null);
+
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 2);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "closing an agent whose retired Ctrl+O archive read already ended makes no listed wait" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    try std.testing.expect(read.retired_head != null);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input_loop");
+    defer debug_trace.resetForTest();
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(read.retired_head == null);
+    debug_trace.shutdown();
+    const trace = tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer alloc.free(trace);
+    // The read had ended: its await is a finished wait, not the listed one.
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_agent_close") == null);
+}
+
+test "a pending-input restore that a session change retired is freed on the input loop once it ended, with no wait the guard counts" {
+    if (comptime builtin.single_threaded or host_target.is_wasm or !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    try restore.queue(home.session.id(), home.session.pendingInputsReader());
+    try restore.startQueued();
+    restore.abandonActive("session_changed");
+    const task = restore.retired_head orelse return error.TestRestoreNotRetired;
+    // A failed yield only looks again sooner.
+    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(restore.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "a cancelled Ctrl+O archive read with no newer read is never handed over once it ends" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+
+    try std.testing.expect(read.completed() == null);
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.completed() == null);
 }
 
 test "Enter starts an open only when none is in flight, and queues one behind an abandoned open" {
@@ -2655,6 +3765,9 @@ const OpenTestHome = struct {
 
     fn deinit(self: *OpenTestHome) void {
         const alloc = std.testing.allocator;
+        // A handed-off task can still read through the store: it ends first.
+        awaitHandedOffTasks(null);
+        expectNoHandedOffTasksForTest();
         alloc.free(self.id);
         self.store.deinit(alloc);
         alloc.free(self.home);
@@ -2836,6 +3949,62 @@ test "an open of a session another fx holds in another folder says it is busy, n
     try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
     try std.testing.expectEqual(error.SessionBusy, read.failure.?);
     try std.testing.expect(read.other_folder == null);
+}
+
+test "a fork open of a session another fx holds opens a fork of it, and the holder keeps the session" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    defer holder.close();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    var request = try home.request();
+    request.fork = true;
+    try std.testing.expect(try open.enter(&home.store, request));
+    // The row that shows the open is the session the person chose.
+    try std.testing.expectEqualStrings(home.id, open.openingId().?);
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    const fork_id = try std.testing.allocator.dupe(u8, read.forked_id.?);
+    defer std.testing.allocator.free(fork_id);
+    try std.testing.expect(!std.mem.eql(u8, home.id, fork_id));
+    try std.testing.expectEqualStrings(fork_id, read.session.?.id());
+    try std.testing.expectEqual(@as(usize, 1), read.cycle.items.len);
+    try std.testing.expect(home.store.sessionBusy(fork_id));
+    try std.testing.expect(!try home.lockFree());
+    // Freeing the open gives the fork's lock back; the holder keeps its own.
+    try open.finish();
+    try std.testing.expect(!home.store.sessionBusy(fork_id));
+    try std.testing.expect(!try home.lockFree());
+}
+
+test "a fork open of a session another fx holds in another folder asks about the fork, which works there" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    try moveOpenTestSession(&home, home.home);
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, home.home, .app);
+    defer holder.close();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    var request = try home.request();
+    request.fork = true;
+    try std.testing.expect(try open.enter(&home.store, request));
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.ask, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    try std.testing.expectEqualStrings(home.home, read.other_folder.?);
+    const fork_id = try std.testing.allocator.dupe(u8, read.forked_id.?);
+    defer std.testing.allocator.free(fork_id);
+    try open.ask();
+    const question = open.asking().?;
+    try std.testing.expectEqualStrings(fork_id, question.request.session_id);
+    try std.testing.expect(!question.request.fork);
+    // The question holds nothing: no lock on the fork, and the holder keeps the session.
+    try std.testing.expect(!home.store.sessionBusy(fork_id));
+    try std.testing.expect(!try home.lockFree());
 }
 
 test "Esc during the replay frees the open at once and gives the session's lock back" {
@@ -3162,4 +4331,163 @@ test "a person's choice in a session replaces the launch's for it, and leaves th
     try std.testing.expect(persistence.launch_choices.effort == null and persistence.launch_effort_choice == null);
     try std.testing.expect(persistence.process_effort_override == null);
     try std.testing.expect(!persistence.launch_choices.any());
+}
+
+test "Esc on an open whose read finished before the tick took it frees it on the input loop as a finished wait" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    const task = open.task.?;
+    var spins: u64 = 0;
+    while (!task.done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(task.done.load(.acquire));
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    open.cancel("escape");
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+}
+
+test "an agent's close leaves a fork copy still running, so the input loop never waits for it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var hold: turn_capture.TestHold = .{};
+    try hold.begin();
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    try persistence.fork_copies.append(std.testing.allocator, try turn_capture.ForkCopy.startEmptyForTest());
+
+    // A closed agent's state is freed on the input loop (`freeInContext`).
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    persistence.deinit(std.testing.allocator);
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    hold.release();
+    turn_capture.finishLeftForkCopies();
+    try std.testing.expectEqual(reports, after);
+}
+
+test "a pending input restore that a session switch retired is freed on the input loop as a finished wait" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    restore.abandonActive("session_switch");
+    const retired = restore.retired_head orelse return error.SkipZigTest;
+    var spins: u64 = 0;
+    while (!retired.done.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(retired.done.load(.acquire));
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    const taken = restore.takeCompleted();
+    input_loop_guard.leave();
+    try std.testing.expect(taken == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
+}
+
+test "closing an agent while its session open runs returns at once, and the open goes once it ended" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    CloseTestHold.waitInside();
+
+    // As `Persistence.deinit` does when an agent closes: the close hands the
+    // running open off and returns while it is still held.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    open.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+    try std.testing.expectEqual(@as(u32, 1), CloseTestHold.inside.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "closing an agent while its pending input restore runs returns at once, and the restore goes once it ended" {
+    if (comptime !runtime_profile.host.durable_sessions or builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(u32, 1), CloseTestHold.inside.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "closing an agent while a pending input restore that a session switch retired still runs returns at once, and the restore goes once it ended" {
+    if (comptime !runtime_profile.host.durable_sessions or builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    CloseTestHold.waitInside();
+    restore.abandonActive("session_switch");
+    try std.testing.expect(restore.retired_head != null);
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
+    try std.testing.expectEqual(@as(u32, 1), CloseTestHold.inside.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }

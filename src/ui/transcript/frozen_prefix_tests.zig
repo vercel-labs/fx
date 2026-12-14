@@ -412,6 +412,42 @@ test "a new tool row rebuilds only the running step" {
     try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
 }
 
+test "a streamed tool group across assistant text still projects as one group" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    for ([_][]const u8{ "before.txt", "after.txt" }, 0..) |path, i| {
+        if (i == 1) {
+            _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "model call", .tone = .neutral, .body = "model", .visibility = .full_only });
+            _ = try runtime.streamAssistantChunk(alloc, &metrics, "Checking the next file.\n");
+            try prepare(alloc, &runtime);
+        }
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+        defer alloc.free(args);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+            .arguments_json = args,
+        } });
+        const label = try alloc.print("Read {s}", .{path});
+        defer alloc.free(label);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = label },
+        } });
+    }
+    const text = try preparedText(alloc, &runtime);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Read before.txt, after.txt") != null);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 test "a write that changes nothing does not move the floor" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
@@ -647,11 +683,15 @@ test "a runtime reusing its projection memo matches a full render on seeded rand
 
 /// A command tool's start, its output, and its end, through the lifecycle.
 fn commandRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, call_id: []const u8, output: []const u8) !void {
+    return toolRun(alloc, runtime, metrics, "shell", call_id, output);
+}
+
+fn toolRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, tool_name: []const u8, call_id: []const u8, output: []const u8) !void {
     const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
     _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = id,
         .reconciles_provisional_call_id = null,
-        .tool_name = "shell",
+        .tool_name = tool_name,
         .activity_kind = .command,
         .arguments_json = "{\"command\":\"make\"}",
     } });
@@ -660,6 +700,104 @@ fn commandRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Met
         .id = id,
         .outcome = .{ .kind = .completed, .summary = "Ran make" },
     } });
+}
+
+test "output into the running command renders its own block, not the finished ones in its tool run" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const prompt = try alloc.dupe(u8, "Run the jobs");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    var name: [16]u8 = undefined;
+    for (0..20) |index| try commandRun(alloc, &runtime, &metrics, try std.mem.print(&name, "call-{d}", .{index}), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", true);
+    try prepare(alloc, &runtime);
+
+    const rendered = source_preparation.override_blocks_rendered_for_test;
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "eight\n", true);
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 1), source_preparation.override_blocks_rendered_for_test - rendered);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "output into the running command keeps every action and refreshes only its rows" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const prompt = try alloc.dupe(u8, "Run the jobs");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    var name: [16]u8 = undefined;
+    for (0..20) |index| try commandRun(alloc, &runtime, &metrics, try std.mem.print(&name, "call-{d}", .{index}), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\n", true);
+    try prepare(alloc, &runtime);
+
+    // New lines, a line written in two chunks, and a line the next replaces.
+    // `expectSameAsFull` projects in full itself, so only each frame counts.
+    var built: usize = 0;
+    var refreshed: usize = 0;
+    for ([_][]const u8{ "four\nfive\n", "si", "x\n", "seven\rSEVEN\n" }) |chunk| {
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, chunk, true);
+        const builds = Builds.start();
+        const refreshes = source_preparation.override_refreshes_for_test;
+        try prepare(alloc, &runtime);
+        built += builds.count();
+        refreshed += source_preparation.override_refreshes_for_test - refreshes;
+        _ = try expectSameAsFull(alloc, &runtime);
+    }
+    try std.testing.expectEqual(@as(usize, 0), built);
+    try std.testing.expectEqual(@as(usize, 4), refreshed);
+
+    // The command's end changes its row's status, so the step projects again.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = running,
+        .outcome = .{ .kind = .completed, .summary = "Ran make" },
+    } });
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try std.testing.expect(builds.count() > 0);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "an entry after a first turn's hidden command row keeps the row's kept override" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    // A captured command's row shows a status override.
+    try toolRun(alloc, &runtime, &metrics, "run_command", "call-1", "line 1\nline 2\n");
+    // A hidden row stays as it is in the projection, so it points at the
+    // override the memo keeps.
+    const row = for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.class == .tool_status) break entry.id();
+    } else return error.NoCommandRow;
+    try std.testing.expect(runtime.hideEntryInline(row));
+    try prepare(alloc, &runtime);
+    // No turn has ended, so the build starts at the first entry, and the
+    // overrides before the new entry still hold.
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read notes.txt\n", .tool_status);
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.overrides.items.len > 0);
+    _ = try expectSameAsFull(alloc, &runtime);
 }
 
 fn editStarted(alloc: Allocator, runtime: *TranscriptRuntime, call_id: []const u8) !void {

@@ -23,6 +23,7 @@ import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { jpegHeader, jpegPixelSize, paddedPng, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
 import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 15_000;
 /** What fx says when it cannot connect to the model catalog and withholds
@@ -1191,8 +1192,8 @@ describe("Vision route fake Gateway", () => {
 
         const json = parseFxJson(result);
         expect(json.output).toContain("Recovered after required Vision rejection");
-        expect(json.tool_calls).toContainEqual({ name: "read_file", status: "error" });
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "read_file", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(5);
         expect(gateway.chatRequests[0].body).toContain('"toolChoice":{"type":"required"}');
         expect(gateway.chatRequests[1].body).toContain('"toolChoice":{"type":"required"}');
@@ -1431,6 +1432,43 @@ describe("Vision route fake Gateway", () => {
         expect(gateway.chatRequests[0].body).not.toContain('"name":"vision"');
         expectScopedImageContext(gateway.chatRequests[0].body, fixture);
         expect(gateway.chatRequests[0].body).not.toContain(fixture.imagePath);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask names a PNG over 20 MiB that it cannot read to shrink, in text and JSON modes",
+    async () => {
+      const root = createIsolatedRoot();
+      const brokenPath = join(root.workspace, "broken.png");
+      // A PNG signature with no readable chunks after it.
+      writeFileSync(brokenPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      truncateSync(brokenPath, 25 * 1024 * 1024);
+      const notice = "broken.png is 25.0 MiB, more than a model takes, and fx could not read this PNG to make a smaller copy, so fx did not attach it. Attach a smaller copy.";
+      const gateway = startImageGateway([]);
+      try {
+        const textResult = await runFx(["ask", "--no-save", "--image", brokenPath, "Describe the image."], {
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+          timeoutMs: TIMEOUT,
+        });
+        expect(textResult.code).toBe(1);
+        expect(textResult.stdout).toBe("");
+        expect(textResult.stderr).toBe(`fx ask: failed to attach image "${brokenPath}": ${notice}\n`);
+
+        const jsonResult = await runFx(["ask", "--json", "--no-save", "--image", brokenPath, "Describe the image."], {
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+          timeoutMs: TIMEOUT,
+        });
+        const json = parseFxErrorJson(jsonResult);
+        expect(json.error).toBe(`ImageTooLarge: ${brokenPath}`);
+        expect(jsonResult.stderr).toBe("");
+        expect(gateway.chatRequests).toHaveLength(0);
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
@@ -1711,7 +1749,7 @@ describe("Vision route fake Gateway", () => {
         const firstJson = parseFxJson(first);
         expect(firstJson.session_id.length).toBeGreaterThan(0);
         expect(firstJson.output).toContain("Gemini recovered after rejected Vision");
-        expect(firstJson.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(firstJson.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(first.stderr).not.toContain("Inspecting images");
         expect(first.stderr).not.toContain("Vision is unavailable right now");
         expect(gateway.chatRequests).toHaveLength(2);
@@ -1870,7 +1908,7 @@ describe("Vision route fake Gateway", () => {
           );
           const rereadJson = parseFxJson(reread);
           expect(rereadJson.output).toContain(`final ${entry.name}`);
-          expect(rereadJson.tool_calls).toContainEqual({ name: "vision", status: "error" });
+          expect(withoutCallDetails(rereadJson.tool_calls)).toContainEqual({ name: "vision", status: "error" });
           expect(gateway.chatRequests).toHaveLength(2);
           expect(gateway.chatRequests[0].headers.get("ai-language-model-id")).toBe(GLM_MODEL);
           expect(gateway.chatRequests[0].body).toContain('"name":"vision"');
@@ -1934,7 +1972,7 @@ describe("Vision route fake Gateway", () => {
 
         const json = parseFxJson(result);
         expect(json.output).toContain("bounded Vision answer");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(result.stderr).toBe("Inspecting images\n");
         expect(gateway.chatRequests).toHaveLength(3);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2370,7 +2408,7 @@ describe("Vision route fake Gateway", () => {
 
         const json = parseFxJson(result);
         expect(json.output).toContain("Vision unavailable final answer");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(result.stderr).toContain("Inspecting images\n");
         expect(result.stderr).toContain(
           "Tip: This model doesn’t support OCR, and Vision is unavailable right now. Try switching to a vision-capable model.",
@@ -2569,7 +2607,7 @@ describe("Vision route fake Gateway", () => {
         );
         const firstJson = parseFxJson(first);
         expect(firstJson.session_id.length).toBeGreaterThan(0);
-        expect(firstJson.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(firstJson.tool_calls)).toContainEqual({ name: "vision", status: "success" });
 
         const native = await runFx(
           [
@@ -2613,7 +2651,7 @@ describe("Vision route fake Gateway", () => {
         const rereadJson = parseFxJson(reread);
         expect(rereadJson.session_id).toBe(firstJson.session_id);
         expect(rereadJson.output).toContain("historical reread completed");
-        expect(rereadJson.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(rereadJson.tool_calls)).toContainEqual({ name: "vision", status: "success" });
 
         expect(gateway.chatRequests).toHaveLength(7);
         expect(gateway.chatRequests[0].body).toContain('"toolChoice":{"type":"required"}');
@@ -2757,7 +2795,7 @@ describe("Vision route fake Gateway", () => {
         const rereadJson = parseFxJson(reread);
         expect(rereadJson.session_id).toBe(sessionId);
         expect(rereadJson.output).toContain("legacy text reread completed");
-        expect(rereadJson.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(rereadJson.tool_calls)).toContainEqual({ name: "vision", status: "success" });
 
         expect(gateway.chatRequests).toHaveLength(4);
         const textRequest = gateway.chatRequests[1];
@@ -2817,7 +2855,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("recovered after invalid Vision result");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(result.stderr).toBe("Inspecting images\n");
         expect(gateway.chatRequests).toHaveLength(4);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2873,7 +2911,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("recovered after malformed Vision result");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(gateway.chatRequests).toHaveLength(4);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
         expect(gateway.chatRequests[2].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2926,7 +2964,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("recovered without re-uploading the image");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(result.stderr).toBe("Inspecting images\n");
         expect(gateway.chatRequests).toHaveLength(4);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2993,7 +3031,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("continued with retained provider evidence");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(3);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(2);
@@ -3067,7 +3105,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("mixed-result recovery completed");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(3);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(1);
         expect(gateway.chatRequests[1].body).toContain("image_id=2");
@@ -3136,7 +3174,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("twenty-image mixed-result recovery completed");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(5);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(7);
         expect(filePartCount(gateway.chatRequests[2].body)).toBe(8);
@@ -3213,7 +3251,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("twenty image answer");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(5);
         expect(gateway.chatRequests[0].body).toContain('"toolChoice":{"type":"required"}');
         expect(gateway.chatRequests[0].body).toContain("[Image #20]");

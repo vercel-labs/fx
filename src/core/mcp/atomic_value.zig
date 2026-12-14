@@ -40,6 +40,16 @@ pub fn Value(comptime T: type) type {
             self.raw = new;
             return null;
         }
+
+        pub fn cmpxchgStrong(
+            self: *Self,
+            expected: T,
+            new: T,
+            comptime success: std.lang.AtomicOrder,
+            comptime failure: std.lang.AtomicOrder,
+        ) ?T {
+            return self.cmpxchgWeak(expected, new, success, failure);
+        }
     };
 }
 
@@ -52,4 +62,7 @@ test "plain value matches the atomic API it replaces" {
     try std.testing.expectEqual(@as(?u64, 9), value.cmpxchgWeak(1, 3, .acq_rel, .acquire));
     try std.testing.expectEqual(@as(?u64, null), value.cmpxchgWeak(9, 3, .acq_rel, .acquire));
     try std.testing.expectEqual(@as(u64, 3), value.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 3), value.cmpxchgStrong(1, 4, .acq_rel, .acquire));
+    try std.testing.expectEqual(@as(?u64, null), value.cmpxchgStrong(3, 4, .acq_rel, .acquire));
+    try std.testing.expectEqual(@as(u64, 4), value.load(.acquire));
 }

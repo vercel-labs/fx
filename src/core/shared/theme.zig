@@ -1,8 +1,10 @@
 //! Built-in color themes and theme.json parsing.
 //!
-//! `fx_dark` and `fx_light` retain their historical palette bytes. The ui
-//! keeps diff marker accents off until a theme is explicitly selected. Both
-//! core presentation and ui rendering resolve their themed values from here.
+//! `fx_dark` and `fx_light` retain their historical palette colors, each
+//! slot drawn with a zero-padded escape of its own (`withDistinctSlotEscapes`).
+//! The ui keeps diff marker accents off until a theme is explicitly selected.
+//! Both core presentation and ui rendering resolve their themed values from
+//! here.
 //! A theme file uses either the native fx slot schema or the VS Code theme
 //! schema (`colors` + `tokenColors`), so editor themes like GitHub Dark apply
 //! directly. Hex colors resolve to truecolor escapes when the terminal
@@ -113,7 +115,7 @@ pub const Theme = struct {
     syntax: SyntaxPalette,
 };
 
-pub const fx_dark: Theme = .{
+pub const fx_dark: Theme = withDistinctSlotEscapes(.{
     .name = "fx-dark",
     .light = false,
 
@@ -155,9 +157,9 @@ pub const fx_dark: Theme = .{
         .operator_style = "\x1b[38;5;252m",
         .constant_style = "\x1b[38;5;250m",
     },
-};
+});
 
-pub const fx_light: Theme = .{
+pub const fx_light: Theme = withDistinctSlotEscapes(.{
     .name = "fx-light",
     .light = true,
 
@@ -199,7 +201,7 @@ pub const fx_light: Theme = .{
         .operator_style = "\x1b[38;5;238m",
         .constant_style = "\x1b[38;5;241m",
     },
-};
+});
 
 pub fn builtin(light: bool) Theme {
     return if (light) fx_light else fx_dark;
@@ -379,43 +381,88 @@ pub const max_slot_escape_bytes: usize = "\x1b[1;3;38;2;255;255;255;48;2;255;255
 /// repeated escape gets leading zeros on its last color's values (`;23;68m`
 /// becomes `;23;068m`), which terminals read as the same numbers, so it draws
 /// the same color. Slots the file leaves to the builtin variant keep its
-/// bytes, and an escape whose last parameter is not a color value stays as
-/// it is. A repeat past the padding limits keeps the shared escape, so its
-/// slot takes the first sharing slot's new color, as before.
+/// bytes, which are padded forms of their own (`withDistinctSlotEscapes`), so
+/// a set slot takes the first form that no other slot holds. An escape whose
+/// last parameter is not a color value stays as it is. A repeat past the
+/// padding limits keeps the shared escape, so its slot takes the first
+/// sharing slot's new color, as before.
 fn giveSlotsDistinctEscapes(alloc: std.mem.Allocator, theme: *Theme) ParseError!void {
     const base = builtin(theme.light);
-    var originals: [style_slot_count][]const u8 = undefined;
     var inherited: [style_slot_count]bool = undefined;
-    for (&originals, &inherited, 0..) |*original, *from_base, index| {
-        original.* = styleSlotPtr(theme, index).*;
-        from_base.* = std.mem.eql(u8, original.*, styleSlot(base, index));
+    for (&inherited, 0..) |*from_base, index| {
+        from_base.* = std.mem.eql(u8, styleSlotPtr(theme, index).*, styleSlot(base, index));
     }
-    for (originals, inherited, 0..) |original, from_base, index| {
+    for (inherited, 0..) |from_base, index| {
+        const original = styleSlotPtr(theme, index).*;
         if (original.len == 0 or from_base) continue;
-        // Inherited slots all keep the one original form, wherever they are,
-        // so sharing it with any of them takes one form; each earlier set slot
-        // that shares it takes another.
-        var shares_inherited = false;
-        var earlier_set: usize = 0;
-        for (originals, inherited, 0..) |other, other_from_base, other_index| {
-            if (other_index == index or !std.mem.eql(u8, other, original)) continue;
-            if (other_from_base) {
-                shares_inherited = true;
-            } else if (other_index < index) {
-                earlier_set += 1;
+        if (!escapeTaken(theme.*, inherited, index, original)) continue;
+        var repeat: usize = 1;
+        while (try zeroPaddedEscape(alloc, original, repeat)) |padded| : (repeat += 1) {
+            if (!escapeTaken(theme.*, inherited, index, padded)) {
+                styleSlotPtr(theme, index).* = padded;
+                break;
             }
-        }
-        const repeats = @intFromBool(shares_inherited) + earlier_set;
-        if (repeats == 0) continue;
-        if (try zeroPaddedEscape(alloc, original, repeats)) |padded| {
-            styleSlotPtr(theme, index).* = padded;
+            alloc.free(padded);
         } else {
             var starts: [3]usize = undefined;
             if (lastColorValueStarts(original, &starts) != null) {
-                debug_trace.logf("theme", "theme_slot_escape_shared slot={d} repeat={d} reason=padding_limit", .{ index, repeats });
+                debug_trace.logf("theme", "theme_slot_escape_shared slot={d} repeat={d} reason=padding_limit", .{ index, repeat });
             }
         }
     }
+}
+
+/// Whether a slot other than `index` holds `escape`: an inherited slot
+/// anywhere, or a set slot before `index`, which has its final bytes.
+fn escapeTaken(theme: Theme, inherited: [style_slot_count]bool, index: usize, escape: []const u8) bool {
+    for (inherited, 0..) |from_base, other| {
+        if (other == index or (!from_base and other > index)) continue;
+        if (std.mem.eql(u8, styleSlot(theme, other), escape)) return true;
+    }
+    return false;
+}
+
+/// `theme` with its own bytes in every escape slot, by the rule
+/// `giveSlotsDistinctEscapes` gives a loaded theme: a slot that repeats an
+/// earlier slot's escape takes that escape's next zero-padded form. So a
+/// live flip from a builtin maps each slot to its own new style
+/// (`theme_retint.tokens`), as a flip from a loaded theme does. The syntax
+/// slots come first (`paddingOrder`), so the tokens of a code block, the
+/// most of any reply, take the fewest zeros.
+fn withDistinctSlotEscapes(comptime shared: Theme) Theme {
+    @setEvalBranchQuota(200_000);
+    var theme = shared;
+    const names = paddingOrder();
+    inline for (names, 0..) |name, index| {
+        const escape = slotByName(shared, name);
+        var repeats: usize = 0;
+        inline for (names[0..index]) |earlier| {
+            if (std.mem.eql(u8, slotByName(shared, earlier), escape)) repeats += 1;
+        }
+        if (escape.len > 0 and repeats > 0) {
+            if (comptimeZeroPaddedEscape(escape, repeats)) |padded| setSlotByName(&theme, name, padded);
+        }
+    }
+    return theme;
+}
+
+/// Every escape slot's field name, the syntax palette's first.
+fn paddingOrder() [style_slot_count][]const u8 {
+    var order: [style_slot_count][]const u8 = undefined;
+    var count: usize = 0;
+    inline for (.{ false, true }) |theme_field| {
+        inline for (offSlotNames()) |name| {
+            if (@hasField(Theme, name) == theme_field) {
+                order[count] = name;
+                count += 1;
+            }
+        }
+    }
+    return order;
+}
+
+fn slotByName(theme: Theme, comptime slot: []const u8) []const u8 {
+    return if (@hasField(Theme, slot)) @field(theme, slot) else @field(theme.syntax, slot);
 }
 
 /// `escape` with leading zeros on the values of its last color, as the
@@ -427,19 +474,11 @@ fn giveSlotsDistinctEscapes(alloc: std.mem.Allocator, theme: *Theme) ParseError!
 /// whose three values share them, has many more. Forms are ordered by how
 /// many zeros they add. Caller owns the returned slice.
 fn zeroPaddedEscape(alloc: std.mem.Allocator, escape: []const u8, repeat: usize) ParseError!?[]u8 {
-    var starts: [3]usize = undefined;
-    const values = lastColorValueStarts(escape, &starts) orelse return null;
-    var zeros: [3]usize = .{ 0, 0, 0 };
-    distinctZeroCounts(repeat, zeros[0..values]);
-    var added: usize = 0;
-    for (zeros[0..values]) |count| added += count;
-    if (escape.len + added > max_slot_escape_bytes) return null;
-    if (escape.len <= max_restorable_open_bytes and escape.len + added > max_restorable_open_bytes) return null;
-
+    const padding = Padding.of(escape, repeat) orelse return null;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var copied: usize = 0;
-    for (starts[0..values], zeros[0..values]) |start, count| {
+    for (padding.starts[0..padding.values], padding.zeros[0..padding.values]) |start, count| {
         try out.appendSlice(alloc, escape[copied..start]);
         try out.appendNTimes(alloc, '0', count);
         copied = start;
@@ -447,6 +486,37 @@ fn zeroPaddedEscape(alloc: std.mem.Allocator, escape: []const u8, repeat: usize)
     try out.appendSlice(alloc, escape[copied..]);
     return try out.toOwnedSlice(alloc);
 }
+
+/// `zeroPaddedEscape` for a builtin theme, which is a constant.
+fn comptimeZeroPaddedEscape(comptime escape: []const u8, comptime repeat: usize) ?[]const u8 {
+    const padding = Padding.of(escape, repeat) orelse return null;
+    var out: []const u8 = "";
+    var copied: usize = 0;
+    for (padding.starts[0..padding.values], padding.zeros[0..padding.values]) |start, count| {
+        out = out ++ escape[copied..start] ++ zeroRun(count);
+        copied = start;
+    }
+    return out ++ escape[copied..];
+}
+
+/// Where the `repeat`th distinct form of `escape` puts leading zeros: the
+/// start of each value of its last color, and how many zeros each takes.
+const Padding = struct {
+    starts: [3]usize,
+    zeros: [3]usize,
+    values: usize,
+
+    fn of(escape: []const u8, repeat: usize) ?Padding {
+        var padding: Padding = .{ .starts = undefined, .zeros = .{ 0, 0, 0 }, .values = 0 };
+        padding.values = lastColorValueStarts(escape, &padding.starts) orelse return null;
+        distinctZeroCounts(repeat, padding.zeros[0..padding.values]);
+        var added: usize = 0;
+        for (padding.zeros[0..padding.values]) |count| added += count;
+        if (escape.len + added > max_slot_escape_bytes) return null;
+        if (escape.len <= max_restorable_open_bytes and escape.len + added > max_restorable_open_bytes) return null;
+        return padding;
+    }
+};
 
 /// Writes into `zeros`, one count per color value (one or three), the
 /// `repeat`th (from 1) way to spread leading zeros over them, counting ways
@@ -846,10 +916,14 @@ fn sgrParameterValue(part: []const u8) ?u16 {
 
 /// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
 /// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
-/// many are there, and none otherwise, as `vt_emulator.Grid.extendedColorAt`
-/// reads them. A mode with a colon, such as the `5:1` of `38;5:1;0`, is no
-/// semicolon mode. It reads at most 4 parameters, however long `rest` is.
-fn semicolonColorOperands(rest: []const u8) usize {
+/// many are there and none of them holds a colon, and none otherwise. The
+/// mode is read by value, so the `05` of `38;05;0` is a 5, as
+/// `vt_emulator.Grid.extendedColorAt` reads it. A group with a colon is no
+/// semicolon mode or operand, so the 0 of `38;5:1;0` and of `38;2;1:2;0;0`
+/// resets, as tmux 3.6 reads it. `sgrHasParam`, `theme_retint`, and the
+/// pacer's SGR tracker read colors with this one rule. It reads at most 4
+/// parameters, however long `rest` is.
+pub fn semicolonColorOperands(rest: []const u8) usize {
     var parts = std.mem.splitScalar(u8, rest, ';');
     const mode = parts.next() orelse return 0;
     if (std.mem.findScalar(u8, mode, ':') != null) return 0;
@@ -859,8 +933,77 @@ fn semicolonColorOperands(rest: []const u8) usize {
         else => return 0,
     };
     var present: usize = 1;
-    while (present < operands and parts.next() != null) present += 1;
-    return if (present == operands) operands else 0;
+    while (present < operands) : (present += 1) {
+        const operand = parts.next() orelse return 0;
+        if (std.mem.findScalar(u8, operand, ':') != null) return 0;
+    }
+    return operands;
+}
+
+/// The most colon-separated parts tmux 3.6 reads in one SGR parameter; it
+/// ignores a parameter with more (`input_csi_dispatch_sgr_colon`).
+const max_sgr_subparameters: usize = 7;
+
+/// What one SGR parameter with colon subparameters does (`colonParameter`).
+pub const ColonParameter = enum { nothing, underline_off, underline_on, foreground, background, underline_color };
+
+/// Reads `parameter`, one SGR parameter with colon subparameters, as tmux
+/// 3.6 reads one (`input_csi_dispatch_sgr_colon`), and as T.416 and xterm
+/// define the underline form: `4:0` ends an underline, and `4:1` to `4:5`
+/// set a style of it. `38:5:N` sets the foreground, with any index or none,
+/// which tmux reads as the default color, and so does `38:2:R:G:B` with
+/// each value up to 255, alone or after a color space (`38:2:S:R:G:B`); the
+/// 48 forms set the background and the 58 forms the underline's color. Any
+/// other form, such as `38:5`, `38:2:1:2`, `38:7:1`, `1:0`, or `:1`, more
+/// than `max_sgr_subparameters` parts, or a part too large to read does
+/// nothing, and none resets. The pacer's SGR tracker and `theme_retint`
+/// read colon parameters with this one rule.
+pub fn colonParameter(parameter: []const u8) ColonParameter {
+    // An empty part is null, as tmux reads it.
+    var parts: [max_sgr_subparameters]?u31 = undefined;
+    var count: usize = 0;
+    var split = std.mem.splitScalar(u8, parameter, ':');
+    while (split.next()) |part| {
+        if (count == parts.len) return .nothing;
+        parts[count] = if (part.len == 0) null else std.fmt.parseUnsigned(u31, part, 10) catch return .nothing;
+        count += 1;
+    }
+    const introducer = parts[0] orelse return .nothing;
+    switch (introducer) {
+        4 => {
+            if (count != 2) return .nothing;
+            return switch (parts[1] orelse return .nothing) {
+                0 => .underline_off,
+                1...5 => .underline_on,
+                else => .nothing,
+            };
+        },
+        38, 48, 58 => {
+            if (count < 3) return .nothing;
+            switch (parts[1] orelse return .nothing) {
+                5 => {},
+                2 => if (!rgbInRange(parts[0..count])) return .nothing,
+                else => return .nothing,
+            }
+            return switch (introducer) {
+                38 => .foreground,
+                48 => .background,
+                else => .underline_color,
+            };
+        },
+        else => return .nothing,
+    }
+}
+
+/// Whether `parts`, a `38:2` form, holds R, G, and B values of at most 255,
+/// right after the 2 when it has five parts, else after a color space.
+fn rgbInRange(parts: []const ?u31) bool {
+    const first_value: usize = if (parts.len == 5) 2 else 3;
+    if (parts.len < first_value + 3) return false;
+    for (parts[first_value .. first_value + 3]) |part| {
+        if ((part orelse return false) > 255) return false;
+    }
+    return true;
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the
@@ -2025,43 +2168,60 @@ test "hasSlotEscape finds a slot's whole escape, a syntax slot's too, and no par
     try std.testing.expect(!hasSlotEscape(theme, ""));
 }
 
-test "builtin themes pin the historical fx palette bytes" {
+test "builtin themes pin the historical fx palette" {
+    // A slot that repeats an earlier slot's color draws it in a padded form
+    // (`withDistinctSlotEscapes`), so the pins are of the unpadded bytes.
+
     // Dark defaults.
-    try std.testing.expectEqualStrings("\x1b[38;5;240m", fx_dark.divider_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m", fx_dark.hint_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_dark.statusline_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m", fx_dark.user_card_marker_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.user_card_accent_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m", fx_dark.inline_code_open);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.task_completed_open);
-    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_dark.tool_stdout_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.tool_stderr_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_dark.syntax.keyword_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_dark.syntax.comment_style);
+    try expectUnpadded("\x1b[38;5;240m", fx_dark.divider_style);
+    try expectUnpadded("\x1b[38;5;255m", fx_dark.hint_style);
+    try expectUnpadded("\x1b[38;5;245m", fx_dark.statusline_style);
+    try expectUnpadded("\x1b[38;5;255m", fx_dark.user_card_marker_style);
+    try expectUnpadded("\x1b[38;5;252m", fx_dark.user_card_accent_style);
+    try expectUnpadded("\x1b[38;5;255m", fx_dark.inline_code_open);
+    try expectUnpadded("\x1b[38;5;252m", fx_dark.task_completed_open);
+    try expectUnpadded("\x1b[38;5;245m", fx_dark.tool_stdout_style);
+    try expectUnpadded("\x1b[38;5;252m", fx_dark.tool_stderr_style);
+    try expectUnpadded("\x1b[38;5;252m", fx_dark.syntax.keyword_style);
+    try expectUnpadded("\x1b[38;5;245m", fx_dark.syntax.comment_style);
 
     // Light defaults.
-    try std.testing.expectEqualStrings("\x1b[38;5;250m", fx_light.divider_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;235m", fx_light.hint_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;241m", fx_light.statusline_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;235m", fx_light.user_card_marker_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;238m", fx_light.user_card_accent_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;235m", fx_light.inline_code_open);
-    try std.testing.expectEqualStrings("\x1b[38;5;238m", fx_light.task_completed_open);
+    try expectUnpadded("\x1b[38;5;250m", fx_light.divider_style);
+    try expectUnpadded("\x1b[38;5;235m", fx_light.hint_style);
+    try expectUnpadded("\x1b[38;5;241m", fx_light.statusline_style);
+    try expectUnpadded("\x1b[38;5;235m", fx_light.user_card_marker_style);
+    try expectUnpadded("\x1b[38;5;238m", fx_light.user_card_accent_style);
+    try expectUnpadded("\x1b[38;5;235m", fx_light.inline_code_open);
+    try expectUnpadded("\x1b[38;5;238m", fx_light.task_completed_open);
     // Tool text stays the pre-theme gray in both variants (parity guard).
-    try std.testing.expectEqualStrings("\x1b[38;5;245m", fx_light.tool_stdout_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m", fx_light.tool_stderr_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;238m", fx_light.syntax.keyword_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;243m", fx_light.syntax.comment_style);
+    try expectUnpadded("\x1b[38;5;245m", fx_light.tool_stdout_style);
+    try expectUnpadded("\x1b[38;5;252m", fx_light.tool_stderr_style);
+    try expectUnpadded("\x1b[38;5;238m", fx_light.syntax.keyword_style);
+    try expectUnpadded("\x1b[38;5;243m", fx_light.syntax.comment_style);
 
     // Diff markers read the same on light and dark in both capability modes.
-    try std.testing.expectEqualStrings("\x1b[38;2;48;164;108m", fx_dark.diff_added_marker_truecolor);
-    try std.testing.expectEqualStrings("\x1b[38;2;229;72;77m", fx_dark.diff_removed_marker_truecolor);
-    try std.testing.expectEqualStrings("\x1b[38;5;71m", fx_dark.diff_added_marker_fallback);
-    try std.testing.expectEqualStrings("\x1b[38;5;167m", fx_dark.diff_removed_marker_fallback);
+    try expectUnpadded("\x1b[38;2;48;164;108m", fx_dark.diff_added_marker_truecolor);
+    try expectUnpadded("\x1b[38;2;229;72;77m", fx_dark.diff_removed_marker_truecolor);
+    try expectUnpadded("\x1b[38;5;71m", fx_dark.diff_added_marker_fallback);
+    try expectUnpadded("\x1b[38;5;167m", fx_dark.diff_removed_marker_fallback);
     try std.testing.expectEqualStrings(fx_dark.diff_added_marker_truecolor, fx_light.diff_added_marker_truecolor);
     try std.testing.expectEqualStrings(fx_dark.diff_removed_marker_truecolor, fx_light.diff_removed_marker_truecolor);
     try std.testing.expectEqualStrings(fx_dark.diff_added_marker_fallback, fx_light.diff_added_marker_fallback);
     try std.testing.expectEqualStrings(fx_dark.diff_removed_marker_fallback, fx_light.diff_removed_marker_fallback);
+}
+
+fn expectUnpadded(want: []const u8, escape: []const u8) !void {
+    const unpadded = try withoutPadding(std.testing.allocator, escape);
+    defer std.testing.allocator.free(unpadded);
+    try std.testing.expectEqualStrings(want, unpadded);
+}
+
+/// Expects `a` and `b` to be forms of one escape, as two slots that share a
+/// color are in a builtin.
+fn expectSameColor(a: []const u8, b: []const u8) !void {
+    const unpadded = try withoutPadding(std.testing.allocator, a);
+    defer std.testing.allocator.free(unpadded);
+    try expectUnpadded(unpadded, b);
 }
 
 test "activate switches the current theme seen by core producers" {
@@ -2325,6 +2485,43 @@ test "sgrHasParam reads parameters by value, as the terminal engine does" {
     try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
 }
 
+test "a colon parameter sets a color only with its mode and all its parts, as tmux reads it" {
+    // From #5444's deep review (FXC-3798, B2): the retint took any 38, 48,
+    // or 58 colon form for a color, while the pacer's SGR tracker read
+    // them as tmux 3.6 does. Both read this one rule now.
+    const Case = struct { parameter: []const u8, want: ColonParameter };
+    for ([_]Case{
+        .{ .parameter = "38:5:1", .want = .foreground },
+        .{ .parameter = "38:5:", .want = .foreground },
+        .{ .parameter = "38:5:999", .want = .foreground },
+        .{ .parameter = "38:2:1:2:3", .want = .foreground },
+        .{ .parameter = "38:2::1:2:3", .want = .foreground },
+        .{ .parameter = "38:2:0:1:2:3:4", .want = .foreground },
+        .{ .parameter = "48:5:236", .want = .background },
+        .{ .parameter = "58:2::1:2:3", .want = .underline_color },
+        .{ .parameter = "4:0", .want = .underline_off },
+        .{ .parameter = "4:1", .want = .underline_on },
+        .{ .parameter = "4:5", .want = .underline_on },
+        .{ .parameter = "38:5", .want = .nothing },
+        .{ .parameter = "38:", .want = .nothing },
+        .{ .parameter = "38:2:1:2", .want = .nothing },
+        .{ .parameter = "38:2:1:256:3", .want = .nothing },
+        .{ .parameter = "38:2::1::3", .want = .nothing },
+        .{ .parameter = "38:7:1", .want = .nothing },
+        .{ .parameter = "38::1", .want = .nothing },
+        .{ .parameter = "38:2:1:2:3:4:5:6", .want = .nothing },
+        .{ .parameter = "38:5:2147483648", .want = .nothing },
+        .{ .parameter = "4:6", .want = .nothing },
+        .{ .parameter = "4:1:1", .want = .nothing },
+        .{ .parameter = "1:0", .want = .nothing },
+        .{ .parameter = ":1", .want = .nothing },
+        .{ .parameter = "0:1", .want = .nothing },
+    }) |case| {
+        errdefer std.debug.print("parameter {s}\n", .{case.parameter});
+        try std.testing.expectEqual(case.want, colonParameter(case.parameter));
+    }
+}
+
 test "native themes set the markdown, diff word, agent, accent, and new syntax slots" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2381,10 +2578,67 @@ fn withoutPadding(alloc: std.mem.Allocator, escape: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+test "every builtin slot has bytes of its own, drawn as its unpadded form" {
+    // From FXC-3824: fx-dark drew hint, user_card_marker, and inline_code in
+    // one escape, so a flip from fx-dark gave all three hint's new color.
+    const vt_emulator = @import("../terminal/engine.zig");
+    const alloc = std.testing.allocator;
+    for ([_]Theme{ fx_dark, fx_light }) |theme| {
+        for (0..style_slot_count) |index| {
+            const slot = styleSlot(theme, index);
+            if (slot.len == 0) continue;
+            errdefer std.debug.print("{s} slot {d}: {f}\n", .{ theme.name, index, std.ascii.hexEscape(slot, .lower) });
+            for (0..index) |earlier| try std.testing.expect(!std.mem.eql(u8, styleSlot(theme, earlier), slot));
+            try std.testing.expect(slot.len <= max_slot_escape_bytes);
+            if (!sgrHasParam(slot, "48")) try std.testing.expect(slot.len <= max_restorable_open_bytes);
+
+            const unpadded = try withoutPadding(alloc, slot);
+            defer alloc.free(unpadded);
+            var styles: [2]vt_emulator.Style = undefined;
+            for ([_][]const u8{ slot, unpadded }, &styles) |escape, *style| {
+                var grid = try vt_emulator.Grid.init(alloc, 2, 1);
+                defer grid.deinit();
+                try grid.feed(escape);
+                try grid.feed("x");
+                style.* = grid.cellAt(1, 1).?.style;
+            }
+            try std.testing.expect(!styles[0].eql(.{}));
+            try std.testing.expect(styles[0].eql(styles[1]));
+        }
+    }
+}
+
+test "a builtin draws its syntax slots in the shortest forms of the colors they share" {
+    // From FXC-3824: in slot order, fx-dark's keyword_style was the 11th slot
+    // in palette 252 and took 10 zeros, so a highlighted code block grew 11.6%.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const syntax = comptime blk: {
+        var flags: [style_slot_count]bool = undefined;
+        for (offSlotNames(), &flags) |name, *flag| flag.* = !@hasField(Theme, name);
+        break :blk flags;
+    };
+    for ([_]Theme{ fx_dark, fx_light }) |theme| {
+        try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.syntax.keyword_style), theme.syntax.keyword_style);
+        for (0..style_slot_count) |index| {
+            const slot = styleSlot(theme, index);
+            if (slot.len == 0 or !syntax[index]) continue;
+            const color = try withoutPadding(alloc, slot);
+            for (0..style_slot_count) |other| {
+                const other_slot = styleSlot(theme, other);
+                if (syntax[other] or !std.mem.eql(u8, try withoutPadding(alloc, other_slot), color)) continue;
+                errdefer std.debug.print("{s}: syntax slot {d} {f}, slot {d} {f}\n", .{ theme.name, index, std.ascii.hexEscape(slot, .lower), other, std.ascii.hexEscape(other_slot, .lower) });
+                try std.testing.expect(slot.len <= other_slot.len);
+            }
+        }
+    }
+}
+
 test "builtins leave the new slots at their historical look" {
     for ([_]Theme{ fx_dark, fx_light }) |theme| {
-        try std.testing.expectEqualStrings(theme.permission_auto_style, theme.accent_style);
-        try std.testing.expectEqualStrings(theme.syntax.number_style, theme.syntax.constant_style);
+        try expectSameColor(theme.permission_auto_style, theme.accent_style);
+        try expectSameColor(theme.syntax.number_style, theme.syntax.constant_style);
         try std.testing.expectEqualStrings("", theme.heading_open);
         try std.testing.expectEqualStrings("", theme.diff_added_word_style);
         try std.testing.expectEqualStrings("", theme.syntax.code_function_style);
@@ -2621,17 +2875,31 @@ test "a loaded theme gives every slot it sets its own escape" {
     try std.testing.expectEqualStrings(fx_light.green_style, theme.green_style);
 }
 
-test "a set slot that quantizes onto inherited slots takes one padded form" {
+test "a set slot that quantizes onto inherited slots takes the next form no slot holds" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    // #D0D0D0 rounds to palette 252, which fx_dark gives warning, green, red,
-    // and others after hint in slot order.
-    const theme = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#D0D0D0\", \"dim\": \"#D0D0D0\" } }", .{ .truecolor = false });
-    try std.testing.expectEqualStrings("\x1b[38;5;0252m", theme.hint_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;00252m", theme.dim_style);
-    try std.testing.expectEqualStrings(fx_dark.warning_style, theme.warning_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;252m", theme.warning_style);
+    // #BCBCBC rounds to palette 250, which fx_dark gives three syntax slots
+    // and system_notice_text, in the first four forms. From FXC-3824: by a
+    // count of repeats, hint took the second form, which number holds.
+    const theme = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#BCBCBC\", \"dim\": \"#BCBCBC\" } }", .{ .truecolor = false });
+    try std.testing.expectEqualStrings("\x1b[38;5;0000250m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;00000250m", theme.dim_style);
+    for (0..style_slot_count) |index| {
+        const slot = styleSlot(theme, index);
+        if (slot.len == 0) continue;
+        for (0..index) |earlier| try std.testing.expect(!std.mem.eql(u8, styleSlot(theme, earlier), slot));
+    }
+    try std.testing.expectEqualStrings(fx_dark.system_notice_text_style, theme.system_notice_text_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;250m", theme.syntax.string_style);
+    try std.testing.expectEqualStrings(fx_dark.syntax.constant_style, theme.syntax.constant_style);
+
+    // #D0D0D0 rounds to palette 252, which fx_dark gives fourteen slots, in
+    // every form within the restore limit: a set slot keeps the shared
+    // escape.
+    const full = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#D0D0D0\" } }", .{ .truecolor = false });
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", full.hint_style);
+    try std.testing.expectEqualStrings(fx_dark.syntax.keyword_style, full.hint_style);
 }
 
 test "every shipped theme's slots fit the slot and restore byte limits in either color depth" {
@@ -2694,13 +2962,13 @@ test "every slot a shipped theme sets has its own bytes in either color depth" {
 test "builtin themes pin the new slot bytes" {
     try std.testing.expectEqualStrings("\x1b[38;5;75m", fx_dark.link_style);
     try std.testing.expectEqualStrings("\x1b[38;5;25m", fx_light.link_style);
-    // The split slots default to the keyword color so default rendering is
-    // byte-identical to before the split.
+    // The split slots default to the keyword color so default rendering
+    // draws as before the split.
     for ([_][]const u8{ fx_dark.syntax.function_style, fx_dark.syntax.variable_style, fx_dark.syntax.operator_style }) |style| {
-        try std.testing.expectEqualStrings(fx_dark.syntax.keyword_style, style);
+        try expectSameColor(fx_dark.syntax.keyword_style, style);
     }
     for ([_][]const u8{ fx_light.syntax.function_style, fx_light.syntax.variable_style, fx_light.syntax.operator_style }) |style| {
-        try std.testing.expectEqualStrings(fx_light.syntax.keyword_style, style);
+        try expectSameColor(fx_light.syntax.keyword_style, style);
     }
 }
 

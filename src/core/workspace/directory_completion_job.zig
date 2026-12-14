@@ -440,6 +440,53 @@ test "directory completion output OOM closes operation resources and partial own
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkLookupFailures, .{root});
 }
 
+/// Paints the rows `state` shows now as one frame and acknowledges them.
+fn paintTestFrame(alloc: std.mem.Allocator, state: *completion.State, index: *usize, window: *usize) completion.Status {
+    const view = state.view(index.*, window.*);
+    state.acknowledge(alloc, view.receipt.?, index, window);
+    return view.status;
+}
+
+test "a parked folder list keeps its highlighted path through a listing that outlasts a frame" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a.txt", "b.txt", "c.txt", "d.txt" }) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+    const root = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var state: completion.State = .{};
+    defer state.deinit(alloc);
+    var job: Job = .{};
+    defer job.deinit(alloc);
+    var index: usize = 0;
+    var window: usize = 0;
+
+    bindTest(&state, "@./", 1);
+    job.schedule(alloc, alloc, &state, root, null);
+    job.waitForPublished();
+    try std.testing.expect(job.harvest(alloc, alloc, &state, true));
+    try std.testing.expectEqual(completion.Status.ready, paintTestFrame(alloc, &state, &index, &window));
+    state.navigate(&index, &window, 2);
+    var moved_storage: [file_index.max_path_len]u8 = undefined;
+    const moved_path = state.selected(index).?.path;
+    const moved = moved_storage[0..moved_path.len];
+    @memcpy(moved, moved_path);
+    try std.testing.expect(index != 0);
+
+    // The draft leaves the composer and comes back: the folder lists again,
+    // and a frame paints before the listing ends, as on a slow folder.
+    state.park();
+    try std.testing.expect(state.needsLookup(.{ .scope_epoch = 1, .state = .ready }));
+    job.schedule(alloc, alloc, &state, root, null);
+    try std.testing.expectEqual(completion.Status.loading, paintTestFrame(alloc, &state, &index, &window));
+    try std.testing.expect(state.selected(index) == null);
+
+    job.waitForPublished();
+    try std.testing.expect(job.harvest(alloc, alloc, &state, true));
+    try std.testing.expectEqual(completion.Status.ready, paintTestFrame(alloc, &state, &index, &window));
+    try std.testing.expectEqualStrings(moved, state.selected(index).?.path);
+}
+
 test "directory completion binding rejects every changed identity fact" {
     const alloc = std.testing.allocator;
     var state: completion.State = .{};

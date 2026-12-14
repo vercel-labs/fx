@@ -40,6 +40,8 @@ pub const CliModelCatalogResult = union(enum) {
         /// metadata; empty otherwise. The caller frees them with `model_catalog.freeModelCatalog`.
         entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty,
         provenance: model_catalog.Provenance,
+        /// A built-in list cannot confirm the credential or live model access.
+        built_in: bool = false,
         /// Owned text for one line on stderr, such as why part of the list is
         /// missing, or null. The caller frees it.
         notice: ?[]u8 = null,
@@ -179,6 +181,11 @@ pub const CapabilityResolver = struct {
     /// ACP reader, wakes for it. The owner keeps the file open until `deinit`
     /// has joined every load; `snapshot` leaves it out.
     load_ended_fd: ?std.posix.fd_t = null,
+    /// Held by `adopt` while it replaces the catalog, and by a reader on
+    /// another thread for as long as it reads, such as ACP's reply to a mode
+    /// change while a turn runs (`lockAdoption`). The thread that adopts
+    /// reads without it.
+    adoption_mutex: std.Io.Mutex = .init,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
         if (self.pending_load) |load| load.discard(alloc);
@@ -193,8 +200,12 @@ pub const CapabilityResolver = struct {
     /// A copy of this resolver that a reader owns: it shares no memory with
     /// this one, so an adoption or refresh here leaves the copy as it was.
     /// A load in flight is not copied. The copy loads for itself if it is
-    /// asked before anything loaded. Free it with `deinit`.
-    pub fn snapshot(self: *const CapabilityResolver, alloc: Allocator) Allocator.Error!CapabilityResolver {
+    /// asked before anything loaded. Free it with `deinit`. A subagent's
+    /// thread takes it while its parent's turn may adopt, so it copies under
+    /// `lockAdoption`.
+    pub fn snapshot(self: *CapabilityResolver, alloc: Allocator) Allocator.Error!CapabilityResolver {
+        self.lockAdoption();
+        defer self.unlockAdoption();
         return .{
             .catalog = try model_catalog.cloneModelCatalog(alloc, self.catalog.items),
             .state = self.state,
@@ -203,6 +214,17 @@ pub const CapabilityResolver = struct {
             .provider_id = self.provider_id,
             .last_failure = self.last_failure,
         };
+    }
+
+    /// Holds off `adopt` while the caller, on a thread other than the one
+    /// that loads, reads the catalog and what it borrows from it. Call
+    /// `unlockAdoption` when the reads end. Never hold it across a load.
+    pub fn lockAdoption(self: *CapabilityResolver) void {
+        self.adoption_mutex.lockUncancelable(io_mod.getIo());
+    }
+
+    pub fn unlockAdoption(self: *CapabilityResolver) void {
+        self.adoption_mutex.unlock(io_mod.getIo());
     }
 
     /// Why the catalog is down, or null while it has entries or has not been
@@ -274,6 +296,8 @@ pub const CapabilityResolver = struct {
         attempt_ms: i64,
         result: model_catalog.FetchResult,
     ) model_capabilities.ResolveError!void {
+        self.lockAdoption();
+        defer self.unlockAdoption();
         const access_changed = self.accessChanged(provider, requested);
         const loaded = switch (result) {
             .loaded => |loaded| loaded,
@@ -356,6 +380,12 @@ pub const CapabilityResolver = struct {
     pub fn loadRunning(self: *const CapabilityResolver) bool {
         const load = self.pending_load orelse return false;
         return !load.finished.load(.acquire);
+    }
+
+    /// Whether a load ended that nothing has taken yet (`adoptEndedLoad`).
+    pub fn loadEnded(self: *const CapabilityResolver) bool {
+        const load = self.pending_load orelse return false;
+        return load.finished.load(.acquire);
     }
 
     /// Takes the result of a load for `provider` and `access` that has
@@ -528,18 +558,16 @@ pub const CapabilityResolver = struct {
             );
             return fallback;
         }
-        for (self.catalog.items) |entry| {
-            if (std.mem.eql(u8, entry.id, model)) {
-                debug_trace.logf(
-                    "gateway",
-                    "model catalog lookup outcome=ready_hit model={s}",
-                    .{model},
-                );
-                return model_capabilities.mergeCapabilities(
-                    fallback,
-                    model_catalog_metadata.fromCatalogEntry(entry),
-                );
-            }
+        if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+            debug_trace.logf(
+                "gateway",
+                "model catalog lookup outcome=ready_hit model={s}",
+                .{model},
+            );
+            return model_capabilities.mergeCapabilities(
+                fallback,
+                model_catalog_metadata.fromCatalogEntry(entry.*),
+            );
         }
         debug_trace.logf(
             "gateway",
@@ -555,13 +583,11 @@ pub const CapabilityResolver = struct {
         fallback: model_capabilities.Capabilities,
     ) model_capabilities.Capabilities {
         if (self.state == .ready) {
-            for (self.catalog.items) |entry| {
-                if (std.mem.eql(u8, entry.id, model)) {
-                    return model_capabilities.mergeCapabilities(
-                        fallback,
-                        model_catalog_metadata.fromCatalogEntry(entry),
-                    );
-                }
+            if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+                return model_capabilities.mergeCapabilities(
+                    fallback,
+                    model_catalog_metadata.fromCatalogEntry(entry.*),
+                );
             }
         }
         return fallback;
@@ -570,6 +596,13 @@ pub const CapabilityResolver = struct {
     pub fn catalogEntries(self: *const CapabilityResolver) ?[]const model_catalog.ModelCatalogEntry {
         if (self.state != .ready) return null;
         return self.catalog.items;
+    }
+
+    /// Borrows the listed id that represents this selection, including aliases.
+    pub fn listedModelId(self: *const CapabilityResolver, model: []const u8) ?[]const u8 {
+        const entries = self.catalogEntries() orelse return null;
+        const entry = model_catalog.findEntry(entries, model) orelse return null;
+        return entry.id;
     }
 
     /// Whether the catalog answered, so it can name the models it lists and
@@ -587,6 +620,8 @@ pub const CapabilityResolver = struct {
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
     ) void {
         self.leaveLoadForOtherAccess(alloc, provider, access);
+        self.lockAdoption();
+        defer self.unlockAdoption();
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
@@ -1773,4 +1808,55 @@ test "a catalog refresh after one given up on starts its own load and frees the 
     try std.testing.expect(resolver.abandoned_loads.?.next == null);
     try std.testing.expectEqual(@as(usize, 3), gated.calls.load(.seq_cst));
     try std.testing.expectEqualStrings("provider/model", resolver.catalogEntries().?[0].id);
+}
+
+test "CapabilityResolver matches provider-owned model aliases across resolve, available, listedModelId, and snapshot" {
+    const types = @import("../shared/types.zig");
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        fn fetch(_: ?*anyopaque, a: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            const id = try a.dupe(u8, "canonical-lite");
+            errdefer a.free(id);
+            const model_type = try a.dupe(u8, "language");
+            errdefer a.free(model_type);
+            var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+            errdefer efforts.deinit(a);
+            try efforts.append(a, types.ReasoningEffort.literal("minimal"));
+            try entries.append(a, .{
+                .id = id,
+                .alternate_id = "lite-latest",
+                .model_type = model_type,
+                .has_reasoning = true,
+                .reasoning_efforts = efforts,
+                .context_window = 1_048_576,
+            });
+            return .{ .catalog = entries };
+        }
+    };
+
+    const provider = model_catalog.Provider{
+        .fetch_fn = Fake.fetch,
+        .provider_id = .google,
+    };
+
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    const resolved = try resolver.resolve(alloc, provider, .{ .endpoint = "" }, "lite-latest", .{});
+    try std.testing.expectEqual(@as(?u32, 1_048_576), resolved.context_window);
+    try std.testing.expectEqual(@as(usize, 1), resolved.reasoning_efforts.len);
+    try std.testing.expectEqualStrings("canonical-lite", resolver.listedModelId("canonical-lite").?);
+    try std.testing.expectEqualStrings("canonical-lite", resolver.listedModelId("lite-latest").?);
+    try std.testing.expect(resolver.listedModelId("unlisted-model") == null);
+
+    const available_caps = resolver.available("lite-latest", .{});
+    try std.testing.expectEqual(@as(?u32, 1_048_576), available_caps.context_window);
+
+    var snap = try resolver.snapshot(alloc);
+    defer snap.deinit(alloc);
+    try std.testing.expectEqualStrings("canonical-lite", snap.listedModelId("lite-latest").?);
+    try std.testing.expect(snap.listedModelId("unlisted-model") == null);
+    try std.testing.expectEqual(@as(?u32, 1_048_576), snap.available("lite-latest", .{}).context_window);
 }
