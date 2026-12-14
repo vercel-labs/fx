@@ -24,6 +24,9 @@ pub const Override = struct {
     index: usize,
     kind: transcript_blocks.TranscriptBlockKind,
     bytes: []u8,
+    /// Whether the entry's action shows it: an override goes only on a kept
+    /// action, and the first one of an entry wins.
+    applied: bool = false,
 };
 
 pub fn freeOverrides(alloc: Allocator, overrides: *std.ArrayList(Override)) void {
@@ -118,6 +121,57 @@ pub const Memo = struct {
         self.focus = focus;
     }
 
+    /// Keeps every action and replaces the overrides from entry `start` on
+    /// with `overrides`, which it takes: `entries` are the memo's own, but
+    /// for the command output entries appended past them, which it hides,
+    /// and no write since changed an action (`floors.zig`). Each action an
+    /// old override from `start` showed is kept again before the new ones go
+    /// on. On an error the memo is empty and the caller still owns
+    /// `overrides`.
+    pub fn refreshOverridesFrom(
+        self: *Memo,
+        alloc: Allocator,
+        start: usize,
+        entries: []const TranscriptEntry,
+        overrides: *std.ArrayList(Override),
+    ) !void {
+        const kept_count = self.ids.items.len;
+        std.debug.assert(self.alloc != null and start <= kept_count and kept_count <= entries.len);
+        errdefer self.deinit();
+        try self.ids.ensureTotalCapacity(alloc, entries.len);
+        try self.projection.entry_actions.ensureTotalCapacity(alloc, entries.len);
+        var kept: usize = 0;
+        for (self.overrides.items) |override| {
+            if (override.index < start) kept += 1;
+        }
+        try self.overrides.ensureTotalCapacity(alloc, kept + overrides.items.len);
+
+        const actions_list = &self.projection.entry_actions;
+        var write: usize = 0;
+        for (self.overrides.items) |override| {
+            if (override.index < start) {
+                self.overrides.items[write] = override;
+                write += 1;
+                continue;
+            }
+            if (override.applied) actions_list.items[override.index] = .keep;
+            alloc.free(override.bytes);
+        }
+        self.overrides.items.len = write;
+        for (entries[kept_count..]) |entry| {
+            actions_list.appendAssumeCapacity(.hide);
+            self.ids.appendAssumeCapacity(entry.id());
+        }
+        for (overrides.items) |*override| {
+            std.debug.assert(override.index >= start and override.index < entries.len);
+            const action = &actions_list.items[override.index];
+            override.applied = action.* == .keep;
+            if (override.applied) action.* = .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
+        }
+        self.overrides.appendSliceAssumeCapacity(overrides.items);
+        overrides.clearRetainingCapacity();
+    }
+
     /// A projection of the memo's actions before `start`, then `suffix`'s,
     /// for a preparation that may not keep its own, such as a mutation
     /// shadow's. It takes `suffix`, and its first actions point at the memo's
@@ -164,6 +218,44 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     // A notebook whose entries differ at the end of what the memo holds.
     const other = rawEntries(&.{ 1, 2, 3, 9 });
     try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, key, &other));
+}
+
+test "a memo refresh keeps the actions and swaps only the overrides from its start" {
+    const alloc = std.testing.allocator;
+    var memo: Memo = .{};
+    defer memo.deinit();
+    const key: Key = .{ .cols = 80 };
+    const entries = rawEntries(&.{ 1, 2, 3, 4 });
+
+    var first = try keepProjection(alloc, 4);
+    defer first.deinit(alloc);
+    first.entry_actions.items[2] = .hide;
+    var first_overrides: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &first_overrides);
+    try first_overrides.append(alloc, .{ .index = 1, .kind = .command_output, .bytes = try alloc.dupe(u8, "one"), .applied = true });
+    try first_overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "three"), .applied = true });
+    try first_overrides.append(alloc, .{ .index = 2, .kind = .command_output, .bytes = try alloc.dupe(u8, "hidden") });
+    first.entry_actions.items[1] = .{ .override = .{ .kind = .command_output, .bytes = first_overrides.items[0].bytes } };
+    first.entry_actions.items[3] = .{ .override = .{ .kind = .command_output, .bytes = first_overrides.items[1].bytes } };
+    try memo.replaceFrom(alloc, key, 0, 0, &entries, &first, &first_overrides, null);
+
+    // Output entries 5 and 6 come in and entry 3's override changes.
+    const grown = rawEntries(&.{ 1, 2, 3, 4, 5, 6 });
+    var fresh: std.ArrayList(Override) = .empty;
+    defer freeOverrides(alloc, &fresh);
+    try fresh.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "three again") });
+    try fresh.append(alloc, .{ .index = 5, .kind = .command_output, .bytes = try alloc.dupe(u8, "six") });
+    try memo.refreshOverridesFrom(alloc, 2, &grown, &fresh);
+
+    try std.testing.expectEqual(@as(usize, 6), memo.covered(alloc, key, &grown));
+    try std.testing.expectEqualStrings("one", memo.actions()[1].override.bytes);
+    try std.testing.expect(memo.actions()[2] == .hide);
+    try std.testing.expectEqualStrings("three again", memo.actions()[3].override.bytes);
+    try std.testing.expect(memo.actions()[4] == .hide);
+    // An appended output entry is hidden, so its override does not show.
+    try std.testing.expect(memo.actions()[5] == .hide);
+    try std.testing.expectEqual(@as(usize, 3), memo.overrides.items.len);
+    try std.testing.expect(!memo.overrides.items[2].applied);
 }
 
 fn rawEntries(comptime ids: []const u32) [ids.len]TranscriptEntry {

@@ -302,12 +302,13 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 }
 
 /// Notes that the block at `index` changes, and with it the entries it shows
-/// (`derived/derived.zig`).
+/// (`derived/derived.zig`). A block changes only the overrides of the
+/// entries it shows, never an action (`derived/floors.zig`).
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
-    if (block.entry_id) |id| derived.noteEntryId(&shell.notebook, id);
-    if (block.live_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.live_entry_ids.items[0]);
-    if (block.source_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.source_entry_ids.items[0]);
+    if (block.entry_id) |id| derived.noteRowsEntryId(&shell.notebook, id);
+    if (block.live_entry_ids.items.len > 0) derived.noteRowsEntryId(&shell.notebook, block.live_entry_ids.items[0]);
+    if (block.source_entry_ids.items.len > 0) derived.noteRowsEntryId(&shell.notebook, block.source_entry_ids.items[0]);
 }
 
 pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) void {
@@ -811,7 +812,7 @@ fn applyBlockEntryUpdates(shell: anytype, alloc: Allocator, updates: *EntryUpdat
         var raw = &shell.notebook.entries.items[update.index].raw_bytes;
         if (raw.class != .command_output) derived.noteMoved(&shell.notebook, update.index);
         raw.class = .command_output;
-        derived.noteAt(&shell.notebook, update.index);
+        derived.noteRowsAt(&shell.notebook, update.index);
         alloc.free(raw.bytes);
         raw.bytes = update.bytes;
     }
@@ -2848,7 +2849,7 @@ fn syncCommandOutputEntry(
     if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
     if (std.mem.eql(u8, raw.bytes, desired)) return false;
-    derived.noteAt(&shell.notebook, entry_index);
+    derived.noteRowsAt(&shell.notebook, entry_index);
     const replacement = try alloc.dupe(u8, desired);
     alloc.free(raw.bytes);
     raw.bytes = replacement;

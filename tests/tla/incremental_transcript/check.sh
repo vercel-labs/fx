@@ -8,6 +8,11 @@
 # place, as design a's do. It must pass, while limit-ashadow-scan
 # and limit-ashadow-copy show the hashing and the copies it still pays.
 #
+# design-c.cfg is design ashadow with a row floor beside the group floor:
+# a command output write rebuilds only its rows. It must pass its
+# correctness and rebuild bounds, and each mutant-c-*.cfg plants one bug in
+# it that its property must catch.
+#
 # design-a.cfg and current-holds.cfg must pass. design-b.cfg must pass its
 # correctness and rebuild bounds; limit-b-scan.cfg shows the scan design b
 # still pays per preparation. Each current-*.cfg shows a cost bound today's
@@ -32,6 +37,10 @@ IncrementalTranscript mutant-ashadow-missed-bump ShownMatchesFull
 IncrementalTranscript mutant-split-group ShownMatchesFull
 IncrementalTranscript mutant-noop-moves-floor BoundedRebuild
 IncrementalTranscript mutant-shadow-writes-memo ShownMatchesFull
+IncrementalTranscript design-c -
+IncrementalTranscript mutant-c-status-tagged-row ShownMatchesFull
+IncrementalTranscript mutant-c-row-widens-to-group BoundedRebuild
+IncrementalTranscript mutant-c-output-notes-nothing ShownMatchesFull
 IncrementalTranscript design-a -
 IncrementalTranscript design-b -
 IncrementalTranscript current-holds -
