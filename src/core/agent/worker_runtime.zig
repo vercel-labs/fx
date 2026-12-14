@@ -1282,6 +1282,13 @@ pub const WorkerRuntime = struct {
     /// the worker is idle too (`requestPermissionAnyTime`). Guarded by
     /// `worker_mutex`.
     pending_permission_any_time: bool = false,
+    /// A permission request registered and the app loop has not looked since.
+    /// The request queues no event, so it sets this and wakes the loop's armed
+    /// sleep, and the loop's read after its arm takes it
+    /// (`takePermissionRequestPosted`, `tests/tla/loop_wake/LoopWake.tla`
+    /// EveryEventDrawn). Only that read clears it, so a host that never arms
+    /// leaves it set and loses nothing.
+    permission_request_posted: std.atomic.Value(bool) = .init(false),
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -5186,6 +5193,12 @@ pub const WorkerRuntime = struct {
         };
     }
 
+    /// Whether a permission request registered since the last call. Any
+    /// thread may call it with any lock held.
+    pub fn takePermissionRequestPosted(self: *WorkerRuntime) bool {
+        return self.permission_request_posted.swap(false, .seq_cst);
+    }
+
     /// What a turn waits for the user to answer.
     pub const UserWait = enum { approval, question };
 
@@ -5291,6 +5304,9 @@ pub const WorkerRuntime = struct {
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
         self.pending_permission_any_time = any_time;
+        // The mark before the wake, as a queued event comes before its wake.
+        self.permission_request_posted.store(true, .seq_cst);
+        loop_wake.notify();
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -13538,6 +13554,37 @@ test "an event a worker queues wakes an armed app loop, once per arm, and a runn
     loop_wake.arm(countLoopWakeForTest);
     try runtime.pushTurnFinished(alloc, .{ .turn_id = 1, .outcome = .completed });
     try std.testing.expectEqual(@as(u32, 2), loop_wakes_for_test.load(.acquire));
+}
+
+var loop_woke_for_permission_test: std.Io.Event = .unset;
+
+fn setLoopWokeForPermissionTest() void {
+    loop_woke_for_permission_test.set(io_mod.getIo());
+}
+
+test "a permission request wakes an armed app loop, as a queued event does" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    defer loop_wake.disarm();
+    loop_woke_for_permission_test.reset();
+    loop_wake.arm(setLoopWokeForPermissionTest);
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const woke = testing_event.setInTime(&loop_woke_for_permission_test);
+    if (!woke) {
+        runtime.requestStop();
+        thread.join();
+        return error.TestExpectedLoopWake;
+    }
+    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
+    // The mark the loop's read after its arm takes, once.
+    try std.testing.expect(runtime.takePermissionRequestPosted());
+    try std.testing.expect(!runtime.takePermissionRequestPosted());
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    try expectAskReturns(thread, &state.returned, &runtime, null);
 }
 
 /// Joins the thread that asked the user once its call has returned, within
