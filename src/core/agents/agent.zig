@@ -5,6 +5,7 @@ const std = @import("std");
 const types = @import("../shared/types.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
+const bash_session = @import("../bash_session/bash_session.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
@@ -179,6 +180,7 @@ pub const Agent = struct {
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
+    bash_session: bash_session.Session = bash_session.Session.init(std.heap.c_allocator),
     /// Commands this agent started as monitors; they run in `managed_executions`.
     monitors: monitor.Registry = .{},
     /// What its commands' `fx mcp call` asks of this agent, which the app builds

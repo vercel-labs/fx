@@ -635,6 +635,14 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "An agent reaches no screen through the files it imports:",
         ),
     ),
+    "bash-session": (
+        FrontDoor(
+            "src/core/bash_session",
+            "bash_session.zig",
+            "Only src/core/bash_session/bash_session.zig may be imported from outside the bash session module:",
+        ),
+        OwnImports("src/core/bash_session", "The bash session module may import only std and its own files:"),
+    ),
     "child-env": (
         FrontDoor("src/core/child_env", "child_env.zig", "Only src/core/child_env/child_env.zig may be imported from outside the child_env module:"),
         OwnImports("src/core/child_env", "The child_env module may import only std and its own files:"),
@@ -797,6 +805,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "src/core/shared/darwin_process_spawn.zig",
             ),
             exceptions=(
+                ("src/core/bash_session/bash_session.zig", "runProgramAfterStartup", "starts bash for the bash session module's own tests; the module builds alone with only std and its own files"),
+                ("src/core/bash_session/bash_session.zig", "makeFifo", "starts bash for the bash session module's own tests; the module builds alone with only std and its own files"),
+                ("src/core/bash_session/bash_session.zig", "makeHardLink", "starts bash for the bash session module's own tests; the module builds alone with only std and its own files"),
                 ("src/core/app/app_entry_runtime.zig", "replaceProcessDefault", "an exec of fx itself, which starts no child"),
                 ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap", "runs in the foreground supervisor's own process, not fx's"),
                 ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),

@@ -234,8 +234,9 @@ const status_line_child_descriptions = [_][]const u8{
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
-const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture" };
+const experimental_children = [_][]const u8{ "bash_tool", "hooks", "monitor", "sandbox_execution", "workspace_capture" };
 const experimental_child_descriptions = [_][]const u8{
+    "Give the model one bash tool that keeps its state between calls, in place of the built-in tools",
     "Run hooks from hook files; fx runs only hooks you trust",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",

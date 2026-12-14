@@ -294,6 +294,9 @@ pub fn writeApprovalDisplay(writer: *std.Io.Writer, approval_command: []const u8
 pub const Host = enum {
     native,
     workspace_clean,
+    /// The bash tool: the workspace folder, and a user environment whose
+    /// shell is bash (`src/core/bash_session/bash_session.zig`).
+    bash_session,
 };
 
 test "a profile name is 1 to max_profile_name_len characters of a-z, 0-9, _ or -, and default names the default profile" {

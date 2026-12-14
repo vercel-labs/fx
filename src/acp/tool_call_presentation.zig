@@ -9,6 +9,7 @@ const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const bash_tools = @import("../builtins/bash_tools.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const host_target = @import("../core/hosts/target.zig");
 const types = @import("../core/shared/types.zig");
@@ -138,7 +139,7 @@ fn describeTitleOrGeneric(registry: tool_dispatch.Registry, arena: Allocator, ca
 pub fn activeToolSet(state: *const server.ServerState) tool_set_contract.ToolSet {
     if (state.host_tools.tools.len > 0) return state.host_tools.toolSet();
     if (comptime host_target.is_wasm) return tool_set_contract.empty;
-    return if (state.cfg.allowsNativeTools()) builtin_tools.advertisement_set else tool_set_contract.empty;
+    return if (state.cfg.allowsNativeTools()) bash_tools.select(state.bash_tool, builtin_tools.advertisement_set) else tool_set_contract.empty;
 }
 
 pub fn activeToolRegistry(state: *const server.ServerState) tool_dispatch.Registry {

@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
+const bash_session = @import("../bash_session/bash_session.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -329,6 +330,9 @@ pub const TurnContext = struct {
     /// is not freed while a slot thread still holds its worker.
     hosted_release: ?*HostedRelease = null,
     managed_executions: managed_execution.Runtime,
+    /// This turn's saved bash state. It belongs to this turn alone, so a child
+    /// never shares its parent's session.
+    bash_session: bash_session.Session,
     /// The child session the turn writes, through the adapter. Null
     /// for a hosted run, whose child's own agent saves its turns.
     child: ?*session_adapter.Session,
@@ -416,6 +420,7 @@ pub const TurnContext = struct {
             .alloc = alloc,
             .runtime = runtime,
             .managed_executions = managed_execution.Runtime.init(alloc),
+            .bash_session = bash_session.Session.init(alloc),
             .child = child,
         };
     }
@@ -428,6 +433,7 @@ pub const TurnContext = struct {
             .alloc = alloc,
             .runtime = .{ .max_history_turns = max_history_turns },
             .managed_executions = managed_execution.Runtime.init(alloc),
+            .bash_session = bash_session.Session.init(alloc),
             .child = null,
         };
     }
@@ -488,7 +494,9 @@ pub const TurnContext = struct {
 
     pub fn deinit(self: *TurnContext) void {
         if (self.hosted_release) |hosted| hosted.release();
+        debug_trace.logf("bash", "bash state reset at the end of a subagent run", .{});
         self.managed_executions.deinit();
+        tool_dispatch.closeBashSession(&self.bash_session, io_mod.getIo());
         self.worker.deinit(self.alloc);
         self.runtime.deinit(self.alloc);
         self.turn_capture.deinit();
@@ -1099,6 +1107,7 @@ test "a request whose note cannot be posted is refused at once and withdrawn" {
         .alloc = alloc,
         .runtime = undefined,
         .managed_executions = undefined,
+        .bash_session = undefined,
         .child = null,
         .child_id = "child-1",
         .active_work_id = "work-1",
@@ -1202,6 +1211,7 @@ test "a request the registry cannot hold is refused with its own reason" {
         .alloc = alloc,
         .runtime = undefined,
         .managed_executions = undefined,
+        .bash_session = undefined,
         .child = null,
         .child_id = "child-1",
         .active_work_id = "work-1",
@@ -1296,6 +1306,7 @@ test "a request is not counted as noted while its note is being posted" {
         .alloc = alloc,
         .runtime = undefined,
         .managed_executions = undefined,
+        .bash_session = undefined,
         .child = null,
         .child_id = "child-1",
         .active_work_id = "work-1",
@@ -1435,6 +1446,7 @@ test "a refused stop answer ends a child's permission wait with the reason" {
         .alloc = alloc,
         .runtime = undefined,
         .managed_executions = undefined,
+        .bash_session = undefined,
         .child = null,
         .child_id = "child-1",
         .active_work_id = "work-1",

@@ -657,6 +657,7 @@ pub fn Runtime(comptime App: type) type {
                 app.tool_placement = startup.tool_placement;
                 app.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, &.{});
             }
+            if (comptime @hasField(App, "bash_tool")) app.bash_tool = startup.bash_tool;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.workspace_capture = startup.workspace_capture;
             }

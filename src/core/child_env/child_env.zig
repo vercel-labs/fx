@@ -93,6 +93,9 @@ pub const Variable = struct {
     keep_inherited: bool = false,
 };
 
+/// The variable that tells a program fx's agent started it. fx reads the same name to
+/// tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
+pub const ai_agent_name = "AI_AGENT";
 /// The variable that holds `Identity.session_id`.
 pub const session_id_name = "FX_SESSION_ID";
 /// The variable that holds `Identity.agent`.
@@ -121,7 +124,7 @@ pub fn variables(identity: Identity, tell: Tell) [8]Variable {
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
-        .{ .name = "AI_AGENT", .value = "fx" },
+        .{ .name = ai_agent_name, .value = "fx" },
         .{ .name = session_id_name, .value = nonEmpty(told.session_id) },
         .{ .name = agent_name, .value = nonEmpty(told.agent) },
         .{ .name = parent_session_id_name, .value = nonEmpty(told.parent_session_id) },

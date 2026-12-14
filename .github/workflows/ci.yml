@@ -214,6 +214,9 @@ jobs:
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
+      - name: Check bash session boundary
+        run: ./scripts/check-bash-session-boundary.sh
+
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
@@ -421,6 +424,9 @@ jobs:
 
       - name: Model-check the compaction row's number
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+
+      - name: Model-check the bash tool's session
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/bash_tool/check.sh
 
       - name: Model-check live steering and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
@@ -2005,6 +2011,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-bash-session-boundary.sh
             scripts/check-capability-resolver-boundary.sh
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
@@ -2052,6 +2059,7 @@ jobs:
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
+            tests/tla/bash_tool/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh

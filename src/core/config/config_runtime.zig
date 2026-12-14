@@ -123,6 +123,8 @@ pub const Settings = struct {
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
+    /// `experimental.bash_tool`, profile-only.
+    experimental_bash_tool: ?bool = null,
     /// `experimental.workspace_capture`, profile-only.
     experimental_workspace_capture: ?bool = null,
     /// `experimental.sandbox_execution`, profile-only.
@@ -3005,6 +3007,10 @@ fn parseProfileOnlyFields(
         if (experimental_value != .object) {
             debug_trace.logf("config", "ignoring experimental: not an object", .{});
         } else {
+            if (experimental_value.object.get("bash_tool")) |value| {
+                if (value != .bool) return error.InvalidExperimentalBashToolType;
+                settings.experimental_bash_tool = value.bool;
+            }
             if (experimental_value.object.get("workspace_capture")) |value| {
                 if (value != .bool) return error.InvalidExperimentalWorkspaceCaptureType;
                 settings.experimental_workspace_capture = value.bool;
@@ -3259,6 +3265,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.notification_turn_end) |value| target.notification_turn_end = value;
     if (incoming.notification_attention_required) |value| target.notification_attention_required = value;
     if (incoming.notification_max) |value| target.notification_max = value;
+    if (incoming.experimental_bash_tool) |value| target.experimental_bash_tool = value;
     if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
     if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
     if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
@@ -6980,6 +6987,22 @@ test "experimental.sandbox_execution is read from the profile only and stays off
     try std.testing.expectEqual(@as(?bool, null), project.experimental_sandbox_execution);
     // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalSandboxExecutionType, parseSettingsJson(alloc, "{\"experimental\":{\"sandbox_execution\":\"yes\"}}"));
+}
+
+test "experimental.bash_tool is read from the profile only and stays off by default" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), absent.experimental_bash_tool);
+    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"bash_tool\":true}}");
+    defer on.deinit(alloc);
+    try std.testing.expect(on.experimental_bash_tool.?);
+    // A repository's committed .fx.json can never turn it on.
+    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"bash_tool\":true}}", .project);
+    defer project.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), project.experimental_bash_tool);
+    // A value of another type is refused, as for every other switch.
+    try std.testing.expectError(error.InvalidExperimentalBashToolType, parseSettingsJson(alloc, "{\"experimental\":{\"bash_tool\":\"yes\"}}"));
 }
 
 test "experimental.workspace_capture is read from the profile only and stays off by default" {

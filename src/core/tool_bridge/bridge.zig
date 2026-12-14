@@ -40,6 +40,10 @@ const posix = std.posix;
 /// Bridge state lives for the process, so it uses the process allocator.
 pub const supported = capability_mod.supported;
 
+/// The names of the variables `Registration.environment` adds to a command. The
+/// bash session never saves these variables, so each name is listed for it.
+pub const variable_names = [_][]const u8{ wire.socket_env, wire.token_env };
+
 const gpa = std.heap.c_allocator;
 /// Connections served at once: one for each request the core can hold. A
 /// client past it waits in the listener's queue, in the order it came, until

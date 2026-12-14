@@ -133,6 +133,7 @@ const Writable = enum {
     collapse_tool_calls,
     context,
     effort,
+    @"experimental.bash_tool",
     @"experimental.hooks",
     @"experimental.monitor",
     @"experimental.sandbox_execution",
@@ -258,6 +259,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .cache_warming => patch.cache_warming = enabled,
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
         .context => patch.context = enabled,
+        .@"experimental.bash_tool" => patch.experimental_bash_tool = enabled,
         .@"experimental.hooks" => patch.experimental_hooks = enabled,
         .@"experimental.monitor" => patch.experimental_monitor = enabled,
         .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
@@ -710,18 +712,19 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
-    "collapse_tool_calls",            "context",                "effort",
-    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
-    "permission_mode",                "prompt_history.enabled", "provider",
-    "provider_order",                 "provider_strict",        "review_model",
-    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
-    "sandbox_team",                   "session_titles",         "slash_menu_categories",
-    "sound.attention_required",       "sound.max",              "sound.turn_end",
-    "status_line.context",            "status_line.session",    "status_line.workspace",
-    "theme",                          "ultrafast_mode",         "update_channel",
+    "auto_compact_percent",           "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",            "context",                        "effort",
+    "experimental.bash_tool",         "experimental.hooks",             "experimental.monitor",
+    "experimental.sandbox_execution", "experimental.workspace_capture", "fast_mode",
+    "first_call_tool_choice",         "max_agent_steps",                "max_tool_result_bytes",
+    "message_background",             "permission_mode",                "prompt_history.enabled",
+    "provider",                       "provider_order",                 "provider_strict",
+    "review_model",                   "rex_resume_rule",                "rex_session_rename",
+    "sandbox_project",                "sandbox_team",                   "session_titles",
+    "slash_menu_categories",          "sound.attention_required",       "sound.max",
+    "sound.turn_end",                 "status_line.context",            "status_line.session",
+    "status_line.workspace",          "theme",                          "ultrafast_mode",
+    "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -752,6 +755,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    if (eql(u8, key, "experimental.bash_tool")) return boolean(state.bash_tool);
     if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
     if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
@@ -1215,12 +1219,24 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
 }
 
 test "a group's hint names every key fx config sets in it" {
-    try std.testing.expectEqualStrings("set experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
+    try std.testing.expectEqualStrings("set experimental.bash_tool, experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
     try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
     try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
     try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
     // A key under a group that fx config doesn't set keeps the general hint.
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental.workspace_capture"), "edit") != null);
+}
+
+test "experimental.bash_tool is writable by config set and --config, and sets its experimental child" {
+    var problem: WriteProblem = .none;
+    const planned = try changeForTest(&.{ "set", "experimental.bash_tool", "true" }, &problem);
+    try std.testing.expectEqual(true, planned.patch.experimental_bash_tool.?);
+    try std.testing.expect(planned.value.?.bool);
+
+    var override_problem: OverrideProblem = .none;
+    const override = try parseOverride("experimental.bash_tool=true", &override_problem);
+    try std.testing.expectEqualStrings("experimental.bash_tool", override.key);
+    try std.testing.expect(override.value.bool);
 }
 
 test "config set explains a bad value or a key it doesn't change" {
@@ -1229,7 +1245,7 @@ test "config set explains a bad value or a key it doesn't change" {
         .{ .args = &.{ "set", "fast_mode", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for fast_mode: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.sandbox_execution", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for experimental.sandbox_execution: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
-        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution" },
+        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.bash_tool, experimental.hooks, experimental.monitor, or experimental.sandbox_execution" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },

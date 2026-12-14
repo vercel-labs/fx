@@ -39,6 +39,10 @@ const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
+const test_bash_tools = if (builtin.is_test)
+    @import("../../builtins/bash_tools.zig")
+else
+    struct {};
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const context_limits = @import("../config/context_limits.zig");
@@ -110,6 +114,9 @@ fn storedResultsFor(input: Input, arena: Allocator) !?permission_auto_classifier
 /// owns, persists, or extends any referenced runtime state.
 pub const Input = struct {
     workspace_root: []const u8,
+    /// The folder the bash session's next program starts in (`bash_session.Session.startFolder`),
+    /// borrowed for this request. Null means the workspace root.
+    bash_start_folder: ?[]const u8 = null,
     access_scope: ?workspace_access.AccessScope = null,
     permission_review_turn: ?permission_auto_classifier.ReviewTurnContext = null,
     permission_grants: []const PermissionGrant,
@@ -141,6 +148,14 @@ pub const Input = struct {
 
 fn registeredTool(input: Input, name: []const u8) ?*const tool_dispatch.Tool {
     return input.tool_registry.lookup(name);
+}
+
+/// A bash program can run functions, aliases, and a PATH that earlier programs
+/// saved, which the startup-snapshot check cannot see, so the routine-command
+/// shortcut never applies to it.
+fn runsInBashSession(input: Input, name: []const u8) bool {
+    const tool = registeredTool(input, name) orelse return false;
+    return tool.captured_command_host == .bash_session;
 }
 
 fn accessScope(input: Input) workspace_access.AccessScope {
@@ -247,6 +262,14 @@ fn permissionNameForCallWithRegistry(
     if (call.mcp_permission) |permission| return permission.name;
     const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
     if (!command_call and try isMonitorReminderStart(arena, call)) return "monitor";
+    // Shell's other calls, and every other terminal tool's, such as the bash
+    // tool's wait, share the "terminal" rule. A command call already
+    // returned "run_command" above.
+    if (!command_call) {
+        if (tool_registry.lookup(call.name)) |tool| {
+            if (tool.executor_kind == .terminal) return "terminal";
+        }
+    }
     return permissionNameForTool(call.name, if (command_call) .command_cwd else .none);
 }
 
@@ -1687,6 +1710,7 @@ fn resolveOrdinaryPermissionOutcome(
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
             if (command.execution_mode == .captured and
+                !runsInBashSession(input, call.name) and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
@@ -3449,6 +3473,9 @@ pub fn runCommandContext(
     const tool = registeredTool(input, call.name) orelse return error.NotRunCommand;
     const cwd = switch (tool.captured_command_host) {
         .workspace_clean => try arena.dupe(u8, input.workspace_root),
+        // Copied, because the approval's fingerprint keeps this slice and the
+        // session frees its buffer at its next refresh.
+        .bash_session => try arena.dupe(u8, input.bash_start_folder orelse input.workspace_root),
         .native => blk: {
             const cwd_arg = tool_args.nullablePlaceholderStringArg(args, "cwd") orelse ".";
             break :blk if (std.mem.eql(u8, cwd_arg, "."))
@@ -3459,6 +3486,7 @@ pub fn runCommandContext(
     };
     const environment_value: command_environment.Environment = switch (tool.captured_command_host) {
         .workspace_clean => .workspace_clean,
+        .bash_session => try shell_resolver.bashToolEnvironment(arena),
         .native => try nativeCommandEnvironment(arena, args, execution_mode),
     };
     var refusal: sandbox_policy.Refusal = .{};
@@ -3467,7 +3495,7 @@ pub fn runCommandContext(
         arena,
         input.workspace_root,
         command,
-        tool.captured_command_host == .native,
+        sandboxPlacesHost(tool.captured_command_host),
         runnerRequest(args),
         &refusal,
     );
@@ -3516,7 +3544,18 @@ pub const placement_changed_refusal = refusal_prefix ++
     "its sandbox placement changed after it was approved. Request it again.";
 
 const tty_sandbox_reason = "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.";
+const bash_sandbox_reason = "the bash tool runs each program on this machine with its saved bash state, so it cannot run a command in a sandbox. Turn off experimental.bash_tool, or change the rule in ~/.fx/sandbox/config.json.";
 const invalid_config_suffix = " Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.";
+
+/// Whether the sandbox policy places this host's commands: fx runs the shell
+/// tool's commands and the bash tool's programs itself. A workspace_clean host
+/// runs its own commands, so they stay here.
+fn sandboxPlacesHost(host: command_environment.Host) bool {
+    return switch (host) {
+        .native, .bash_session => true,
+        .workspace_clean => false,
+    };
+}
 
 /// Where a shell command runs. Without a policy, and for a host that runs its
 /// own commands (`native` false), the command runs here.
@@ -3550,6 +3589,8 @@ const RunFields = struct {
     profile_user: bool = false,
     runner: ?sandbox_policy.Request = null,
     cwd: ?[]const u8 = null,
+    /// A bash tool program, which starts here with its saved bash state, so it never runs away from this machine.
+    bash_session: bool = false,
 };
 
 fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const u8) Allocator.Error!bool {
@@ -3561,8 +3602,9 @@ fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const
 }
 
 /// The refusal texts for a shell run that fx must not start, or null when it may
-/// start. `native` is whether this host runs the command itself. A run placed
-/// away from this machine is refused for a field that applies only here (E3),
+/// start. `native` is whether this host runs the command itself. A bash program
+/// placed away from this machine is refused, since it starts only here. Any
+/// other run placed away is refused for a field that applies only here (E3),
 /// then for a terminal (E12), then for a cwd outside the workspace (E13).
 pub fn shellRunRefusalTexts(
     arena: Allocator,
@@ -3579,6 +3621,7 @@ pub fn shellRunRefusalTexts(
         return try placeErrorText(arena, active, err, refusal, fields.tty);
     };
     if (placed.placement == .local) return null;
+    if (fields.bash_session) return .{ .model = try arena.dupe(u8, refusal_prefix ++ bash_sandbox_reason) };
     if (fields.shell) return .{ .model = try arena.dupe(u8, "shell applies only to local runs") };
     if (fields.reload) return .{ .model = try arena.dupe(u8, "reload applies only to local runs") };
     if (fields.profile_user) return .{ .model = try arena.dupe(u8, "profile applies only to local runs") };
@@ -3710,8 +3753,9 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
         .profile_user = std.mem.eql(u8, tool_args.optionalStringArg(args, "profile") orelse "", "user"),
         .runner = runnerRequest(args),
         .cwd = tool_args.nullablePlaceholderStringArg(args, "cwd"),
+        .bash_session = tool.captured_command_host == .bash_session,
     };
-    const refusal = try shellRunRefusalTexts(arena, active, input.workspace_root, command, fields, tool.captured_command_host == .native);
+    const refusal = try shellRunRefusalTexts(arena, active, input.workspace_root, command, fields, sandboxPlacesHost(tool.captured_command_host));
     if (refusal) |texts| traceRefusal("admission", texts.display orelse texts.model);
     return refusal;
 }
@@ -8033,6 +8077,170 @@ test "shell admission reuses terminal rules and command authority" {
     try std.testing.expectEqual(ToolPermissionDecision.once, run.decision);
     try std.testing.expect(run.execution_authority != null);
     try std.testing.expectEqual(@as(usize, 1), classifier.calls);
+}
+
+/// The bash tool set, as a host with `experimental.bash_tool` offers it, for the bash host tests below.
+const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+
+test "bash tool command calls run in the workspace root" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = bash_registry;
+
+    const run_call = ToolCall{
+        .id = "bash-run",
+        .name = "bash",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+    };
+    const run = try runCommandContext(input, arena, run_call);
+    try std.testing.expectEqualStrings("/tmp/workspace", run.resolved_cwd);
+    try std.testing.expectEqualStrings("run_command", try permissionNameForCall(input, arena, run_call));
+
+    // The bash folder ignores a cwd argument, which only a native shell reads.
+    const with_cwd = try runCommandContext(input, arena, .{
+        .id = "bash-run-cwd",
+        .name = "bash",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"cwd\":\"sub\"}",
+    });
+    try std.testing.expectEqualStrings("/tmp/workspace", with_cwd.resolved_cwd);
+}
+
+test "bash tool command calls start in the session's folder, in the approval and the review" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = bash_registry;
+    input.bash_start_folder = "/tmp/elsewhere";
+
+    const run_call = ToolCall{
+        .id = "bash-run",
+        .name = "bash",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+    };
+    const run = try runCommandContext(input, arena, run_call);
+    try std.testing.expectEqualStrings("/tmp/elsewhere", run.resolved_cwd);
+
+    const request = try reviewRequestForCall(input, arena, run_call, &.{}, false, null);
+    switch (request.action) {
+        .command => |command| try std.testing.expectEqualStrings("/tmp/elsewhere", command.resolved_cwd),
+        else => return error.TestUnexpectedAction,
+    }
+}
+
+test "bash tool command calls use the bash environment" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = bash_registry;
+
+    const expected_environment = try shell_resolver.bashToolEnvironment(arena);
+    const expected_shell = switch (expected_environment) {
+        .user => |path| path,
+        else => return error.TestExpectedUserEnvironment,
+    };
+    try std.testing.expect(std.mem.endsWith(u8, expected_shell, "bash"));
+
+    const run = try runCommandContext(input, arena, .{
+        .id = "bash-run",
+        .name = "bash",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+    });
+    switch (run.environment) {
+        .user => |path| try std.testing.expectEqualStrings(expected_shell, path),
+        else => return error.TestExpectedUserEnvironment,
+    }
+
+    // The bash environment ignores a native profile argument, which would
+    // otherwise select a clean shell.
+    const with_profile = try runCommandContext(input, arena, .{
+        .id = "bash-run-profile",
+        .name = "bash",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"profile\":\"clean\"}",
+    });
+    switch (with_profile.environment) {
+        .user => |path| try std.testing.expectEqualStrings(expected_shell, path),
+        else => return error.TestExpectedUserEnvironment,
+    }
+}
+
+test "in auto mode a bash program is reviewed even when its command is routine" {
+    // The shell tool's routine shortcut takes `git status --short`; the bash tool's must not.
+    shell_snapshot.resetProcessOwnerForTest(npmAliasSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    const lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
+    lease.release();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+
+    input.tool_registry = bash_registry;
+    const bash_call = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "bash-status", .name = "bash", .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        bash_call.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    // The same text in the shell tool still takes the shortcut, with no review.
+    input.tool_registry = test_admission_registry;
+    const shell_call = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "shell-status", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_mode,
+        shell_call.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "bash tool wait calls are terminal calls, not commands" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = bash_registry;
+
+    const wait_call = ToolCall{
+        .id = "bash-wait",
+        .name = "bash",
+        .arguments_json = "{\"action\":\"wait\",\"command\":\"wait_more\"}",
+    };
+    try std.testing.expect(!(try isRunCommandCall(input, arena, wait_call)));
+    try std.testing.expectError(error.NotRunCommand, runCommandContext(input, arena, wait_call));
+    try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, wait_call));
 }
 
 test "existing tool approval policies retain the standard default" {
@@ -12961,6 +13169,114 @@ test "a tty shell run that the rules place in a sandbox is refused before any pr
         text,
     );
     try std.testing.expect(outcome.execution_authority == null);
+}
+
+fn bashRunCall(arena: Allocator, command: []const u8) !ToolCall {
+    return .{
+        .id = "bash-run",
+        .name = "bash",
+        .arguments_json = try arena.print("{{\"action\":\"run\",\"command\":\"{s}\"}}", .{command}),
+    };
+}
+
+test "a bash program that the rules place in a sandbox is refused before any prompt, in every mode" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print(
+        "{{\"provider\":[\"{s}/fake-cli\"],\"rules\":[{{\"command\":\"zig build*\",\"runner\":\"remote\"}}]}}",
+        .{fx_home},
+    );
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = bash_registry;
+    input.sandbox_policy = policy;
+
+    // fx runs a bash program itself, so the policy places it as a shell command.
+    const placed = try runCommandContext(input, arena, try bashRunCall(arena, "zig build test"));
+    try std.testing.expectEqual(command_environment.Placement.remote, placed.placement);
+    // The program would still run here with its saved state, so it never starts.
+    for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+        const outcome = try requestPermissionOutcome(input, arena, try bashRunCall(arena, "zig build test"), mode, &.{});
+        const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+        try std.testing.expectEqualStrings(
+            refusal_prefix ++ "the bash tool runs each program on this machine with its saved bash state, so it cannot run a command in a sandbox. Turn off experimental.bash_tool, or change the rule in ~/.fx/sandbox/config.json.",
+            text,
+        );
+        try std.testing.expect(outcome.execution_authority == null);
+    }
+}
+
+test "an invalid sandbox config refuses a bash program with the shell tool's diagnostic" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    const policy = try loadSandboxTestPolicy(
+        std.testing.allocator,
+        tmp.dir,
+        fx_home,
+        "{\"rules\":[{\"command\":\"ls\",\"runner\":\"sandbox\"}]}",
+    );
+    defer policy.destroy();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.sandbox_policy = policy;
+
+    const shell_outcome = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "ls", false), .ask, &.{});
+    const shell_text = shell_outcome.tool_failure orelse return error.TestExpectedRefusal;
+    input.tool_registry = bash_registry;
+    const outcome = try requestPermissionOutcome(input, arena, try bashRunCall(arena, "ls"), .yolo, &.{});
+    const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(shell_text, text);
+    try std.testing.expect(std.mem.endsWith(u8, text, invalid_config_suffix));
+    try std.testing.expect(outcome.execution_authority == null);
+}
+
+test "a bash program runs as before with no sandbox policy, no sandbox config, or a local placement" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = bash_registry;
+
+    const missing_home = try sandboxTestHome(arena, tmp.dir, false);
+    const missing = try sandbox_policy.load(std.testing.allocator, missing_home, "/Users/example", null);
+    defer missing.destroy();
+    var placed_tmp = std.testing.tmpDir(.{});
+    defer placed_tmp.cleanup();
+    const placed_home = try sandboxTestHome(arena, placed_tmp.dir, true);
+    const config = try arena.print(
+        "{{\"provider\":[\"{s}/fake-cli\"],\"rules\":[{{\"command\":\"zig build*\",\"runner\":\"remote\"}}]}}",
+        .{placed_home},
+    );
+    const placed = try loadSandboxTestPolicy(std.testing.allocator, placed_tmp.dir, placed_home, config);
+    defer placed.destroy();
+
+    for ([_]?*const sandbox_policy.Policy{ null, missing, placed }) |policy| {
+        input.sandbox_policy = policy;
+        // The approval's placement is the one the bash tool checks before it starts: local, with no profile.
+        const run = try runCommandContext(input, arena, try bashRunCall(arena, "ls"));
+        try std.testing.expectEqual(command_environment.Placement.local, run.placement);
+        try std.testing.expectEqual(@as(?[]const u8, null), run.placement_profile);
+        try std.testing.expect(run.sandbox == null);
+        const outcome = try requestPermissionOutcome(input, arena, try bashRunCall(arena, "ls"), .yolo, &.{});
+        try std.testing.expectEqual(@as(?[]const u8, null), outcome.tool_failure);
+        try std.testing.expect(outcome.execution_authority != null);
+    }
 }
 
 test "without a sandbox policy every shell run stays local, as before" {

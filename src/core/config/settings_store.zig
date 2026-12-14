@@ -122,6 +122,8 @@ pub const UserSettingsPatch = struct {
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
+    /// `experimental.bash_tool`.
+    experimental_bash_tool: ?bool = null,
     experimental_hooks: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
@@ -187,6 +189,7 @@ pub const UserSettingsPatch = struct {
             self.notification_turn_end == null and
             self.notification_attention_required == null and
             self.notification_max == null and
+            self.experimental_bash_tool == null and
             self.experimental_hooks == null and
             self.theme == null and
             self.sandbox_team == null and
@@ -1501,6 +1504,17 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("prompt_history").?;
         };
         application.changed = try putBool(arena, &prompt_history.object, "enabled", enabled) or application.changed;
+    }
+
+    if (patch.experimental_bash_tool) |enabled| {
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, "bash_tool", enabled) or application.changed;
     }
 
     if (patch.experimental_hooks) |enabled| {
@@ -3274,6 +3288,48 @@ test "the secret experiment switches are written and unset in the experimental g
     defer after_parsed.deinit();
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("mods") == null);
+}
+
+test "experimental.bash_tool patch writes the experimental group and keeps its other children" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(
+        tmp.dir,
+        "home/.fx/settings.json",
+        "{\"experimental\":{\"workspace_capture\":true},\"theme\":\"dark\"}\n",
+    );
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_bash_tool = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("bash_tool").?.bool);
+    try std.testing.expectEqual(true, experimental.get("workspace_capture").?.bool);
+    try std.testing.expectEqualStrings("dark", parsed.value.object.get("theme").?.string);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.bash_tool" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const reparsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer reparsed.deinit();
+    const left = reparsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(@as(usize, 1), left.count());
+    try std.testing.expectEqual(true, left.get("workspace_capture").?.bool);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {
