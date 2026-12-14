@@ -16089,7 +16089,7 @@ test "persistence shutdown drops pending picker work" {
     try std.testing.expect(app.agent().session_persistence.session_picker_load.pending == null);
 }
 
-test "persistence shutdown cancels an active picker task before joining" {
+test "persistence shutdown cancels an active picker task, and the end never waits for it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16119,6 +16119,10 @@ test "persistence shutdown cancels an active picker task before joining" {
     Runtime(TestApp).requestPersistenceShutdown((&app).agent());
     app.agent().session_persistence.session_picker_load.deinit();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 500);
+    // A listing that still ran went to the handed-off tasks; it ends once
+    // its cancel lands.
+    session_persistence.awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), session_persistence.handedOffTasksForTest());
 }
 
 fn createHeldSessionPickerTask(
@@ -16138,6 +16142,9 @@ fn createHeldSessionPickerTask(
 }
 
 fn waitForPickerCancellation(task: *SessionPickerLoad.Task) void {
+    // As the real listing does, after `done`: an owner's end hands a running
+    // listing off, and the app's end waits for this to free it.
+    defer @import("../session/hand_off.zig").noteTaskEnded();
     while (!task.cancel_requested.load(.acquire)) {
         io_mod.sleep(std.time.ns_per_ms);
     }
@@ -16357,6 +16364,9 @@ const TitleGenerationFakeApp = struct {
         self.selected_model.deinit(self.alloc);
         self.agent().session.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
+        // A title request still running went to the handed-off tasks, and its
+        // provider reads this app, so it ends first, as in `App.deinit`.
+        session_persistence.awaitHandedOffTasks(null);
         self.alloc.free(self.workspace_root);
     }
 

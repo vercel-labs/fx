@@ -19,6 +19,7 @@ MARKERS = (
     b"Watch CI, PRs, logs, or deploys",
     b"__fx_runner__",
     b"provider_usage_unattributed",
+    b"live steering on ",
     b"Record the repository's state at each turn's start",
 )
 
@@ -43,7 +44,7 @@ def check_commands(binary: Path, home: Path) -> None:
     if json.loads(run("status", "--json"))["build_channel"] != "stable":
         raise SystemExit("expected a stable binary")
     properties = json.loads(run("config", "schema"))["properties"]
-    if properties.keys() & {"experimental", "env_allow", "sandbox_project", "sandbox_team"}:
+    if properties.keys() & {"experimental", "env_allow", "fast_talker", "sandbox_project", "sandbox_team"}:
         raise SystemExit("stable exposes experimental settings")
     if "monitor" in properties["tool_placement"]["description"]:
         raise SystemExit("stable advertises the monitor tool")
@@ -52,7 +53,7 @@ def check_commands(binary: Path, home: Path) -> None:
         if any(word in text for word in ("experimental.", "Install and manage fx mods", "hook <command>")):
             raise SystemExit(f"fx {' '.join(args)} exposes experiments")
     for name in ("hooks", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
-                 "child_cooperation", "remove_env_secrets", "provider_usage"):
+                 "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering"):
         run("config", "set", f"experimental.{name}", "true", status=2)
     run("config", "set", "fast_mode", "true")
     if json.loads(settings.read_text()).get("experimental") != saved["experimental"]:

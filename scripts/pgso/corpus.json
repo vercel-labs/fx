@@ -173,6 +173,7 @@
     {"name": "verify-tui-slow-terminal", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-slow-terminal.test.ts"], "test_file": "tui-slow-terminal.test.ts"},
     {"name": "verify-gateway-endpoint", "argv": ["bun", "test", "--max-concurrency", "1", "./gateway-endpoint.test.ts"], "test_file": "gateway-endpoint.test.ts", "requires_tmux": false},
     {"name": "verify-tui-theme-hold", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-theme-hold.test.ts"], "test_file": "tui-theme-hold.test.ts", "requires_tmux": false},
-    {"name": "verify-tui-terminal-replies-composer", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-terminal-replies-composer.test.ts"], "test_file": "tui-terminal-replies-composer.test.ts", "requires_tmux": false}
+    {"name": "verify-tui-terminal-replies-composer", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-terminal-replies-composer.test.ts"], "test_file": "tui-terminal-replies-composer.test.ts", "requires_tmux": false},
+    {"name": "verify-tui-wait-wakeups", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-wait-wakeups.test.ts"], "test_file": "tui-wait-wakeups.test.ts"}
   ]
 }

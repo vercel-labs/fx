@@ -242,12 +242,13 @@ const experimental_child_descriptions = [_][]const u8{
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
-const experimental_secret_children = [_][]const u8{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage" };
+const experimental_secret_children = [_][]const u8{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering" };
 const retired_description = "No longer used; fx ignores it";
 
 pub fn isExperimentalOnlyKey(name: []const u8) bool {
     return std.mem.eql(u8, name, "env_allow") or
         std.mem.eql(u8, name, "experimental") or
+        std.mem.eql(u8, name, "fast_talker") or
         std.mem.eql(u8, name, sandbox_project_key) or
         std.mem.eql(u8, name, sandbox_team_key);
 }
@@ -272,6 +273,7 @@ const all_keys = [_]Key{
     .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = if (experiment_build.included) &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &experimental_secret_children, .retired_children = &.{"google"} } else null, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
+    .{ .name = "fast_talker", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "The model and effort that answer while fx works, for experimental live steering, by provider or connection, such as {\"codex\": {\"model\": \"<model id>\", \"effort\": \"low\"}}; unset uses the main model at its lowest effort" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
     .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "Local AI Gateway address and key file" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },

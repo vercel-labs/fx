@@ -11488,6 +11488,40 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an HTTP failure that quotes tokens of every known shape reaches the editor with each one masked",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-http-error-tokens-");
+      const tokens = [
+        "sk-fxsentinel0d7acpe2e0001",
+        `ghp_${"Fk0".repeat(12)}`,
+        "vck_fxsentinel0d7acpe2e0gatewaykey03",
+        "vca_fxsentinel0d7acpe2e0accesstoken04",
+        "AIzaSyfxsentinel0d7acpe2e0googlekey0005",
+        "ya29.a0fxsentinel0d7acpe2e0googleaccess06",
+        "1//0gfxsentinel0d7acpe2e0googlerefresh07",
+      ];
+      const gateway = startFakeGateway([
+        Response.json({ error: { message: `rejected ${tokens.join(" ")}`, type: "invalid_request_error" } }, { status: 400 }),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const refused = await noticeTurn(client, "Trigger the gateway error.");
+        const shown = refused.messages.map((message) => message.text).join("");
+        for (const token of tokens) expect(JSON.stringify(refused) + client.stderr).not.toContain(token);
+        expect(shown).toContain(`rejected ${Array(tokens.length).fill("[redacted]").join(" ")}`);
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "an HTTP failure that ends an ACP turn masks every key of fx's providers it quotes, as fx ask does",
     async () => {
       const root = createIsolatedRoot("fx-acp-provider-keys-");

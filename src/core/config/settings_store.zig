@@ -153,6 +153,8 @@ pub const UserSettingsPatch = struct {
     experimental_remove_env_secrets: ?bool = null,
     /// `experimental.provider_usage`, the secret switch in `experiments.zig`.
     experimental_provider_usage: ?bool = null,
+    /// `experimental.live_steering`, the secret switch in `experiments.zig`.
+    experimental_live_steering: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -207,6 +209,7 @@ pub const UserSettingsPatch = struct {
             self.experimental_child_cooperation == null and
             self.experimental_remove_env_secrets == null and
             self.experimental_provider_usage == null and
+            self.experimental_live_steering == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1077,7 +1080,8 @@ fn validateUserPatchFor(patch: UserSettingsPatch, comptime include_experiments: 
         patch.experimental_inline_tool_images != null or
         patch.experimental_child_cooperation != null or
         patch.experimental_remove_env_secrets != null or
-        patch.experimental_provider_usage != null)
+        patch.experimental_provider_usage != null or
+        patch.experimental_live_steering != null)
     {
         return error.InvalidSettingsFormat;
     }
@@ -1542,6 +1546,7 @@ fn applyUserPatchToRootFor(
             .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
             .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
             .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
+            .{ .name = "live_steering", .enabled = patch.experimental_live_steering },
             .{ .name = "monitor", .enabled = if (host_target.is_wasm) null else patch.experimental_monitor },
         }) |setting| {
             const enabled = setting.enabled orelse continue;
@@ -5445,6 +5450,7 @@ test "stable patches refuse experimental writes and preserve existing dev profil
         .{ .experimental_child_cooperation = true },
         .{ .experimental_remove_env_secrets = true },
         .{ .experimental_provider_usage = true },
+        .{ .experimental_live_steering = true },
         .{ .sandbox_team = "acme" },
         .{ .sandbox_project = "web" },
         .{ .remove = "experimental.hooks" },
