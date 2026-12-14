@@ -57,6 +57,12 @@ const leftOut = [
   "core.skills.skill_runtime.discoveryWarningMarker",
   "core.skills.skill_runtime.skillListBudget",
   "core.skills.skill_runtime.writeListShortened",
+  // libfx never runs built-in shell tools (`allowsNativeTools()` in
+  // src/acp/server.zig and src/acp/prompt.zig), so ACP sandbox copy-consent
+  // elicitation and sandbox policy loading stay out of libfx.node.
+  "acp.prompt.requestAcpElicitation",
+  "acp.server.loadSandboxPolicyOnce",
+  "core.runner.config.parse",
 ];
 
 const paths = process.argv.slice(2);

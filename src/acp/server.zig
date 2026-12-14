@@ -620,7 +620,9 @@ pub const ServerState = struct {
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
         // The prompts, subagents, and worker that could place a command have ended.
         if (comptime !host_target.is_wasm) {
-            if (self.sandbox_policy) |loaded| loaded.destroy();
+            if (self.cfg.allowsNativeTools()) {
+                if (self.sandbox_policy) |loaded| loaded.destroy();
+            }
             self.sandbox_policy = null;
         }
         if (self.sessions_v2) |*store| store.deinit(self.alloc);
@@ -1218,7 +1220,9 @@ fn destroyActiveSession(state: *ServerState) void {
     // SessionEnd hooks see it while its id is still alive.
     if (comptime !host_target.is_wasm) {
         if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
-        if (state.sandbox_policy) |policy| policy.forgetSession(active.session_id);
+        if (state.cfg.allowsNativeTools()) {
+            if (state.sandbox_policy) |policy| policy.forgetSession(active.session_id);
+        }
     }
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
@@ -4748,7 +4752,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.cache_warming = startup.cache_warming;
     state.workspace_capture = startup.workspace_capture;
     if (comptime !host_target.is_wasm) {
-        if (startup.sandbox_execution) loadSandboxPolicyOnce(state);
+        if (state.cfg.allowsNativeTools() and startup.sandbox_execution) loadSandboxPolicyOnce(state);
     }
 
     if (comptime !host_target.is_wasm) {

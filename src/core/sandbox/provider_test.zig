@@ -128,7 +128,7 @@ pub noinline fn executeTest(
     }
 
     const forbidden = try resolve_mod.workspaceForbiddenRoots(arena, null);
-    const resolved = try resolve_mod.resolveProvider(arena, target, home, io_mod.getenv("PATH"), forbidden);
+    const resolved = try resolve_mod.resolveProvider(arena, target, fx_home, home, io_mod.getenv("PATH"), forbidden);
     var launch_display: []const u8 = target;
     var launch_argv: []const []const u8 = &.{};
     switch (resolved) {

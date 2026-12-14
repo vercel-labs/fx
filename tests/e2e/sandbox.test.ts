@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   unlinkSync,
@@ -4230,5 +4231,617 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
       }).status,
     ).toBe(0);
     expect(readdirSync(snapsDir).length).toBe(0);
+  }, TIMEOUT);
+});
+
+describe("PR 10: provider template, ~/.fx/sandbox/providers discovery, and agent guide", () => {
+  function writeFakeProviderCli(dir: string, stateDir: string): string {
+    const cliPath = join(dir, "fake-demo-cli");
+    // A tiny POSIX fake company CLI that implements the stub commands called by the template:
+    //   auth status
+    //   sandbox create <name> [--timeout <m>] [--snapshot <id>] [--vcpus <n>]
+    //   sandbox exec <name> [--cwd <dir>] [--env K=V ...] -- <argv...>
+    //   sandbox upload <name> <local> <remote>
+    //   sandbox download <name> <remote> <local>
+    //   sandbox list [--prefix <p>]
+    //   sandbox remove <name>
+    const script = `#!/bin/sh
+set -u
+STATE="${stateDir}"
+mkdir -p "$STATE/boxes"
+
+cmd="\${1:-}"
+shift || true
+
+case "$cmd" in
+  auth)
+    sub="\${1:-}"
+    if [ "$sub" = "status" ]; then
+      printf 'example-account\\n'
+      exit 0
+    fi
+    exit 1
+    ;;
+  sandbox)
+    sub="\${1:-}"
+    shift || true
+    case "$sub" in
+      create)
+        name="\${1:-}"
+        [ -n "$name" ] || exit 1
+        bdir="$STATE/boxes/$name"
+        if [ -d "$bdir" ]; then
+          printf 'sandbox %s already exists\\n' "$name" >&2
+          exit 17
+        fi
+        mkdir -p "$bdir/fs/tmp" "$bdir/fs/work"
+        exit 0
+        ;;
+      list)
+        prefix=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --prefix) prefix="\${2:-}"; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        for d in "$STATE/boxes"/*; do
+          [ -d "$d" ] || continue
+          n=$(basename -- "$d")
+          case "$n" in
+            "$prefix"*) printf '%s\\trunning\\n' "$n" ;;
+          esac
+        done
+        exit 0
+        ;;
+      remove)
+        name="\${1:-}"
+        [ -n "$name" ] || exit 1
+        rm -rf -- "$STATE/boxes/$name"
+        exit 0
+        ;;
+      upload)
+        name="\${1:-}"; src="\${2:-}"; dst="\${3:-}"
+        bdir="$STATE/boxes/$name"
+        [ -d "$bdir" ] || { printf 'sandbox not found\\n' >&2; exit 1; }
+        rel="\${dst#/}"
+        target="$bdir/fs/$rel"
+        mkdir -p "$(dirname -- "$target")"
+        cp -- "$src" "$target"
+        exit $?
+        ;;
+      download)
+        name="\${1:-}"; src="\${2:-}"; dst="\${3:-}"
+        bdir="$STATE/boxes/$name"
+        [ -d "$bdir" ] || { printf 'sandbox not found\\n' >&2; exit 1; }
+        rel="\${src#/}"
+        source_file="$bdir/fs/$rel"
+        [ -f "$source_file" ] || { printf 'file not found\\n' >&2; exit 1; }
+        mkdir -p "$(dirname -- "$dst")"
+        cp -- "$source_file" "$dst"
+        exit $?
+        ;;
+      exec)
+        name="\${1:-}"
+        shift || true
+        bdir="$STATE/boxes/$name"
+        [ -d "$bdir" ] || { printf 'sandbox not found\\n' >&2; exit 1; }
+        wd="$bdir/fs/work"
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --cwd)
+              rel="\${2#/}"
+              wd="$bdir/fs/$rel"
+              mkdir -p "$wd"
+              shift 2
+              ;;
+            --env)
+              kv="\${2:-}"
+              case "$kv" in
+                *=*)
+                  k="\${kv%%=*}"
+                  v="\${kv#*=}"
+                  export "$k=$v"
+                  ;;
+                *)
+                  export "$kv"
+                  ;;
+              esac
+              printf '%s\\n' "$kv" >> "$STATE/exec-env-args.log"
+              shift 2
+              ;;
+            --)
+              shift
+              break
+              ;;
+            *)
+              break
+              ;;
+          esac
+        done
+        export FX_SANDBOX_FS_ROOT="$bdir/fs"
+        export FX_SANDBOX_RUNS_DIR="$bdir/fs/tmp/fx-sandbox/runs"
+        mkdir -p "$FX_SANDBOX_RUNS_DIR"
+        if [ "\${1:-}" = "setsid" ]; then
+          shift
+        fi
+        if [ "\${1:-}" = "sh" ]; then
+          case "\${2:-}" in
+            /tmp/fx-sandbox/*)
+              script_rel="\${2#/}"
+              shift 2
+              set -- sh "$bdir/fs/$script_rel" "$@"
+              ;;
+          esac
+        fi
+        CDPATH='' cd -- "$wd" || exit 1
+        exec "$@"
+        ;;
+    esac
+    ;;
+esac
+exit 1
+`;
+    writeFileSync(cliPath, script, { mode: 0o755 });
+    chmodSync(cliPath, 0o755);
+    return cliPath;
+  }
+
+  test("PR10 T1-T6: provider new writes 0700 template, refuses unsafe names, overwrite without --force, symlinks, and respects experimental gate", () => {
+    const env = createSandboxEnv({ sandboxExecution: true });
+    const providersDir = join(env.fxHome, "sandbox", "providers");
+    const targetPath = join(providersDir, "fx-sandbox-demo");
+
+    // Help works even when experimental.sandbox_execution is off.
+    const disabledEnv = createSandboxEnv({ sandboxExecution: false });
+    const helpRes = spawnFxSync(["sandbox", "provider", "new", "--help"], {
+      cwd: disabledEnv.workspace,
+      env: buildEnv(disabledEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(helpRes.status).toBe(0);
+    expect(helpRes.stdout).toContain("new <name>");
+
+    const gateRes = spawnFxSync(["sandbox", "provider", "new", "demo"], {
+      cwd: disabledEnv.workspace,
+      env: buildEnv(disabledEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(gateRes.status).toBe(125);
+    expect(gateRes.stderr).toContain("experimental.sandbox_execution");
+
+    // T4: Unsafe names and reserved built-in "vercel" are refused with exit 2.
+    for (const badName of ["../evil", "a/b", "BadName", "-dash", "a b", "a;id", "vercel", "a".repeat(64)]) {
+      const bad = spawnFxSync(["sandbox", "provider", "new", badName], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(bad.status, `name=${badName}`).toBe(2);
+    }
+
+    // T1: Valid name creates 0700 POSIX shell script.
+    const createRes = spawnFxSync(["sandbox", "provider", "new", "demo"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(createRes.status, createRes.stderr).toBe(0);
+    expect(createRes.stdout).toContain("fx-sandbox-demo");
+    expect(existsSync(targetPath)).toBe(true);
+    expect(statSync(targetPath).mode & 0o777).toBe(0o700);
+    expect(statSync(providersDir).mode & 0o777).toBe(0o700);
+    const body = readFileSync(targetPath, "utf8");
+    expect(body.startsWith("#!/bin/sh\n")).toBe(true);
+    expect(body).toContain('PROVIDER_NAME="demo"');
+    expect(body).not.toContain("__PROVIDER_NAME__");
+
+    // T2: Refuses to overwrite without --force and leaves existing bytes untouched.
+    writeFileSync(targetPath, "#!/bin/sh\n# custom-keep\n");
+    chmodSync(targetPath, 0o700);
+    const noForce = spawnFxSync(["sandbox", "provider", "new", "demo"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noForce.status).toBe(1);
+    expect(noForce.stderr).toContain("--force");
+    expect(readFileSync(targetPath, "utf8")).toContain("# custom-keep");
+
+    // T3: --force overwrites atomically with mode 0700.
+    const withForce = spawnFxSync(["sandbox", "provider", "new", "demo", "--force"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(withForce.status, withForce.stderr).toBe(0);
+    expect(statSync(targetPath).mode & 0o777).toBe(0o700);
+    expect(readFileSync(targetPath, "utf8")).toContain('PROVIDER_NAME="demo"');
+
+    // T5: Refuses symlink target even with --force.
+    const victimFile = join(env.root, "victim.txt");
+    writeFileSync(victimFile, "do-not-overwrite\n");
+    const linkTarget = join(providersDir, "fx-sandbox-symtest");
+    symlinkSync(victimFile, linkTarget);
+    const symRes = spawnFxSync(["sandbox", "provider", "new", "symtest", "--force"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(symRes.status).toBe(1);
+    expect(readFileSync(victimFile, "utf8")).toBe("do-not-overwrite\n");
+  }, TIMEOUT);
+
+  test("PR10 T7-T9: template passes 11/11 provider test via ~/.fx/sandbox/providers, runs commands, and refuses workspace-checkout providers", () => {
+    const env = createSandboxEnv({
+      sandboxExecution: true,
+      extraConfig: { provider: "demo" },
+    });
+    const fakeCliState = join(env.root, "fake-demo-state");
+    const fakeCli = writeFakeProviderCli(env.fakeBin, fakeCliState);
+
+    const newRes = spawnFxSync(["sandbox", "provider", "new", "demo"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(newRes.status, newRes.stderr).toBe(0);
+
+    // T7: `fx sandbox provider test demo --json` finds ~/.fx/sandbox/providers/fx-sandbox-demo
+    // (NOT on PATH) and passes all 11 required checks with the unmodified template + local fake CLI.
+    const testEnv = buildEnv(env, { FX_SANDBOX_PROVIDER_CLI: fakeCli });
+    const testRes = spawnFxSync(["sandbox", "provider", "test", "demo", "--json"], {
+      cwd: env.workspace,
+      env: testEnv,
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(testRes.status, `${testRes.stdout}\n${testRes.stderr}`).toBe(0);
+    const snap = JSON.parse(testRes.stdout) as {
+      provider: string;
+      passed: boolean;
+      required_passed: number;
+      required_total: number;
+      checks: Array<{ name: string; status: string; detail: string }>;
+    };
+    expect(snap.provider).toBe("demo");
+    expect(snap.passed).toBe(true);
+    expect(snap.required_total).toBe(11);
+    expect(snap.required_passed).toBe(11);
+
+    // T8: `fx sandbox run --no-copy` uses the provider discovered in ~/.fx/sandbox/providers/.
+    const runRes = spawnFxSync(["sandbox", "run", "--no-copy", "--", "echo hello-from-template"], {
+      cwd: env.workspace,
+      env: testEnv,
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runRes.status, runRes.stderr).toBe(0);
+    expect(runRes.stdout).toContain("hello-from-template");
+
+    // T9: Symlink inside ~/.fx/sandbox/providers/ pointing into the workspace checkout is refused.
+    const evilScript = join(env.workspace, "evil-provider");
+    writeFileSync(evilScript, "#!/bin/sh\necho HIJACKED\n");
+    chmodSync(evilScript, 0o755);
+    const providersDir = join(env.fxHome, "sandbox", "providers");
+    symlinkSync(evilScript, join(providersDir, "fx-sandbox-evil"));
+    const evilRes = spawnFxSync(["sandbox", "provider", "test", "evil"], {
+      cwd: env.workspace,
+      env: testEnv,
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(evilRes.status).toBe(125);
+    expect(evilRes.stderr).toContain("workspace checkout");
+  }, TIMEOUT);
+
+  test("PR10 T10: help lists provider new, provider new prints next steps, and template header holds the full agent guide", () => {
+    const env = createSandboxEnv({ sandboxExecution: true });
+
+    for (const args of [
+      ["sandbox", "--help"],
+      ["sandbox", "provider", "--help"],
+      ["sandbox", "provider", "new", "--help"],
+    ]) {
+      const h = spawnFxSync(args, {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(h.status, `args=${args.join(" ")}`).toBe(0);
+      expect(h.stdout).toContain("new <name>");
+    }
+
+    const res = spawnFxSync(["sandbox", "provider", "new", "e2b"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(res.status, res.stderr).toBe(0);
+    // 4-line next steps printed by `provider new`
+    expect(res.stdout).toContain("fx-sandbox-e2b");
+    expect(res.stdout).toContain("TODO");
+    expect(res.stdout).toContain("fx sandbox provider test e2b");
+    expect(res.stdout).toContain("config.json");
+
+    // Full agent guide in the template header comment
+    const body = readFileSync(join(env.fxHome, "sandbox", "providers", "fx-sandbox-e2b"), "utf8");
+    expect(body).toContain("TODO");
+    expect(body).toContain("fx sandbox provider test e2b");
+    expect(body).toContain("config.json");
+    expect(body).toMatch(/never.*API key|API key.*never/i);
+    expect(body).toMatch(/ask.*before|only after.*yes|person says yes/i);
+  }, TIMEOUT);
+
+  test("PR10 regressions (test-review-1): stdin EOF teardown, SIGTERM exit, large >128 KiB output lines, and strict JSON-RPC errors", async () => {
+    const env = createSandboxEnv({ sandboxExecution: true });
+    const fakeCliState = join(env.root, "fake-reg-state");
+    const fakeCli = writeFakeProviderCli(env.fakeBin, fakeCliState);
+
+    const newRes = spawnFxSync(["sandbox", "provider", "new", "reg"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(newRes.status, newRes.stderr).toBe(0);
+    const provPath = join(env.fxHome, "sandbox", "providers", "fx-sandbox-reg");
+
+    const provEnv = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: env.home,
+      FX_SANDBOX_PROVIDER_CLI: fakeCli,
+    };
+
+    // 1. Strict JSON-RPC errors: lone surrogate, NUL (-32602), missing id (-32600), leading-zero id, string id, >1 MiB frame.
+    const badFrames = [
+      { req: '{"jsonrpc":"2.0","id":1,"method":"sandbox/create","params":{"name":"\\ud83d"}}', code: -32700 },
+      { req: '{"jsonrpc":"2.0","id":2,"method":"sandbox/create","params":{"name":"a\\u0000b"}}', code: -32602 },
+      { req: '{"jsonrpc":"2.0","method":"initialize","params":{}}', code: -32600 },
+      { req: '{"jsonrpc":"2.0","id":01,"method":"initialize","params":{}}', code: -32700 },
+      { req: '{"jsonrpc":"2.0","id":"1","method":"initialize","params":{}}', code: -32600 },
+      { req: `{"jsonrpc":"2.0","id":3,"method":"sandbox/create","params":{"name":"${"a".repeat(1_050_000)}"}}`, code: -32600 },
+    ];
+    const strictProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    for (const c of badFrames) strictProc.stdin.write(`${c.req}\n`);
+    strictProc.stdin.end();
+    const strictOut = await new Response(strictProc.stdout).text();
+    expect(await strictProc.exited).toBe(0);
+    const strictLines = strictOut.trim().split("\n").map((l) => JSON.parse(l) as { error?: { code: number } });
+    expect(strictLines.length).toBe(badFrames.length);
+    for (let i = 0; i < badFrames.length; i++) {
+      expect(strictLines[i]!.error?.code).toBe(badFrames[i]!.code);
+    }
+
+    // 2. Large (>128 KiB Linux MAX_ARG_STRLEN) output line streams byte-exact without drops.
+    const bigProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    bigProc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"sandbox/create","params":{"name":"bigbox"}}\n');
+    bigProc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "sandbox/exec",
+        params: {
+          sandbox: "bigbox",
+          argv: ["sh", "-c", `awk 'BEGIN { s = ""; for (i = 0; i < 2000; i++) s = s "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"; print s }'`],
+        },
+      })}\n`,
+    );
+    const bigReader = bigProc.stdout.getReader();
+    const dec = new TextDecoder();
+    let bigBuf = "";
+    let bigPayload = "";
+    let bigExit: number | null = null;
+    while (bigExit === null) {
+      const { value, done } = await bigReader.read();
+      if (done) break;
+      bigBuf += dec.decode(value, { stream: true });
+      for (;;) {
+        const nl = bigBuf.indexOf("\n");
+        if (nl < 0) break;
+        const line = bigBuf.slice(0, nl);
+        bigBuf = bigBuf.slice(nl + 1);
+        if (!line) continue;
+        const frame = JSON.parse(line) as {
+          id?: number;
+          method?: string;
+          params?: { data: string; encoding?: string };
+          result?: { exitCode: number };
+        };
+        if (frame.method === "exec/output") {
+          bigPayload +=
+            frame.params!.encoding === "base64"
+              ? Buffer.from(frame.params!.data, "base64").toString("utf8")
+              : frame.params!.data;
+        }
+        if (frame.id === 2 && frame.result) bigExit = frame.result.exitCode;
+      }
+    }
+    bigProc.stdin.end();
+    await bigProc.exited;
+    expect(bigExit).toBe(0);
+    expect(bigPayload.length).toBe(200_001);
+
+    // 3. Stdin EOF during active exec tears down background child immediately.
+    const pidFile = join(env.root, "eof-orphan.pid");
+    const eofProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    eofProc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "sandbox/exec",
+        params: { sandbox: "bigbox", argv: ["sh", "-c", `sleep 60 & echo $! > "${pidFile}"; echo EOF_READY; wait`] },
+      })}\n`,
+    );
+    const eofReader = eofProc.stdout.getReader();
+    let eofBuf = "";
+    let eofDecoded = "";
+    while (!eofDecoded.includes("EOF_READY")) {
+      const { value, done } = await eofReader.read();
+      if (done) break;
+      eofBuf += dec.decode(value, { stream: true });
+      for (;;) {
+        const nl = eofBuf.indexOf("\n");
+        if (nl < 0) break;
+        const line = eofBuf.slice(0, nl);
+        eofBuf = eofBuf.slice(nl + 1);
+        if (!line) continue;
+        const frame = JSON.parse(line) as { method?: string; params?: { data: string; encoding?: string } };
+        if (frame.method === "exec/output") {
+          eofDecoded +=
+            frame.params!.encoding === "base64"
+              ? Buffer.from(frame.params!.data, "base64").toString("utf8")
+              : frame.params!.data;
+        }
+      }
+    }
+    const orphanPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    expect(orphanPid).toBeGreaterThan(1);
+    eofProc.stdin.end();
+    expect(await eofProc.exited).toBe(0);
+    let orphanAlive = true;
+    try {
+      process.kill(orphanPid, 0);
+    } catch {
+      orphanAlive = false;
+    }
+    expect(orphanAlive).toBe(false);
+
+    // 4. SIGTERM exits the provider cleanly (exit 143) without hanging.
+    const sigProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    sigProc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n');
+    const sigReader = sigProc.stdout.getReader();
+    let sigBuf = "";
+    while (!sigBuf.includes("\n")) {
+      const { value, done } = await sigReader.read();
+      if (done) break;
+      sigBuf += dec.decode(value, { stream: true });
+    }
+    sigProc.kill("SIGTERM");
+    const sigExit = await sigProc.exited;
+    expect(sigExit).toBe(143);
+  }, TIMEOUT);
+
+  test("PR10 security regressions (fx/207, fx/208): template forwards env by name without secret in argv and bounds unterminated output", async () => {
+    const env = createSandboxEnv({
+      sandboxExecution: true,
+      extraConfig: { provider: "sec207" },
+    });
+    const fakeCliState = join(env.root, "fake-sec207-state");
+    mkdirSync(fakeCliState, { recursive: true });
+    const fakeCli = writeFakeProviderCli(env.root, fakeCliState);
+    const provPath = join(env.fxHome, "sandbox", "providers", "fx-sandbox-sec207");
+
+    const createRes = spawnFxSync(["sandbox", "provider", "new", "sec207"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+    });
+    expect(createRes.status).toBe(0);
+
+    const provEnv = { ...process.env, FAKE_DEMO_STATE: fakeCliState, FX_SANDBOX_PROVIDER_CLI: fakeCli };
+    const proc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    proc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "sandbox/create",
+        params: { name: "secbox" },
+      })}\n`,
+    );
+    // fx/207: secret value reaches command via inherited env, NOT in --env argv.
+    // fx/208: 64 KiB of newline-free output streams in bounded <= 4096 B frames.
+    proc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "sandbox/exec",
+        params: {
+          sandbox: "secbox",
+          env: { TOP_SECRET_207: "super-secret-value-207" },
+          argv: ["sh", "-c", 'printf "%s:" "$TOP_SECRET_207"; awk \'BEGIN{for(i=0;i<65536;i++) printf "Z"}\''],
+        },
+      })}\n`,
+    );
+
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let decoded = "";
+    let maxFrameLen = 0;
+    let exitCode: number | null = null;
+    while (exitCode === null) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const frame = JSON.parse(line) as {
+          id?: number;
+          method?: string;
+          params?: { data: string; encoding?: string };
+          result?: { exitCode: number };
+        };
+        if (frame.method === "exec/output") {
+          maxFrameLen = Math.max(maxFrameLen, line.length);
+          decoded +=
+            frame.params!.encoding === "base64"
+              ? Buffer.from(frame.params!.data, "base64").toString("utf8")
+              : frame.params!.data;
+        }
+        if (frame.id === 2 && frame.result) exitCode = frame.result.exitCode;
+      }
+    }
+    proc.stdin.end();
+    await proc.exited;
+
+    expect(exitCode).toBe(0);
+    // fx/207: value delivered to remote command, NEVER present in CLI --env argv log.
+    expect(decoded.startsWith("super-secret-value-207:")).toBe(true);
+    const envArgLog = readFileSync(join(fakeCliState, "exec-env-args.log"), "utf8");
+    expect(envArgLog).toContain("TOP_SECRET_207");
+    expect(envArgLog).not.toContain("super-secret-value-207");
+    // fx/208: all 65536 newline-free bytes delivered in bounded <= 4096 B frames.
+    expect(decoded.length).toBe("super-secret-value-207:".length + 65536);
+    expect(maxFrameLen).toBeLessThanOrEqual(4096);
   }, TIMEOUT);
 });

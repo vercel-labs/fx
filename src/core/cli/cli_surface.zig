@@ -4509,7 +4509,7 @@ fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
         return true;
     }
     if (rest.len == 3 and std.mem.eql(u8, rest[0], "provider") and
-        (std.mem.eql(u8, rest[1], "test") or std.mem.eql(u8, rest[1], "serve")) and
+        (std.mem.eql(u8, rest[1], "new") or std.mem.eql(u8, rest[1], "test") or std.mem.eql(u8, rest[1], "serve")) and
         (std.mem.eql(u8, rest[2], "--help") or std.mem.eql(u8, rest[2], "-h")))
     {
         return true;

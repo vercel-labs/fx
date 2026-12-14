@@ -542,9 +542,10 @@ const top_level_specs_src = [_]TopLevelSpec{
                 },
             },
             .{
-                .usage = "provider <test|serve> ...",
-                .description = "Check a sandbox provider against the fx sandbox protocol, or run a built-in provider over stdio",
+                .usage = "provider <new|test|serve> ...",
+                .description = "Create a new sandbox provider from the template, test one against the protocol, or run a built-in provider",
                 .subcommands = &.{
+                    .{ .usage = "new <name> [--force]", .description = "Write a shell-script provider template to ~/.fx/sandbox/providers/fx-sandbox-<name>" },
                     .{ .usage = "test <program> [--json]", .description = "Run the fx sandbox protocol conformance suite against a provider program" },
                     .{ .usage = "serve <name>", .description = "Run a built-in sandbox provider (such as vercel) over stdin/stdout JSON-RPC 2.0" },
                 },
