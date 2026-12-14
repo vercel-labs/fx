@@ -32,6 +32,14 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 
 let sessionCounter = 0;
 
+/// The tmux target for exactly the session `name`. tmux takes a bare name
+/// that matches no session as a prefix, so a stop or a check for a session
+/// that already ended would reach another one, such as `fx-test-1-2` for
+/// `fx-test-1-20` or `<name>-sibling` for `<name>`.
+function exactSession(name: string): string {
+  return `=${name}`;
+}
+
 export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
@@ -1291,7 +1299,7 @@ export class TmuxSession {
       try {
         execFileSync(
           "tmux",
-          [...tmuxPrefix, "kill-session", "-t", setupSessionName],
+          [...tmuxPrefix, "kill-session", "-t", exactSession(setupSessionName)],
           { stdio: "pipe", env: processEnv },
         );
       } catch {}
@@ -1359,7 +1367,7 @@ export class TmuxSession {
         ";",
         "kill-session",
         "-t",
-        setupSessionName,
+        exactSession(setupSessionName),
       ];
     writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
@@ -1397,7 +1405,7 @@ export class TmuxSession {
           );
         } catch {}
         try {
-          execFileSync("tmux", [...tmuxPrefix, "kill-session", "-t", name], {
+          execFileSync("tmux", [...tmuxPrefix, "kill-session", "-t", exactSession(name)], {
             stdio: "pipe",
             env: processEnv,
           });
@@ -2102,7 +2110,7 @@ export class TmuxSession {
 
   isAlive(): boolean {
     try {
-      this.run(["has-session", "-t", this.name], { stdio: "pipe" });
+      this.run(["has-session", "-t", exactSession(this.name)], { stdio: "pipe" });
       return true;
     } catch {
       return false;
@@ -2114,7 +2122,7 @@ export class TmuxSession {
     if (this.killed) return;
     this.killed = true;
     try {
-      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
+      this.run(["kill-session", "-t", exactSession(this.name)], TMUX_STOP_CALL_OPTIONS);
     } catch (err) {
       // A kill-session that hung did not end the session, so the caller
       // ends it by name (`killLiveTmuxSessions`). Any other failure is a
@@ -2168,8 +2176,11 @@ export class TmuxSession {
   endAfterFailedKill(): void {
     liveSessions.delete(this);
     try {
-      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
-    } catch {}
+      this.run(["kill-session", "-t", exactSession(this.name)], TMUX_STOP_CALL_OPTIONS);
+    } catch {
+      // The session or its server is often gone already, and the caller
+      // keeps the kill()'s own error, so this failure adds nothing to it.
+    }
     // Its launch script goes too, as kill() removes it (FXC-4446).
     rmSync(this.launchScriptPath, { force: true });
   }

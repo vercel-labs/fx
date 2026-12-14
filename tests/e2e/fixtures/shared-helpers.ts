@@ -34,6 +34,59 @@ export function collectFiles(dir: string): string[] {
   return out;
 }
 
+/** The text of `error` in a message that names several errors: its stack, which starts with its message, or its string form. */
+function errorText(error: unknown): string {
+  if (error instanceof Error && error.stack) return error.stack;
+  return String(error);
+}
+
+/**
+ * Runs `body`, then `cleanup`, also when `body` throws, as a try/finally does.
+ * In a try/finally, a cleanup that throws replaces the body's error, and the
+ * test shows the wrong cause. Here, when both throw, both are thrown in an
+ * AggregateError, the body's first. Bun prints neither an AggregateError's
+ * `errors` nor a `cause`, so its message holds the text of each (FXC-4448).
+ */
+export async function withCleanup(body: () => Promise<void>, cleanup: () => unknown): Promise<void> {
+  let bodyFailure: { error: unknown } | undefined;
+  try {
+    await body();
+  } catch (error) {
+    bodyFailure = { error };
+  }
+  try {
+    await cleanup();
+  } catch (cleanupError) {
+    if (!bodyFailure) throw cleanupError;
+    throw new AggregateError(
+      [bodyFailure.error, cleanupError],
+      `the test failed, and then its cleanup failed too.\nThe test's error: ${errorText(bodyFailure.error)}\nThe cleanup's error: ${errorText(cleanupError)}`,
+    );
+  }
+  if (bodyFailure) throw bodyFailure.error;
+}
+
+/**
+ * Runs each step in order, also after one throws, then throws what failed:
+ * the one error itself, or all of them in order in an AggregateError whose
+ * message holds the text of each. A cleanup runs its steps through it, so a
+ * step that throws, such as a session's kill(), skips no later step (R3.9).
+ */
+export async function runEveryStep(steps: ReadonlyArray<() => unknown>): Promise<void> {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(failures, `${failures.length} cleanup steps failed:\n${failures.map(errorText).join("\n")}`);
+  }
+}
+
 /**
  * Polls `check` until it passes or `timeoutMs` ends. Returns whether it
  * passed. A `signal` that aborts ends the wait at its next step with the

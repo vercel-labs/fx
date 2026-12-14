@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
+import { runEveryStep, waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -15944,9 +15944,11 @@ test.skipIf(!tmuxAvailable())(
       expect(await second.session.captureFullScrollback()).not.toContain(hint);
       expect(held()).toBe(2);
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 4,
@@ -15979,9 +15981,11 @@ test.skipIf(!tmuxAvailable())(
       expect(held()).toBe(2);
       expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 3,
@@ -16057,9 +16061,11 @@ test.skipIf(!tmuxAvailable())(
       expect(countOf(await hidden.captureFullScrollback())).toBe(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 4,
@@ -16124,9 +16130,11 @@ test.skipIf(!tmuxAvailable())(
       expect(trace).not.toMatch(/event=interrupted_turn_hint(\s|$)/m);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 3,
@@ -16449,9 +16457,11 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
         expect(resumed?.body).toContain(prompt);
         expect(readFileSync(second.stderrPath, "utf8")).toBe("");
       } finally {
-        for (const session of sessions) await session.kill();
-        gateway.stop();
-        rmSync(fixture.root, { recursive: true, force: true });
+        await runEveryStep([
+          ...sessions.map((session) => () => session.kill()),
+          () => gateway.stop(),
+          () => rmSync(fixture.root, { recursive: true, force: true }),
+        ]);
       }
     },
     TIMEOUT * 3,
@@ -16589,9 +16599,11 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed?.body).toContain(prompt);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 3,
@@ -16838,9 +16850,11 @@ test.skipIf(!tmuxAvailable())(
       await heldAtLeast(3);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 4,
@@ -17641,9 +17655,11 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed!.body).not.toContain("<turn_aborted>");
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 4,
@@ -19271,10 +19287,12 @@ for (const scenario of endedTurnCases) {
         expect(sent.filter((body) => !body.includes("Say hello again"))).toEqual([]);
         expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
       } finally {
-        for (const session of sessions) await session.kill();
-        gateway.stop();
-        rmSync(fixture.root, { recursive: true, force: true });
-        rmSync(copy.root, { recursive: true, force: true });
+        await runEveryStep([
+          ...sessions.map((session) => () => session.kill()),
+          () => gateway.stop(),
+          () => rmSync(fixture.root, { recursive: true, force: true }),
+          () => rmSync(copy.root, { recursive: true, force: true }),
+        ]);
       }
     },
     TIMEOUT * 4,
@@ -19454,10 +19472,12 @@ test.skipIf(!tmuxAvailable())(
       expect(await plain.session.captureFullScrollback()).not.toContain("Interrupted turn");
       expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gemini.server.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
-      rmSync(copy.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gemini.server.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+        () => rmSync(copy.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 2,
@@ -19508,10 +19528,12 @@ test.skipIf(!tmuxAvailable())(
       expect(sent.filter((body) => !body.includes("Say hello again"))).toEqual([]);
       expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
     } finally {
-      for (const session of sessions) await session.kill();
-      gemini.server.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
-      rmSync(copy.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gemini.server.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+        () => rmSync(copy.root, { recursive: true, force: true }),
+      ]);
     }
   },
   TIMEOUT * 4,

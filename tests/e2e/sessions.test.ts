@@ -50,6 +50,7 @@ import { ignoresFileModes } from "./file-modes";
 import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswerInOrder, type LogLine, logLines, logLinesWithCopies, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { runEveryStep } from "./fixtures/shared-helpers";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -7420,9 +7421,11 @@ test.skipIf(!tmuxAvailable())("fx sessions fits a terminal in color, and NO_COLO
     expect(piped.stdout).not.toMatch(/[\x1b…]/);
     expect(piped.stdout.split("\n").find((line) => line.includes(id))).toContain(title);
   } finally {
-    for (const pane of panes) await pane.kill();
-    gateway.stop();
-    rmSync(fixture.root, { recursive: true, force: true });
+    await runEveryStep([
+      ...panes.map((pane) => () => pane.kill()),
+      () => gateway.stop(),
+      () => rmSync(fixture.root, { recursive: true, force: true }),
+    ]);
   }
 }, TIMEOUT * 4);
 

@@ -14,6 +14,7 @@ import {
   tmuxAvailable,
   turnSettled,
 } from "./tmux-helpers";
+import { runEveryStep } from "./fixtures/shared-helpers";
 
 const TOKEN = "e2e-rex-resume-rule-token-0123";
 const TIMEOUT = 30_000;
@@ -508,9 +509,11 @@ test.skipIf(!tmuxAvailable())(
       expect(lines.filter((line) => line === REQUIRE_LINE)).toHaveLength(1);
       expect(readFileSync(initPath(fixture), "utf8")).toBe(REQUIRE_TEXT);
     } finally {
-      for (const session of sessions) await session.kill();
-      gateway.stop();
-      rmSync(fixture.root, { recursive: true, force: true });
+      await runEveryStep([
+        ...sessions.map((session) => () => session.kill()),
+        () => gateway.stop(),
+        () => rmSync(fixture.root, { recursive: true, force: true }),
+      ]);
     }
   },
   THREE_RUNS_TEST_TIMEOUT,

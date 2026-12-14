@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { runEveryStep } from "./fixtures/shared-helpers";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -37,14 +38,21 @@ let cleanupPids = new Set<number>();
 let tuis: TmuxSession[] = [];
 
 afterEach(async () => {
-  for (const tui of tuis) await tui.kill();
+  const [stopTuis, stopPids, stopGateways, root] = [tuis, cleanupPids, gateways, cleanupRoot];
   tuis = [];
-  for (const pid of cleanupPids) if (processRuns(pid)) process.kill(pid, "SIGKILL");
   cleanupPids = new Set();
-  for (const gateway of gateways) gateway.stop();
   gateways = [];
-  if (cleanupRoot) rmSync(cleanupRoot, { recursive: true, force: true });
   cleanupRoot = null;
+  await runEveryStep([
+    ...stopTuis.map((tui) => () => tui.kill()),
+    ...[...stopPids].map((pid) => () => {
+      if (processRuns(pid)) process.kill(pid, "SIGKILL");
+    }),
+    ...stopGateways.map((gateway) => () => gateway.stop()),
+    () => {
+      if (root) rmSync(root, { recursive: true, force: true });
+    },
+  ]);
 });
 
 /**

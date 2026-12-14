@@ -19,7 +19,7 @@ import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
-import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { runEveryStep, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -84,9 +84,11 @@ const gateways: Array<{ stop(): void }> = [];
 const sessions: TmuxSession[] = [];
 
 afterEach(async () => {
-  for (const session of sessions.splice(0)) await session.kill();
-  for (const gateway of gateways.splice(0)) gateway.stop();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  await runEveryStep([
+    ...sessions.splice(0).map((session) => () => session.kill()),
+    ...gateways.splice(0).map((gateway) => () => gateway.stop()),
+    ...roots.splice(0).map((root) => () => rmSync(root, { recursive: true, force: true })),
+  ]);
 });
 
 function createRoot() {

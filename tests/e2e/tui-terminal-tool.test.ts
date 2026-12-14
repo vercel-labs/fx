@@ -25,7 +25,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
-import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { runEveryStep, waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const sessions: TmuxSession[] = [];
@@ -33,9 +33,11 @@ const roots: string[] = [];
 const gateways: Array<ReturnType<typeof startFakeGateway>> = [];
 
 afterEach(async () => {
-  for (const session of sessions.splice(0)) await session.kill();
-  for (const gateway of gateways.splice(0)) gateway.stop();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  await runEveryStep([
+    ...sessions.splice(0).map((session) => () => session.kill()),
+    ...gateways.splice(0).map((gateway) => () => gateway.stop()),
+    ...roots.splice(0).map((root) => () => rmSync(root, { recursive: true, force: true })),
+  ]);
 });
 
 function createFixture(prefix: string) {

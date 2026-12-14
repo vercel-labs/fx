@@ -31,6 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { writtenBytesHolding } from "./tape-writes";
+import { runEveryStep } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 90_000;
 
@@ -436,9 +437,11 @@ const sessions: TmuxSession[] = [];
 const gateways: Array<{ stop(): void }> = [];
 
 afterEach(async () => {
-  for (const session of sessions.splice(0)) await session.kill();
-  for (const gateway of gateways.splice(0)) gateway.stop();
-  for (const root of roots.splice(0)) rmSync(root.root, { recursive: true, force: true });
+  await runEveryStep([
+    ...sessions.splice(0).map((session) => () => session.kill()),
+    ...gateways.splice(0).map((gateway) => () => gateway.stop()),
+    ...roots.splice(0).map((root) => () => rmSync(root.root, { recursive: true, force: true })),
+  ]);
 });
 
 function storyEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }) {
