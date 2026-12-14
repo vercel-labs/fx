@@ -11294,22 +11294,22 @@ test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt ha
     errdefer freeQueuedPrompt(alloc, prompt);
     prompt.skill_bindings = try dupeSkillBindings(alloc, &[_]SkillBinding{.{
         .name = @constCast("review"),
-        .path = @constCast("/tmp/.codex/skills/review"),
+        .path = @constCast("/tmp/.agents/skills/review"),
     }});
     prompt.skill_display_spans = try dupeSkillDisplaySpans(alloc, &[_]SkillDisplaySpan{
         .{
             .raw_start = "raw $review then ".len,
             .raw_end = "raw $review then $review".len,
             .name = @constCast("review"),
-            .path = @constCast("/tmp/.codex/skills/review"),
-            .display_source = .workspace_codex,
+            .path = @constCast("/tmp/.agents/skills/review"),
+            .display_source = .workspace_agents,
             .owns_trailing_separator = true,
         },
         .{
             .raw_start = "raw $review then $review and ".len,
             .raw_end = "raw $review then $review and $review".len,
             .name = @constCast("review"),
-            .path = @constCast("/tmp/.codex/skills/review"),
+            .path = @constCast("/tmp/.agents/skills/review"),
         },
     });
     try runtime.enqueuePrompt(alloc, prompt);
@@ -11324,13 +11324,13 @@ test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt ha
     try std.testing.expectEqualStrings("raw $review then $review and $review", events.items[0].begin_prompt_with_skill_bindings.prompt.text);
     try std.testing.expectEqual(@as(usize, 1), events.items[0].begin_prompt_with_skill_bindings.skill_bindings.len);
     try std.testing.expectEqualStrings("review", events.items[0].begin_prompt_with_skill_bindings.skill_bindings[0].name);
-    try std.testing.expectEqualStrings("/tmp/.codex/skills/review", events.items[0].begin_prompt_with_skill_bindings.skill_bindings[0].path);
+    try std.testing.expectEqualStrings("/tmp/.agents/skills/review", events.items[0].begin_prompt_with_skill_bindings.skill_bindings[0].path);
     try std.testing.expectEqual(@as(usize, 2), events.items[0].begin_prompt_with_skill_bindings.skill_display_spans.len);
     try std.testing.expectEqual(@as(usize, "raw $review then ".len), events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].raw_start);
     try std.testing.expectEqual(@as(usize, "raw $review then $review".len), events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].raw_end);
     try std.testing.expectEqualStrings("review", events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].name);
     try std.testing.expectEqual(
-        skill_contract.SkillSource.workspace_codex,
+        skill_contract.SkillSource.workspace_agents,
         events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].display_source.?,
     );
     try std.testing.expect(events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].owns_trailing_separator);

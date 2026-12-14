@@ -227,6 +227,43 @@ def has_line(text: str, line: str, indent: str | None = None) -> bool:
     return re.search(rf"(?m)^{start}{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
 
 
+def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
+    """The `permissions:` key at exactly `indent` in `text`, or None when there
+    is none: its one-line value under `""`, or each `key: value` line of its
+    block, two spaces deeper, up to the next line at `indent` or less that is
+    not a comment. A comment after whitespace is not part of a value. A line
+    that starts with the key but is no whole header, such as
+    `permissions:#note`, which YAML does not read as the key, a second
+    `permissions:` key, a block line that is not one `key: value`, such as
+    `contents: #note`, whose value YAML reads as empty, and a key that appears
+    twice in the block, which YAML refuses, raise."""
+    found: dict[str, str] | None = None
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith(f"{indent}permissions:"):
+            continue
+        header = re.fullmatch(rf"{indent}permissions:(?:[ \t]+(.*?))?[ \t]*", line)
+        if header is None:
+            raise AssertionError(f"not a whole permissions: header: {line!r}")
+        if found is not None:
+            raise AssertionError(f"a second permissions: key: {line!r}")
+        value = header.group(1) or ""
+        value = "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
+        found = {"": value} if value else {}
+        for entry in lines[index + 1 :]:
+            if not entry.strip() or entry.lstrip().startswith("#"):
+                continue
+            if len(entry) - len(entry.lstrip(" ")) <= len(indent):
+                break
+            pair = re.fullmatch(rf"{indent}  ([A-Za-z_-]+):[ \t]+([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", entry)
+            if pair is None:
+                raise AssertionError(f"a permissions: line that is not one key: value: {entry!r}")
+            if pair.group(1) in found:
+                raise AssertionError(f"a permissions: key that appears twice: {entry!r}")
+            found[pair.group(1)] = pair.group(2)
+    return found
+
+
 def comment_out(text: str, line: str) -> str:
     """`text` with the first whole-line copy of `line` commented out, keeping
     its indent and any trailing comment, as a test's broken workflow."""

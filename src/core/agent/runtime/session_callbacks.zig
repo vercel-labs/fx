@@ -168,6 +168,18 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
             return true;
         }
 
+        /// `sync_session_log`: what the turn wrote, its prompt first, is on
+        /// disk before its request leaves fx, so a hard stop after the model
+        /// has the prompt loses nothing (`RULES.md` R3.4). Held under the
+        /// write lock, as a commit's sync is.
+        pub fn syncWritten(raw: *anyopaque) !void {
+            const host = hostOf(raw);
+            const mutex = Access.writeMutex(host) orelse return;
+            mutex.lockUncancelable(io_mod.getIo());
+            defer mutex.unlock(io_mod.getIo());
+            try Access.sink(host).syncWritten();
+        }
+
         /// `record_usage`: each reply's usage reaches the log as it arrives,
         /// so a killed run keeps it (D92).
         pub fn replyUsage(raw: *anyopaque, reply: session_usage.Reply) !void {

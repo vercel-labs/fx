@@ -148,6 +148,8 @@ pub const UserSettingsPatch = struct {
     experimental_inline_tool_images: ?bool = null,
     /// `experimental.child_cooperation`, the secret switch in `experiments.zig`.
     experimental_child_cooperation: ?bool = null,
+    /// `experimental.remove_env_secrets`, the secret switch in `experiments.zig`.
+    experimental_remove_env_secrets: ?bool = null,
     /// `experimental.provider_usage`, the secret switch in `experiments.zig`.
     experimental_provider_usage: ?bool = null,
     /// One `tool_placement.<tool>` entry.
@@ -202,6 +204,7 @@ pub const UserSettingsPatch = struct {
             self.experimental_mods == null and
             self.experimental_inline_tool_images == null and
             self.experimental_child_cooperation == null and
+            self.experimental_remove_env_secrets == null and
             self.experimental_provider_usage == null and
             self.tool_placement == null and
             self.shortcut == null and
@@ -1523,6 +1526,7 @@ fn applyUserPatchToRoot(
         .{ .name = "mods", .enabled = patch.experimental_mods },
         .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
         .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
+        .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
         .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
     }) |secret| {
         const enabled = secret.enabled orelse continue;

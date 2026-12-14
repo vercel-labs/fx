@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Who billed each request of one session                                  *)
 (* (src/core/session_usage/session_usage.zig, src/core/session/            *)
-(* session_adapter.zig recordUsage, D120 in                                *)
+(* session_adapter.zig recordUsage, D121 in                                *)
 (* tests/tla/session_manager/system-design.md).                            *)
 (*                                                                         *)
 (* A provider answers requests, some of them named by an id. A named       *)

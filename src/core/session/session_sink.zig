@@ -670,6 +670,15 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    /// Every line written so far, on disk. The other stores keep their own
+    /// commit points.
+    pub fn syncWritten(self: SessionSink) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| try log.syncWritten(),
+        }
+    }
+
     /// The status a model request's recovery shows.
     pub fn routeRecoveryStatus(self: SessionSink, status: types.RouteRecoveryStatus) !void {
         switch (self) {

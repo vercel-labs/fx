@@ -112,6 +112,17 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Whether a monitor runs on any open instance. Main loop only.
+        pub fn anyRunning(app: *App) bool {
+            if (Agents.firstOpen(app) and app.main_agent.monitors.count() > 0) return true;
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (child.agent.role == .instance and child.agent.monitors.count() > 0) return true;
+                }
+            }
+            return false;
+        }
+
         /// Saves records when monitors changed, and posts restart notes and
         /// due events for every open top-level TUI instance. Runs on the main
         /// loop each pass.

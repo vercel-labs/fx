@@ -3599,7 +3599,8 @@ pub fn Runtime(comptime App: type) type {
         /// subagent's wait continues on its own pick instead
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
         /// picker shows and takes keys during the turn only then.
-        pub fn requestWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+        pub fn requestWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
             if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             if (comptime agents.hasAgentField(App, "role")) {
                 if (agent.role == .subagent) return false;
@@ -3735,6 +3736,18 @@ pub fn Runtime(comptime App: type) type {
                 return requestWaitsForSignIn(self.app, candidate);
             }
         };
+
+        /// Whether the sign-in picker shows over the screen's running turn
+        /// and takes its keys and pastes: the turn waits for the sign-in fx
+        /// opened for it, or for the person's answer after another failure,
+        /// when `/provider` and `/login` may switch (`requestWaitsForAnswer`).
+        /// The footer draws by this rule and the input routes by it, so a
+        /// picker on screen always takes what the person types or pastes,
+        /// a sign-in code too (R1.8, R4.8).
+        pub fn signInPickerShowsDuringTurn(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().waitsForSignIn() or requestWaitsForAnswer(app, agent);
+        }
 
         /// Whether `agent`'s own wait is for a sign-in. A view signs in for the
         /// subagent that waits, which may be hidden, so this reads that
@@ -4169,7 +4182,7 @@ const ProviderSwitchFakeApp = struct {
         return &self.main_agent;
     }
 
-    pub fn agentWaitsForAnswer(self: *ProviderSwitchFakeApp, _: *agents.Agent) bool {
+    pub fn agentWaitsForAnswer(self: *ProviderSwitchFakeApp, _: *const agents.Agent) bool {
         return self.waits_for_answer;
     }
 };

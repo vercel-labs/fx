@@ -1,6 +1,6 @@
 #!/bin/sh
 # Model-check who billed each request of one session
-# (src/core/session_usage/session_usage.zig, D120) with TLC and require each
+# (src/core/session_usage/session_usage.zig, D121) with TLC and require each
 # config's expected verdict.
 #
 # session-usage.cfg is the design and must pass: each recorded request
@@ -11,7 +11,7 @@
 #   confirm-after-resume  a confirmation replaces a kept pending price  NoConfirmAfterResume
 #   settled               a named request settles                      NoSettledNamed
 #   late-duplicate        evidence after its request settled counts     CountedOnce
-#                         twice, the bound D120 names
+#                         twice, the bound D121 names
 #
 # Each mutant-*.cfg plants one defect, and the rule it names must catch it:
 #

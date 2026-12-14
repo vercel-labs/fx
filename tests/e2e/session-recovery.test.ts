@@ -1730,7 +1730,7 @@ describe("session recovery", () => {
 });
 
 /// One provider and billing mode's share of a session's usage, as the
-/// newest `set usage` value of its log saves it (D120): its settled requests
+/// newest `set usage` value of its log saves it (D121): its settled requests
 /// and the ones still open for a later confirmation.
 type SavedUsage = {
   input_tokens: number | null;

@@ -370,7 +370,7 @@ manager:
   so this item describes the design before that change, and `Wiring.tla`
   no longer models it (D85). `set usage` now holds the session's token
   totals, written after each reply (D92), and who billed each request
-  (D120).
+  (D121).
 - **Checks the adapter keeps:** tool call and result pairing, and v1's
   per-piece size rules, before anything reaches `append`.
 
@@ -438,7 +438,12 @@ reused as ideas; no v1 code is shared.
     D85);
   - on `close()`;
   - on the first publish;
-  - at the end of `open(.resume)` repair.
+  - at the end of `open(.resume)` repair;
+  - right before each model request of a turn leaves fx (`syncWritten`), so
+    the prompt and the input lines it carries are durable before the model
+    can have them, and a hard stop after the send loses nothing
+    (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
+    path.
 
   A blob is durable before `put_blob` returns: its file, then its folder
   entry. That is required because one log `fsync` makes every line already
@@ -1677,7 +1682,7 @@ only by quitting):
   harness can read afterwards. **Alternative:** put each reply's counts on
   its `assistant` item, which a reply with no text and no provider replay
   does not write.
-- **D120 Decision (amends D92):** while `experimental.provider_usage` is on,
+- **D121 Decision (amends D92):** while `experimental.provider_usage` is on,
   the same `set usage` value also keeps who billed each request, after the
   D92 totals: `providers`, as `{"v":1,"rows":[...],"open":[...]}`
   (`src/core/session_usage/session_usage.zig`). A row is one provider label
@@ -1707,7 +1712,7 @@ only by quitting):
     and the totals go on counting past it. A record of another version, or
     one that breaks these rules, is a newer fx's or a damaged one: fx keeps
     it as it read it and counts only the totals (R3.5). A release from
-    before D120 reads the totals and passes over `providers`, and its next
+    before D121 reads the totals and passes over `providers`, and its next
     write drops the record, which leaves the rest unattributed again.
   - **Limits:** at most 44 rows: each built-in provider in every billing
     mode, and each of the 32 custom connections, whose billing fx cannot
@@ -2874,8 +2879,9 @@ not drop the cached prompt):
   listing can show the row, such as when the listing fails, fx opens the
   session here with the line that says it moved (`SessionOpen.tla`
   LaunchAsksWhenShown). A session whose folder is gone resumes here at once
-  with the line that says so, and one another fx holds fails busy, as
-  before. The launch's first prompt (`fx -r <id> "<prompt>"`) waits for the
+  with the line that says so, and one another fx holds opens the picker on
+  its busy row (D120). The launch's first prompt
+  (`fx -r <id> "<prompt>"`) waits for the
   answer, and goes only in the launch's own session: `n` sends it there,
   and the restart passes it on as `fx --resume <id> -- <prompt>`. Another
   session the person opens gets it in its composer, unsent, as a picker
@@ -3174,6 +3180,39 @@ prompt back in the input box):
   turn runs, which loses what the person sees that turn write; or reading
   `.now` again for each step, which let a subagent's copy and its
   registration disagree when it finished in between.
+- **D120 Decision (amends D38, D112):** a terminal launch that names a
+  session another fx holds (`fx -c`, `fx --resume last`, or
+  `fx --resume <id>`) does not exit. When its open finds the session busy,
+  after the launch's usual 2 s lock wait, fx reads the id the target names
+  without any lock (`session_adapter.targetSessionId`) and opens the
+  picker on it, as D112's launch does: in this folder for `-c` and
+  `last`, which name only its sessions, and in every folder for an id.
+  The listing that shows the row starts its open, which fails busy at
+  once (D38), so the row says what `/resume` says for a held session.
+  That busy row, in `/resume`, `fx -r`, and such a launch, takes keys as
+  the folder question does: Enter tries the open again, `f` forks the
+  session, and Esc goes back to the list. Typed text, an edit, or a
+  paste changes nothing while it shows, so the search, and with it the
+  row the key acts on, stays. `f` starts a picker open whose read first
+  forks the session with `forkSession` (D5), which reads the source
+  without its lock, and then opens the fork, off the UI thread as every
+  picker open is. The fork works in the source's folder, so its open asks
+  about that folder like any other (D112), and the restart names the
+  fork. A fork that opens at once says it is a fork and how to resume
+  the source; one opened after that question shows its title marked as a
+  fork (D58).
+  An Esc after the fork was made leaves it saved and closed, as
+  `fx session fork` does. A launch prompt goes to the fork's composer,
+  unsent, as for any session the launch did not name.
+  `tests/tla/session_picker/SessionOpen.tla` models the fork (`Fork`,
+  NoLockOnHeld) and the launch on a held session of this folder
+  (`design-b-busy-launch.cfg`). **Why:** a second window on a session
+  ended in an error with no way on; the person had to find the other
+  window or start over. **Alternative:** keep the exit and name
+  `fx session fork` in it, which leaves the person to copy an id and run
+  two commands; open the session read-only, which fx has no mode for;
+  or let `f` edit the search while the row shows, which forks when the
+  person meant to search for a word that starts with f.
 
 ## Design Risks And Failure Behavior
 

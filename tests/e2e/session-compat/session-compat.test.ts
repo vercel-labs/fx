@@ -294,7 +294,7 @@ const scenarios: Scenario[] = [
   },
   {
     // With experimental.provider_usage on, this build also saves each
-    // request under its provider in the session's `set usage` value (D120).
+    // request under its provider in the session's `set usage` value (D121).
     // The stable release reads that value's totals and passes over the rest.
     name: "a turn whose requests this build saves under their provider",
     async write(w, writer) {

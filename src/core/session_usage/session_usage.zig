@@ -2,7 +2,7 @@
 //! session makes is counted once, under its provider and billing mode, with
 //! its token counts and the price evidence fx has for it. The record lives
 //! in the session's `set usage` value, beside its D92 totals, so a stop or a
-//! kill at any point keeps every request saved before it (D120).
+//! kill at any point keeps every request saved before it (D121).
 //!
 //! A request the provider names (its generation or response id) stays open
 //! for a while: the same id again is the same request, and its newest

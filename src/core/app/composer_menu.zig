@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 
 /// The surfaces that share the footer's menu block, the one on top first.
 /// The footer draws only the first open one, and the keys go to it.
@@ -83,8 +84,10 @@ pub const SignInPicker = struct {
     /// place of the picker.
     key_in_composer: bool,
     turn_running: bool,
-    /// The running turn waits for the sign-in fx opened for it, so nothing
-    /// is in flight and finishing the sign-in continues the turn.
+    /// The running turn waits for the person, so nothing is in flight: for
+    /// the sign-in fx opened for it, or for an answer after another failure,
+    /// which a switch from the picker ends
+    /// (`app_auth_runtime.signInPickerShowsDuringTurn`).
     turn_waits_for_sign_in: bool,
 
     pub const Place = enum {
@@ -244,10 +247,7 @@ pub fn Menus(comptime App: type) type {
                 else
                     false,
                 .turn_running = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false,
-                .turn_waits_for_sign_in = if (comptime @hasField(App, "shell") and @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn()
-                else
-                    false,
+                .turn_waits_for_sign_in = app_auth_runtime.Runtime(App).signInPickerShowsDuringTurn(app, agent),
             };
             return picker.place();
         }
