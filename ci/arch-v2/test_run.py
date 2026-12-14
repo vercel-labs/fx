@@ -7,7 +7,9 @@ import json
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import check_files
 import pr_rules
@@ -72,7 +74,16 @@ class PrTextTests(unittest.TestCase):
 
     def test_planted_text_with_no_ticket_line_fails(self) -> None:
         _, problems = pr_rules.text_problems(GOOD_BODY.replace("Ticket: FXC-1\n", ""))
-        self.assertEqual(["the PR text has no `Ticket: FXC-<n>` line"], problems)
+        self.assertEqual(["the PR text needs exactly one filled `Ticket:` line, found 0"], problems)
+
+    def test_two_kind_lines_fail(self) -> None:
+        _, problems = pr_rules.text_problems(GOOD_BODY + "Kind: guard\n")
+        self.assertEqual(["the PR text needs exactly one filled `Kind:` line, found 2"], problems)
+
+    def test_a_long_line_is_read_in_linear_time(self) -> None:
+        started = time.monotonic()
+        pr_rules.text_problems("Kind: x" + " " * 40_000 + "y\n")
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_unfilled_template_lines_fail(self) -> None:
         template = (REPO_ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
@@ -111,6 +122,30 @@ class KindTests(RepoTestCase):
             ["src/host/a.zig: a move PR changes only path lines"],
             pr_rules.kind_problems("move", self.changes(base)),
         )
+
+    def test_planted_move_that_changes_a_number_or_prose_fails(self) -> None:
+        text = 'const a = @import("a.zig");\nconst half = total/2;\nconst s = "in a/b order";\nconst n = "alpha";\n'
+        self.repo.write("src/main.zig", text)
+        base = self.repo.commit()
+        for old, new in (("total/2", "total/3"), ("a/b order", "b/a order"), ('"alpha"', '"beta"')):
+            with self.subTest(new):
+                self.repo.write("src/main.zig", text.replace(old, new))
+                self.assertEqual(
+                    ["src/main.zig: a move PR changes only path lines"],
+                    pr_rules.kind_problems("move", self.changes(base)),
+                )
+
+    def test_build_and_ci_path_rewrites_pass_in_a_move(self) -> None:
+        self.repo.write("build.zig", 'const root = b.path("src/main.zig");\n')
+        self.repo.write("scripts/detect-ci-need.sh", "  src/acp/*|src/core/hosts/) need=1 ;;\n")
+        base = self.repo.commit()
+        self.repo.write("build.zig", 'const root = b.path("src/host/main.zig");\n')
+        self.repo.write("scripts/detect-ci-need.sh", "  src/host/serve/*|src/host/) need=1 ;;\n")
+        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+
+    def test_an_empty_pull_request_fails(self) -> None:
+        base = self.move_base()
+        self.assertEqual(["the PR changes no files"], pr_rules.kind_problems("guard", self.changes(base)))
 
     def test_move_that_adds_a_file_fails(self) -> None:
         base = self.move_base()
@@ -154,6 +189,18 @@ class KindTests(RepoTestCase):
         self.assertEqual(
             ["src/main.zig: a docs PR changes only Markdown files"],
             pr_rules.kind_problems("docs", self.changes(base)),
+        )
+
+    def test_frozen_names_with_a_space_or_quote_are_found(self) -> None:
+        names = ["tests/e2e/two words.test.ts", 'tests/e2e/a"quote.test.ts', "tests/tla/x/Ünï.tla"]
+        for name in names:
+            self.repo.write(name, "x\n")
+        base = self.repo.commit()
+        for name in names:
+            self.repo.write(name, "y\n")
+        self.assertEqual(
+            sorted(f"{name}: an existing E2E test or TLA+ model was changed" for name in names),
+            sorted(pr_rules.frozen_problems(self.changes(base))),
         )
 
     def test_editing_an_existing_e2e_test_or_model_fails(self) -> None:
@@ -234,6 +281,14 @@ class CheckFileTests(RepoTestCase):
         self.assertEqual(1, len(failures))
         self.assertIn("check 'false' failed", failures[0])
 
+    def test_a_check_that_cannot_start_fails_with_a_clear_line(self) -> None:
+        base = self.repo.commit()
+        self.repo.write("ci/arch-v2/not-executable.sh", "exit 0\n")
+        self.repo.write(self.path, check_file("enforced", {"name": "x", "argv": ["ci/arch-v2/not-executable.sh"]}))
+        _, failures = self.report(base)
+        self.assertEqual(1, len(failures))
+        self.assertIn("cannot start:", failures[0])
+
     def test_shapes_it_does_not_know_fail(self) -> None:
         bad = {
             "unknown key": json.dumps({"ticket": "FXC-7", "state": "enforced", "checks": [PASSING], "skip": True}),
@@ -277,6 +332,13 @@ class SizeTests(unittest.TestCase):
     def test_a_report_that_does_not_add_up_is_unknown(self) -> None:
         self.assertIsNone(size_report.read_report("x86_64-linux", self.report(100, 90, 0)).delta_bytes)
         self.assertIsNone(size_report.read_report("aarch64-linux", self.report(100, 90, -10)).delta_bytes)
+
+    def test_a_gh_error_is_unknown_never_zero(self) -> None:
+        error = subprocess.CalledProcessError(1, ["gh"], "", "HTTP 500")
+        with mock.patch.object(size_report, "gh_json", side_effect=error):
+            sizes = size_report.fetch("o/r", "0" * 40, 1, self.folder, 0)
+        self.assertEqual([None, None], [size.delta_bytes for size in sizes])
+        self.assertIn("cannot be read", sizes[0].line())
 
     def test_artifact_names_match_binary_size_yml(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "binary-size.yml").read_text(encoding="utf-8")

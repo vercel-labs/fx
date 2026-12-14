@@ -77,7 +77,10 @@ def find_run(repo: str, head_sha: str, wait_seconds: int) -> tuple[int | None, s
 
 
 def fetch(repo: str, head_sha: str, pr_number: int, dest: pathlib.Path, wait_seconds: int) -> list[TargetSize]:
-    run_id, why = find_run(repo, head_sha, wait_seconds)
+    try:
+        run_id, why = find_run(repo, head_sha, wait_seconds)
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError) as error:
+        run_id, why = None, f"the Binary Size run cannot be read: {error!r}"
     if run_id is None:
         return [TargetSize(target, None, None, None, why) for target in TARGETS]
     sizes = []

@@ -168,7 +168,7 @@ def run_check(repo: pathlib.Path, file: CheckFile, check: Check) -> CheckResult:
             timeout=CHECK_TIMEOUT_SECONDS,
         )
         passed, output = done.returncode == 0, done.stdout + done.stderr
-    except FileNotFoundError as error:
+    except OSError as error:
         passed, output = False, f"cannot start: {error}"
     except subprocess.TimeoutExpired:
         passed, output = False, f"did not finish in {CHECK_TIMEOUT_SECONDS} seconds"

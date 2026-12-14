@@ -9,21 +9,23 @@ import re
 import subprocess
 import pathlib
 
-TICKET_LINE = re.compile(r"^Ticket:[ \t]*(FXC-[0-9]+)[ \t]*$", re.MULTILINE)
-KIND_LINE = re.compile(r"^Kind:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
-SIZE_LINE = re.compile(r"^Size:[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
+TICKET = re.compile(r"FXC-[0-9]+")
 
-# RULES.md section 1: one kind for each pull request. A docs ticket needs no
-# check file (section 1a), so it is a kind of its own.
+# The fx-architect v2 rules allow one kind for each pull request. A docs
+# ticket needs no check file, so it is a kind of its own.
 KINDS = ("guard", "new code", "in-place change", "flag", "move", "delete", "docs")
 
 PRODUCT_PATHS = ("src/*", "sdk/*", "build.zig", "build.zig.zon")
 FROZEN_PATHS = ("tests/e2e/*.test.ts", "tests/tla/*.tla", "tests/tla/*.cfg")
 
-# A move may change a line only to rewrite a path in it. A path is a quoted
-# string with a slash or a file extension, or a bare word with a slash.
-QUOTED_PATH = re.compile(r"""(["'])[^"'\n]*(?:/|\.[A-Za-z0-9]+)[^"'\n]*\1""")
-BARE_PATH = re.compile(r"[\w.*-]+(?:/[\w.*-]+)+/?")
+# A move may change a line only to rewrite a path in it. A path has no space.
+# A quoted path names a file (it ends in an extension) or has a slash; a bare
+# path has a slash. With a slash, it also ends in an extension, `/` or `*`, or
+# starts at `./`, `../`, or a top folder of the repository.
+QUOTED_WORD = re.compile(r"""(["'])([^"'\s]*)\1""")
+BARE_WORD = re.compile(r"[\w.*/-]*/[\w.*/-]*")
+FILE_END = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
+TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".github")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -36,20 +38,24 @@ class FileChange:
 
 
 def text_problems(body: str) -> tuple[str | None, list[str]]:
-    """The kind the PR text names, and what is missing from it."""
-    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    """The kind the PR text names, and what is wrong with its three lines.
+    Each line must appear exactly once, at the start of a line."""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     problems = []
-    if TICKET_LINE.search(body) is None:
-        problems.append("the PR text has no `Ticket: FXC-<n>` line")
-    kind_match = KIND_LINE.search(body)
-    kind = kind_match.group(1).lower() if kind_match else None
-    if kind is None:
-        problems.append("the PR text has no `Kind:` line")
-    elif kind not in KINDS:
+    values = {}
+    for field in ("Ticket", "Kind", "Size"):
+        found = [line[len(field) + 1 :].strip() for line in lines if line.startswith(f"{field}:")]
+        found = [value for value in found if value]
+        if len(found) != 1:
+            problems.append(f"the PR text needs exactly one filled `{field}:` line, found {len(found)}")
+        else:
+            values[field] = found[0]
+    if "Ticket" in values and TICKET.fullmatch(values["Ticket"]) is None:
+        problems.append(f"`Ticket: {values['Ticket']}` is not `FXC-<n>`")
+    kind = values.get("Kind", "").lower() or None
+    if kind is not None and kind not in KINDS:
         problems.append(f"`Kind: {kind}` is not one of: {', '.join(KINDS)}")
         kind = None
-    if SIZE_LINE.search(body) is None:
-        problems.append("the PR text has no `Size:` line")
     return kind, problems
 
 
@@ -67,8 +73,20 @@ def frozen_problems(changes: list[FileChange]) -> list[str]:
     ]
 
 
+def is_path(word: str, quoted: bool) -> bool:
+    if "/" not in word:
+        return quoted and FILE_END.search(word) is not None
+    return (
+        FILE_END.search(word) is not None
+        or word.endswith(("/", "*"))
+        or word.startswith(("./", "../"))
+        or word.split("/", 1)[0] in TOP_FOLDERS
+    )
+
+
 def without_paths(line: str) -> str:
-    return BARE_PATH.sub("<path>", QUOTED_PATH.sub("<path>", line)).rstrip()
+    line = QUOTED_WORD.sub(lambda m: '"<path>"' if is_path(m.group(2), True) else m.group(0), line)
+    return BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
 
 
 def only_paths_changed(change: FileChange) -> bool:
@@ -80,6 +98,8 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
     added = [c for c in changes if c.status == "A"]
     deleted = [c for c in changes if c.status == "D"]
     renamed = [c for c in changes if c.status == "R"]
+    if not changes:
+        return ["the PR changes no files"]
     problems = []
 
     def refuse(found: list[FileChange], what: str) -> None:
@@ -112,65 +132,53 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
 
 def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     """The pull request's own changes: from the merge base of `base` and
-    `head` to `head`, with renames found."""
-    patch = subprocess.run(
-        [
-            "git", "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff",
-            "-U0", "-M", "--src-prefix=a/", "--dst-prefix=b/", f"{base}...{head}",
-        ],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    return parse_patch(patch)
+    `head` to `head`, with renames found. The paths come from `--name-status
+    -z`, which never quotes a name; the lines come from the patch, which lists
+    the files in the same order."""
+    common = ["--no-color", "--no-ext-diff", "-M", f"{base}...{head}"]
+    names = git(repo, "diff", "--name-status", "-z", *common)
+    patch = git(repo, "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", *common)
+    entries = parse_name_status(names)
+    lines = [changed_lines(block) for block in re.split(r"(?m)^(?=diff --git )", patch) if block.startswith("diff --git ")]
+    if len(entries) != len(lines):
+        raise RuntimeError(f"git listed {len(entries)} changed files but {len(lines)} patches")
+    return [FileChange(status, old, new, added, removed) for (status, old, new), (added, removed) in zip(entries, lines)]
 
 
-def parse_patch(patch: str) -> list[FileChange]:
-    changes: list[FileChange] = []
-    for block in re.split(r"(?m)^(?=diff --git )", patch):
-        if block.startswith("diff --git "):
-            changes.append(parse_block(block))
-    return changes
+def git(repo: pathlib.Path, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    return done.stdout.decode("utf-8", "surrogateescape")
 
 
-def parse_block(block: str) -> FileChange:
-    header, *lines = block.split("\n")
-    old_path = new_path = header_path(header)
-    status = "M"
+def parse_name_status(text: str) -> list[tuple[str, str, str]]:
+    """(status, old path, new path) for each entry. A type change counts as an
+    edit, and a copy as a new file."""
+    fields = text.split("\0")
+    entries = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        letter = fields[i][0]
+        if letter in "RC":
+            old, new = fields[i + 1], fields[i + 2]
+            entries.append(("R", old, new) if letter == "R" else ("A", new, new))
+            i += 3
+        else:
+            path = fields[i + 1]
+            entries.append((letter if letter in "AD" else "M", path, path))
+            i += 2
+    return entries
+
+
+def changed_lines(block: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The added and removed lines of one file's -U0 patch."""
     added: list[str] = []
     removed: list[str] = []
     in_hunk = False
-    for line in lines:
+    for line in block.split("\n"):
         if line.startswith("@@"):
             in_hunk = True
         elif in_hunk and line.startswith("+"):
             added.append(line[1:])
         elif in_hunk and line.startswith("-"):
             removed.append(line[1:])
-        elif in_hunk:
-            continue
-        elif line.startswith("new file mode"):
-            status = "A"
-        elif line.startswith("deleted file mode"):
-            status = "D"
-        elif line.startswith("rename from "):
-            status, old_path = "R", line.removeprefix("rename from ")
-        elif line.startswith("rename to "):
-            new_path = line.removeprefix("rename to ")
-        elif line.startswith("--- a/"):
-            old_path = line.removeprefix("--- a/")
-        elif line.startswith("+++ b/"):
-            new_path = line.removeprefix("+++ b/")
-    if status == "A":
-        old_path = new_path
-    if status == "D":
-        new_path = old_path
-    return FileChange(status, old_path, new_path, tuple(added), tuple(removed))
-
-
-def header_path(header: str) -> str:
-    """The path in `diff --git a/<p> b/<p>` when both halves are the same."""
-    rest = header.removeprefix("diff --git a/")
-    half = (len(rest) - len(" b/")) // 2
-    return rest[:half]
+    return tuple(added), tuple(removed)
