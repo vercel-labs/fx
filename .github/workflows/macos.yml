@@ -105,14 +105,6 @@ jobs:
         if: matrix.shard == 0
         run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
 
-      # The binary size report runs on macOS after each merge, with this
-      # runner's /bin/bash 3.2.
-      - name: Test the binary size report script with macOS bash
-        if: matrix.shard == 0
-        run: |
-          /bin/bash --version | head -n 1
-          python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
-
       # The test binary prints nothing until it ends, so --test-timeout names a
       # test that hangs instead of leaving the job silent until its time limit,
       # and --summary all shows each test binary's compile and run time.
@@ -150,6 +142,13 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
     steps:
       - uses: actions/checkout@v4
+
+      # The binary size report runs on macOS after each merge, with this
+      # runner's /bin/bash 3.2.
+      - name: Test the binary size report script with macOS bash
+        run: |
+          /bin/bash --version | head -n 1
+          python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
 
       # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
