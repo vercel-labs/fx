@@ -28,11 +28,14 @@ pub const Name = enum {
     loading_skills,
     /// The first model-list load before the first request.
     loading_models,
+    /// The reload of a changed MCP config a prompt waits for before its
+    /// turn starts.
+    loading_mcp_config,
 
     /// The words the activity row shows for this wait.
     pub fn words(name: Name) []const u8 {
         return switch (name) {
-            .starting_turn => "Starting",
+            .starting_turn => "Working",
             .reading_keychain => "Reading saved sign-in",
             .refreshing_sign_in => "Refreshing sign-in",
             .switching_provider => "Switching provider",
@@ -40,6 +43,7 @@ pub const Name = enum {
             .checking_token_pass => "Checking Token Pass",
             .loading_skills => "Loading skills",
             .loading_models => "Loading models",
+            .loading_mcp_config => "Loading MCP config",
         };
     }
 };
@@ -209,7 +213,8 @@ test "every wait has fixed words in sentence case" {
     try std.testing.expectEqualStrings("Refreshing sign-in", Name.refreshing_sign_in.words());
     try std.testing.expectEqualStrings("Checking Token Pass", Name.checking_token_pass.words());
     try std.testing.expectEqualStrings("Loading models", Name.loading_models.words());
-    try std.testing.expectEqualStrings("Starting", Name.starting_turn.words());
+    try std.testing.expectEqualStrings("Loading MCP config", Name.loading_mcp_config.words());
+    try std.testing.expectEqualStrings("Working", Name.starting_turn.words());
     try std.testing.expectEqualStrings("Switching provider", Name.switching_provider.words());
     try std.testing.expectEqualStrings("Switching team", Name.switching_team.words());
 }

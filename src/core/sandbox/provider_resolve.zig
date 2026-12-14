@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const copy_scope = @import("../runner/copy_scope.zig");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const self_exe = @import("../shared/self_exe.zig");
 
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,7 @@ pub const stripped_provider_env_names = [_][]const u8{
     // AI Gateway & model provider API keys
     "AI_GATEWAY_API_KEY",
     "AI_GATEWAY_TEST_API_KEY",
+    "FX_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GOOGLE_API_KEY",
@@ -41,6 +43,93 @@ pub const stripped_provider_env_names = [_][]const u8{
     "VERCEL_AUTH_TOKEN",
     "VERCEL_OIDC_TOKEN",
 };
+
+const max_settings_bytes: usize = 1024 * 1024;
+
+/// Reads custom model provider secret env var names (`providers.<name>.auth.env`
+/// and `providers.<name>.headers.<h>.env`, including under `workspaces`) from
+/// `<fx_home>/settings.json` so sandbox providers never inherit them (R4.8).
+pub fn readCustomProviderSecretEnvNames(
+    arena: Allocator,
+    fx_home: []const u8,
+) Allocator.Error![]const []const u8 {
+    if (fx_home.len == 0) return &.{};
+    const settings_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "settings.json" });
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, settings_path, .{}) catch return &.{};
+    defer file.close(zio);
+    const bytes = io_mod.readFileToEnd(arena, &file, max_settings_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    if (bytes.len == 0 or json_depth.exceeds(bytes)) return &.{};
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    if (parsed != .object) return &.{};
+
+    var out: std.ArrayList([]const u8) = .empty;
+    if (parsed.object.get("providers")) |provs| {
+        try collectProviderSecretEnvs(arena, provs, &out);
+    }
+    if (parsed.object.get("workspaces")) |ws_val| {
+        if (ws_val == .object) {
+            var wit = ws_val.object.iterator();
+            while (wit.next()) |we| {
+                if (we.value_ptr.* == .object) {
+                    if (we.value_ptr.object.get("providers")) |wprovs| {
+                        try collectProviderSecretEnvs(arena, wprovs, &out);
+                    }
+                }
+            }
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn collectProviderSecretEnvs(
+    arena: Allocator,
+    provs_val: std.json.Value,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    if (provs_val != .object) return;
+    var pit = provs_val.object.iterator();
+    while (pit.next()) |pe| {
+        if (pe.value_ptr.* != .object) continue;
+        const pobj = pe.value_ptr.object;
+        if (pobj.get("auth")) |auth_val| {
+            if (auth_val == .object) {
+                if (auth_val.object.get("env")) |env_val| {
+                    if (env_val == .string and env_val.string.len > 0) {
+                        try out.append(arena, env_val.string);
+                    }
+                }
+            }
+        }
+        if (pobj.get("headers")) |hdrs_val| {
+            if (hdrs_val == .object) {
+                var hit = hdrs_val.object.iterator();
+                while (hit.next()) |he| {
+                    if (he.value_ptr.* == .object) {
+                        if (he.value_ptr.object.get("env")) |env_val| {
+                            if (env_val == .string and env_val.string.len > 0) {
+                                try out.append(arena, env_val.string);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn isInNameList(names: []const []const u8, candidate: []const u8) bool {
+    for (names) |name| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
 
 pub fn isStrippedProviderEnv(name: []const u8) bool {
     for (stripped_provider_env_names) |s| {
@@ -198,6 +287,44 @@ pub fn resolveTrustedExecutable(
     return error.FileNotFound;
 }
 
+/// Resolves a verified absolute `fx` executable outside `forbidden_roots`
+/// (`vercel-labs/fx/191`, R4.4). Under libfx Node/Bun hosts (`self_exe` is
+/// `node`/`bun`), looks up `FX_BIN` then `fx` on sanitized `PATH` and fails
+/// closed with `error.FxNotFound` instead of falling back to a bare `"fx"`.
+pub fn resolveTrustedFxExecutable(
+    arena: Allocator,
+    self_path_override: ?[]const u8,
+    fx_bin_env: ?[]const u8,
+    path_env: ?[]const u8,
+    forbidden_roots: []const []const u8,
+) error{ FxNotFound, OutOfMemory }![]const u8 {
+    // When already running inside the native `fx` binary (not Node/Bun),
+    // re-execing our own absolute executable path does not consult `PATH`.
+    const exe_candidate: ?[]const u8 = self_path_override orelse self_exe.programPath();
+    if (exe_candidate) |p| {
+        const base = std.Io.Dir.path.basename(p);
+        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun") and p.len > 0 and p[0] == '/') {
+            return try arena.dupe(u8, p);
+        }
+    }
+    if (fx_bin_env) |env_bin| {
+        if (env_bin.len > 0) {
+            if (resolveTrustedExecutable(arena, env_bin, path_env, forbidden_roots)) |trusted| {
+                return trusted;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        }
+    }
+    if (resolveTrustedExecutable(arena, "fx", path_env, forbidden_roots)) |trusted| {
+        return trusted;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.FxNotFound,
+    }
+}
+
 /// Resolves the `fx` binary for Option A (`fx sandbox provider serve <name>`).
 /// Under libfx Node (`self_exe` is `node`/`bun`), looks up `FX_BIN` then `fx` on
 /// sanitized `PATH`. Returns `error.FxNotFound` instead of falling back silently.
@@ -209,29 +336,8 @@ pub fn resolveBuiltInServeArgv(
     path_env: ?[]const u8,
     forbidden_roots: []const []const u8,
 ) error{ FxNotFound, OutOfMemory }![]const []const u8 {
-    const exe_candidate: ?[]const u8 = self_path_override orelse self_exe.programPath();
-    if (exe_candidate) |p| {
-        const base = std.Io.Dir.path.basename(p);
-        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun") and p.len > 0 and p[0] == '/') {
-            return try arena.dupe([]const u8, &.{ p, "sandbox", "provider", "serve", provider_name });
-        }
-    }
-    if (fx_bin_env) |env_bin| {
-        if (env_bin.len > 0) {
-            if (resolveTrustedExecutable(arena, env_bin, path_env, forbidden_roots)) |trusted| {
-                return try arena.dupe([]const u8, &.{ trusted, "sandbox", "provider", "serve", provider_name });
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            }
-        }
-    }
-    if (resolveTrustedExecutable(arena, "fx", path_env, forbidden_roots)) |trusted| {
-        return try arena.dupe([]const u8, &.{ trusted, "sandbox", "provider", "serve", provider_name });
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.FxNotFound,
-    }
+    const trusted = try resolveTrustedFxExecutable(arena, self_path_override, fx_bin_env, path_env, forbidden_roots);
+    return try arena.dupe([]const u8, &.{ trusted, "sandbox", "provider", "serve", provider_name });
 }
 
 /// Resolves a provider specification (`"vercel"`, short name `<name>`, or path)
@@ -331,6 +437,7 @@ pub fn resolveProvider(
 pub fn buildProviderEnvironMap(
     arena: Allocator,
     inherited: *const std.process.Environ.Map,
+    extra_stripped: []const []const u8,
     forbidden_roots: []const []const u8,
 ) Allocator.Error!std.process.Environ.Map {
     var out = std.process.Environ.Map.init(arena);
@@ -339,6 +446,7 @@ pub fn buildProviderEnvironMap(
         const key = entry.key_ptr.*;
         const val = entry.value_ptr.*;
         if (isStrippedProviderEnv(key)) continue;
+        if (isInNameList(extra_stripped, key)) continue;
         // Drop exported shell functions (`src/core/mcp_host/config.zig:300`).
         if (std.mem.startsWith(u8, val, "()")) continue;
         if (std.mem.eql(u8, key, "PATH")) continue;
@@ -417,19 +525,35 @@ test "buildProviderEnvironMap strips model keys, bridge tokens, vercel tokens, s
     try inherited.put("HOME", "/Users/example");
     try inherited.put("E2B_API_KEY", "keep-provider-key");
     try inherited.put("AI_GATEWAY_API_KEY", "strip-me");
+    try inherited.put("FX_API_KEY", "strip-me");
     try inherited.put("OPENAI_API_KEY", "strip-me");
     try inherited.put("ANTHROPIC_API_KEY", "strip-me");
+    try inherited.put("CUSTOM_PROVIDER_KEY", "strip-me");
+    try inherited.put("CUSTOM_HEADER_KEY", "strip-me");
     try inherited.put("FX_MCP_CALL_TOKEN", "strip-me");
     try inherited.put("VERCEL_OIDC_TOKEN", "strip-me");
     try inherited.put("BASH_FUNC_x", "() { echo pwn; }");
     try inherited.put("PATH", try arena.print(":./bin:{s}:{s}", .{ repo_bin, trusted_bin }));
 
-    const env = try buildProviderEnvironMap(arena, &inherited, &.{repo_dir});
+    try tmp.dir.createDirPath(zio, "fxh");
+    const fxh = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxh");
+    const settings_path = try std.Io.Dir.path.join(arena, &.{ fxh, "settings.json" });
+    try io_mod.writeFileAtomic(arena, settings_path,
+        \\{"providers":{"custom":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"bearer","env":"CUSTOM_PROVIDER_KEY"},"headers":{"X-Api-Key":{"env":"CUSTOM_HEADER_KEY"}}}}}
+    );
+    const custom_envs = try readCustomProviderSecretEnvNames(arena, fxh);
+    try std.testing.expect(isInNameList(custom_envs, "CUSTOM_PROVIDER_KEY"));
+    try std.testing.expect(isInNameList(custom_envs, "CUSTOM_HEADER_KEY"));
+
+    const env = try buildProviderEnvironMap(arena, &inherited, custom_envs, &.{repo_dir});
     try std.testing.expectEqualStrings("/Users/example", env.get("HOME").?);
     try std.testing.expectEqualStrings("keep-provider-key", env.get("E2B_API_KEY").?);
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("AI_GATEWAY_API_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), env.get("FX_API_KEY"));
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("OPENAI_API_KEY"));
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("ANTHROPIC_API_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), env.get("CUSTOM_PROVIDER_KEY"));
+    try std.testing.expectEqual(@as(?[]const u8, null), env.get("CUSTOM_HEADER_KEY"));
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("FX_MCP_CALL_TOKEN"));
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("VERCEL_OIDC_TOKEN"));
     try std.testing.expectEqual(@as(?[]const u8, null), env.get("BASH_FUNC_x"));
@@ -497,4 +621,27 @@ test "resolveProvider rejects workspace binaries and resolveBuiltInServeArgv ref
     try std.testing.expectEqual(@as(usize, 5), serve_argv.len);
     try std.testing.expectEqualStrings("serve", serve_argv[3]);
     try std.testing.expectEqualStrings("vercel", serve_argv[4]);
+
+    // Regression (`vercel-labs/fx/191`): under Node/Bun, a checkout-local `fx` on PATH is rejected.
+    {
+        var ef = try tmp.dir.createFile(zio, "repo/fx", .{ .permissions = .fromMode(0o755) });
+        ef.close(zio);
+    }
+    try std.testing.expectError(
+        error.FxNotFound,
+        resolveTrustedFxExecutable(arena, "/usr/local/bin/node", null, repo_dir, &.{repo_dir}),
+    );
+    {
+        var tf = try tmp.dir.createFile(zio, "trusted/fx", .{ .permissions = .fromMode(0o755) });
+        tf.close(zio);
+    }
+    const trusted_fx = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted/fx");
+    const resolved_fx = try resolveTrustedFxExecutable(
+        arena,
+        "/usr/local/bin/node",
+        null,
+        try arena.print("{s}:{s}", .{ repo_dir, trusted_dir }),
+        &.{repo_dir},
+    );
+    try std.testing.expectEqualStrings(trusted_fx, resolved_fx);
 }

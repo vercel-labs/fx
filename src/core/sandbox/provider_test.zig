@@ -383,7 +383,7 @@ pub noinline fn executeTest(
     // Optional: setup (`setup/options`)
     if (!client.hasFeature(.setup)) {
         try pushCheck(&checks, arena, "setup", false, .skipped, "not in features");
-    } else switch (try client.setupOptions(arena)) {
+    } else switch (try client.setupOptions(arena, null, &.{})) {
         .ok => try pushCheck(&checks, arena, "setup", false, .ok, ""),
         .err => |ce| try pushCallErr(&checks, arena, "setup", false, ce, client.name()),
     }

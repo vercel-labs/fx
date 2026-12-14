@@ -22,34 +22,59 @@ not, such as U+2028.
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
 same shard, because a filter is a substring match and cannot be anchored. It
-then deals the groups to the shards, largest first, by their number of tests.
-The split comes from the source tree on every run, so a new folder needs no
-list entry, and every named test belongs to exactly one shard.
+then deals the groups out, costliest first, by test count and measured run
+time (WEIGHTS). The split comes from the source tree on every run, so a new
+folder needs no list entry, and every named test belongs to exactly one shard.
 
 Usage:
   python3 -m scripts.unit_test_shards filters <index> <count>
   python3 -m scripts.unit_test_shards check <count>
   python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+  python3 -m scripts.unit_test_shards time <test-binary>...
 """
 
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import time
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 
-from scripts import zig_facts, zig_text
+from scripts import child_process, zig_facts, zig_text
 from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
+TSAN_YML = REPO_ROOT / ".github" / "workflows" / "tsan.yml"
 IMPORTS_FILE = "unit_test_files.zig"
+# The run seconds of each group whose tests ran for MIN_LISTED_RUN_SECONDS or
+# more; a group it does not list runs in about no time. A few slow tests decide
+# a shard's run time, so a split by test count alone left one shard running for
+# ten minutes and another for one. `check` fails on a listed group that the
+# tree no longer has. `time` writes the file: it runs shard test binaries, each
+# built with `zig build install-test -Doptimize=ReleaseSafe` and a shard's
+# filters, outside the build runner, which then prints each test's name as it
+# starts.
+WEIGHTS = REPO_ROOT / "scripts" / "unit_test_weights.json"
 
-# Builds that are separate from fx's own test binary and that CI shard 0's
-# `zig build test` runs unconditionally (`test_step.dependOn(...)` in build.zig).
+# The compile time each test adds to its shard, in seconds: on CI's 4 CPUs,
+# shards of 3499, 7486, and 11240 tests compiled in 6, 11, and 14 minutes.
+COMPILE_SECONDS_PER_TEST = 0.06
+# The weights file lists a group whose tests ran this many seconds or more.
+MIN_LISTED_RUN_SECONDS = 5.0
+
+# Builds that are separate from fx's own test binary and that `zig build test`
+# runs unconditionally (`test_step.dependOn(...)` in build.zig). CI runs them in
+# the unit job's "other builds" entry, through `zig build test-other`, which
+# build.zig makes from every build of `test` that `test-fx` lacks.
 TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zig build test-session-manager": (
         "core/session_manager/api.zig",
@@ -86,6 +111,18 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
 }
+
+# How build.zig makes `test-other`: every dependency of `test` that `test-fx`
+# does not have, in a call that build() defers so that it runs after the last
+# build joins `test`, and that fails when `test-fx` runs a build `test` lacks.
+TEST_OTHER_SNIPPETS = (
+    'const test_other_step = b.step("test-other",',
+    "defer addTestOtherStep(test_step, test_fx_step, test_other_step);",
+    "for (test_step.dependencies.items) |dependency| {",
+    "if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) test_other_step.dependOn(dependency);",
+    "for (test_fx_step.dependencies.items) |dependency| {",
+    "if (std.mem.findScalar(*std.Build.Step, test_step.dependencies.items, dependency) == null) {",
+)
 
 # Files with named tests that fx's own test binary does not build, each with
 # the build that runs them.
@@ -242,9 +279,10 @@ def test_name_prefix(namespace: str) -> str:
     return namespace.replace("/", ".") + ".test."
 
 
-def plan(files: dict[str, int], count: int) -> list[list[str]]:
+def plan(files: dict[str, int], count: int, run_seconds: Mapping[str, float] | None = None) -> list[list[str]]:
     """Deals the groups of `files` into `count` shards, each a sorted list of
-    groups."""
+    groups, by each group's cost: its tests' compile time and, from
+    `run_seconds`, its tests' run time."""
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     sizes: dict[str, int] = defaultdict(int)
@@ -268,32 +306,126 @@ def plan(files: dict[str, int], count: int) -> list[list[str]]:
     clusters: dict[str, list[str]] = defaultdict(list)
     for group in sizes:
         clusters[root(group)].append(group)
-    ordered = sorted(
-        clusters.values(),
-        key=lambda members: (-sum(sizes[g] for g in members), sorted(members)),
-    )
+    measured = run_seconds or {}
+
+    def cost(members: list[str]) -> float:
+        return sum(sizes[g] * COMPILE_SECONDS_PER_TEST + measured.get(g, 0.0) for g in members)
+
+    ordered = sorted(clusters.values(), key=lambda members: (-cost(members), sorted(members)))
     shards: list[list[str]] = [[] for _ in range(count)]
-    totals = [0] * count
+    totals = [0.0] * count
     for members in ordered:
         target = totals.index(min(totals))
         shards[target].extend(members)
-        totals[target] += sum(sizes[g] for g in members)
+        totals[target] += cost(members)
     return [sorted(shard) for shard in shards]
 
 
-def filters(files: dict[str, int], index: int, count: int) -> list[str]:
+def filters(files: dict[str, int], index: int, count: int, run_seconds: Mapping[str, float] | None = None) -> list[str]:
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     if not 0 <= index < count:
         raise ValueError(f"the shard index must be from 0 to {count - 1}")
-    return [filter_of(group) for group in plan(files, count)[index]]
+    return [filter_of(group) for group in plan(files, count, run_seconds)[index]]
 
 
-def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | None = None) -> list[str]:
+def read_weights(path: pathlib.Path = WEIGHTS) -> dict[str, float]:
+    """The measured run seconds of each listed group."""
+    value = json.loads(path.read_text(encoding="utf-8"))
+    groups = value.get("run_seconds") if isinstance(value, dict) else None
+    if not isinstance(groups, dict) or not all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) for k, v in groups.items()):
+        raise ValueError(f"{path.name} must hold run_seconds, a map of each group to its seconds")
+    return {group: float(seconds) for group, seconds in groups.items()}
+
+
+def weights_problems(files: dict[str, int], run_seconds: Mapping[str, float]) -> list[str]:
+    """Each listed group the tree no longer has, and each time that is not
+    positive."""
+    groups = {group_of(namespace) for namespace in files}
+    found = [
+        f"scripts/{WEIGHTS.name} lists {group}, which no unit test file is in: remove it, or run `time` again"
+        for group in sorted(set(run_seconds) - groups)
+    ]
+    found += [f"scripts/{WEIGHTS.name} gives {group} {seconds} seconds, not a positive number" for group, seconds in sorted(run_seconds.items()) if not seconds > 0]
+    return found
+
+
+# A test's line as the test runner prints it outside the build runner: its
+# number and the test count, then its name and `...`, before the test runs.
+_TEST_START = re.compile(rb"(?:^|\n)(\d+)/\d+ ")
+_TEST_LINE = re.compile(r"(?m)^(\d+)/\d+ (.+?)\.\.\.")
+
+
+def test_seconds(chunks: Iterable[tuple[float, bytes]], end: float) -> dict[str, float]:
+    """Each test's run time from a test binary's output: its chunks of bytes,
+    each with the time it arrived, and the time the binary ended. A test runs
+    from its line's start until the next test's line, or the end."""
+    starts: dict[int, float] = {}
+    output = bytearray()
+    for at, chunk in chunks:
+        # The end of the output before the chunk joins a line split across
+        # chunks; a start found there again keeps its first time.
+        for found in _TEST_START.finditer(bytes(output[-64:]) + chunk):
+            starts.setdefault(int(found.group(1)), at)
+        output += chunk
+    names = {int(number): name for number, name in _TEST_LINE.findall(output.decode("utf-8", "replace"))}
+    order = sorted(starts)
+    return {
+        names.get(number, f"#{number}"): (starts[order[index + 1]] if index + 1 < len(order) else end) - starts[number]
+        for index, number in enumerate(order)
+    }
+
+
+def group_seconds(seconds: Mapping[str, float], files: Iterable[str]) -> dict[str, float]:
+    """The run seconds of each group, from each test's run seconds; a name
+    that no test file starts is left out."""
+    prefixes = sorted(((test_name_prefix(namespace), group_of(namespace)) for namespace in files), key=lambda item: -len(item[0]))
+    totals: dict[str, float] = defaultdict(float)
+    for name, value in seconds.items():
+        group = next((group for prefix, group in prefixes if name.startswith(prefix)), None)
+        if group is not None:
+            totals[group] += value
+    return dict(totals)
+
+
+def weights_text(totals: Mapping[str, float]) -> str:
+    """The weights file for the run seconds `totals`: each group that ran for
+    MIN_LISTED_RUN_SECONDS or more, to the tenth of a second."""
+    listed = {group: round(seconds, 1) for group, seconds in sorted(totals.items()) if seconds >= MIN_LISTED_RUN_SECONDS}
+    return json.dumps({"run_seconds": listed}, indent=2) + "\n"
+
+
+# The longest one shard's test binary may run; the slowest ran about 14
+# minutes on 8 CPUs.
+TIME_LIMIT_SECONDS = 3600
+
+
+def time_binary(binary: str) -> dict[str, float]:
+    """Runs one test binary as the build runner would, without TMUX and with
+    TMUX_TMPDIR in the cache folder (build_test_env.zig), and gives each
+    test's run seconds. A binary that fails or runs past TIME_LIMIT_SECONDS
+    gives no times."""
+    environment = {name: value for name, value in os.environ.items() if name not in ("TMUX", "TMUX_PANE")}
+    environment["TMUX_TMPDIR"] = ".zig-cache"
+    chunks: list[tuple[float, bytes]] = []
+    with child_process.started([binary], cwd=REPO_ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        began = time.monotonic()
+        child.read("stdout", lambda chunk: chunks.append((time.monotonic() - began, bytes(chunk))))
+        ended = child.wait(TIME_LIMIT_SECONDS)
+        child.finish()
+        status = child.process.returncode
+    if not ended or status != 0:
+        raise RuntimeError(f"{binary} {'ran past its time limit' if not ended else f'failed with exit status {status}'}, so its times are not written")
+    return test_seconds(chunks, time.monotonic() - began)
+
+
+def problems(
+    files: dict[str, int], count: int, names: dict[str, list[str]] | None = None, run_seconds: Mapping[str, float] | None = None
+) -> list[str]:
     """Lists every test that no shard or more than one shard selects, and every
-    shard with no tests. Without `names`, it checks each file's test name
-    prefix only."""
-    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    shard with no tests, in the plan that `run_seconds` weighs. Without
+    `names`, it checks each file's test name prefix only."""
+    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count, run_seconds)]
     non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
@@ -431,6 +563,14 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
     return reachable
 
 
+# The unit job's branch for the other builds, up to its `fi`.
+_OTHER_BRANCH = re.compile(r'(?<![A-Za-z0-9_])if \[ "\$UNIT_SHARD" = other \]; then\n(?P<body>.*?)\n[ \t]*fi(?![A-Za-z0-9_])', re.S)
+# ci.yml's unit job, up to the next job, and its matrix entry for the other
+# builds, so removing the entry, which drops their builds from CI, fails.
+_UNIT_JOB = re.compile(r"^  zig_mode:\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
+_OTHER_ENTRY = re.compile(r'^[ \t]*- shard: other[ \t]*\n[ \t]+label: "other builds"[ \t]*$', re.M)
+
+
 def outside_problems(
     outside: dict[str, str] = OUTSIDE_FX_TESTS,
     *,
@@ -438,20 +578,27 @@ def outside_problems(
     build_zig_text: str | None = None,
     ci_yml_text: str | None = None,
 ) -> list[str]:
-    """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
-    `zig build test` runs and that reaches that file."""
+    """Proves every OUTSIDE_FX_TESTS entry names a real build that `zig build
+    test` runs and that reaches that file, and that CI runs those builds:
+    ci.yml's unit job has its `other` matrix entry, whose branch runs `zig build
+    test-other`, and build.zig makes that step from every build of `test` that
+    `test-fx` lacks."""
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
     found: list[str] = []
 
-    if (
-        not _has_snippet(ci_text, 'if [ "$UNIT_SHARD" = 0 ]; then')
-        or not _has_snippet(ci_text, 'step="test"')
-        or not _has_snippet(ci_text, 'zig build "$step"')
-    ):
-        found.append(".github/workflows/ci.yml does not run `zig build test` on shard 0")
+    branch = _OTHER_BRANCH.search(ci_text)
+    if branch is None or not any(step == "test-other" for step, _ in unit_test_commands(branch.group("body"))):
+        found.append(".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds")
+        return found
+    job = _UNIT_JOB.search(ci_text)
+    if job is None or _OTHER_ENTRY.search(job.group("body")) is None:
+        found.append('.github/workflows/ci.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix')
+        return found
+    if not all(_has_snippet(normalized_build, snippet) for snippet in TEST_OTHER_SNIPPETS):
+        found.append("build.zig does not make `test-other` from every build of `test` that `test-fx` lacks")
         return found
 
     build_reachable: dict[str, set[str]] = {}
@@ -473,7 +620,7 @@ def outside_problems(
             continue
         if build_name not in TEST_STEP_BUILDS:
             found.append(
-                f"OUTSIDE_FX_TESTS[src/{namespace}.zig] names {build_name!r}, which is not a CI shard-0 test_step build"
+                f"OUTSIDE_FX_TESTS[src/{namespace}.zig] names {build_name!r}, which is not a test_step build"
             )
             continue
         if build_name in build_errors:
@@ -483,6 +630,50 @@ def outside_problems(
             found.append(
                 f"OUTSIDE_FX_TESTS[src/{namespace}.zig] is not reachable from {TEST_STEP_BUILDS[build_name][0]} in {build_name!r}"
             )
+    return found
+
+
+# A `zig build` command at the start of a line or after `timeout <limit>`, so
+# a message that names one, such as a `printf`, is none.
+_ZIG_BUILD_COMMAND = re.compile(r"^[ \t]*(?:timeout \S+ )?zig build (?P<args>[^\n]*)", re.M)
+# The steps that run unit tests: a shard's `"$step"` and the other builds'.
+UNIT_TEST_STEPS = ('"$step"', "test-other")
+_TEST_TIMEOUT = re.compile(r"--test-timeout[ =](\S+)")
+
+
+def unit_test_commands(text: str) -> list[tuple[str, str]]:
+    """The step and the whole command of each `zig build` command in `text`
+    that runs a unit test step, wherever the step sits among its arguments,
+    as in `zig build -Doptimize=ReleaseSafe test-other`."""
+    found: list[tuple[str, str]] = []
+    for match in _ZIG_BUILD_COMMAND.finditer(text):
+        steps = [arg for arg in match.group("args").split() if arg in UNIT_TEST_STEPS]
+        if steps:
+            found.append((steps[0], match.group(0).strip()))
+    return found
+
+
+def timeout_problems(workflows: dict[str, str] | None = None) -> list[str]:
+    """Proves that in each workflow every unit test command, the shards' and
+    the other builds', passes `--test-timeout` with one value, so a test that
+    hangs in any of them is named and stopped while the rest run."""
+    if workflows is None:
+        workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (CI_YML, MACOS_YML, TSAN_YML)}
+    found: list[str] = []
+    for name, text in workflows.items():
+        commands = [command for _, command in unit_test_commands(_without_comments(text, _YAML_COMMENT))]
+        if not commands:
+            found.append(f'{name} runs no unit test command (`zig build "$step"` or `zig build test-other`)')
+            continue
+        values: set[str] = set()
+        for command in commands:
+            timeout = _TEST_TIMEOUT.search(command)
+            if timeout is None:
+                found.append(f"{name}: `{command}` passes no --test-timeout")
+            else:
+                values.add(timeout.group(1))
+        if len(values) > 1:
+            found.append(f"{name}: its unit test commands pass different --test-timeout values ({', '.join(sorted(values))})")
     return found
 
 
@@ -527,7 +718,7 @@ def main(argv: list[str]) -> int:
 
 def run(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
-        for value in filters(test_files(), int(argv[2]), int(argv[3])):
+        for value in filters(test_files(), int(argv[2]), int(argv[3]), read_weights()):
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
@@ -539,13 +730,25 @@ def run(argv: list[str]) -> int:
         except zig_facts.FactsError as error:
             show_error("error", error)
             return 2
-        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
+        run_seconds = read_weights()
+        found = line_breaks + imports_problems(SRC, files) + outside + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)
         return 1 if found else 0
     if len(argv) == 2 and argv[1] == "imports":
         sys.stdout.write(imports_text(test_files()))
+        return 0
+    if len(argv) >= 3 and argv[1] == "time":
+        files = test_files()
+        seconds: dict[str, float] = {}
+        for binary in argv[2:]:
+            try:
+                seconds.update(time_binary(binary))
+            except (OSError, RuntimeError) as error:
+                show_error("error", error)
+                return 1
+        WEIGHTS.write_text(weights_text(group_seconds(seconds, files)), encoding="utf-8")
         return 0
     print(__doc__, file=sys.stderr)
     return 2

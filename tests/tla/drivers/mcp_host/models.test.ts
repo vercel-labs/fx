@@ -55,7 +55,8 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   // fix: the owner's nap read the count of retired runtimes again after drain held a start for it.
   // SharedServers' repair witness is two builds on one profile, each with its own owner.
   expect(count("finding", "FINDING")).toBe(expected(18, SIGNIN.findings));
-  expect(count("repair", "PASS")).toBe(expected(3, SIGNIN.repairs));
+  // ConfigEdit's is the running terminal app's reload of a changed config (ConfigEdit.reload.cfg).
+  expect(count("repair", "PASS")).toBe(expected(4, SIGNIN.repairs));
 }, 1_800_000);
 
 const controls: { name: string; module: string; constants: Record<string, never> | Record<string, unknown>; good: TraceRecord[]; bad: TraceRecord[]; badAt: number }[] = [

@@ -25,8 +25,13 @@
 # owed flag read as the queued fact (#4665), a second reset for a queued one
 # (before #4694), the settle's read keeping the paint (mutant-settle-keeps-cut,
 # in design-c), and no replay for the read that recovers from an unreadable
-# size at fx's own size (mutant-recovery-skips-replay). SIM_RUNS sets the
-# random runs (default 20000).
+# size at fx's own size (mutant-recovery-skips-replay). design-c-resume and
+# design-c-resume-burst add Ctrl+Z, after which fx reads a size that changed
+# while it was stopped, with no signal, and must pass; the code before
+# FXC-3729 kept the dimensions flag as it was, so it committed a frame at a
+# size it read as one it cannot draw (mutant-resume-paints-at-bad) and held
+# frames for good at a size that fits again (mutant-resume-stays-held).
+# SIM_RUNS sets the random runs (default 20000).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -55,6 +60,10 @@ ResizeLifecycle mutant-two-flags NoLightOverReset
 ResizeLifecycle mutant-double-reset OneReset
 ResizeLifecycle mutant-settle-keeps-cut CutValid
 ResizeLifecycle mutant-recovery-skips-replay temporal
+ResizeLifecycle design-c-resume -
+ResizeLifecycle design-c-resume-burst -
+ResizeLifecycle mutant-resume-paints-at-bad NoFrameAtBad
+ResizeLifecycle mutant-resume-stays-held NoStuck
 ResizeLifecycle simulate-ideal simulate $sim
 ResizeLifecycle simulate-nonideal simulate $sim
 END

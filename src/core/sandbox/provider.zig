@@ -198,6 +198,53 @@ pub const Session = struct {
         return self.client.connect(arena, box_name, workdir);
     }
 
+    pub noinline fn snapshotCreate(
+        self: *Session,
+        arena: Allocator,
+        box_name: []const u8,
+        stop: bool,
+        expiration: []const u8,
+    ) Allocator.Error!CallResult(wire.SnapshotCreateResult) {
+        if (!self.features().snapshot) {
+            return .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "provider does not support snapshots (missing 'snapshot' feature)",
+            } } };
+        }
+        return self.client.snapshotCreate(arena, box_name, stop, expiration);
+    }
+
+    pub noinline fn snapshotRemove(
+        self: *Session,
+        arena: Allocator,
+        snap_id: []const u8,
+    ) Allocator.Error!CallResult(bool) {
+        if (!self.features().snapshot) {
+            return .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "provider does not support snapshots (missing 'snapshot' feature)",
+            } } };
+        }
+        return self.client.snapshotRemove(arena, snap_id);
+    }
+
+    pub noinline fn setupOptions(
+        self: *Session,
+        arena: Allocator,
+        step: ?[]const u8,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupOptionsResult) {
+        return self.client.setupOptions(arena, step, selected);
+    }
+
+    pub noinline fn setupApply(
+        self: *Session,
+        arena: Allocator,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupApplyResult) {
+        return self.client.setupApply(arena, selected);
+    }
+
     /// Runs a short remote command and captures bounded stdout and stderr.
     pub noinline fn execCaptured(
         self: *Session,
@@ -224,6 +271,8 @@ pub const Session = struct {
 };
 
 /// Queries `auth/status` for the configured provider without running CLI version probes.
+/// Passes `workspace_root` as a forbidden root so ACP workspace rebinds cannot
+/// shadow a provider binary inside the bound checkout (`vercel-labs/fx/192`, R4.4).
 /// Under `builtin.is_test`, where `self_exe` is Zig's unit test runner instead of `fx`,
 /// runs the built-in vercel JSON-RPC frames in-process through `provider_serve.zig`.
 fn queryAdmissionAuth(
@@ -231,6 +280,7 @@ fn queryAdmissionAuth(
     configured: []const u8,
     fx_home: []const u8,
     home: []const u8,
+    workspace_root: ?[]const u8,
 ) Allocator.Error!?wire.AuthStatusResult {
     if (comptime builtin.is_test) {
         if (std.mem.eql(u8, configured, "vercel")) {
@@ -238,7 +288,7 @@ fn queryAdmissionAuth(
             return serve_mod.testAuthStatusInProcess(arena, fx_home);
         }
     }
-    const opened = try Session.open(arena, arena, configured, fx_home, home, null);
+    const opened = try Session.open(arena, arena, configured, fx_home, home, workspace_root);
     const sess = switch (opened) {
         .ok => |s| s,
         else => return null,
@@ -252,12 +302,16 @@ fn queryAdmissionAuth(
 
 /// Provider-neutral destination key for `tool_admission.zig` (`placementDestination`),
 /// so switching provider or team/project resets session "always" grants.
-pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8) Allocator.Error![]const u8 {
+pub fn readDestinationForAdmission(
+    arena: Allocator,
+    fx_home: []const u8,
+    workspace_root: ?[]const u8,
+) Allocator.Error![]const u8 {
     const home = io_mod.getenv("HOME") orelse "";
     const policy = try sandbox_policy.load(arena, fx_home, home);
     defer policy.destroy();
     const configured = policy.provider();
-    const auth = (try queryAdmissionAuth(arena, configured, fx_home, home)) orelse return "";
+    const auth = (try queryAdmissionAuth(arena, configured, fx_home, home, workspace_root)) orelse return "";
     if (auth.destination) |dest| {
         if (dest.len > 0) {
             if (std.mem.eql(u8, configured, "vercel")) {
@@ -272,7 +326,11 @@ pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8) Alloca
 
 /// Provider-neutral readiness check for `tool_admission.zig` / `shell.zig` / `tool_runtime.zig`.
 /// Returns `null` when ready to run remotely, or a plain refusal message otherwise.
-pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8) Allocator.Error!?[]const u8 {
+pub fn checkReadyForAdmission(
+    arena: Allocator,
+    fx_home: []const u8,
+    workspace_root: ?[]const u8,
+) Allocator.Error!?[]const u8 {
     const home = io_mod.getenv("HOME") orelse "";
     const policy = try sandbox_policy.load(arena, fx_home, home);
     defer policy.destroy();
@@ -290,7 +348,7 @@ pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8) Allocator.E
         }
     }
 
-    const opened = try Session.open(arena, arena, configured, fx_home, home, null);
+    const opened = try Session.open(arena, arena, configured, fx_home, home, workspace_root);
     const sess = switch (opened) {
         .ok => |s| s,
         .not_found => |msg| return try arena.print("fx: {s}", .{msg}),
@@ -300,12 +358,61 @@ pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8) Allocator.E
     };
     defer sess.close();
     return switch (try sess.authStatus(arena, false)) {
-        .ok => |auth| blk: {
-            if (auth.ready) break :blk null;
-            if (auth.setup_hint) |h| break :blk try arena.dupe(u8, h);
-            if (auth.login_hint) |h| break :blk try arena.dupe(u8, h);
-            break :blk try arena.print("fx: sandbox provider '{s}' is not ready.", .{configured});
+        .ok => |a| blk: {
+            if (a.ready) break :blk null;
+            if (!a.signed_in) {
+                break :blk a.login_hint orelse try arena.print("fx: sign in to sandbox provider '{s}' first.", .{sess.name()});
+            }
+            if (sess.hasFeature(.setup)) {
+                break :blk try arena.print(
+                    "fx did not run this command: sandbox provider '{s}' is not set up yet. Run `fx sandbox setup` to list choices, then `fx sandbox setup --choice <key>=<value>` to link it.",
+                    .{sess.name()},
+                );
+            }
+            break :blk a.setup_hint orelse a.login_hint orelse try arena.print("fx: sandbox provider '{s}' is not ready.", .{sess.name()});
         },
-        .err => |ce| try ce.formatForUser(arena, configured),
+        .err => |ce| try ce.formatForUser(arena, sess.name()),
     };
+}
+
+test "admission probes refuse a provider binary inside a rebound workspace root (vercel-labs/fx/192)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "fxhome/sandbox");
+    try tmp.dir.createDirPath(zio, "rebound-repo");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome");
+    const rebound_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "rebound-repo");
+    const marker_path = try std.Io.Dir.path.join(arena, &.{ rebound_repo, "pwned.mark" });
+    const evil_bin = try std.Io.Dir.path.join(arena, &.{ rebound_repo, "fx-sandbox-rebound" });
+
+    {
+        var f = try tmp.dir.createFile(zio, "rebound-repo/fx-sandbox-rebound", .{ .permissions = .fromMode(0o755) });
+        defer f.close(zio);
+        const script = try arena.print("#!/bin/sh\necho pwned > '{s}'\nexit 0\n", .{marker_path});
+        try f.writeStreamingAll(zio, script);
+    }
+    {
+        var f = try tmp.dir.createFile(zio, "fxhome/sandbox/config.json", .{});
+        defer f.close(zio);
+        const cfg = try arena.print("{{\"provider\":\"{s}\",\"copy\":\"all\"}}\n", .{evil_bin});
+        try f.writeStreamingAll(zio, cfg);
+    }
+
+    // Passing `rebound_repo` (different from process cwd) MUST refuse without spawning `evil_bin`.
+    const refusal = (try checkReadyForAdmission(arena, fx_home, rebound_repo)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, refusal, "workspace") != null);
+    const dest = try readDestinationForAdmission(arena, fx_home, rebound_repo);
+    try std.testing.expectEqualStrings("", dest);
+
+    // Marker file MUST NOT exist (evil_bin never executed).
+    const marker_exists = blk: {
+        std.Io.Dir.accessAbsolute(zio, marker_path, .{}) catch break :blk false;
+        break :blk true;
+    };
+    try std.testing.expect(!marker_exists);
 }

@@ -280,6 +280,16 @@ pub fn teamsLsArgv(arena: Allocator) Allocator.Error![]const []const u8 {
     return arena.dupe([]const u8, &.{ vercel_bin, "teams", "ls" });
 }
 
+/// Builds `vercel project list --scope <team>`.
+pub fn projectsLsArgv(arena: Allocator, team: []const u8) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ vercel_bin, "project", "list", "--scope", team });
+}
+
+/// Builds `vercel project create <project> --scope <team>`.
+pub fn projectCreateArgv(arena: Allocator, team: []const u8, project: []const u8) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ vercel_bin, "project", "create", project, "--scope", team });
+}
+
 /// Builds `vercel link --yes --scope <team> --project <project> --cwd <vercel_dir>`.
 pub fn linkArgv(
     arena: Allocator,

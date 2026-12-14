@@ -63,6 +63,8 @@ type Faults = {
   oversized_init?: boolean;
   no_shell?: boolean;
   no_snapshot?: boolean;
+  snapshot_create_fail?: boolean;
+  snapshot_remove_fail?: boolean;
   no_extend?: boolean;
   no_setup?: boolean;
   not_signed_in?: boolean;
@@ -265,14 +267,25 @@ function runServer(): void {
     switch (method) {
       case "auth/status": {
         const signedIn = !faults.not_signed_in;
-        const ready = signedIn && !faults.not_ready;
+        const linkedPath = join(stateRoot!, "linked.json");
+        let linked: { team?: string; project?: string; destination?: string } | null = null;
+        if (existsSync(linkedPath)) {
+          try {
+            linked = JSON.parse(readFileSync(linkedPath, "utf8")) as {
+              team?: string;
+              project?: string;
+              destination?: string;
+            };
+          } catch {}
+        }
+        const ready = signedIn && (!faults.not_ready || linked !== null);
         sendResult(id, {
           signedIn,
           ready,
           account: signedIn ? "example-user" : null,
-          destination: ready ? (faults.destination ?? "team_example_1/prj_example_1") : null,
-          team: ready ? "team_example_1" : null,
-          project: ready ? "fx-sandbox" : null,
+          destination: ready ? (linked?.destination ?? faults.destination ?? "team_example_1/prj_example_1") : null,
+          team: ready ? (linked?.team ?? "team_example_1") : null,
+          project: ready ? (linked?.project ?? "fx-sandbox") : null,
           version: "1.0.0-fake",
           loginHint: signedIn ? null : `Sign in to ${providerName} first.`,
           setupHint: ready ? null : `Configure ${providerName} team and project first.`,
@@ -511,10 +524,28 @@ function runServer(): void {
 
       case "sandbox/remove": {
         const names = Array.isArray(params.names) ? params.names.map(String) : [];
+        const deleteOrphanSnapshots = params.deleteOrphanSnapshots === true;
         const removed: string[] = [];
         const failed: Array<{ name: string; message: string }> = [];
         for (const name of names) {
           const dir = boxDir(name);
+          if (deleteOrphanSnapshots) {
+            const snapsRoot = join(stateRoot!, "snapshots");
+            if (existsSync(snapsRoot)) {
+              for (const sid of readdirSync(snapsRoot)) {
+                const sMetaPath = join(snapsRoot, sid, "meta.json");
+                if (!existsSync(sMetaPath)) continue;
+                try {
+                  const sm = JSON.parse(readFileSync(sMetaPath, "utf8")) as Record<string, unknown>;
+                  if (sm.sourceBox === name) {
+                    rmSync(join(snapsRoot, sid), { recursive: true, force: true });
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
           if (existsSync(dir)) {
             rmSync(dir, { recursive: true, force: true });
           }
@@ -549,6 +580,10 @@ function runServer(): void {
           sendError(id, -32003, "snapshot not supported");
           return;
         }
+        if (faults.snapshot_create_fail) {
+          sendError(id, -32014, "simulated snapshot create failure");
+          return;
+        }
         const sandbox = String(params.sandbox ?? "");
         const meta = readBoxMeta(sandbox);
         if (!meta) {
@@ -559,11 +594,12 @@ function runServer(): void {
         const dst = join(snapDir(snapId), "fs");
         mkdirSync(dst, { recursive: true });
         cpSync(join(boxDir(sandbox), "fs"), dst, { recursive: true });
+        writeFileSync(join(snapDir(snapId), "meta.json"), JSON.stringify({ id: snapId, sourceBox: sandbox }));
         if (params.stop) {
           meta.status = "stopped";
           writeBoxMeta(sandbox, meta);
         }
-        sendResult(id, { snapshot: snapId, sizeBytes: 1024 });
+        sendResult(id, { snapshot: snapId, sizeBytes: 1610612736 });
         return;
       }
 
@@ -572,7 +608,15 @@ function runServer(): void {
           sendError(id, -32003, "snapshot not supported");
           return;
         }
+        if (faults.snapshot_remove_fail) {
+          sendError(id, -32014, "simulated snapshot remove failure");
+          return;
+        }
         const snapId = String(params.snapshot ?? "");
+        if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(snapId) || snapId.includes("..")) {
+          sendError(id, -32602, "invalid snapshot id");
+          return;
+        }
         if (snapId && existsSync(snapDir(snapId))) {
           rmSync(snapDir(snapId), { recursive: true, force: true });
         }
@@ -604,11 +648,35 @@ function runServer(): void {
           sendError(id, -32003, "setup not supported");
           return;
         }
+        const selected =
+          params.selected && typeof params.selected === "object"
+            ? (params.selected as Record<string, string>)
+            : {};
+        const step = typeof params.step === "string" ? params.step : "";
+        if (step === "team" || !selected.team) {
+          sendResult(id, {
+            done: false,
+            step: "team",
+            prompt: "Pick a team",
+            options: [
+              { id: "team_example_1", label: "Example Team", canCreate: false },
+              { id: "team_example_2", label: "Second Team", canCreate: false },
+            ],
+          });
+          return;
+        }
+        if (step === "project" || !selected.project) {
+          sendResult(id, {
+            done: false,
+            step: "project",
+            prompt: "Pick a project",
+            options: [{ id: "fx-sandbox", label: "fx-sandbox", canCreate: true }],
+          });
+          return;
+        }
         sendResult(id, {
-          done: false,
-          step: "team",
-          prompt: "Pick a team",
-          options: [{ id: "team_example_1", label: "Example Team", canCreate: false }],
+          done: true,
+          options: [],
         });
         return;
       }
@@ -618,9 +686,22 @@ function runServer(): void {
           sendError(id, -32003, "setup not supported");
           return;
         }
+        const selected =
+          params.selected && typeof params.selected === "object"
+            ? (params.selected as Record<string, string>)
+            : {};
+        const team = String(selected.team ?? "");
+        const project = String(selected.project ?? "");
+        if (!team || !project) {
+          sendError(id, -32602, "missing team or project in selected");
+          return;
+        }
+        const destination = `${team}/${project}`;
+        writeFileSync(join(stateRoot!, "linked.json"), JSON.stringify({ team, project, destination }));
         sendResult(id, {
-          destination: "team_example_1/prj_example_1",
-          summary: "team_example_1 / fx-sandbox",
+          ready: true,
+          destination,
+          summary: `Linked ${providerName} to ${destination}.`,
         });
         return;
       }

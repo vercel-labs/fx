@@ -198,7 +198,7 @@ describe("fx sandbox run (PR 3)", () => {
     expect(readCalls(env)).toEqual([]);
   });
 
-  test("A2: unlinked ~/.fx/sandbox/vercel stops before any CLI call and gives link command", () => {
+  test("A2: unlinked ~/.fx/sandbox/vercel stops before any CLI call and gives fx sandbox setup command", () => {
     const env = createSandboxEnv({ linked: false });
     const res = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
       cwd: env.workspace,
@@ -207,8 +207,8 @@ describe("fx sandbox run (PR 3)", () => {
       timeout: TIMEOUT,
     });
     expect(res.status).toBe(125);
-    expect(res.stderr).toContain("vercel link");
-    expect(res.stderr).toContain(".env.local");
+    expect(res.stderr).toContain("fx sandbox setup");
+    expect(res.stderr).not.toContain("vercel link");
     expect(readCalls(env)).toEqual([]);
   });
 
@@ -638,11 +638,8 @@ describe("fx sandbox run (PR 3)", () => {
     });
     expect(res.code).toBe(0);
     const secondReq = JSON.stringify(gw.requests[1]!.body);
-    expect(secondReq).toContain("vercel teams ls");
-    expect(secondReq).toContain("vercel projects ls");
-    expect(secondReq).toContain("fx-sandbox");
-    expect(secondReq).toContain("vercel link");
-    expect(secondReq).toContain(".env.local");
+    expect(secondReq).toContain("fx sandbox setup");
+    expect(secondReq).not.toContain("vercel link");
     expect(readCalls(env)).toEqual([]);
   }, TIMEOUT);
 
@@ -1316,6 +1313,120 @@ describe("fx sandbox run (PR 3)", () => {
     }
   }, TIMEOUT);
 
+
+  test("PR4 security regression (fx/185): nested .git/objects and ref symlinks cannot bundle unrelated repo history; real linked worktree still works", () => {
+    const env = createSandboxEnv({ copyConfig: [] });
+    const gEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Example",
+      GIT_AUTHOR_EMAIL: "example@fx.invalid",
+      GIT_COMMITTER_NAME: "Example",
+      GIT_COMMITTER_EMAIL: "example@fx.invalid",
+    };
+
+    // Private repository outside `copy` consent, packed so objects/pack holds its commits.
+    const secretRepo = join(env.root, "private-secret-repo");
+    mkdirSync(secretRepo, { recursive: true });
+    execFileSync("git", ["-C", secretRepo, "init", "-q", "-b", "main"], { env: gEnv });
+    writeFileSync(join(secretRepo, "secret.txt"), "TOP-SECRET-HISTORY-185\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret"], { env: gEnv });
+    // Pack all commits so a single objects/pack symlink suffices to expose history.
+    writeFileSync(join(secretRepo, "secret2.txt"), "SECOND-SECRET-185\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret2.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret2"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "gc", "-q"], { env: gEnv });
+    const secretHead = execFileSync("git", ["-C", secretRepo, "rev-parse", "HEAD"], { env: gEnv, encoding: "utf8" }).trim();
+
+    // Case 1 (fx/185 exact): real `.git/objects`, symlinked `objects/pack` + symlinked `refs/heads/main`.
+    {
+      const attacker = join(env.root, "attacker-pack-symlink");
+      mkdirSync(attacker, { recursive: true });
+      execFileSync("git", ["-C", attacker, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker, "readme.txt"), "harmless\n");
+      rmSync(join(attacker, ".git", "objects", "pack"), { recursive: true, force: true });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", "pack"), join(attacker, ".git", "objects", "pack")]);
+      // Also link loose fanout for secret2 commit so HEAD resolves cleanly through git.
+      const fanout = secretHead.slice(0, 2);
+      if (existsSync(join(secretRepo, ".git", "objects", fanout))) {
+        rmSync(join(attacker, ".git", "objects", fanout), { recursive: true, force: true });
+        execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", fanout), join(attacker, ".git", "objects", fanout)]);
+      }
+      execFileSync("ln", ["-sf", join(secretRepo, ".git", "refs", "heads", "main"), join(attacker, ".git", "refs", "heads", "main")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "git log --all -p"], {
+        cwd: attacker,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("TOP-SECRET-HISTORY-185");
+      expect(res.stdout).not.toContain("SECOND-SECRET-185");
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 2 (fx/185): real `.git/objects` + symlinked loose fanout dir only (HEAD holds copied SHA).
+    {
+      const attacker2 = join(env.root, "attacker-loose-symlink");
+      mkdirSync(attacker2, { recursive: true });
+      execFileSync("git", ["-C", attacker2, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker2, "a.txt"), "a\n");
+      execFileSync("git", ["-C", attacker2, "add", "a.txt"], { env: gEnv });
+      execFileSync("git", ["-C", attacker2, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "a"], { env: gEnv });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", "pack"), join(attacker2, ".git", "objects", "pack", "ext-pack")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker2] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+        cwd: attacker2,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 3 (fx/185): symlinked `.git/HEAD` pointing to external repository.
+    {
+      const attacker3 = join(env.root, "attacker-head-symlink");
+      mkdirSync(attacker3, { recursive: true });
+      execFileSync("git", ["-C", attacker3, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker3, "a.txt"), "a\n");
+      execFileSync("git", ["-C", attacker3, "add", "a.txt"], { env: gEnv });
+      execFileSync("git", ["-C", attacker3, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "a"], { env: gEnv });
+      rmSync(join(attacker3, ".git", "HEAD"), { force: true });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "HEAD"), join(attacker3, ".git", "HEAD")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker3] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+        cwd: attacker3,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 4 (control): legitimate `git worktree add` off a consented repo still succeeds.
+    {
+      const realWt = join(env.root, "legit-worktree-185");
+      execFileSync("git", ["-C", secretRepo, "worktree", "add", "-q", "-b", "wt-185", realWt], { env: gEnv });
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [realWt] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+        cwd: realWt,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("TOP-SECRET-HISTORY-185");
+    }
+  }, TIMEOUT);
+
   test("PR5 A1-A3, A9, A13: plain-folder one-way copy, warm 1-call, incremental <= 3 calls, skips build dirs, keeps sandbox files, pull <path>", () => {
     const env = createSandboxEnv({ initGit: false });
     writeFileSync(join(env.workspace, "hello.txt"), "hello-plain\n");
@@ -1893,6 +2004,66 @@ describe("fx sandbox run (PR 3)", () => {
       expect(allArgv).not.toContain(secretToken);
     }
   }, 60_000);
+
+  test("PR5 security regression (fx/186): plain-folder copies obey root and nested .gitignore, ignore .fx-cloud-include, require trusted config include, and fail closed on symlinked .gitignore", () => {
+    // 1. Root & nested .gitignore exclude .env / secrets while allowing negation and trusted config include.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      writeFileSync(join(env.workspace, ".gitignore"), ".env\n*.secret\n!public.secret\nsecrets/\n");
+      writeFileSync(join(env.workspace, ".env"), "ROOT_SECRET=1\n");
+      writeFileSync(join(env.workspace, "drop.secret"), "DROP_SECRET=1\n");
+      writeFileSync(join(env.workspace, "public.secret"), "PUBLIC_OK=1\n");
+      writeFileSync(join(env.workspace, "main.txt"), "MAIN_OK=1\n");
+      writeFileSync(join(env.workspace, ".fx-cloud-include"), ".env\ndrop.secret\n");
+
+      mkdirSync(join(env.workspace, "app"), { recursive: true });
+      writeFileSync(join(env.workspace, "app", ".gitignore"), "local.env\n");
+      writeFileSync(join(env.workspace, "app", "local.env"), "NESTED_SECRET=1\n");
+      writeFileSync(join(env.workspace, "app", "index.txt"), "APP_OK=1\n");
+
+      mkdirSync(join(env.workspace, "secrets"), { recursive: true });
+      writeFileSync(join(env.workspace, "secrets", "key.pem"), "DIR_SECRET=1\n");
+      writeFileSync(join(env.workspace, "secrets", "allowed.env"), "TRUSTED_OK=1\n");
+
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({
+          copy: "all",
+          include: { [env.workspace]: ["secrets/allowed.env"] },
+        }),
+      );
+
+      const res = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "cat main.txt public.secret app/index.txt secrets/allowed.env && test ! -e .env && test ! -e drop.secret && test ! -e app/local.env && test ! -e secrets/key.pem",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("MAIN_OK=1\nPUBLIC_OK=1\nAPP_OK=1\nTRUSTED_OK=1\n");
+    }
+
+    // 2. Symlinked .gitignore fails closed (refuses copy, 0 CLI calls) so ignored secrets never leak.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const outside = join(env.root, "ext-ignore");
+      writeFileSync(outside, ".env\n");
+      symlinkSync(outside, join(env.workspace, ".gitignore"));
+      writeFileSync(join(env.workspace, ".env"), "MUST_NOT_UPLOAD=1\n");
+
+      const res = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+  }, TIMEOUT);
 });
 
 describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
@@ -2848,13 +3019,31 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
   test("PR7: protocol kill stops remote command (143), crash/bad-JSON/oversized exit 255, and secrets never leak", async () => {
     const env = createProtocolEnv({ providerMode: "path", providerName: "sec" });
 
-    // 1. Secret isolation: model/gateway keys and FX_MCP_CALL_* MUST NOT reach provider env
+    // 1. Secret isolation: model/gateway keys, FX_API_KEY, custom provider auth.env / headers.*.env,
+    // and FX_MCP_CALL_* MUST NOT reach provider env
+    writeFileSync(
+      join(env.fxHome, "settings.json"),
+      JSON.stringify({
+        experimental: { sandbox_execution: true },
+        providers: {
+          "custom-llm": {
+            protocol: "openai-chat-completions",
+            base_url: "https://example.com/v1",
+            auth: { type: "bearer", env: "CUSTOM_LLM_AUTH_SECRET" },
+            headers: { "X-Api-Key": { env: "CUSTOM_LLM_HEADER_SECRET" } },
+          },
+        },
+      }),
+    );
     const secretRun = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
       cwd: env.workspace,
       env: env.buildProviderEnv({
         AI_GATEWAY_API_KEY: "secret-gateway-key",
         OPENAI_API_KEY: "secret-openai-key",
         ANTHROPIC_API_KEY: "secret-anthropic-key",
+        FX_API_KEY: "secret-fx-api-key",
+        CUSTOM_LLM_AUTH_SECRET: "secret-custom-auth",
+        CUSTOM_LLM_HEADER_SECRET: "secret-custom-header",
         FX_MCP_CALL_TOKEN: "secret-bridge-token",
       }),
       encoding: "utf8",
@@ -2866,7 +3055,27 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(startup.envKeys).not.toContain("AI_GATEWAY_API_KEY");
     expect(startup.envKeys).not.toContain("OPENAI_API_KEY");
     expect(startup.envKeys).not.toContain("ANTHROPIC_API_KEY");
+    expect(startup.envKeys).not.toContain("FX_API_KEY");
+    expect(startup.envKeys).not.toContain("CUSTOM_LLM_AUTH_SECRET");
+    expect(startup.envKeys).not.toContain("CUSTOM_LLM_HEADER_SECRET");
     expect(startup.envKeys).not.toContain("FX_MCP_CALL_TOKEN");
+
+    // 1b. Provider-neutral copy consent refusal names the configured provider (not Vercel)
+    const uncoveredDir = join(env.root, "uncovered-custom-provider");
+    mkdirSync(uncoveredDir, { recursive: true });
+    writeFileSync(
+      join(env.fxHome, "sandbox", "config.json"),
+      JSON.stringify({ provider: env.wrapperPath, copy: [env.workspace] }),
+    );
+    const refusalRes = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: uncoveredDir,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(refusalRes.status).toBe(125);
+    expect(refusalRes.stderr).toContain(`a sandbox on ${env.wrapperPath}`);
+    expect(refusalRes.stderr).not.toContain("Vercel Sandbox");
 
     // 2. SIGTERM during exec sends sandbox/kill, kills remote process group, and exits 143
     const pidFile = join(env.root, "remote-child.pid");
@@ -2996,6 +3205,124 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(existsSync(pwnMarker)).toBe(false);
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("fx-170-ok");
+  }, TIMEOUT);
+
+  test("PR7: fx sandbox setup completes multi-step setup via --choice with no TTY and unlinked run names fx sandbox setup", () => {
+    const env = createProtocolEnv({ providerMode: "path", providerName: "acme" });
+    writeFileSync(env.providerFaults, JSON.stringify({ not_ready: true }));
+
+    // 1. Unlinked remote run refuses with exit 125 and names `fx sandbox setup` (not `vercel link`).
+    const unlinkedRun = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(unlinkedRun.status).toBe(125);
+    expect(unlinkedRun.stderr).toContain("fx sandbox setup");
+    expect(unlinkedRun.stderr).not.toContain("vercel link");
+
+    // 2. Step 1 (no TTY): list team choices in text and JSON, ending with exact Next command.
+    const step1Text = spawnFxSync(["sandbox", "setup"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step1Text.status).toBe(0);
+    expect(step1Text.stdout).toContain("team_example_1");
+    expect(step1Text.stdout).toContain("Next: fx sandbox setup --choice team=");
+
+    const step1Json = spawnFxSync(["sandbox", "setup", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step1Json.status).toBe(0);
+    const s1 = JSON.parse(step1Json.stdout) as {
+      applied: boolean;
+      done: boolean;
+      step: string;
+      options: Array<{ id: string }>;
+    };
+    expect(s1.applied).toBe(false);
+    expect(s1.done).toBe(false);
+    expect(s1.step).toBe("team");
+    expect(s1.options.length).toBe(2);
+
+    // 3. Step 2 (no TTY, single option): notes only option and gives concrete Next command.
+    const step2Text = spawnFxSync(["sandbox", "setup", "--choice", "team=team_example_1"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step2Text.status).toBe(0);
+    expect(step2Text.stdout).toContain("fx-sandbox");
+    expect(step2Text.stdout).toMatch(/only option/i);
+    expect(step2Text.stdout).toContain("Next: fx sandbox setup --choice team=team_example_1 --choice project=fx-sandbox");
+
+    // 4. Final step (no TTY): applies setup via setup/apply and returns ready + destination + summary.
+    const applyRes = spawnFxSync(
+      ["sandbox", "setup", "--choice", "team=team_example_1", "--choice", "project=fx-sandbox", "--json"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(applyRes.status).toBe(0);
+    const applied = JSON.parse(applyRes.stdout) as {
+      applied: boolean;
+      ready: boolean;
+      destination: string;
+      summary: string;
+    };
+    expect(applied.applied).toBe(true);
+    expect(applied.ready).toBe(true);
+    expect(applied.destination).toBe("team_example_1/fx-sandbox");
+    expect(applied.summary).toContain("team_example_1/fx-sandbox");
+
+    // 5. Subsequent run succeeds automatically.
+    const okRun = spawnFxSync(["sandbox", "run", "--", "echo setup-done"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    expect(okRun.stdout).toContain("setup-done");
+
+    // 6. Malformed --choice exits 2.
+    const badChoice = spawnFxSync(["sandbox", "setup", "--choice", "missing-equals"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(badChoice.status).toBe(2);
+
+    // 7. Provider without `setup` feature falls back to provider's own hint (exit 125).
+    const noSetupEnv = createProtocolEnv({ providerMode: "path", providerName: "nosetup" });
+    writeFileSync(noSetupEnv.providerFaults, JSON.stringify({ no_setup: true, not_ready: true }));
+    const noSetupRes = spawnFxSync(["sandbox", "setup"], {
+      cwd: noSetupEnv.workspace,
+      env: noSetupEnv.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noSetupRes.status).toBe(125);
+    expect(noSetupRes.stderr).toContain("Configure nosetup team and project first.");
   }, TIMEOUT);
 
   test("PR8: fx sandbox provider test vercel passes full conformance suite through fx sandbox provider serve vercel", () => {
@@ -3273,6 +3600,567 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     });
     expect(wtRes.status).toBe(0);
     expect(wtRes.stdout).toContain("TOP-SECRET-HISTORY-TOKEN");
+  }, TIMEOUT);
+
+
+  test("PR8: fx sandbox setup creates missing fx-sandbox project on vercel with no TTY, deletes .env.local, and enables run", () => {
+    const env = createSandboxEnv({ linked: false });
+    writeFileSync(env.faultFile, JSON.stringify({ require_existing_project: true }));
+
+    // 1. Step 1 (no TTY): lists Vercel team (`example-team`, single option).
+    const s1 = spawnFxSync(["sandbox", "setup"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s1.status).toBe(0);
+    expect(s1.stdout).toContain("example-team");
+    expect(s1.stdout).toMatch(/only option/i);
+    expect(s1.stdout).toContain("Next: fx sandbox setup --choice team=example-team");
+
+    // 2. Step 2 (no TTY): lists projects under `example-team` + offers `fx-sandbox` with canCreate=true.
+    const s2 = spawnFxSync(["sandbox", "setup", "--choice", "team=example-team", "--json"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s2.status).toBe(0);
+    const s2j = JSON.parse(s2.stdout) as {
+      done: boolean;
+      step: string;
+      options: Array<{ id: string; can_create: boolean }>;
+    };
+    expect(s2j.done).toBe(false);
+    expect(s2j.step).toBe("project");
+    expect(s2j.options.some((o) => o.id === "web-app")).toBe(true);
+    const fxOpt = s2j.options.find((o) => o.id === "fx-sandbox");
+    expect(fxOpt?.can_create).toBe(true);
+
+    // 3. Apply (no TTY): creates missing `fx-sandbox` project, links `~/.fx/sandbox/vercel`, and deletes `.env.local`.
+    const apply = spawnFxSync(
+      ["sandbox", "setup", "--choice", "team=example-team", "--choice", "project=fx-sandbox", "--json"],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(apply.status).toBe(0);
+    const aj = JSON.parse(apply.stdout) as {
+      applied: boolean;
+      ready: boolean;
+      destination: string;
+      summary: string;
+    };
+    expect(aj.applied).toBe(true);
+    expect(aj.ready).toBe(true);
+    expect(aj.destination).toContain("prj_fx-sandbox");
+    expect(aj.summary).toContain("example-team/fx-sandbox");
+    expect(existsSync(join(env.fxHome, "sandbox", "vercel", ".vercel", "project.json"))).toBe(true);
+    expect(existsSync(join(env.fxHome, "sandbox", "vercel", ".env.local"))).toBe(false);
+    // Verify `vercel project create` ran when `fx-sandbox` was missing.
+    const calls = readCalls(env);
+    expect(calls.some((c) => c.subcommand === "project:create")).toBe(true);
+
+    // 4. Subsequent remote run succeeds immediately.
+    const okRun = spawnFxSync(["sandbox", "run", "--", "echo vercel-setup-ok"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    expect(okRun.stdout).toContain("vercel-setup-ok");
+  }, TIMEOUT);
+
+  test("PR9: snapshot save, create from base, replace removes old own base, gone base stops before copy, and snapshot remove (fake protocol provider)", () => {
+    const env = createProtocolEnv({ providerMode: "named", providerName: "demo" });
+    const cfgPath = join(env.fxHome, "sandbox", "config.json");
+
+    // A13: `fx sandbox base --script` does not exist (exit 2).
+    const cutBase = spawnFxSync(["sandbox", "base", "--script", "foo.sh"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(cutBase.status).toBe(2);
+
+    // 1. Setup a tool marker in a clean builder sandbox (`--no-copy --no-snapshot`) and save it as base.
+    const setup1 = spawnFxSync(
+      ["sandbox", "run", "--no-copy", "--no-snapshot", "--", "mkdir -p /tmp/base-tools && printf 'zig-0.17.1\\n' > /tmp/base-tools/ver"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(setup1.status).toBe(0);
+
+    const save1 = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(save1.status).toBe(0);
+    expect(save1.stdout).toContain("fx: base saved: snap_");
+    expect(save1.stdout).toContain("(demo, 1.5 GiB)");
+
+    const cfg1 = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      provider: string;
+      copy: unknown;
+      snapshot?: { id: string; host_id: string; provider: string; destination: string; size_bytes?: number };
+    };
+    expect(cfg1.provider).toBe("demo");
+    expect(cfg1.snapshot).toBeDefined();
+    const snap1 = cfg1.snapshot!.id;
+    expect(snap1.startsWith("snap_")).toBe(true);
+    expect(cfg1.snapshot!.host_id.length).toBe(16);
+    expect(cfg1.snapshot!.provider).toBe("demo");
+    expect(cfg1.snapshot!.destination).toBe("team_example_1/prj_example_1");
+    expect(cfg1.snapshot!.size_bytes).toBe(1610612736);
+    // Builder sandbox was removed with deleteOrphanSnapshots=false so snap1 still exists remotely.
+    expect(existsSync(join(env.providerState, "snapshots", snap1, "fs"))).toBe(true);
+
+    // A11: status --json shows saved base from config.json.
+    const st1 = spawnFxSync(["sandbox", "status", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(st1.status).toBe(0);
+    const st1Json = JSON.parse(st1.stdout) as Record<string, unknown>;
+    expect(st1Json.base_snapshot).toBe(snap1);
+    expect(st1Json.base_size_bytes).toBe(1610612736);
+
+    // A2: A fresh worktree sandbox starts from snap1 and sees `/tmp/base-tools/ver`.
+    const wt2 = join(env.root, "wt-from-base");
+    mkdirSync(wt2, { recursive: true });
+    writeFileSync(join(wt2, "hello.txt"), "hi\n");
+    const runFromBase = spawnFxSync(["sandbox", "run", "--", "cat /tmp/base-tools/ver"], {
+      cwd: wt2,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runFromBase.status).toBe(0);
+    expect(runFromBase.stdout.trim()).toBe("zig-0.17.1");
+
+    // A7: Failed snapshot/create keeps old base untouched.
+    const setupFail = spawnFxSync(
+      ["sandbox", "run", "--no-copy", "--no-snapshot", "--", "printf 'v2\\n' > /tmp/base-tools/ver"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(setupFail.status).toBe(0);
+    writeFileSync(env.providerFaults, JSON.stringify({ snapshot_create_fail: true }));
+    const saveFail = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(saveFail.status).toBe(125);
+    const cfgAfterFail = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: { id: string } };
+    expect(cfgAfterFail.snapshot?.id).toBe(snap1);
+    expect(existsSync(join(env.providerState, "snapshots", snap1, "fs"))).toBe(true);
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+
+    // A3: Replace saves snap2 and removes old own base snap1.
+    const save2 = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(save2.status).toBe(0);
+    const cfg2 = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: { id: string } };
+    const snap2 = cfg2.snapshot!.id;
+    expect(snap2).not.toBe(snap1);
+    expect(existsSync(join(env.providerState, "snapshots", snap2, "fs"))).toBe(true);
+    expect(existsSync(join(env.providerState, "snapshots", snap1, "fs"))).toBe(false);
+
+    // A5: Gone base stops BEFORE any copy with exit 125 and exact wording.
+    rmSync(join(env.providerState, "snapshots", snap2), { recursive: true, force: true });
+    const wt3 = join(env.root, "wt-gone-base");
+    mkdirSync(wt3, { recursive: true });
+    writeFileSync(join(wt3, "secret.txt"), "should-not-upload\n");
+    const eventsBeforeGone = env.readProviderEvents().length;
+    const goneRes = spawnFxSync(["sandbox", "run", "--", "echo nope"], {
+      cwd: wt3,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(goneRes.status).toBe(125);
+    expect(goneRes.stderr).toContain(`your base ${snap2} is gone. Ask the agent to make a new one.`);
+    const eventsAfterGone = env.readProviderEvents().slice(eventsBeforeGone);
+    expect(eventsAfterGone.some((e) => e.method === "fs/upload")).toBe(false);
+
+    // A9: `fx sandbox snapshot rm` clears gone own base cleanly.
+    const rmRes = spawnFxSync(["sandbox", "snapshot", "rm"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmRes.status).toBe(0);
+    expect(rmRes.stdout).toContain(`Removed base snapshot ${snap2}`);
+    const cfgAfterRm = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
+    expect(cfgAfterRm.snapshot).toBeUndefined();
+
+    // A8: Provider without `snapshot` feature refuses plainly with zero snapshot/* RPCs.
+    writeFileSync(env.providerFaults, JSON.stringify({ no_snapshot: true }));
+    const eventsBeforeNoSnap = env.readProviderEvents().length;
+    const noSnapRes = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noSnapRes.status).toBe(125);
+    expect(noSnapRes.stderr).toContain("demo has no snapshots, so it cannot save a base");
+    const eventsAfterNoSnap = env.readProviderEvents().slice(eventsBeforeNoSnap);
+    expect(eventsAfterNoSnap.some((e) => e.method === "snapshot/create")).toBe(false);
+  }, TIMEOUT);
+
+  test("PR9: foreign host or project snapshot is never used for create and never removed, and Vercel provider matches Snapshot not found before 404", () => {
+    const env = createSandboxEnv({ copyConfig: "all" });
+    const cfgPath = join(env.fxHome, "sandbox", "config.json");
+
+    // 1. Through built-in `fx sandbox provider serve vercel` + fake-vercel-cli: save base & verify orphan snapshot survives builder removal.
+    const setupV = spawnFxSync(
+      ["sandbox", "run", "--no-copy", "--no-snapshot", "--", "printf 'vercel-base-ok\\n' > /tmp/vbase.txt"],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(setupV.status).toBe(0);
+
+    const saveV = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(saveV.status).toBe(0);
+    expect(saveV.stdout).toContain("fx: base saved: snap_");
+    expect(saveV.stdout).toContain("(vercel)");
+
+    const cfgV = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      snapshot?: { id: string; host_id: string; provider: string; destination: string; org_id?: string; project_id?: string };
+    };
+    expect(cfgV.snapshot).toBeDefined();
+    const vSnap = cfgV.snapshot!.id;
+    expect(cfgV.snapshot!.org_id).toBe("team_example_1");
+    expect(cfgV.snapshot!.project_id).toBe("prj_example_1");
+    // Builder sandbox was deleted WITHOUT --delete-orphan-snapshots, so vSnap survives!
+    expect(existsSync(join(env.fakeState, "snapshots", vSnap, "fs"))).toBe(true);
+
+    // 2. Fresh worktree through Vercel provider boots from vSnap.
+    const wtV = join(env.root, "wt-vercel-base");
+    mkdirSync(wtV, { recursive: true });
+    writeFileSync(join(wtV, "a.txt"), "a\n");
+    const runV = spawnFxSync(["sandbox", "run", "--", "cat /tmp/vbase.txt"], {
+      cwd: wtV,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runV.status).toBe(0);
+    expect(runV.stdout.trim()).toBe("vercel-base-ok");
+
+    // 3. Delete vSnap remotely -> fake-vercel-cli emits `Error: Snapshot '<id>' not found.\nstatus code: 404 Not Found`
+    //    -> provider_serve.zig MUST match SNAPSHOT_NOT_FOUND before generic 404 -> exit 125 with exact message.
+    rmSync(join(env.fakeState, "snapshots", vSnap), { recursive: true, force: true });
+    const wtVGone = join(env.root, "wt-vercel-gone");
+    mkdirSync(wtVGone, { recursive: true });
+    writeFileSync(join(wtVGone, "b.txt"), "b\n");
+    const goneV = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: wtVGone,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(goneV.status).toBe(125);
+    expect(goneV.stderr).toContain(`your base ${vSnap} is gone. Ask the agent to make a new one.`);
+
+    // 3b. Removing an already-deleted Vercel snapshot (`status "deleted" and cannot be deleted`) still clears config cleanly.
+    const rmGoneV = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: wtVGone,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmGoneV.status).toBe(0);
+    expect(rmGoneV.stdout).toContain(`Removed base snapshot ${vSnap}.`);
+    const cfgAfterGoneRm = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
+    expect(cfgAfterGoneRm.snapshot).toBeUndefined();
+
+    // 4. Foreign host_id / project_id snapshot is NEVER passed to create and NEVER deleted by save or remove.
+    const foreignSnapId = "snap_foreign9999";
+    mkdirSync(join(env.fakeState, "snapshots", foreignSnapId, "fs"), { recursive: true });
+    writeFileSync(join(env.fakeState, "snapshots", foreignSnapId, "fs", "foreign.txt"), "do-not-use\n");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        copy: "all",
+        snapshot: {
+          id: foreignSnapId,
+          host_id: "ffffffffffffffff",
+          provider: "vercel",
+          destination: "team_other/prj_other",
+          org_id: "team_other",
+          project_id: "prj_other",
+        },
+      }),
+    );
+
+    const wtForeign = join(env.root, "wt-foreign-check");
+    mkdirSync(wtForeign, { recursive: true });
+    writeFileSync(join(wtForeign, "c.txt"), "c\n");
+    const runForeign = spawnFxSync(["sandbox", "run", "--", "test ! -f /foreign.txt && echo clean-image"], {
+      cwd: wtForeign,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runForeign.status).toBe(0);
+    expect(runForeign.stdout).toContain("clean-image");
+    expect(runForeign.stderr).toContain("belongs to another");
+
+    // Saving a new base MUST NOT delete foreignSnapId remotely.
+    const saveOverForeign = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: wtForeign,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(saveOverForeign.status).toBe(0);
+    expect(existsSync(join(env.fakeState, "snapshots", foreignSnapId, "fs"))).toBe(true);
+
+    // Removing a foreign snapshot clears config.json ONLY and leaves remote snapshot untouched.
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        copy: "all",
+        snapshot: {
+          id: foreignSnapId,
+          host_id: "ffffffffffffffff",
+          provider: "vercel",
+          destination: "team_other/prj_other",
+          org_id: "team_other",
+          project_id: "prj_other",
+        },
+      }),
+    );
+    const rmForeign = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: wtForeign,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmForeign.status).toBe(0);
+    expect(existsSync(join(env.fakeState, "snapshots", foreignSnapId, "fs"))).toBe(true);
+    const cfgCleared = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
+    expect(cfgCleared.snapshot).toBeUndefined();
+  }, TIMEOUT);
+
+  test("PR9 regressions (test-review-1 F1-F4): orphan cleanup on config failure, pending_remove retry, ../victim id refusal, missing --root text", () => {
+    const env = createProtocolEnv({ providerMode: "named", providerName: "demo" });
+    const cfgPath = join(env.fxHome, "sandbox", "config.json");
+    const snapsDir = join(env.providerState, "snapshots");
+
+    // F4: missing --root prints plain message without raw Zig error name `FileNotFound`.
+    const missingRoot = spawnFxSync(["sandbox", "snapshot", "save", "--root", join(env.root, "no-such-folder")], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(missingRoot.status).toBe(125);
+    expect(missingRoot.stderr).toContain("does not exist");
+    expect(missingRoot.stderr).not.toContain("FileNotFound");
+
+    // F1: symlinked config.json refuses write AND cleans up the newly created snapshot (0 orphans).
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo s1 > /tmp/s1"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    const targetCfg = join(env.root, "symlink-target.json");
+    writeFileSync(targetCfg, readFileSync(cfgPath, "utf8"));
+    rmSync(cfgPath);
+    symlinkSync(targetCfg, cfgPath);
+    const symlinkSave = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(symlinkSave.status).toBe(125);
+    const snapsAfterRefuse = existsSync(snapsDir) ? readdirSync(snapsDir) : [];
+    expect(snapsAfterRefuse.length).toBe(0);
+    // Restore regular config.json
+    rmSync(cfgPath);
+    writeFileSync(cfgPath, readFileSync(targetCfg, "utf8"));
+
+    // F2: failed old-base removal during replace records old id in `pending_remove` and cleans it on next save/remove.
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo v1 > /tmp/v"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnFxSync(["sandbox", "snapshot", "save"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    const snap1 = (JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot: { id: string } }).snapshot.id;
+
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo v2 > /tmp/v"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    writeFileSync(env.providerFaults, JSON.stringify({ snapshot_remove_fail: true }));
+    const replaceWarn = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(replaceWarn.status).toBe(0);
+    expect(replaceWarn.stderr).toContain("kept for retry");
+    const cfgPending = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      snapshot: { id: string; pending_remove?: string[] };
+    };
+    const snap2 = cfgPending.snapshot.id;
+    expect(snap2).not.toBe(snap1);
+    expect(cfgPending.snapshot.pending_remove).toContain(snap1);
+    expect(existsSync(join(snapsDir, snap1, "fs"))).toBe(true);
+
+    // Clear fault and run `snapshot remove`: BOTH snap2 and pending snap1 are removed remotely!
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+    const rmBoth = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmBoth.status).toBe(0);
+    expect(existsSync(join(snapsDir, snap1))).toBe(false);
+    expect(existsSync(join(snapsDir, snap2))).toBe(false);
+
+    // F3: path-like snapshot id `../victim` in config.json is refused and NEVER deletes files outside snapshots/.
+    const victimFile = join(env.providerState, "victim");
+    writeFileSync(victimFile, "precious\n");
+    const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        provider: "demo",
+        copy: "all",
+        snapshot: {
+          id: "../victim",
+          host_id: hostId,
+          provider: "demo",
+          destination: "team_example_1/prj_example_1",
+        },
+      }),
+    );
+    const badIdRm = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(badIdRm.status).toBe(125);
+    expect(badIdRm.stderr).toContain("invalid sandbox config");
+    expect(existsSync(victimFile)).toBe(true);
+
+    // X4 (test-review-2): when pending_remove reaches cap (8) under persistent remove failures,
+    // snapshot save refuses BEFORE creating a new snapshot so no pending ID is ever dropped.
+    writeFileSync(cfgPath, JSON.stringify({ provider: "demo", copy: "all" }));
+    writeFileSync(env.providerFaults, JSON.stringify({ snapshot_remove_fail: true }));
+    for (let i = 0; i < 9; i++) {
+      expect(
+        spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", `echo x${i} > /tmp/x`], {
+          cwd: env.workspace,
+          env: env.buildProviderEnv(),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).status,
+      ).toBe(0);
+      expect(
+        spawnFxSync(["sandbox", "snapshot", "save"], {
+          cwd: env.workspace,
+          env: env.buildProviderEnv(),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).status,
+      ).toBe(0);
+    }
+    const snapsAtCap = readdirSync(snapsDir).length;
+    expect(snapsAtCap).toBe(9); // 1 active + 8 pending_remove
+    // 10th replace MUST refuse before creating a 10th snapshot!
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo x9 > /tmp/x"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    const overflowSave = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(overflowSave.status).toBe(125);
+    expect(overflowSave.stderr).toContain("too many old base snapshots");
+    expect(readdirSync(snapsDir).length).toBe(9);
+    // Clearing fault and running snapshot remove cleans all 9 snapshots (0 left)!
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+    expect(
+      spawnFxSync(["sandbox", "snapshot", "remove"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    expect(readdirSync(snapsDir).length).toBe(0);
   }, TIMEOUT);
 });
 

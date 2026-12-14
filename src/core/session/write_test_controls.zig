@@ -7,8 +7,9 @@
 //! writes took the due records, and when to let them go
 //! (`tests/e2e/gateway-stream-lifecycle.test.ts`, "a compaction commit while
 //! a subagent finishes lists each record once";
-//! `tests/tla/drivers/session/write.test.ts`). The cancel mark has two more
-//! (`noteCancelMarkSynced`, `cancelMarkDeferred`), and a failed tool-call
+//! `tests/tla/drivers/session/write.test.ts`). The cancel mark has three
+//! more (`noteCancelMarkSynced`, `cancelMarkDeferred`, and `holdCancelScan`
+//! for inline tests), and a failed tool-call
 //! write one (`toolCallsWriteFails`). Only tests set the
 //! controls, so the libfx artifacts leave them out.
 const std = @import("std");
@@ -28,6 +29,17 @@ pub var test_hold: if (builtin.is_test) ?*const fn (count: usize) void else void
 /// Test builds only: an inline test sets it to inspect every batch sent by
 /// `Session.write`. `events_ptr` points to `len` `sm.Event` values when `len > 0`.
 pub var test_write_sink: if (builtin.is_test) ?*const fn (events_ptr: ?*const anyopaque, len: usize) void else void = if (builtin.is_test) null else {};
+
+/// Test builds only: an inline test sets it to hold the cancel marker's scan
+/// where it reached an open turn, before it writes that turn's mark.
+pub var test_cancel_scan_hold: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+
+/// Called by the cancel marker's scan for each open turn it reached, before
+/// it writes the turn's mark.
+pub fn holdCancelScan() void {
+    if (comptime !builtin.is_test) return;
+    if (test_cancel_scan_hold) |hold| hold();
+}
 
 /// Called by `Session.write` with the batch passed to the session manager.
 pub fn recordWriteBatch(events: anytype) void {

@@ -23,6 +23,11 @@ pub const Entry = scan_mod.Entry;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
 pub const default_skipped_names = scan_mod.default_skipped_names;
+pub const IgnorePatternList = ignore.PatternList;
+pub const IgnoreDecision = ignore.Decision;
+pub const DirectoryIgnore = sources_mod.DirectoryList;
+pub const loadDirectoryIgnore = sources_mod.loadDirectory;
+pub const decideIgnore = ignore.decide;
 /// The environment variables that locate git config. A saved listing is valid
 /// only under the values it was built with.
 pub const config_environment_names = git_config.environment_names;

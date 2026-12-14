@@ -149,10 +149,22 @@ pub const InstructionFiles = union(enum) {
     /// has no metadata here, so it is stamped by the bytes the host returns.
     /// Never 0; returns 0 when the file cannot be read.
     pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
+        return self.sourceStampChecked(alloc, path) catch 0;
+    }
+
+    pub const StampError = Allocator.Error || error{Unreadable};
+
+    /// `sourceStamp`, but 0 only when the file does not exist. A file fx
+    /// cannot stamp, such as a link loop or a host read that failed, is
+    /// `error.Unreadable`, so a caller does not take it for a deleted one.
+    pub fn sourceStampChecked(self: InstructionFiles, alloc: Allocator, path: []const u8) StampError!u64 {
         var hasher = std.hash.Wyhash.init(0);
         switch (self) {
             .filesystem => {
-                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch return 0;
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch |err| return switch (err) {
+                    error.FileNotFound, error.NotDir => 0,
+                    else => error.Unreadable,
+                };
                 const fields = [_]u64{
                     stat.size,
                     @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds))),
@@ -162,7 +174,11 @@ pub const InstructionFiles = union(enum) {
                 hasher.update(std.mem.sliceAsBytes(&fields));
             },
             .host => |host_files| {
-                const file = (host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch return 0) orelse return 0;
+                const read = host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Unreadable,
+                };
+                const file = read orelse return 0;
                 defer alloc.free(file.bytes);
                 hasher.update(std.mem.asBytes(&file.total_bytes));
                 hasher.update(file.bytes);
@@ -241,6 +257,14 @@ pub const InstructionFilter = struct {
     allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
 };
 
+/// Asks whether the permission policy lets fx read an instruction file
+/// outside the workspace, as it would judge a `read_file` of it with no
+/// prompt and no review. Without one, no file outside the workspace loads.
+pub const InstructionReadPolicy = struct {
+    context: *anyopaque,
+    allows: *const fn (context: *anyopaque, path: []const u8) bool,
+};
+
 /// The context of a session's instructions. It names no file a turn attaches,
 /// since those would change the instructions the provider cached: a turn's
 /// attachments reach the model as a note, through `LaterContextInput`
@@ -273,12 +297,81 @@ pub const LaterContextInput = struct {
     instruction_files: InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
+};
+
+/// The stamp (`InstructionFiles.sourceStamp`) of a rule file a selection
+/// delivered, taken before fx read it, so an edit made during the read still
+/// shows as a change later. A host file's stamp is a read of its own, so the
+/// gather keeps the text it sent instead, with stamp 0. Owns `path` and `text`.
+pub const RuleStamp = struct {
+    path: []u8,
+    stamp: u64,
+    text: ?[]u8 = null,
+};
+
+/// The copy of a rule file that a conversation holds. Borrowed.
+pub const HeldRule = struct {
+    path: []const u8,
+    /// The file's stamp when fx read the copy, or 0 when the file did not exist.
+    stamp: u64,
+    /// The text fx sent, or null when fx knows only the stamp.
+    text: ?[]const u8,
+};
+
+/// The rule files a turn checks against the copies the conversation holds.
+pub const RuleUpdateInput = struct {
+    workspace_root: []const u8,
+    held: []const HeldRule,
+    context_limits: context_limits.Values = .{},
+    /// Assigned by `Registry` from its composition when routed through it.
+    instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each changed file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
+    /// Asked before each changed folder file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
+};
+
+/// A rule file's text as fx read it now. Owns `path` and `text`.
+pub const RuleCopy = struct {
+    path: []u8,
+    stamp: u64,
+    text: []u8,
+};
+
+/// What a turn tells the model about changed rule files. The caller must call
+/// deinit with the allocator passed to the provider.
+pub const RuleUpdates = struct {
+    /// The notes for the turn's message, or null when no file changed.
+    content: ?[]u8 = null,
+    /// Each file `content` covers, with the stamp of the text it sends.
+    note_sources: []RuleStamp = &.{},
+    /// The copy the conversation holds from now on, for each file fx read.
+    copies: []RuleCopy = &.{},
+    /// Files that are gone; the conversation holds no copy of them now.
+    removed: [][]u8 = &.{},
+    notices: [][]u8 = &.{},
+
+    pub fn deinit(self: *RuleUpdates, alloc: Allocator) void {
+        if (self.content) |content| alloc.free(content);
+        freeRuleStamps(alloc, self.note_sources);
+        freeRuleCopies(alloc, self.copies);
+        freeOwnedStrings(alloc, self.removed);
+        freeOwnedStrings(alloc, self.notices);
+        self.* = .{};
+    }
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The
 /// caller must call deinit with the allocator passed to the provider.
 pub const ProviderContext = struct {
     content: ?[]u8 = null,
+    /// One stamp per delivered source, sorted by path.
+    rule_stamps: []RuleStamp = &.{},
+    /// The text and stamp of each file a later selection delivered, which
+    /// becomes the model's copy of it.
+    delivered_rules: []RuleCopy = &.{},
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
@@ -294,6 +387,8 @@ pub const ProviderContext = struct {
         if (self.reminders) |reminders| {
             if (reminders.len > 0) alloc.free(reminders);
         }
+        freeRuleStamps(alloc, self.rule_stamps);
+        freeRuleCopies(alloc, self.delivered_rules);
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
@@ -310,6 +405,8 @@ pub const ProviderContext = struct {
 /// deinit with the allocator passed to gatherDefaultSnapshot or dupe.
 pub const GatheredContextSnapshot = struct {
     contribution: ?GatheredContribution = null,
+    /// The stamp of each rule file the contribution holds, sorted by path.
+    rule_stamps: []RuleStamp = &.{},
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
@@ -319,6 +416,7 @@ pub const GatheredContextSnapshot = struct {
             if (contribution.provider_id.len > 0) alloc.free(contribution.provider_id);
             if (contribution.content.len > 0) alloc.free(contribution.content);
         }
+        freeRuleStamps(alloc, self.rule_stamps);
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
@@ -331,6 +429,7 @@ pub const GatheredContextSnapshot = struct {
         if (self.contribution) |contribution| {
             result.contribution = try dupeContribution(alloc, contribution);
         }
+        result.rule_stamps = try dupeRuleStamps(alloc, self.rule_stamps);
         result.delivered_sources = try dupeOwnedStrings(alloc, self.delivered_sources);
         result.evaluated_endpoints = try dupeOwnedStrings(alloc, self.evaluated_endpoints);
         result.notices = try dupeOwnedStrings(alloc, self.notices);
@@ -416,6 +515,7 @@ pub const Provider = struct {
     select_applicable_project_context_fn: *const fn (Allocator, LaterContextInput) ProviderError!ProviderContext,
     append_static_fn: *const fn (StaticContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
     append_transient_fn: *const fn (TransientContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
+    select_rule_updates_fn: *const fn (Allocator, RuleUpdateInput) ProviderError!RuleUpdates = selectNoRuleUpdates,
 
     pub fn gatherProjectContext(self: Provider, alloc: Allocator, input: InitialContextInput) ProviderError!ProviderContext {
         return self.gather_project_context_fn(alloc, input);
@@ -454,6 +554,10 @@ pub fn selectNoApplicableProjectContext(_: Allocator, _: LaterContextInput) Prov
     return .{};
 }
 
+fn selectNoRuleUpdates(_: Allocator, _: RuleUpdateInput) ProviderError!RuleUpdates {
+    return .{};
+}
+
 pub const Registry = struct {
     default_provider: Provider,
     /// Every gather and selection routed through this registry reads project
@@ -472,10 +576,12 @@ pub const Registry = struct {
         errdefer gathered.deinit(alloc);
 
         var snapshot: GatheredContextSnapshot = .{
+            .rule_stamps = gathered.rule_stamps,
             .delivered_sources = gathered.delivered_sources,
             .evaluated_endpoints = gathered.evaluated_endpoints,
             .notices = gathered.notices,
         };
+        gathered.rule_stamps = &.{};
         gathered.delivered_sources = &.{};
         gathered.evaluated_endpoints = &.{};
         gathered.notices = &.{};
@@ -503,6 +609,12 @@ pub const Registry = struct {
         return self.defaultProvider().selectApplicableProjectContext(alloc, routed);
     }
 
+    pub fn selectDefaultRuleUpdates(self: Registry, alloc: Allocator, input: RuleUpdateInput) ProviderError!RuleUpdates {
+        var routed = input;
+        routed.instruction_files = self.instruction_files;
+        return self.defaultProvider().select_rule_updates_fn(alloc, routed);
+    }
+
     pub fn appendDefaultStatic(self: Registry, input: StaticContextInput, alloc: Allocator, messages: *std.ArrayList(types.ChatMessage)) ProviderError!void {
         return self.defaultProvider().appendStatic(input, alloc, messages);
     }
@@ -515,6 +627,42 @@ pub const Registry = struct {
 fn freeOwnedStrings(alloc: Allocator, strings: [][]u8) void {
     for (strings) |string| alloc.free(string);
     if (strings.len > 0) alloc.free(strings);
+}
+
+fn freeRuleCopies(alloc: Allocator, copies: []RuleCopy) void {
+    for (copies) |copy| {
+        alloc.free(copy.path);
+        alloc.free(copy.text);
+    }
+    if (copies.len > 0) alloc.free(copies);
+}
+
+fn freeRuleStamps(alloc: Allocator, stamps: []RuleStamp) void {
+    for (stamps) |entry| {
+        alloc.free(entry.path);
+        if (entry.text) |text| alloc.free(text);
+    }
+    if (stamps.len > 0) alloc.free(stamps);
+}
+
+fn dupeRuleStamps(alloc: Allocator, stamps: []const RuleStamp) Allocator.Error![]RuleStamp {
+    if (stamps.len == 0) return &.{};
+    const result = try alloc.alloc(RuleStamp, stamps.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (result[0..initialized]) |entry| {
+            alloc.free(entry.path);
+            if (entry.text) |text| alloc.free(text);
+        }
+        alloc.free(result);
+    }
+    for (stamps, result) |entry, *copy| {
+        const path = try alloc.dupe(u8, entry.path);
+        errdefer alloc.free(path);
+        copy.* = .{ .path = path, .stamp = entry.stamp, .text = if (entry.text) |text| try alloc.dupe(u8, text) else null };
+        initialized += 1;
+    }
+    return result;
 }
 
 fn dupeContribution(alloc: Allocator, contribution: GatheredContribution) Allocator.Error!GatheredContribution {

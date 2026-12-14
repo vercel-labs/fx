@@ -129,6 +129,8 @@ pub const Client = struct {
     next_id: i64 = 1,
     stdout_buf: std.ArrayList(u8) = .empty,
     stderr_buf: std.ArrayList(u8) = .empty,
+    /// Custom model provider secret env names stripped from provider & remote exec.
+    extra_stripped_envs: [][]u8 = &.{},
     /// Stashed response received out-of-order (e.g. `sandbox/exec` finishing
     /// while we wait for `sandbox/kill` or `sandbox/extend`).
     stashed_frames: std.ArrayList(u8) = .empty,
@@ -151,7 +153,8 @@ pub const Client = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => std.process.Environ.Map.init(arena),
         };
-        var env_map = try resolve_mod.buildProviderEnvironMap(arena, &inherited, forbidden_roots);
+        const custom_secret_envs = try resolve_mod.readCustomProviderSecretEnvNames(arena, fx_home);
+        var env_map = try resolve_mod.buildProviderEnvironMap(arena, &inherited, custom_secret_envs, forbidden_roots);
         if (fx_home.len > 0) {
             try env_map.put("FX_HOME", fx_home);
         }
@@ -169,17 +172,41 @@ pub const Client = struct {
             return .{ .spawn_failed = try arena.print("could not start provider '{s}': {s}", .{ display_name, @errorName(err) }) };
         };
 
-        const client = try gpa.create(Client);
-        errdefer gpa.destroy(client);
-        client.* = .{
-            .gpa = gpa,
-            .display_name = try gpa.dupe(u8, display_name),
-            .provider_name = try gpa.dupe(u8, display_name),
-            .provider_version = try gpa.dupe(u8, ""),
-            .features = .{},
-            .child = spawned.child,
-            .pid = spawned.child.id.?,
-            .slot = spawned.slot,
+        const client = blk: {
+            var owned_stripped: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (owned_stripped.items) |s| gpa.free(s);
+                owned_stripped.deinit(gpa);
+            }
+            for (custom_secret_envs) |env_name| {
+                try owned_stripped.append(gpa, try gpa.dupe(u8, env_name));
+            }
+
+            const owned_display_name = try gpa.dupe(u8, display_name);
+            errdefer gpa.free(owned_display_name);
+            const owned_provider_name = try gpa.dupe(u8, display_name);
+            errdefer gpa.free(owned_provider_name);
+            const owned_provider_version = try gpa.dupe(u8, "");
+            errdefer gpa.free(owned_provider_version);
+            const extra_stripped_envs = try owned_stripped.toOwnedSlice(gpa);
+            errdefer {
+                for (extra_stripped_envs) |s| gpa.free(s);
+                gpa.free(extra_stripped_envs);
+            }
+
+            const c = try gpa.create(Client);
+            c.* = .{
+                .gpa = gpa,
+                .display_name = owned_display_name,
+                .provider_name = owned_provider_name,
+                .provider_version = owned_provider_version,
+                .features = .{},
+                .child = spawned.child,
+                .pid = spawned.child.id.?,
+                .slot = spawned.slot,
+                .extra_stripped_envs = extra_stripped_envs,
+            };
+            break :blk c;
         };
         errdefer client.close();
 
@@ -199,10 +226,13 @@ pub const Client = struct {
                     client.close();
                     return .{ .protocol_failed = msg };
                 }
+                const new_name = try gpa.dupe(u8, info.name);
+                errdefer gpa.free(new_name);
+                const new_version = try gpa.dupe(u8, info.version);
                 gpa.free(client.provider_name);
-                client.provider_name = try gpa.dupe(u8, info.name);
+                client.provider_name = new_name;
                 gpa.free(client.provider_version);
-                client.provider_version = try gpa.dupe(u8, info.version);
+                client.provider_version = new_version;
                 client.features = info.features;
                 return .{ .ok = client };
             },
@@ -258,6 +288,8 @@ pub const Client = struct {
             f.close(zio);
             self.child.stderr = null;
         }
+        for (self.extra_stripped_envs) |s| self.gpa.free(s);
+        if (self.extra_stripped_envs.len > 0) self.gpa.free(self.extra_stripped_envs);
         self.stdout_buf.deinit(self.gpa);
         self.stderr_buf.deinit(self.gpa);
         self.stashed_frames.deinit(self.gpa);
@@ -747,15 +779,68 @@ pub const Client = struct {
         };
     }
 
-    pub noinline fn setupOptions(self: *Client, arena: Allocator) Allocator.Error!CallResult(wire.SetupOptionsResult) {
+    pub noinline fn setupOptions(
+        self: *Client,
+        arena: Allocator,
+        step: ?[]const u8,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupOptionsResult) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, id, "setup/options") catch return error.OutOfMemory;
-        w.writeAll("{}}\n") catch return error.OutOfMemory;
+        w.writeAll("{") catch return error.OutOfMemory;
+        var has_field = false;
+        if (step) |st| {
+            if (st.len > 0) {
+                w.writeAll("\"step\":") catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(st, w) catch return error.OutOfMemory;
+                has_field = true;
+            }
+        }
+        if (selected.len > 0) {
+            if (has_field) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll("\"selected\":{") catch return error.OutOfMemory;
+            for (selected, 0..) |pair, i| {
+                if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(pair.key, w) catch return error.OutOfMemory;
+                w.writeByte(':') catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(pair.value, w) catch return error.OutOfMemory;
+            }
+            w.writeByte('}') catch return error.OutOfMemory;
+        }
+        w.writeAll("}}\n") catch return error.OutOfMemory;
 
         return switch (try self.sendAndWait(arena, id, "setup/options", out.written(), setup_timeout_ms)) {
             .ok => |val| .{ .ok = wire.decodeSetupOptionsResult(arena, val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
+            .err => |e| .{ .err = e },
+        };
+    }
+
+    pub noinline fn setupApply(
+        self: *Client,
+        arena: Allocator,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupApplyResult) {
+        const id = self.allocId();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        wire.writeRequestPrefix(w, id, "setup/apply") catch return error.OutOfMemory;
+        w.writeAll("{\"selected\":{") catch return error.OutOfMemory;
+        for (selected, 0..) |pair, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(pair.key, w) catch return error.OutOfMemory;
+            w.writeByte(':') catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(pair.value, w) catch return error.OutOfMemory;
+        }
+        w.writeAll("}}}\n") catch return error.OutOfMemory;
+
+        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during setup/apply" } };
+        const resp = try self.waitResponse(arena, id, "setup/apply", setup_timeout_ms);
+        return switch (resp) {
+            .ok => |val| .{ .ok = wire.decodeSetupApplyResult(val) catch |err| {
+                return .{ .err = .{ .protocol = wire.parseErrorText(err) } };
+            } },
             .err => |e| .{ .err = e },
         };
     }
@@ -821,6 +906,7 @@ pub const Client = struct {
             var wrote_env_key = false;
             for (params.env_names) |ename| {
                 if (!resolve_mod.isValidEnvName(ename)) continue;
+                if (resolve_mod.isInNameList(self.extra_stripped_envs, ename)) continue;
                 const val = io_mod.getenv(ename) orelse continue;
                 if (!wrote_env_key) {
                     w.writeAll(",\"env\":{") catch return error.OutOfMemory;

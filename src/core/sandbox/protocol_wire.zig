@@ -215,6 +215,12 @@ pub const SetupOptionsResult = struct {
     options: []const SetupOption = &.{},
 };
 
+pub const SetupApplyResult = struct {
+    ready: bool,
+    destination: []const u8,
+    summary: []const u8,
+};
+
 /// Parses one newline-stripped JSON-RPC 2.0 frame received from a provider.
 /// All returned slices and JSON values live in `arena`.
 pub noinline fn parseProviderFrame(arena: Allocator, raw_line: []const u8) ParseError!IncomingFrame {
@@ -579,13 +585,24 @@ pub noinline fn decodeRemoveResult(arena: Allocator, val: std.json.Value) ParseE
     };
 }
 
+fn isSafeWireSnapshotId(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (!std.ascii.isAlphanumeric(s[0])) return false;
+    if (std.mem.find(u8, s, "..") != null) return false;
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 pub fn decodeSnapshotCreateResult(val: std.json.Value) ParseError!SnapshotCreateResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
     };
     const snap = switch (obj.get("snapshot") orelse return error.InvalidProtocol) {
-        .string => |s| if (s.len > 0) s else return error.InvalidProtocol,
+        .string => |s| if (isSafeWireSnapshotId(s)) s else return error.InvalidProtocol,
         else => return error.InvalidProtocol,
     };
     const size_bytes: ?u64 = if (obj.get("sizeBytes")) |sv| switch (sv) {
@@ -695,6 +712,30 @@ pub noinline fn decodeSetupOptionsResult(arena: Allocator, val: std.json.Value) 
         .step = try optStringField(obj, "step"),
         .prompt = try optStringField(obj, "prompt"),
         .options = try options.toOwnedSlice(arena),
+    };
+}
+
+pub fn decodeSetupApplyResult(val: std.json.Value) ParseError!SetupApplyResult {
+    const obj = switch (val) {
+        .object => |m| m,
+        else => return error.InvalidProtocol,
+    };
+    const ready = switch (obj.get("ready") orelse return error.InvalidProtocol) {
+        .bool => |b| b,
+        else => return error.InvalidProtocol,
+    };
+    const destination = switch (obj.get("destination") orelse return error.InvalidProtocol) {
+        .string => |s| s,
+        else => return error.InvalidProtocol,
+    };
+    const summary = switch (obj.get("summary") orelse return error.InvalidProtocol) {
+        .string => |s| s,
+        else => return error.InvalidProtocol,
+    };
+    return .{
+        .ready = ready,
+        .destination = destination,
+        .summary = summary,
     };
 }
 
@@ -857,6 +898,7 @@ fn fuzzSandboxProtocolWire(_: void, smith: *std.testing.Smith) !void {
                 _ = decodeSnapshotRemoveResult(r.result) catch |e| if (e == error.OutOfMemory) return e;
                 _ = decodeConnectResult(arena, r.result) catch |e| if (e == error.OutOfMemory) return e;
                 _ = decodeSetupOptionsResult(arena, r.result) catch |e| if (e == error.OutOfMemory) return e;
+                _ = decodeSetupApplyResult(r.result) catch |e| if (e == error.OutOfMemory) return e;
             },
             .response_err, .exec_output, .other_notification => {},
         }

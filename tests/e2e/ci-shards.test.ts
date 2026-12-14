@@ -306,12 +306,17 @@ describe("macOS platform E2E list", () => {
 
   test("includes every E2E file that branches on the platform", () => {
     const platformBranch = /\bplatform(\(\))?\s*[!=]==\s*["'](darwin|linux)["']/;
-    const missing = rootTests.filter((name) =>
-      platformBranch.test(readFileSync(join(import.meta.dir, name), "utf8")) &&
-      !(listed as string[]).includes(name)
-    );
+    // A listed file needs no read, and a search of the raw bytes skips a file
+    // that never names platform before any decoding.
+    const missing = rootTests.filter((name) => {
+      if ((listed as string[]).includes(name)) return false;
+      const bytes = readFileSync(join(import.meta.dir, name));
+      return bytes.indexOf("platform") >= 0 && platformBranch.test(bytes.toString("utf8"));
+    });
     expect(missing).toEqual([]);
-  });
+    // It reads every root test file, which on a loaded runner can pass Bun's
+    // 5 s default (FXC-4159).
+  }, 30_000);
 
   test("plans the listed files with their checked-in weights", () => {
     const manifest = [
@@ -338,14 +343,17 @@ describe("macOS platform E2E list", () => {
     expect(() => restrictToFiles(files, manifest, ["a.test.ts", "a.test.ts"])).toThrow("duplicate");
   });
 
-  test("macos-shard-weights.json lists exactly the macOS platform tests with positive integer weights", () => {
+  // The scheduled full macOS run plans every root file from it, and the pull
+  // request run narrows it to the platform list.
+  test("macos-shard-weights.json lists every root E2E file once, in sorted order, with positive integer weights", () => {
     const weights: unknown = JSON.parse(
       readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
     );
     expect(Array.isArray(weights)).toBe(true);
     const entries = weights as Array<{ file: string; weight: number }>;
     const weightFiles = entries.map((entry) => entry.file);
-    expect(weightFiles).toEqual([...(listed as string[])].sort());
+    expect(weightFiles).toEqual([...rootTests].sort());
+    for (const file of listed as string[]) expect(weightFiles).toContain(file);
     for (const entry of entries) {
       expect(Number.isSafeInteger(entry.weight)).toBe(true);
       expect(entry.weight).toBeGreaterThan(0);
@@ -355,69 +363,86 @@ describe("macOS platform E2E list", () => {
   // ci-run-files.sh runs a failed file or part a second time, so each macOS
   // shard must fit its job's time limit with one more run of its biggest one.
   // On macOS CI the steps before the tests took 51 to 105 s and the native SDK
-  // addon step 232 to 303 s.
-  test("every macOS shard fits its time limit with one retry of its biggest file", () => {
-    const setupSeconds = 150;
-    const nativeSdkSeconds = 360;
-    const spareSeconds = 600;
-    const workflow = Bun.YAML.parse(
-      readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", "macos.yml"), "utf8"),
-    ) as {
-      jobs: {
-        e2e: {
-          "timeout-minutes": number;
-          steps: Array<{ name?: string; run?: string }>;
-          strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
+  // addon step 232 to 303 s. The pull request run plans the platform list;
+  // the scheduled full run plans every root file.
+  for (const { workflowFile, onlyList } of [
+    { workflowFile: "macos.yml", onlyList: ["--only", "macos-platform-tests.json"] },
+    { workflowFile: "macos-e2e.yml", onlyList: [] as string[] },
+  ]) {
+    test(`every macOS shard in ${workflowFile} fits its time limit with one retry of its biggest file`, () => {
+      const setupSeconds = 150;
+      const nativeSdkSeconds = 360;
+      const spareSeconds = 600;
+      const workflow = Bun.YAML.parse(
+        readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", workflowFile), "utf8"),
+      ) as {
+        jobs: {
+          e2e: {
+            "runs-on": string;
+            "timeout-minutes": number;
+            steps: Array<{ name?: string; run?: string }>;
+            strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
+          };
         };
       };
-    };
-    const job = workflow.jobs.e2e;
-    const shards = job.strategy.matrix.shard;
-    expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
-    const runStep = job.steps.find((step) => plannerShardCounts(step.run ?? "").length > 0);
-    expect(plannerShardCounts(runStep?.run ?? "")).toEqual([JOB_TOTAL]);
-    const limitSeconds = job["timeout-minutes"] * 60;
+      const job = workflow.jobs.e2e;
+      expect(job["runs-on"]).toBe("macos-15");
+      const shards = job.strategy.matrix.shard;
+      expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
+      expect(shards.map((shard) => shard.label)).toEqual(shards.map((_, index) => `${index + 1}/${shards.length}`));
+      const runSteps = job.steps.filter((step) => plannerShardCounts(step.run ?? "").length > 0);
+      expect(runSteps).toHaveLength(1);
+      const runStep = runSteps[0]!.run!;
+      expect(plannerShardCounts(runStep)).toEqual([JOB_TOTAL]);
+      expect(runStep).toContain("--weights macos-shard-weights.json");
+      expect(runStep.includes("--only macos-platform-tests.json")).toBe(onlyList.length > 0);
+      expect(runStep).toContain('./ci-run-files.sh "${files[@]}"');
+      const limitSeconds = job["timeout-minutes"] * 60;
 
-    const weights = JSON.parse(
-      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
-    ) as Array<{ file: string; weight: number; parts?: number }>;
-    const weightByUnit = new Map(
-      weights.flatMap((entry) => shardUnits({ parts: 1, ...entry })).map((unit) => [unit.unit, unit.weight]),
-    );
+      const weights = JSON.parse(
+        readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
+      ) as Array<{ file: string; weight: number; parts?: number }>;
+      const weightByUnit = new Map(
+        weights.flatMap((entry) => shardUnits({ parts: 1, ...entry })).map((unit) => [unit.unit, unit.weight]),
+      );
 
-    const overLimit: Array<{ shard: string; neededSeconds: number; limitSeconds: number }> = [];
-    for (const shard of shards) {
-      const result = Bun.spawnSync({
-        cmd: [
-          process.execPath,
-          "ci-shards.ts",
-          "--shard-count",
-          String(shards.length),
-          "--shard-index",
-          String(shard.index),
-          "--only",
-          "macos-platform-tests.json",
-          "--weights",
-          "macos-shard-weights.json",
-        ],
-        cwd: import.meta.dir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(result.exitCode).toBe(0);
-      const units = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
-      expect(units.filter((unit) => !weightByUnit.has(unit))).toEqual([]);
-      const fileWeights = units.map((unit) => weightByUnit.get(unit)!);
-      const neededSeconds = setupSeconds +
-        fileWeights.reduce((sum, weight) => sum + weight, 0) +
-        Math.max(...fileWeights) +
-        (shard.native_sdk ? nativeSdkSeconds : 0) +
-        spareSeconds;
-      if (neededSeconds > limitSeconds) overLimit.push({ shard: shard.label, neededSeconds, limitSeconds });
-    }
+      const planned: string[] = [];
+      const overLimit: Array<{ shard: string; neededSeconds: number; limitSeconds: number }> = [];
+      for (const shard of shards) {
+        const result = Bun.spawnSync({
+          cmd: [
+            process.execPath,
+            "ci-shards.ts",
+            "--shard-count",
+            String(shards.length),
+            "--shard-index",
+            String(shard.index),
+            ...onlyList,
+            "--weights",
+            "macos-shard-weights.json",
+          ],
+          cwd: import.meta.dir,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(result.exitCode).toBe(0);
+        const units = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
+        planned.push(...units);
+        expect(units.filter((unit) => !weightByUnit.has(unit))).toEqual([]);
+        const fileWeights = units.map((unit) => weightByUnit.get(unit)!);
+        const neededSeconds = setupSeconds +
+          fileWeights.reduce((sum, weight) => sum + weight, 0) +
+          Math.max(...fileWeights) +
+          (shard.native_sdk ? nativeSdkSeconds : 0) +
+          spareSeconds;
+        if (neededSeconds > limitSeconds) overLimit.push({ shard: shard.label, neededSeconds, limitSeconds });
+      }
 
-    expect(overLimit).toEqual([]);
-  });
+      expect(overLimit).toEqual([]);
+      // The full run runs every unit of every root file exactly once.
+      if (onlyList.length === 0) expect(planned.sort()).toEqual([...weightByUnit.keys()].sort());
+    });
+  }
 
   // Tests build fx's environment from process.env, so the part's names must
   // not stay in it.
@@ -505,7 +530,7 @@ describe("macOS platform E2E list", () => {
       const extraPath = join(root, "extra.json");
       writeFileSync(
         extraPath,
-        JSON.stringify([...baseWeights, { file: "acp.test.ts", weight: 1 }]),
+        JSON.stringify([...baseWeights, { file: "no-such-file.test.ts", weight: 1 }]),
       );
       const extraRun = Bun.spawnSync({
         cmd: [
@@ -525,7 +550,7 @@ describe("macOS platform E2E list", () => {
         stderr: "pipe",
       });
       expect(extraRun.exitCode).toBe(1);
-      expect(extraRun.stderr.toString("utf8")).toContain("stale manifest entry: acp.test.ts");
+      expect(extraRun.stderr.toString("utf8")).toContain("stale manifest entry: no-such-file.test.ts");
 
       const missingPath = join(root, "missing.json");
       writeFileSync(missingPath, JSON.stringify(baseWeights.slice(1)));
@@ -906,16 +931,25 @@ describe("TLA+ driver binary", () => {
     let reads = 0;
     const found: string[] = [];
     for (const path of sources) {
-      const source = readFileSync(path, "utf8");
+      // Each pattern names FX_TLA_BIN or FX_BIN: a search of the raw bytes
+      // skips a file, or a pattern, without its word before any decoding.
+      const bytes = readFileSync(path);
+      const namesTlaBin = bytes.indexOf("FX_TLA_BIN") >= 0;
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      if (!namesTlaBin && !namesBin) continue;
+      const source = bytes.toString("utf8");
+      if (namesTlaBin) reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
+      if (!namesBin) continue;
       const uses = path.endsWith(".sh") ? scriptUses : driverUses;
-      reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
       source.split("\n").forEach((line, index) => {
         if (uses.test(line)) found.push(`${relative(repo, path)}:${index + 1}`);
       });
     }
     expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
-  });
+    // It reads every driver and checker under tests/tla, which on a loaded
+    // runner can pass Bun's 5 s default (FXC-4260).
+  }, 30_000);
 });
 
 describe("CI E2E file runner (ci-run-files.sh)", () => {
@@ -1013,6 +1047,70 @@ test("always fails", () => {
       expect(out).not.toContain("::warning title=E2E passed only on retry::");
       const runs = readFileSync(logPath, "utf8").trim().split("\n");
       expect(runs).toEqual(["passing sibling", "always fails", "always fails"]);
+    });
+  });
+
+  // The scheduled full macOS run names the failed files in its issue from
+  // this list (.github/workflows/macos-e2e.yml).
+  test("FX_E2E_FAILED_UNITS lists each unit that still fails after its retry, and the tests never see it", () => {
+    withFixtureDir((dir) => {
+      const seenPath = join(dir, "seen.log");
+      const markerPath = join(dir, "failed-once");
+      const failedList = join(dir, "failed-units.txt");
+      const record = `appendFileSync(${JSON.stringify(seenPath)}, (process.env.FX_E2E_FAILED_UNITS ?? "unset") + "\\n");`;
+      writeFileSync(
+        join(dir, "passes.test.ts"),
+        `import { test } from "bun:test";\nimport { appendFileSync } from "node:fs";\n${record}\ntest("passes", () => {});\n`,
+      );
+      writeFileSync(
+        join(dir, "flaky.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+${record}
+test("fails once", () => {
+  if (!existsSync(${JSON.stringify(markerPath)})) {
+    writeFileSync(${JSON.stringify(markerPath)}, "1");
+    expect(1).toBe(2);
+  }
+});
+`,
+      );
+      writeFileSync(
+        join(dir, "always-fail.test.ts"),
+        `import { test, expect } from "bun:test";\nimport { appendFileSync } from "node:fs";\n${record}\ntest("always fails", () => { expect(1).toBe(2); });\n`,
+      );
+      writeFileSync(
+        join(dir, "crash.test.ts"),
+        `import { appendFileSync } from "node:fs";\n${record}\nthrow new Error("load failure");\n`,
+      );
+
+      const res = Bun.spawnSync(
+        ["bash", join(dir, "ci-run-files.sh"), "passes.test.ts", "flaky.test.ts", "always-fail.test.ts", "crash.test.ts"],
+        {
+          cwd: dir,
+          env: { ...process.env, RUNNER_TEMP: join(dir, "tmp"), FX_SOUND: "0", FX_E2E_FAILED_UNITS: failedList },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect(res.exitCode).not.toBe(0);
+      expect(readFileSync(failedList, "utf8")).toBe("always-fail.test.ts\ncrash.test.ts\n");
+      const seen = readFileSync(seenPath, "utf8").trim().split("\n");
+      expect(seen.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(seen)).toEqual(new Set(["unset"]));
+    });
+  });
+
+  test("without FX_E2E_FAILED_UNITS a failing run writes no list", () => {
+    withFixtureDir((dir, runScript) => {
+      writeFileSync(
+        join(dir, "always-fail.test.ts"),
+        `import { test, expect } from "bun:test";\ntest("always fails", () => { expect(1).toBe(2); });\n`,
+      );
+      const before = readdirSync(dir).sort();
+      const res = runScript(["always-fail.test.ts"]);
+      expect(res.exitCode).not.toBe(0);
+      expect(readdirSync(dir).filter((name) => name !== "tmp").sort()).toEqual(before);
     });
   });
 
@@ -1832,8 +1930,18 @@ function directFxStarts(root: string): string[] {
         continue;
       }
       if (!/\.(ts|mjs|js)$/.test(entry.name) || doors.has(name)) continue;
-      const text = readFileSync(path, "utf8");
-      const matches = [...text.matchAll(programStart), ...text.matchAll(binPath)].sort((a, b) => a.index - b.index);
+      // Each pattern names its own word: a search of the raw bytes skips a
+      // file, or a pattern, without it before any decoding. Most of the time
+      // is the patterns' own, so binPath runs only where zig-out is.
+      const bytes = readFileSync(path);
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      const namesZigOut = bytes.indexOf("zig-out") >= 0;
+      if (!namesBin && !namesZigOut) continue;
+      const text = bytes.toString("utf8");
+      const matches = [
+        ...(namesBin ? text.matchAll(programStart) : []),
+        ...(namesZigOut ? text.matchAll(binPath) : []),
+      ].sort((a, b) => a.index - b.index);
       for (const match of matches) {
         const line = text.slice(0, match.index).split("\n").length;
         starts.push(`${name}:${line}: ${match[0].replace(/\s+/g, " ")}`);
@@ -1847,7 +1955,9 @@ function directFxStarts(root: string): string[] {
 describe("fx process door", () => {
   test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
     expect(directFxStarts(import.meta.dir)).toEqual([]);
-  });
+    // It reads every source file under tests/e2e, which on a loaded runner
+    // can pass Bun's 5 s default (FXC-4159).
+  }, 30_000);
 
   test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
     // Each "@" keeps this file's own text out of the scan; the files get the
@@ -1881,6 +1991,11 @@ describe("fx process door", () => {
         'const fake = join(repo, "zig-out", "bin", "fx");',
         "spawnSync(FX_BIN_DIR, []);",
       ]);
+      // A file that names only one of the two words, or neither, so each
+      // branch of the scan's search of the raw bytes runs (FXC-4260).
+      write(join(dir, "only-bin.ts"), ['execFileSync(@FX_BIN, ["--version"]);']);
+      write(join(dir, "only-zig-out.ts"), ['const fx = join(@__dirname, "zig-out/bin/fx");']);
+      write(join(dir, "neither.ts"), ['spawn("sh", ["-c", "exit 0"]);']);
       expect(directFxStarts(dir)).toEqual([
         "a.test.ts:1: spawn(@FX_BIN",
         "a.test.ts:2: nodeSpawn(@FX_BIN",
@@ -1889,6 +2004,8 @@ describe("fx process door", () => {
         "a.test.ts:7: execFileSync( @FX_BIN",
         'a.test.ts:11: resolve(@import.meta.dir, "../../zig-out/bin/fx',
         'a.test.ts:12: join(@REPO_ROOT, "zig-out", "bin", "fx"',
+        "only-bin.ts:1: execFileSync(@FX_BIN",
+        'only-zig-out.ts:1: join(@__dirname, "zig-out/bin/fx',
       ].map((start) => start.replaceAll("@", "")));
     } finally {
       rmSync(dir, { recursive: true, force: true });

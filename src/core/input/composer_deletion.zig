@@ -70,8 +70,14 @@ fn characterLeftRange(
     entities: *const registered_entities.State,
 ) ?composer_replacement.Range {
     if (cursor == 0) return null;
+    if (entities.imageWithSeparatorEndingAt(input, cursor)) |image| {
+        return .{ .start = image.span.raw_start, .end = cursor };
+    }
     if (entities.entityEndingAtOrContaining(input, cursor)) |entity| {
-        return .{ .start = entity.span.raw_start, .end = entity.span.raw_end };
+        return .{
+            .start = entity.span.raw_start,
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
+        };
     }
     return .{
         .start = text_boundaries.previousCharacterStart(input, cursor),
@@ -88,7 +94,7 @@ fn characterRightRange(
     if (entities.entityStartingAtOrContaining(input, cursor)) |entity| {
         return .{
             .start = entity.span.raw_start,
-            .end = entities.atomicForwardDeleteEnd(input, cursor, entity),
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
         };
     }
     return .{
@@ -104,7 +110,10 @@ fn wordLeftRange(
 ) ?composer_replacement.Range {
     if (cursor == 0) return null;
     if (entities.entityEndingAtOrContaining(input, cursor)) |entity| {
-        return .{ .start = entity.span.raw_start, .end = entity.span.raw_end };
+        return .{
+            .start = entity.span.raw_start,
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
+        };
     }
 
     const start = horizontal_navigation.previousWordStart(input, cursor, entities);
@@ -121,7 +130,7 @@ fn wordRightRange(
     if (entities.entityStartingAtOrContaining(input, cursor)) |entity| {
         return .{
             .start = entity.span.raw_start,
-            .end = entities.atomicForwardDeleteEnd(input, cursor, entity),
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
         };
     }
 
@@ -255,8 +264,8 @@ test "selection deletion wins and forgets the model picker highlights only when 
     var fixture: Fixture = .{};
     defer fixture.deinit(alloc);
     try fixture.edit.setText(alloc, "alpha beta");
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
     _ = fixture.edit.beginSelection(2);
     _ = fixture.edit.extendSelection(7);
     fixture.vertical.preferred_column = 4;
@@ -270,22 +279,22 @@ test "selection deletion wins and forgets the model picker highlights only when 
     try std.testing.expect(fixture.edit.selectionRange() == null);
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical.preferredColumn());
     try std.testing.expect(fixture.rejection.owner == null);
-    try std.testing.expect(fixture.picker.effort_highlight == null);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
 
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
     _ = fixture.edit.setCursor(0);
     try std.testing.expect(!fixture.deletion(null).delete(
         alloc,
         .character_left,
     ));
-    try std.testing.expect(fixture.picker.effort_highlight != null);
+    try std.testing.expect(fixture.picker.draft.effort_highlight != null);
 
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .character_right,
     ));
-    try std.testing.expect(fixture.picker.effort_highlight == null);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
 }
 
 test "registered image deletion is atomic and releases its attachment" {
