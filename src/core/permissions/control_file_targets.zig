@@ -29,6 +29,7 @@ pub const authority_keys = [_][]const u8{
     "review_model",
     "additional_directories",
     "skill_symlink_authorities",
+    "env_allow",
     "yolo_acknowledged",
     "gateway_endpoint",
 };
@@ -436,6 +437,36 @@ test "a settings change needs the person only when it changes an authority key" 
         \\{"experimental":{"hooks":false}}
     ,
         \\{"experimental":{"hooks":true}}
+    ));
+}
+
+test "a change to env_allow needs the person, at the top level and under a workspace" {
+    const alloc = std.testing.allocator;
+    const base =
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+    ;
+    const changed = [_][]const u8{
+        // Added, changed, and removed at the top level.
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN","AI_GATEWAY_API_KEY"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["OPENAI_API_KEY"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"workspaces":{"/w":{"env_allow":["GH_TOKEN"]}}}
+        ,
+        // Added, changed, and removed under a workspace.
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{"env_allow":["GH_TOKEN"]},"/x":{"env_allow":["AI_GATEWAY_API_KEY"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{"env_allow":["OPENAI_API_KEY"]}}}
+        ,
+        \\{"experimental":{"remove_env_secrets":true},"env_allow":["NPM_TOKEN"],"workspaces":{"/w":{}}}
+        ,
+    };
+    for (changed) |after| {
+        errdefer std.debug.print("after {s}\n", .{after});
+        try std.testing.expect(try settingsChangeNeedsPerson(alloc, base, after));
+    }
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, null,
+        \\{"env_allow":["AI_GATEWAY_API_KEY"]}
     ));
 }
 
