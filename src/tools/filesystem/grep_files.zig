@@ -702,15 +702,16 @@ fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json:
     });
 }
 
-test "grep_files decode parses its arguments in the scratch allocator and leaves only its result in the turn" {
-    const arguments = "{\"pattern\":\"needle\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+test "grep_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"pattern\":\"needle\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const failure = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
-        .input => return error.TestUnexpectedResult,
-        .failure => |text| text,
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
     };
-    try std.testing.expect(std.mem.startsWith(u8, failure, "grep_files has no field \"pad\""));
+    try std.testing.expectEqualStrings("needle", input.pattern);
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 

@@ -592,15 +592,16 @@ fn longLineText(alloc: Allocator, line_count: usize) ![]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
-test "read_file decode parses its arguments in the scratch allocator and leaves only its result in the turn" {
-    const arguments = "{\"path\":\"notes.txt\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+test "read_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const failure = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
-        .input => return error.TestUnexpectedResult,
-        .failure => |text| text,
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
     };
-    try std.testing.expect(std.mem.startsWith(u8, failure, "read_file has no field \"pad\""));
+    try std.testing.expectEqualStrings("notes.txt", input.path);
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
