@@ -19,6 +19,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
 GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
 CHECK_OUTPUTS = frozenset({"acp", "libfx", "managed_execution", "mcp", "subagent", "transcript_window"})
+# The job that runs the detector. The files it runs decide every check, so a
+# change to any of them starts every check.
+DETECTOR_JOB = "ci-need"
 GUARD_DEADLINE_SECONDS = 60
 AUTHOR = {
     "GIT_AUTHOR_NAME": "Test",
@@ -30,13 +33,16 @@ AUTHOR = {
 
 def files_each_gated_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, set[str]]:
     """Map each ci-need output to the files of the repository at `root` that
-    the jobs it gates run (`job_files.files_job_runs`)."""
+    the jobs it gates run (`job_files.files_job_runs`), and that the detector's
+    own job runs, for every output."""
     runs: dict[str, set[str]] = {}
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for body in workflow_jobs(workflow).values():
+    for job, body in workflow_jobs(workflow).items():
         text = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
-        for output in set(GATED_STEP.findall(text)):
-            runs.setdefault(output, set()).update(files_job_runs(root, body))
+        outputs = CHECK_OUTPUTS if job == DETECTOR_JOB else set(GATED_STEP.findall(text))
+        files = files_job_runs(root, body) if outputs else set()
+        for output in outputs if files else ():
+            runs.setdefault(output, set()).update(files)
     return runs
 
 
@@ -667,6 +673,7 @@ jobs:
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
+            "scripts/clean-git.sh",
             "scripts/download-tla2tools.sh",
             "scripts/download-verified.sh",
         ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
