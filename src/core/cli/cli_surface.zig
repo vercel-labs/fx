@@ -4250,6 +4250,7 @@ fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
             std.mem.eql(u8, sub, "list") or
             std.mem.eql(u8, sub, "ls") or
             std.mem.eql(u8, sub, "status") or
+            std.mem.eql(u8, sub, "setup") or
             std.mem.eql(u8, sub, "remove") or
             std.mem.eql(u8, sub, "rm") or
             std.mem.eql(u8, sub, "shell") or

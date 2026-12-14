@@ -28,7 +28,7 @@ import {
 const TIMEOUT = 30_000;
 const REMOTE_NOT_IN_BUILD = "fx did not run this command: Vercel team and project are not set for fx sandbox.";
 const DECLINED_TEXT =
-  "fx did not run this command: the person declined copying this repository to a Vercel Sandbox. Do not retry in this turn.";
+  "fx did not run this command: the person declined copying this repository to a sandbox on vercel. Do not retry in this turn.";
 
 type IsolatedRoot = {
   root: string;
@@ -412,7 +412,7 @@ describe("sandbox copy consent E2E", () => {
         await clientForm.prompt("turn 1");
         expect(clientForm.elicitationParams.length).toBe(1);
         expect(String(clientForm.elicitationParams[0]!.message)).toContain(
-          "Copy this repository to a Vercel Sandbox?",
+          "Copy this repository to a sandbox on vercel?",
         );
         expect(toolResultTextFromRequest(gwForm.requests[1]!.body, "acp_t1_a")).toContain(DECLINED_TEXT);
         expect(toolResultTextFromRequest(gwForm.requests[2]!.body, "acp_t1_b")).toContain(DECLINED_TEXT);
@@ -466,7 +466,7 @@ describe("sandbox copy consent E2E", () => {
 
       // Turn 1: send prompt, see Yes/No copy prompt, press 2 (No) + Enter.
       await activeSession.sendText("run remote build 1");
-      await activeSession.waitForText("Copy this repository to a Vercel Sandbox?", TIMEOUT);
+      await activeSession.waitForText("Copy this repository to a sandbox on vercel?", TIMEOUT);
       const promptGrid = await activeSession.capturePane();
       expect(promptGrid).toContain("1. Yes");
       expect(promptGrid).toContain("2. No");
@@ -481,7 +481,7 @@ describe("sandbox copy consent E2E", () => {
 
       // Turn 2: send next message -> decline cleared -> prompt appears again -> press 1 (Yes) + Enter.
       await activeSession.sendText("run remote build 2");
-      await activeSession.waitForText("Copy this repository to a Vercel Sandbox?", TIMEOUT);
+      await activeSession.waitForText("Copy this repository to a sandbox on vercel?", TIMEOUT);
       await activeSession.sendKeys("1");
       await activeSession.sendKeys("Enter");
       await activeSession.waitForReplyAndTurnEnd("TUI_TURN2_DONE", TIMEOUT);
@@ -538,7 +538,7 @@ describe("sandbox copy consent E2E", () => {
       await activeSession.waitForComposer(TIMEOUT);
 
       await activeSession.sendText("start monitors");
-      await activeSession.waitForText("Copy this repository to a Vercel Sandbox?", TIMEOUT);
+      await activeSession.waitForText("Copy this repository to a sandbox on vercel?", TIMEOUT);
       // Local monitor already ran and returned before the remote monitor asked.
       const localOut = toolResultTextFromRequest(gw.requests[1]!.body, "mon_local");
       expect(localOut).toContain("MON_LOCAL_OK");

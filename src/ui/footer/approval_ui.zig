@@ -2226,8 +2226,8 @@ test "program status permission choices match the prompt's numbered choices" {
         "Remember allow for this saved session [1] Confirm [2] Cancel",
     );
     try expectProgramStatusChoices(
-        .{ .label = "Copy this repository to a Vercel Sandbox?", .confirmation_only = true, .yes_no = true },
-        "Copy this repository to a Vercel Sandbox? [1] Yes [2] No",
+        .{ .label = "Copy this repository to a sandbox on vercel?", .confirmation_only = true, .yes_no = true },
+        "Copy this repository to a sandbox on vercel? [1] Yes [2] No",
     );
 
     const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{}, .additions = 0, .deletions = 0, .truncated = false };

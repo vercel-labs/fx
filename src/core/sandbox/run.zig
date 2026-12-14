@@ -88,7 +88,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
                 if (!resolve_mod.isValidEnvName(name)) return error.InvalidEnvName;
                 try env_list.append(arena, name);
             },
-            .to, .all, .gone, .json => return error.UnknownFlag,
+            .to, .all, .gone, .json, .step, .choice => return error.UnknownFlag,
         },
     };
 

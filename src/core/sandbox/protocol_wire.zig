@@ -215,6 +215,12 @@ pub const SetupOptionsResult = struct {
     options: []const SetupOption = &.{},
 };
 
+pub const SetupApplyResult = struct {
+    ready: bool,
+    destination: []const u8,
+    summary: []const u8,
+};
+
 /// Parses one newline-stripped JSON-RPC 2.0 frame received from a provider.
 /// All returned slices and JSON values live in `arena`.
 pub noinline fn parseProviderFrame(arena: Allocator, raw_line: []const u8) ParseError!IncomingFrame {
@@ -698,6 +704,30 @@ pub noinline fn decodeSetupOptionsResult(arena: Allocator, val: std.json.Value) 
     };
 }
 
+pub fn decodeSetupApplyResult(val: std.json.Value) ParseError!SetupApplyResult {
+    const obj = switch (val) {
+        .object => |m| m,
+        else => return error.InvalidProtocol,
+    };
+    const ready = switch (obj.get("ready") orelse return error.InvalidProtocol) {
+        .bool => |b| b,
+        else => return error.InvalidProtocol,
+    };
+    const destination = switch (obj.get("destination") orelse return error.InvalidProtocol) {
+        .string => |s| s,
+        else => return error.InvalidProtocol,
+    };
+    const summary = switch (obj.get("summary") orelse return error.InvalidProtocol) {
+        .string => |s| s,
+        else => return error.InvalidProtocol,
+    };
+    return .{
+        .ready = ready,
+        .destination = destination,
+        .summary = summary,
+    };
+}
+
 fn optStringField(obj: std.json.ObjectMap, key: []const u8) ParseError!?[]const u8 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
@@ -857,6 +887,7 @@ fn fuzzSandboxProtocolWire(_: void, smith: *std.testing.Smith) !void {
                 _ = decodeSnapshotRemoveResult(r.result) catch |e| if (e == error.OutOfMemory) return e;
                 _ = decodeConnectResult(arena, r.result) catch |e| if (e == error.OutOfMemory) return e;
                 _ = decodeSetupOptionsResult(arena, r.result) catch |e| if (e == error.OutOfMemory) return e;
+                _ = decodeSetupApplyResult(r.result) catch |e| if (e == error.OutOfMemory) return e;
             },
             .response_err, .exec_output, .other_notification => {},
         }
