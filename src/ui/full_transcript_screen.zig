@@ -4118,6 +4118,113 @@ test "a Ctrl+O scan of a command result's envelope steps over it a window at a t
     try std.testing.expect(steps <= content.items.len / (build_checkpoint.work_quota / 2) + 8);
 }
 
+/// An envelope scan's cursor over `quotas` checkpoint quotas of bytes with no
+/// tag in them, and the checkpoint it counts its work on.
+const EnvelopeScanFixture = struct {
+    const tag = "\n</stdout>\n";
+    const quotas = 64;
+
+    reader: StoredResultReader,
+    probe: PendingAtPollProbe,
+    checkpoint: BuildCheckpoint = undefined,
+    cursor: PagedReaderCursor = undefined,
+
+    fn init(self: *EnvelopeScanFixture, alloc: Allocator, pending_at_poll: usize) !void {
+        const content = try alloc.alloc(u8, quotas * build_checkpoint.work_quota);
+        defer alloc.free(content);
+        @memset(content, 'a');
+        self.* = .{ .reader = try testCommandResultReader(alloc, content), .probe = .{ .at = pending_at_poll } };
+        self.checkpoint = BuildCheckpoint.init(&self.probe, PendingAtPollProbe.pending);
+        self.cursor = .{ .reader = &self.reader, .checkpoint = &self.checkpoint };
+    }
+
+    fn deinit(self: *EnvelopeScanFixture, alloc: Allocator) void {
+        self.cursor.deinit(alloc);
+        self.reader.deinit();
+    }
+};
+
+// From #6196's review (FXC-4594): no test gave the envelope scan a
+// checkpoint, so a scan that counted none of its bytes as work passed every
+// test (R2.1).
+test "a Ctrl+O envelope scan polls for input once for each quota of bytes it reads" {
+    const alloc = std.testing.allocator;
+    const tag = EnvelopeScanFixture.tag;
+    var missing: EnvelopeScanFixture = undefined;
+    try missing.init(alloc, std.math.maxInt(usize));
+    defer missing.deinit(alloc);
+    try std.testing.expectEqual(@as(?usize, null), try missing.cursor.findFrom(alloc, 0, tag));
+    try std.testing.expectEqual(@as(usize, EnvelopeScanFixture.quotas), missing.probe.polls);
+
+    var found: EnvelopeScanFixture = undefined;
+    try found.init(alloc, std.math.maxInt(usize));
+    defer found.deinit(alloc);
+    const at = EnvelopeScanFixture.quotas / 2 * build_checkpoint.work_quota + 5;
+    @memcpy(found.reader.command_result.source.bytes.data[at..][0..tag.len], tag);
+    try std.testing.expectEqual(@as(?usize, at), try found.cursor.findFrom(alloc, 0, tag));
+    try std.testing.expectEqual(@as(usize, EnvelopeScanFixture.quotas / 2), found.probe.polls);
+}
+
+test "a pending key stops a Ctrl+O envelope scan within a window of its poll" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 2, EnvelopeScanFixture.quotas / 2 }) |pending_at_poll| {
+        errdefer std.debug.print("pending at poll {d}\n", .{pending_at_poll});
+        var fixture: EnvelopeScanFixture = undefined;
+        try fixture.init(alloc, pending_at_poll);
+        defer fixture.deinit(alloc);
+        const before = test_cursor_find_steps;
+        try std.testing.expectError(error.InputPending, fixture.cursor.findFrom(alloc, 0, EnvelopeScanFixture.tag));
+        try std.testing.expectEqual(pending_at_poll, fixture.probe.polls);
+        // A step reads one quota, less a tag's length, or up to a page's
+        // end, so poll N comes in step N + 1 at most, plus one for each page
+        // edge before it.
+        const page_edges = pending_at_poll * build_checkpoint.work_quota / result_store.full_read_chunk_bytes;
+        const steps = test_cursor_find_steps - before;
+        errdefer std.debug.print("{d} steps\n", .{steps});
+        try std.testing.expect(steps <= pending_at_poll + 1 + page_edges);
+    }
+}
+
+// From #6196's review (FXC-4594): a stored result can end before the size
+// its reader took, as when the file shrank after it was opened. A page too
+// short to hold the tag must fail the scan, since the next step would start
+// where this one did.
+test "a Ctrl+O envelope scan fails when a page ends before a tag fits and before the result's size" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io, "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io);
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
+    defer capability.deinit();
+
+    const page = result_store.full_read_chunk_bytes;
+    const content = try alloc.alloc(u8, page + 1024);
+    defer alloc.free(content);
+    @memset(content, 'a');
+    const handle = try result_store.storeLargeResultManaged(alloc, &capability, "short-page", "run_command", content);
+    defer alloc.free(handle);
+    var reader: StoredResultReader = .{ .command_result = try result_store.openReaderManaged(alloc, &capability, handle) };
+    defer reader.deinit();
+    try std.testing.expectEqual(content.len, reader.size());
+
+    // Cut the file to one page after the reader took its size, so the page
+    // read where the scan's last step starts holds fewer bytes than the tag.
+    const path = try std.Io.Dir.path.join(alloc, &.{ "session", "tool-results", handle });
+    defer alloc.free(path);
+    var file = try tmp.dir.openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setLength(io, page);
+
+    var cursor = PagedReaderCursor{ .reader = &reader, .checkpoint = null };
+    defer cursor.deinit(alloc);
+    try std.testing.expectError(error.UnexpectedEndOfResult, cursor.findFrom(alloc, 0, EnvelopeScanFixture.tag));
+}
+
 test "paged command result removes an envelope split across source pages" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6526,7 +6633,7 @@ test "a paged command record keeps no entry for the tabs past a row's end, alone
 test "a paged command record takes no more memory through its end for 4 MiB of tabs among zero-width characters than for 1 MiB" {
     const shapes = [_][]const u8{ "\t\u{200b}", "\t\u{301}", "\t\t\t\u{fe0f}", "\t\u{200d}\t" };
     // As Ctrl+O's readers hand the decoder a stored record.
-    const piece_bytes = 4096;
+    const piece_bytes = command_record_piece_bytes;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     for (shapes) |unit| {
@@ -6830,7 +6937,7 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
         .red_style = "",
     };
     // More units than the checkpoint's work between two polls.
-    const record = try alloc.alloc(u8, 4 * 4096);
+    const record = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(record);
     @memset(record, 'x');
     const result = try std.mem.concat(alloc, u8, &.{ "exit_code=0\n<stdout>\n", record, "\n</stdout>\n" });
@@ -7833,7 +7940,7 @@ test "the Ctrl+O command readers poll for input once for each 4 KiB that they re
         while (try reader.nextRecord(alloc)) |_| {}
         const polls = probe.polls - opened;
         errdefer std.debug.print("{d} polls for {d} bytes\n", .{ polls, text.items.len });
-        try std.testing.expect(polls + 1 >= text.items.len / 4096);
+        try std.testing.expect(polls + 1 >= text.items.len / build_checkpoint.work_quota);
     }
 }
 
