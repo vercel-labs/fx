@@ -2137,8 +2137,8 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     // A strict-schema model sends "null" for a run's unused session_id, and
     // the shell drops it, so the run still starts session shell-1 and joins
-    // its stop's row. A read that carries shell-1 reads its file, and its
-    // row names the file, never the session's launch command.
+    // its stop's row. read_file refuses the shell-1 it cannot act on, and
+    // its row names the file, never the session's launch command.
     const secret = "FAKEVALUE" + "1234567890".repeat(5);
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane } = await runStory(
@@ -2152,7 +2152,7 @@ test.skipIf(!tmuxAvailable())(
     );
     const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
     const live = rows(paneLines(pane));
-    expect(live).toEqual(["● Ran a command, read a file", "├ Stopped sleep · 2 calls", "└ Read main.ts"]);
+    expect(live).toEqual(["● Ran a command", "├ Stopped sleep · 2 calls", "└ Couldn't read main.ts"]);
     expect(pane).not.toContain("FAKEVALUE");
 
     await session.kill();
