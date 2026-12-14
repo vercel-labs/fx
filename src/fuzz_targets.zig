@@ -176,5 +176,6 @@ test {
     _ = @import("core/shared/theme_retint.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/regex/regex_fuzz.zig");
+    _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
 }
