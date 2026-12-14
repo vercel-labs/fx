@@ -245,7 +245,7 @@ def main() -> int:
                 if rows != truth:
                     mismatches.append({"run": run, "page": rows, "listing": truth})
                 chaos.resume()
-            opens.append({"ms": sample["ms"], "source": sample["source"], "checked": checking})
+            opens.append({"ms": sample["ms"], "read_ms": sample.get("read_ms"), "source": sample["source"], "checked": checking})
             run += 1
     finally:
         chaos.finish()

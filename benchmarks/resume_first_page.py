@@ -21,6 +21,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 import select
 import shutil
 import statistics
@@ -229,8 +230,13 @@ def time_resume(binary: str, workspace: Path, home: Path, title: bytes, settle_m
         os.close(master)
     if shown_at is None:
         raise BenchmarkError(f"the newest session's title never showed (phase {phase})")
-    source = "recent file" if "session picker first page listed" in trace.read_text(errors="replace") else "whole listing"
-    return {"ms": round((shown_at - enter_at) * 1000, 3), "source": source, "screen": seen}
+    read = re.search(r"session picker first page listed sessions=\d+ elapsed_us=(\d+)", trace.read_text(errors="replace"))
+    source = "recent file" if read else "whole listing"
+    sample = {"ms": round((shown_at - enter_at) * 1000, 3), "source": source, "screen": seen}
+    if read:
+        # How long fx took to read the page, inside the time above.
+        sample["read_ms"] = int(read.group(1)) / 1000
+    return sample
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -270,11 +276,12 @@ def main() -> int:
                 sample = time_resume(binary, folders[0], root / "home", title, args.settle_ms, root / f"trace-{run}.log")
                 del sample["screen"]
                 samples.append(sample)
-                print(f"  run {run}: {sample['ms']} ms ({sample['source']})", flush=True)
+                read = f", read {sample['read_ms']} ms" if 'read_ms' in sample else ""
+                print(f"  run {run}: {sample['ms']} ms ({sample['source']}{read})", flush=True)
             later = [s["ms"] for s in samples[1:]] or [samples[0]["ms"]]
             median = statistics.median(later)
             verdict = "pass" if median <= LIMIT_MS else "fail"
-            print(f"  median after the first run: {median} ms, limit {LIMIT_MS} ms: {verdict}", flush=True)
+            print(f"  median after the first run: {median:.2f} ms, limit {LIMIT_MS} ms: {verdict}", flush=True)
             results.append({"sessions": count, "workspaces": args.workspaces, "samples": samples, "median_ms": median, "verdict": verdict})
             if not args.keep:
                 shutil.rmtree(root, ignore_errors=True)
