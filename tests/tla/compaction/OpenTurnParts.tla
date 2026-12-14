@@ -19,10 +19,18 @@
 (* numbered past every part saved, that names the part before it, and the *)
 (* line names the newest part. Design "b", dropped, kept no text: when the *)
 (* turn ended, the host read the covered items back from the log, from the *)
-(* start of the log turn the newest line names. In both, the first line    *)
-(* without the inline text raises the session's format version, which      *)
-(* every later line keeps, so an older fx opens the session read-only      *)
-(* (`session_manager/log.zig` newer_version).                              *)
+(* start of the log turn the newest line names.                            *)
+(*                                                                          *)
+(* WriteRule "first", as built: every line has the first format version,   *)
+(* so an older fx opens the session, and when it saves the turn from a     *)
+(* new-form line the record says by its marker that it is partial. A       *)
+(* session whose last lines a development build raised to version 2        *)
+(* (StartRaised) opens in an older fx again once a newer fx writes two      *)
+(* lines, since an open checks only the last two lines                     *)
+(* (`session_manager/log.zig` inspectTail). WriteRule "raise" is fx from    *)
+(* the first raise until its fix: the first new-form line raised the       *)
+(* version and every later line kept it, so an older fx refused the        *)
+(* session (`OlderReads` breaks).                                          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -33,17 +41,23 @@ CONSTANTS Design, Mutant, MaxItems, StepCap, MaxCrashes,
     \* What a new-form line keeps as its text: "none", or "marker", one fixed
     \* marker, so a turn an older fx saves from it says it is partial.
     Remedy,
-    \* The version a newer fx writes with after it opens the session: "tail",
-    \* the highest of the last lines; "compacted_line", also the newest
-    \* compacted line's (`session_manager/session.zig` openResume).
-    ResumeRule
+    \* The version a newer fx writes its lines with: "first", always 1
+    \* (`session_manager/schema.zig` first_version); "raise", 2 from the
+    \* first new-form line on, kept through every resume.
+    WriteRule,
+    \* The session's last lines have version 2 at the start, from a
+    \* development build of WriteRule "raise".
+    StartRaised
 
 ASSUME Design \in {"current", "a", "b"}
+\* Mutant "resume_keeps_raise" takes the version to write from the log's
+\* last lines on each open, as fx did with WriteRule "raise".
 ASSUME Mutant \in {"none", "a_reuse_name", "a_line_first", "a_chain_restart",
-                    "copy_trimmed_again", "prewrite_names_none", "no_raise", "not_sticky"}
+                    "copy_trimmed_again", "prewrite_names_none", "resume_keeps_raise"}
 ASSUME OlderFork \in BOOLEAN
 ASSUME Remedy \in {"none", "marker"}
-ASSUME ResumeRule \in {"tail", "compacted_line"}
+ASSUME WriteRule \in {"first", "raise"}
+ASSUME StartRaised \in BOOLEAN
 
 VARIABLES
     items,     \* items of the turn in the log so far
@@ -55,7 +69,8 @@ VARIABLES
     pending,   \* a part saved for the compaction in progress, not cited yet
     saved,     \* the turn's M<n>: <<>> until saved
     version,   \* the format version the session writes its lines with
-    tailv,     \* the version of the newest line in the log, of any kind
+    tail,      \* the versions of the log's last two lines, of any kind
+    written,   \* lines a newer fx wrote since the start, up to 2
     crashes,
     bases,     \* for each log turn of the turn, the items before its own
     logturn,   \* the log turn that holds the turn now
@@ -64,8 +79,8 @@ VARIABLES
     holder,    \* who has the session open: "newer" or "none"
     saved_by   \* who saved M<n>: "none", "newer", or "older"
 
-vars == <<items, covered, view, ended, lines, parts, pending, saved, version, tailv, crashes,
-          bases, logturn, ondisk, forked, holder, saved_by>>
+vars == <<items, covered, view, ended, lines, parts, pending, saved, version, tail, written,
+          crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
 Interval(lo, hi) == [i \in 1..(IF hi >= lo THEN hi - lo + 1 ELSE 0) |-> lo + i - 1]
 Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A n \in S : n <= m
@@ -91,14 +106,18 @@ Earlier ==
       [] Design = "b" -> IF Newest.turn = 0 THEN <<>> ELSE Interval(bases[Newest.turn] + 1, covered)
 
 NewForm == Design # "current"
-RaisedVersion == IF NewForm /\ Mutant # "no_raise" THEN 2 ELSE version
-\* The version of a line that is not a compacted line. Mutant "not_sticky"
-\* writes such lines with the old version.
-OtherLineVersion == IF Mutant = "not_sticky" THEN 1 ELSE version
+RaisedVersion == IF NewForm /\ WriteRule = "raise" THEN 2 ELSE version
+TailRaised == tail[1] = 2 \/ tail[2] = 2
+\* The version a newer fx writes with once it opens the session.
+OpenVersion == IF WriteRule = "raise" \/ Mutant = "resume_keeps_raise"
+               THEN Max({tail[1], tail[2], Newest.v})
+               ELSE 1
+\* A newer fx writes one line of version v.
+Wrote(v) == /\ tail' = <<tail[2], v>>
+            /\ written' = Min2(written + 1, 2)
 \* The text a new-form line keeps: none, or with Remedy "marker" one fixed
 \* marker, item 0, that is not an item of the turn.
 NewFormText == IF Remedy = "marker" THEN <<0>> ELSE <<>>
-Raised == \E k \in 1..Len(lines) : lines[k].v = 2
 Newer == holder = "newer"
 \* The log turn a line names: the turn's own, even while a continuation's
 \* log turn is not on disk, whose chain it is (`Session.commitCompaction`).
@@ -115,8 +134,9 @@ Init ==
     /\ parts = {}
     /\ pending = 0
     /\ saved = <<>>
-    /\ version = 1
-    /\ tailv = 1
+    /\ tail = IF StartRaised THEN <<2, 2>> ELSE <<1, 1>>
+    /\ version = IF StartRaised /\ (WriteRule = "raise" \/ Mutant = "resume_keeps_raise") THEN 2 ELSE 1
+    /\ written = 0
     /\ crashes = 0
     /\ bases = <<0>>
     /\ logturn = 1
@@ -135,14 +155,14 @@ Item ==
     /\ items + 1 - view < StepCap
     /\ items' = items + 1
     /\ ondisk' = TRUE
-    /\ tailv' = OtherLineVersion
+    /\ Wrote(version)
     /\ UNCHANGED <<covered, view, ended, lines, parts, pending, saved, version, crashes, bases, logturn, forked, holder, saved_by>>
 
 \* A continuation's first write puts its log turn on disk before any new item.
 ContinuationOpens ==
     /\ Newer /\ ~ended /\ ~ondisk /\ pending = 0
     /\ ondisk' = TRUE
-    /\ tailv' = OtherLineVersion
+    /\ Wrote(version)
     /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, crashes, bases, logturn, forked, holder, saved_by>>
 
 \* Design a, first step: save the text fx's view adds as a part, numbered
@@ -159,7 +179,7 @@ SavePart ==
            prev == IF Mutant = "a_chain_restart" /\ Newest.turn # LineTurn THEN 0 ELSE Newest.part
        IN /\ parts' = parts \cup {[name |-> j, lo |-> view, hi |-> k, prev |-> prev]}
           /\ pending' = j
-    /\ UNCHANGED <<items, covered, view, ended, lines, saved, version, tailv, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, saved, version, tail, written, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
 \* The compaction's line, the step that commits it. It covers fx's view up
 \* to item k and keeps the items after it; design a's part ends at k too.
@@ -182,7 +202,7 @@ WriteLine ==
        /\ covered' = k
        /\ view' = k + 1
     /\ version' = IF Design = "current" THEN version ELSE RaisedVersion
-    /\ tailv' = lines'[Len(lines')].v
+    /\ Wrote(lines'[Len(lines')].v)
     /\ pending' = 0
     /\ UNCHANGED <<items, ended, parts, saved, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
@@ -194,14 +214,14 @@ SavePartLate ==
                              lo |-> IF Len(lines) > 1 THEN Max({p.hi : p \in parts}) + 1 ELSE 1,
                              hi |-> covered,
                              prev |-> IF Len(lines) > 1 THEN lines[Len(lines) - 1].part ELSE 0]}
-    /\ UNCHANGED <<items, covered, view, ended, lines, pending, saved, version, tailv, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, pending, saved, version, tail, written, crashes, bases, logturn, ondisk, forked, holder, saved_by>>
 
 TurnEnds ==
     /\ Newer
     /\ ~ended /\ items > 0 /\ pending = 0
     /\ ended' = TRUE
     /\ ondisk' = TRUE
-    /\ tailv' = OtherLineVersion
+    /\ Wrote(version)
     /\ UNCHANGED <<items, covered, view, lines, parts, pending, saved, version, crashes, bases, logturn, forked, holder, saved_by>>
 
 \* A later compaction saves the ended turn as M<n>: the earlier text, then
@@ -211,11 +231,11 @@ SaveTurn ==
     /\ ended /\ saved = <<>> /\ pending = 0
     /\ saved' = Earlier \o Interval(view, items)
     /\ saved_by' = "newer"
-    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, version, tailv, crashes, bases, logturn, ondisk, forked, holder>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, version, tail, written, crashes, bases, logturn, ondisk, forked, holder>>
 
 \* fx is killed: what it saved stays, what it had not committed is lost. It
 \* is also how a newer fx opens a session an older fx forked. The launch
-\* takes the version to write from the log (ResumeRule) and rebuilds its
+\* takes the version to write (OpenVersion) and rebuilds its
 \* view of the stopped turn from the log: the items after the newest cut
 \* (`restoreFrom`, `trimFirstKept`). A copy holds fx's view from its start,
 \* and the cut it names counts from there; mutant "copy_trimmed_again"
@@ -228,7 +248,7 @@ Crash ==
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
     /\ pending' = 0
-    /\ version' = IF ResumeRule = "compacted_line" THEN Max({tailv, Newest.v}) ELSE tailv
+    /\ version' = OpenVersion
     /\ holder' = "newer"
     /\ LET restored == CASE Mutant = "copy_trimmed_again" /\ bases[logturn] > 0 ->
                                 Min2(items, bases[logturn] + covered) + 1
@@ -243,7 +263,7 @@ Crash ==
                        THEN /\ bases' = Append(bases, restored - 1)
                             /\ logturn' = Len(bases) + 1
                        ELSE UNCHANGED <<bases, logturn>>
-    /\ UNCHANGED <<items, covered, ended, lines, parts, saved, tailv, forked, saved_by>>
+    /\ UNCHANGED <<items, covered, ended, lines, parts, saved, tail, written, forked, saved_by>>
 
 \* An older fx opens the session. It checks only the log's tail: a line of
 \* a newer version there makes it read-only (`session_manager/log.zig`
@@ -253,31 +273,32 @@ Crash ==
 OlderSaves ==
     /\ holder = "none"
     /\ ended /\ saved = <<>>
-    /\ tailv = 1
+    /\ ~TailRaised
     /\ saved' = Newest.text \o Interval(covered + 1, items)
     /\ saved_by' = "older"
-    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, version, tailv, crashes, bases, logturn, ondisk, forked, holder>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, version, tail, written, crashes, bases, logturn, ondisk, forked, holder>>
 
 \* The newer fx closes the session; another fx may open it then (the
 \* writer lock lets one fx at a time hold it).
 NewerCloses ==
     /\ Newer /\ pending = 0
     /\ holder' = "none"
-    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, tailv, crashes, bases, logturn, ondisk, forked, saved_by>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, tail, written, crashes, bases, logturn, ondisk, forked, saved_by>>
 
-\* An older fx forks the raised session at its tail. It copies every line,
-\* then appends its own of the first version: one `input_withdrawn` for each
-\* input still waiting at the fork point, then `set` and `closed`
-\* (`session_manager/session.zig` `copyFolded`). With one waiting input its
-\* last three lines are all its own, so its tail check sees no raised line;
-\* with none, a copied line stays in the tail. The newer fx's process is not
-\* on the fork until a newer fx opens it.
+\* An older fx forks the session at its tail. It copies every line byte for
+\* byte, then appends its own of the first version: one `input_withdrawn`
+\* for each input still waiting at the fork point, then `set` and `closed`
+\* (`session_manager/session.zig` `copyFolded`). With a waiting input the
+\* lines its tail check sees are all its own; with none, a copied raised
+\* line may stay among them. The newer fx's process is not on the fork
+\* until a newer fx opens it.
 OlderForks ==
-    /\ OlderFork /\ ~forked /\ Raised /\ pending = 0
+    /\ OlderFork /\ ~forked /\ pending = 0
     /\ forked' = TRUE
     /\ holder' = "none"
-    /\ \E waiting_input \in BOOLEAN : tailv' = IF waiting_input THEN 1 ELSE 2
-    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, crashes, bases, logturn, ondisk, saved_by>>
+    /\ \E waiting_input \in BOOLEAN :
+         tail' = IF waiting_input \/ ~TailRaised THEN <<1, 1>> ELSE <<2, 1>>
+    /\ UNCHANGED <<items, covered, view, ended, lines, parts, pending, saved, version, written, crashes, bases, logturn, ondisk, saved_by>>
 
 Next ==
     \/ Item \/ ContinuationOpens \/ SavePart \/ WriteLine \/ SavePartLate \/ TurnEnds
@@ -301,13 +322,13 @@ BoundedLine == \A k \in 1..Len(lines) : Len(lines[k].text) <= StepCap
 \* A part holds at most the text of the items one compaction covered.
 BoundedPart == \A p \in parts : p.hi - p.lo + 1 <= StepCap
 
-\* Once a line has the newer version, every later line of any kind that a
-\* newer fx writes has it. An older fx's own lines on its fork are not ours.
-VersionSticky == (~forked /\ Raised) => tailv = 2
+\* A turn a newer fx saves is the whole turn, word for word.
+NewerSavedExact == saved_by = "newer" => saved = Interval(1, items)
 
 \* A saved turn is the whole turn, or says by its marker that it is partial.
 SavedTurnExactOrLabeled == saved # <<>> => (saved = Interval(1, items) \/ saved[1] = 0)
 
-\* A newer fx that opens an older fx's fork of a raised session writes raised.
-RaiseKept == (forked /\ Newer /\ Raised) => version = 2
+\* Once a newer fx wrote two lines, an older fx's tail check sees no line it
+\* refuses: it opens the session (R3.5).
+OlderReads == written = 2 => ~TailRaised
 =============================================================================

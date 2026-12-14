@@ -47,6 +47,8 @@ pub const Skill = struct {
 pub const SkillDiagnosticCause = union(enum) {
     invalid_metadata: InvalidMetadataCause,
     linked_candidate_unavailable,
+    /// A link in a root that follows no links: fx's own skills folder or a mod's.
+    link_not_followed,
     unreadable,
     oversized,
 };
@@ -127,18 +129,9 @@ pub const Locations = struct {
 
 pub const SkillSource = enum {
     workspace_fx,
-    workspace_shared,
-    workspace_opencode,
-    workspace_codex,
-    workspace_claude,
     workspace_agents,
-    workspace_claw,
     global_fx,
-    global_opencode,
-    global_codex,
-    global_claude,
     global_agents,
-    global_claw,
     /// A skill a mod ships. Its `Skill.mod_label` names the mod.
     mod,
 };

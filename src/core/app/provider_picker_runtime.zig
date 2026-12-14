@@ -687,26 +687,32 @@ pub fn Runtime(comptime App: type) type {
             return app.auth.apiKeyInlineActive();
         }
 
-        /// Whether an API key entry holds the composer now: the inline key
-        /// field, whose line holds it until its key saves, or the sign-in
-        /// picker's staged field while it shows. A staged field that a
-        /// running turn hides waits unseen, and the composer takes the
-        /// person's own keys and pastes then (`composer_menu.SignInPicker.place`).
+        /// Whether a secret entry holds the composer now: the inline key
+        /// field, whose line holds it until its key saves, or, while the
+        /// sign-in picker shows, its staged key field or its sign-in code
+        /// entry. A picker that a running turn hides waits unseen, and the
+        /// composer takes the person's own keys and pastes then
+        /// (`composer_menu.SignInPicker.place`).
         pub fn keyEntryHoldsComposer(app: *App) bool {
             if (comptime supported(App)) {
                 if (app.input_runtime.picker.key_field_open) return true;
             }
             if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "apiKeyEntryActive")) return false;
-            if (!app.auth.apiKeyEntryActive()) return false;
+            const code_entry_open = if (comptime @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive"))
+                app.auth.signInCodeEntryActive()
+            else
+                false;
+            if (!app.auth.apiKeyEntryActive() and !code_entry_open) return false;
             return composer_menu.Menus(App).signInPlace(app, agents.screenAgentOf(app)) != .hidden;
         }
 
-        /// How many key fields have opened so far. The act that starts a
-        /// write, such as a paste, Ctrl+V, or a paste event, keeps the count
-        /// so its result can learn that a key field opened since.
+        /// How many key fields, and sign-in code entries, have opened so
+        /// far. The act that starts a write, such as a paste, Ctrl+V, or a
+        /// paste event, keeps the count so its result can learn that one
+        /// opened since.
         pub fn keyEntriesOpened(app: *App) u32 {
-            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "apiKeyEntriesOpened")) return 0;
-            return app.auth.apiKeyEntriesOpened();
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "secretEntriesOpened")) return 0;
+            return app.auth.secretEntriesOpened();
         }
 
         pub fn keyFieldOpenedSince(app: *App, opened_at_start: u32) bool {

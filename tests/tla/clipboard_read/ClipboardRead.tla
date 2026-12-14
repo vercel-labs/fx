@@ -31,23 +31,26 @@
 (* after a close has the next generation, as a reused address would.       *)
 (* Handoff is a scrollback handoff (/clear or /new) that a frame has not   *)
 (* finished: its rows own the screen, so no hidden agent's transcript may  *)
-(* be swapped onto it. KeyField opens or closes an API key entry: the      *)
-(* inline masked field (a typed `/provider ... api-key `, or a worker's    *)
+(* be swapped onto it. KeyField opens or closes a secret entry: the inline *)
+(* masked key field (a typed `/provider ... api-key `, or a worker's       *)
 (* Gemini key prompt), whose line holds the composer until its key saves,  *)
-(* or the sign-in picker's staged field, which takes the composer's place. *)
-(* Hide is a turn that does not wait for the staged field starting or      *)
-(* ending: while it runs the field waits unseen ("hidden"), and the        *)
-(* composer takes the person's keys and pastes (#5646), so a paste key     *)
-(* starts a read and its result lands there. While a field holds the       *)
-(* composer (inline, or staged and shown) nothing else writes it, so a     *)
-(* read that would attach an image or paste text ends then is dropped with *)
-(* a notice, never held: held, Ctrl+V would read the clipboard text once   *)
-(* the field closes, when it may hold the key just pasted there. For the   *)
-(* same reason a read that a key field opened during never lands, even     *)
-(* once the field has closed or while it is hidden. A read that writes     *)
-(* nothing (no image for /paste, a timeout, a failure) says how it ended.  *)
-(* While a field holds the composer its keys go to the field, so no paste  *)
-(* key starts a read then; the model lets one through, a superset of fx.   *)
+(* or, in the sign-in picker, which takes the composer's place, its staged *)
+(* key field or its sign-in code entry ("staged"). Hide is a turn that     *)
+(* does not wait for the sign-in picker starting or ending: while it runs  *)
+(* the entry waits unseen ("hidden"), and the composer takes the person's  *)
+(* keys and pastes (#5646), so a paste key starts a read and its result    *)
+(* lands there. While an entry holds the composer (inline, or staged and   *)
+(* shown) nothing else writes it, so a read that would attach an image or  *)
+(* paste text ends then is dropped with a notice, never held: held, Ctrl+V *)
+(* would read the clipboard text once the entry closes, when it may hold   *)
+(* the key just pasted there. For the same reason a read that an entry     *)
+(* opened during never lands, even once the entry has closed or while it   *)
+(* is hidden. A read that writes nothing (no image for /paste, a timeout,  *)
+(* a failure) says how it ended. While an entry takes keys, its keys go to *)
+(* it, so no paste key reaches fx then. While the inline field's key       *)
+(* saves, its line still holds the composer but keys reach the composer:   *)
+(* Ctrl+V is refused with a notice before any read, and /paste, which      *)
+(* reads only an image, is let through, a superset of fx.                  *)
 (*                                                                         *)
 (* Variant selects the design or one planted defect:                       *)
 (*   fixed            the design                                           *)
@@ -79,6 +82,8 @@
 (*                    field has closed or while it is hidden               *)
 (*   hidden_drops     a read the person started while a turn hides a       *)
 (*                    staged field is dropped as if the field showed       *)
+(*   no_press_check   Ctrl+V pressed while the inline field's key saves    *)
+(*                    starts a read, whose text lands once the save ends   *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -87,7 +92,7 @@ CONSTANTS Variant, MaxPastes, MaxGen
 Variants == {"fixed", "blocking", "no_guard", "no_timeout", "no_cancel", "screen_agent",
              "drop_hidden", "no_forget", "no_forget_first", "no_borrow_check",
              "no_handoff_check", "silent_drop", "text_to_screen", "paste_reads_text",
-             "no_key_check", "inline_only", "no_open_mark", "hidden_drops"}
+             "no_key_check", "inline_only", "no_open_mark", "hidden_drops", "no_press_check"}
 Slots == {"main", "sub"}
 \* "paste" is /paste or an empty paste, "ctrlv" is Ctrl+V.
 Keys == {"text", "paste", "ctrlv", "quit"}
@@ -132,11 +137,14 @@ VARIABLES
     keyKind,   \* the open key field's kind, a KeyKind, or "none"
     openedDuring, \* a key field opened while the read ran or waited to be collected
     leaked,    \* an image or clipboard text landed from a read a key field opened during
+    heldStart, \* the running read began while a key entry held the composer
+    heldText,  \* Ctrl+V read the clipboard text for a press made while a key entry held the composer
     out        \* what the last step showed
 
 vars == <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open, gen,
           borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-          swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, out>>
+          swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText,
+          out>>
 
 Current(s) == [slot |-> s, gen |-> IF s = "sub" THEN gen ELSE 0]
 IsOpen(a) == (a.slot = "main" /\ mainOpen) \/ (a.slot = "sub" /\ open /\ gen = a.gen)
@@ -156,10 +164,15 @@ Init ==
     /\ key = "none" /\ pastes = 0 /\ started = 0 /\ settled = 0 /\ wrong = FALSE
     /\ misdropped = FALSE /\ clobbered = FALSE /\ lost = FALSE /\ swapped = FALSE
     /\ textForPaste = FALSE /\ waited = FALSE /\ keyField = FALSE /\ keyed = FALSE
-    /\ keyKind = "none" /\ openedDuring = FALSE /\ leaked = FALSE
+    /\ keyKind = "none" /\ openedDuring = FALSE /\ leaked = FALSE /\ heldStart = FALSE
+    /\ heldText = FALSE
     /\ out = "none"
 
 Running == app = "running" /\ loop = "free"
+
+\* A key entry holds the composer: the inline field, or a staged field or
+\* the sign-in code entry that shows.
+KeyHolds == keyField /\ keyKind # "hidden"
 
 Press(k) ==
     /\ app = "running" /\ key = "none" /\ k \in Keys
@@ -169,16 +182,19 @@ Press(k) ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 ReadText ==
     /\ Running /\ key = "text"
     /\ key' = "none" /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, pastes, started, settled, wrong, misdropped, clobbered,
-                   lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
-\* Ctrl+V or /paste. While a menu or the model picker holds the composer as
+\* Ctrl+V or /paste. While a key entry holds the composer, Ctrl+V is refused
+\* with a notice before any read (`app_input_runtime` `refuseCtrlVOverKeyEntry`):
+\* the clipboard may hold the key the entry takes or saves. While a menu or
+\* the model picker holds the composer as
 \* its search, no image read starts: Ctrl+V pastes the clipboard text into
 \* the search with the host's bounded text read ("search"), and /paste is
 \* skipped. Only /paste shows that its read started; a refused second read
@@ -186,17 +202,23 @@ ReadText ==
 Paste ==
     /\ Running /\ key \in PasteKeys
     /\ key' = "none"
-    /\ IF borrowed
+    /\ IF key = "ctrlv" /\ KeyHolds /\ Variant # "no_press_check"
+          THEN /\ out' = "dropped"
+               /\ UNCHANGED <<loop, job, alive, req, mode, gone, started, heldStart, heldText>>
+       ELSE IF borrowed
           THEN /\ out' = IF key = "ctrlv" THEN "search" ELSE "skipped"
-               /\ UNCHANGED <<loop, job, alive, req, mode, gone, started>>
+               /\ heldText' = (heldText \/ (key = "ctrlv" /\ KeyHolds))
+               /\ UNCHANGED <<loop, job, alive, req, mode, gone, started, heldStart>>
        ELSE IF job = "idle" \/ Variant = "no_guard"
           THEN /\ job' = "reading" /\ alive' = alive + 1 /\ req' = Current(screen)
                /\ mode' = IF key = "ctrlv" THEN "paste_text" ELSE "notice"
                /\ gone' = FALSE /\ started' = started + 1
                /\ out' = IF key = "ctrlv" THEN "none" ELSE "reading"
                /\ loop' = IF Variant = "blocking" THEN "waiting" ELSE "free"
+               /\ heldStart' = KeyHolds
+               /\ UNCHANGED heldText
           ELSE /\ out' = "busy"
-               /\ UNCHANGED <<loop, job, alive, req, mode, gone, started>>
+               /\ UNCHANGED <<loop, job, alive, req, mode, gone, started, heldStart, heldText>>
     /\ UNCHANGED <<app, cancel, result, screen, mainOpen, open, gen, borrowed, handoff, pastes,
                    settled, wrong, misdropped, clobbered, lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
 
@@ -207,7 +229,7 @@ Quit ==
     /\ out' = "none"
     /\ UNCHANGED <<loop, job, alive, result, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, pastes, started, settled, wrong, misdropped, clobbered, lost, swapped,
-                   textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* osascript ends on its own with result r.
 ChildExits(r) ==
@@ -215,7 +237,7 @@ ChildExits(r) ==
     /\ alive' = alive - 1 /\ job' = "done" /\ result' = r /\ out' = "none"
     /\ UNCHANGED <<app, loop, cancel, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* The task checks the cancel flag before the deadline, so after Quit only
 \* CancelKill stops the child.
@@ -225,14 +247,14 @@ TimeOut ==
     /\ waited' = (waited \/ app = "stopping")
     /\ UNCHANGED <<app, loop, cancel, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 CancelKill ==
     /\ job = "reading" /\ alive > 0 /\ cancel
     /\ alive' = alive - 1 /\ job' = "done" /\ result' = "cancelled" /\ out' = "none"
     /\ UNCHANGED <<app, loop, cancel, req, mode, gone, screen, mainOpen, open, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* The loop's fact collection takes the outcome. It waits while a scrollback
 \* handoff is pending. While a key field holds the composer it drops an
@@ -241,7 +263,6 @@ CancelKill ==
 \* that a key field opened during is dropped with a notice instead of
 \* landing (`provider_picker_runtime.Runtime.lateComposerWrite`). The fx
 \* before this change took it inside the paste, with the loop waiting.
-KeyHolds == keyField /\ keyKind # "hidden"
 KeyDrops ==
     /\ (IF Variant = "hidden_drops" THEN keyField ELSE KeyHolds)
     /\ Variant # "no_key_check" /\ (Variant # "inline_only" \/ keyKind = "inline")
@@ -268,12 +289,12 @@ Collect ==
        IN IF ~keep
              THEN /\ out' = "dropped"
                   /\ misdropped' = (misdropped \/ (lands /\ IsOpen(req)))
-                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked>>
+                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked, heldText>>
           ELSE IF lands /\ (KeyDrops \/ refused)
              THEN /\ out' = "dropped"
                   \* Dropped with neither reason: the person's own paste.
                   /\ misdropped' = (misdropped \/ (~KeyHolds /\ ~openedDuring))
-                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked>>
+                  /\ UNCHANGED <<wrong, clobbered, lost, swapped, textForPaste, keyed, leaked, heldText>>
           ELSE IF lands
              THEN /\ out' = IF result = "image" THEN "inserted" ELSE "text"
                   /\ wrong' = (wrong \/ target # req)
@@ -283,12 +304,13 @@ Collect ==
                   /\ textForPaste' = (textForPaste \/ (pastesText /\ mode = "notice"))
                   /\ keyed' = (keyed \/ KeyHolds)
                   /\ leaked' = (leaked \/ openedDuring)
+                  /\ heldText' = (heldText \/ (heldStart /\ pastesText))
                   /\ UNCHANGED misdropped
              ELSE /\ out' = result
                   /\ swapped' = (swapped \/ (handoff /\ req.slot # screen))
-                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, textForPaste, keyed, leaked>>
+                  /\ UNCHANGED <<wrong, misdropped, clobbered, lost, textForPaste, keyed, leaked, heldText>>
     /\ job' = "idle" /\ result' = "none" /\ req' = NoAgent /\ mode' = "none" /\ gone' = FALSE
-    /\ openedDuring' = FALSE
+    /\ openedDuring' = FALSE /\ heldStart' = FALSE
     /\ settled' = settled + 1 /\ loop' = "free"
     /\ UNCHANGED <<app, alive, cancel, screen, mainOpen, open, gen, borrowed, handoff, key, pastes,
                    started, waited, keyField, keyKind>>
@@ -301,10 +323,10 @@ Exit ==
     /\ settled' = IF result # "none" /\ Variant # "silent_drop" THEN settled + 1 ELSE settled
     /\ out' = IF result # "none" THEN "freed" ELSE "none"
     /\ job' = "idle" /\ result' = "none" /\ req' = NoAgent /\ mode' = "none" /\ gone' = FALSE
-    /\ openedDuring' = FALSE
+    /\ openedDuring' = FALSE /\ heldStart' = FALSE
     /\ UNCHANGED <<loop, alive, cancel, screen, mainOpen, open, gen, borrowed, handoff, key, pastes,
                    started, wrong, misdropped, clobbered, lost, swapped, textForPaste, waited, keyField, keyed,
-                   keyKind, leaked>>
+                   keyKind, leaked, heldText>>
 
 Switch ==
     /\ Running /\ open /\ mainOpen
@@ -312,7 +334,7 @@ Switch ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, mainOpen, open, gen,
                    borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered,
-                   lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* The agent in slot "sub" closes; the forget hook marks it gone when it is
 \* the agent that asked. Closing the only open agent ends fx, as Quit does.
@@ -323,7 +345,7 @@ Close ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, mainOpen, gen, borrowed,
                    handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* /close on the first instance while another agent is open: that agent
 \* takes the screen, and the forget hook marks the first instance gone when
@@ -335,21 +357,21 @@ CloseFirst ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, open, gen, borrowed, handoff,
                    key, pastes, started, settled, wrong, misdropped, clobbered, lost, swapped,
-                   textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 Reopen ==
     /\ Running /\ ~open /\ gen < MaxGen
     /\ open' = TRUE /\ gen' = gen + 1 /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen,
                    borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered,
-                   lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   lost, swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 Borrow ==
     /\ Running
     /\ borrowed' = ~borrowed /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* /clear or /new starts a scrollback handoff, and a later frame ends it.
 Handoff ==
@@ -357,7 +379,7 @@ Handoff ==
     /\ handoff' = ~handoff /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
-                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked>>
+                   swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart, heldText>>
 
 \* A key field of kind k opens, or the open one takes its last key and
 \* closes. One that opens while a read runs or waits to be collected marks
@@ -370,7 +392,7 @@ KeyField(k) ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, key, pastes, started, settled, wrong, misdropped,
-                   clobbered, lost, swapped, textForPaste, waited, keyed, leaked>>
+                   clobbered, lost, swapped, textForPaste, waited, keyed, leaked, heldStart, heldText>>
 
 \* A turn that does not wait for the staged field starts, and hides it, or
 \* ends, and shows it. No key field opens, so no read is marked.
@@ -380,7 +402,7 @@ Hide ==
     /\ out' = "none"
     /\ UNCHANGED <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open,
                    gen, borrowed, handoff, key, pastes, started, settled, wrong, misdropped,
-                   clobbered, lost, swapped, textForPaste, waited, keyField, keyed, openedDuring, leaked>>
+                   clobbered, lost, swapped, textForPaste, waited, keyField, keyed, openedDuring, leaked, heldStart, heldText>>
 
 Next ==
     \/ \E k \in Keys : Press(k)
@@ -408,6 +430,7 @@ TypeOK ==
     /\ handoff \in BOOLEAN /\ lost \in BOOLEAN /\ swapped \in BOOLEAN
     /\ keyField \in BOOLEAN /\ keyed \in BOOLEAN /\ keyKind \in KeyKinds \cup {"none"}
     /\ (keyField <=> keyKind # "none") /\ openedDuring \in BOOLEAN /\ leaked \in BOOLEAN
+    /\ heldStart \in BOOLEAN /\ heldText \in BOOLEAN
     /\ key \in Keys \cup {"none"} /\ pastes \in 0..MaxPastes /\ started \in 0..MaxPastes
     /\ settled \in 0..MaxPastes /\ out \in Outs
 
@@ -438,6 +461,10 @@ KeyFieldUntouched == ~keyed
 \* field has closed or while a turn hides it: the clipboard may now hold the
 \* key the person copied for it.
 NoWriteAfterKeyFieldOpened == ~leaked
+\* Ctrl+V never reads the clipboard text for a press made while a key entry
+\* held the composer, then or once the entry has closed: the clipboard may
+\* hold the key the entry takes or saves.
+NoTextReadUnderKeyEntry == ~heldText
 \* No hidden agent's transcript goes onto the screen a scrollback handoff
 \* still owns (src/ui/transcript/runtime.zig swapSlot).
 NoSwapDuringHandoff == ~swapped

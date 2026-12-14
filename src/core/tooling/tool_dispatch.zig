@@ -867,7 +867,8 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .query => tool_args.optionalStringArg(args, "query"),
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
-        .session_id => tool_args.optionalStringArg(args, "session_id"),
+        // The shell drops a null placeholder session_id before it runs.
+        .session_id => tool_args.nullablePlaceholderStringArg(args, "session_id"),
         .id => tool_args.optionalStringArg(args, "id"),
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),

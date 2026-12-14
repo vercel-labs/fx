@@ -116,16 +116,18 @@
 //! `@"open"` decoded, and, at its `@field` token, each name an @field call
 //! can give, as `fields` reads them. OBJECT is each name of what the name
 //! is a field of: `a` for `b` in `a.b`, and for `@field(x, "b")` each name
-//! `x` ends in, a plain name, a field's name, or an @field call's names;
-//! none for any other name. `fn_spans` holds each function, a member's too,
-//! by START: its bytes from START to END, the byte after its last token,
-//! the line and the name of its name, and whether a test holds it (1 or 0).
-//! `bindings` holds each `const` or `var` with a value, by START: its name,
-//! its value's bytes and KIND, both read through parentheses, `comptime`,
-//! and `@as(T, x)`, which gives `x`: its node's tag such as `field_access`
-//! or, for a builtin call, the builtin's name such as `@field`; whether the
-//! value as written is in parentheses or `comptime` (1 or 0); and whether a
-//! test holds it. A test here is any `test` block, a member's too.
+//! `x` ends in, a plain name, a field's name, or an @field call's names,
+//! read through parentheses, `comptime`, and each side of an `if`,
+//! `orelse`, or `catch`, each name once; none for any other name.
+//! `fn_spans` holds each function, a member's too, by START: its bytes from
+//! START to END, the byte after its last token, the line and the name of
+//! its name, and whether a test holds it (1 or 0). `bindings` holds each
+//! `const` or `var` with a value, by START: its name, its value's bytes and
+//! KIND, both read through parentheses, `comptime`, and `@as(T, x)`, which
+//! gives `x`: its node's tag such as `field_access` or, for a builtin call,
+//! the builtin's name such as `@field`; whether parentheses or `comptime`
+//! wrap the value anywhere on the way to it, also inside `@as` (1 or 0); and
+//! whether a test holds it. A test here is any `test` block, a member's too.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
 //! error and no other facts, as does a path that is not a regular file,
@@ -344,7 +346,8 @@ const Source = struct {
     /// The value `written` names, through parentheses, `comptime`, and the
     /// constants in scope (`nameEnd`), with the fields read on the way. It
     /// is read in a loop, and each node once, so a chain of constants of any
-    /// length is read whole and one that names itself reads as `.other`.
+    /// length is read whole and one that names itself reads as `.other`. An
+    /// `.import`'s list is valid until the next call; the names in it stay.
     fn resolve(source: *const Source, written: Ast.Node.Index) Allocator.Error!Value {
         const tree = &source.tree;
         const seen = &source.resolving.seen;
@@ -365,13 +368,7 @@ const Source = struct {
                 },
                 .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                     if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
-                    // The file's imports were all decoded before any call is read.
-                    const import_path = importPath(source, node) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        // writeFacts gave the file an error for these before any name is read.
-                        error.NotOneString, error.BadEscape => return .other,
-                    };
-                    break import_path orelse return .other;
+                    break (try source.importText(node)) orelse return .other;
                 },
                 .string_literal => {
                     if (fields.items.len > 0) return .other;
@@ -388,23 +385,48 @@ const Source = struct {
                 else => return .other,
             }
         };
-        const parts = try source.gpa.alloc([]const u8, fields.items.len + 1);
-        parts[0] = path;
-        for (fields.items, 0..) |field, n| parts[parts.len - 1 - n] = field;
-        return .{ .import = parts };
+        const parts = &source.resolving.parts;
+        parts.clearRetainingCapacity();
+        try parts.ensureTotalCapacity(source.gpa, fields.items.len + 1);
+        parts.appendAssumeCapacity(path);
+        var n = fields.items.len;
+        while (n > 0) {
+            n -= 1;
+            parts.appendAssumeCapacity(fields.items[n]);
+        }
+        return .{ .import = parts.items };
+    }
+
+    /// The path of the @import call `node`, or null when Zig rejects it,
+    /// decoded once for the file (`resolving.imports`): every value read
+    /// through an import reads its path.
+    fn importText(source: *const Source, node: Ast.Node.Index) Allocator.Error!?[]const u8 {
+        const entry = try source.resolving.imports.getOrPut(source.gpa, node);
+        if (entry.found_existing) return entry.value_ptr.*;
+        // writeFacts gave the file an error for an @import Zig rejects
+        // before any value is read.
+        entry.value_ptr.* = importPath(source, node) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotOneString, error.BadEscape => null,
+        };
+        return entry.value_ptr.*;
     }
 };
 
 /// What one file's names are read with: where each name read so far ends
-/// (`Source.nameEnd`), and how many lookups the file took, kept for the
+/// (`Source.nameEnd`), each import path decoded so far
+/// (`Source.importText`), and how many lookups the file took, kept for the
 /// whole file; and the lists `Source.resolve` and `Source.nameEnd` clear
-/// for each name, so a file that names many values does not keep one of each.
+/// for each name, so a file that names many values does not keep one of
+/// each.
 const ResolveLists = struct {
     ends: std.AutoHashMapUnmanaged(Ast.Node.Index, ?Ast.Node.Index) = .empty,
+    imports: std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const u8) = .empty,
     lookups: usize = 0,
     seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     fields: std.ArrayList([]const u8) = .empty,
     walked: std.ArrayList(Ast.Node.Index) = .empty,
+    parts: std.ArrayList([]const u8) = .empty,
 };
 
 /// `node` without the parentheses around it: `((x))` is `x`. Every place
@@ -889,7 +911,8 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
             else => continue,
         };
         if (!startsProcess(parts)) continue;
-        try starts.append(gpa, .{ source.line(tree.firstToken(node)), node, parts });
+        // resolve's list is valid until its next call; a start keeps a copy.
+        try starts.append(gpa, .{ source.line(tree.firstToken(node)), node, try gpa.dupe([]const u8, parts) });
     }
     std.mem.sort(struct { u32, Ast.Node.Index, []const []const u8 }, starts.items, {}, struct {
         fn lessThan(_: void, a: struct { u32, Ast.Node.Index, []const []const u8 }, b: struct { u32, Ast.Node.Index, []const []const u8 }) bool {
@@ -1021,16 +1044,19 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
     }
 
     var names: std.ArrayList(NameAt) = .empty;
+    // objectNames' work list, cleared at each object, so a file of many
+    // objects keeps one.
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
     for (0..tree.tokens.len) |index| {
         const token: Ast.TokenIndex = @intCast(index);
         if (tree.tokenTag(token) != .identifier) continue;
-        const of: []const []const u8 = if (objects.get(token)) |object| try objectNames(source, &field_names, object) else &.{};
+        const of: []const []const u8 = if (objects.get(token)) |object| try objectNames(source, &field_names, &pending, object) else &.{};
         try names.append(gpa, .{ .start = tree.tokenStart(token), .name = try source.name(token), .objects = of });
     }
     for (fields) |fact| {
         var buffer: [2]Ast.Node.Index = undefined;
         const params = tree.builtinCallParams(&buffer, fact.node).?;
-        const of: []const []const u8 = if (params.len == 2) try objectNames(source, &field_names, params[0]) else &.{};
+        const of: []const []const u8 = if (params.len == 2) try objectNames(source, &field_names, &pending, params[0]) else &.{};
         const start = tree.tokenStart(tree.nodeMainToken(fact.node));
         for (fact.names) |name| try names.append(gpa, .{ .start = start, .name = name, .objects = of });
     }
@@ -1092,13 +1118,18 @@ fn writeNameFacts(gpa: Allocator, out: *Writer, source: *const Source, fields: [
 /// Each name `node`, the object of a field, ends in: a plain name, a
 /// field's name, or an @field call's names, through parentheses,
 /// `comptime`, and each side of an `if`, `orelse`, or `catch`, as
-/// `operandNames` reads them; none for anything else.
-fn objectNames(source: *const Source, field_names: *const std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8), node: Ast.Node.Index) Allocator.Error![]const []const u8 {
+/// `operandNames` reads them; none for anything else. `pending` is the
+/// caller's work list, cleared here.
+fn objectNames(
+    source: *const Source,
+    field_names: *const std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8),
+    pending: *std.ArrayList(Ast.Node.Index),
+    node: Ast.Node.Index,
+) Allocator.Error![]const []const u8 {
     const tree = &source.tree;
     const gpa = source.gpa;
     var names: std.ArrayList([]const u8) = .empty;
-    var pending: std.ArrayList(Ast.Node.Index) = .empty;
-    defer pending.deinit(gpa);
+    pending.clearRetainingCapacity();
     var next: ?Ast.Node.Index = node;
     while (next) |at| : (next = pending.pop()) {
         const inner = withoutComptime(tree, at);
@@ -1214,6 +1245,14 @@ const FieldWalk = struct {
     join_text: std.ArrayList(u8) = .empty,
     join_turns: [2]std.ArrayList([]const u8) = .{ .empty, .empty },
     cycle_added: std.ArrayList([]const u8) = .empty,
+    /// The `++` each visit's parts name, one stack for every visit of a
+    /// root, each visit's at the end while it is read (`JoinVisit.next_start`).
+    join_next: std.ArrayList(Ast.Node.Index) = .empty,
+    /// One copy of each name the `++` of the cycle being read gave, so a
+    /// name joined again in a later pass is not copied again; cleared for
+    /// each cycle. Outside a cycle each `++` is read once.
+    cycle_names: std.StringHashMapUnmanaged(void) = .empty,
+    in_cycle: bool = false,
 };
 
 /// `node` without its parentheses and a `comptime` before it.
@@ -1313,15 +1352,17 @@ fn joinedNames(walk: *FieldWalk, root: Ast.Node.Index) FieldError![]const []cons
     const open = &walk.join_open;
     const unread = &walk.join_unread;
     const visits = &walk.join_visits;
+    const next_joins = &walk.join_next;
     number.clearRetainingCapacity();
     open.clearRetainingCapacity();
     unread.clearRetainingCapacity();
     visits.clearRetainingCapacity();
+    next_joins.clearRetainingCapacity();
     try visits.append(gpa, try startVisit(walk, root, number, open, unread));
     while (visits.items.len > 0) {
         const top = &visits.items[visits.items.len - 1];
-        if (top.at < top.next.len) {
-            const next = top.next[top.at];
+        if (top.next_start + top.at < top.next_end) {
+            const next = next_joins.items[top.next_start + top.at];
             top.at += 1;
             if (walk.joins.contains(next)) continue;
             if (number.get(next)) |index| {
@@ -1333,27 +1374,34 @@ fn joinedNames(walk: *FieldWalk, root: Ast.Node.Index) FieldError![]const []cons
             continue;
         }
         const done = visits.pop().?;
+        // Its visits read, its `++` are the end of the stack.
+        const names_itself = std.mem.findScalar(Ast.Node.Index, next_joins.items[done.next_start..done.next_end], done.join) != null;
+        next_joins.shrinkRetainingCapacity(done.next_start);
         if (visits.items.len > 0) {
             const parent = &visits.items[visits.items.len - 1];
             parent.low = @min(parent.low, done.low);
         }
         if (done.low != done.index) continue;
         const first = std.mem.findScalarLast(Ast.Node.Index, unread.items, done.join).?;
-        const members = try gpa.dupe(Ast.Node.Index, unread.items[first..]);
-        unread.shrinkRetainingCapacity(first);
+        // The group is the end of `unread`, read in place: readCycle sorts
+        // it, and nothing it calls touches `unread`.
+        const members = unread.items[first..];
         for (members) |member| _ = open.remove(member);
-        if (members.len == 1 and std.mem.findScalar(Ast.Node.Index, done.next, done.join) == null) {
+        if (members.len == 1 and !names_itself) {
             try walk.joins.put(gpa, done.join, try gpa.dupe([]const u8, try joinOnce(walk, done.join)));
         } else try readCycle(walk, members);
+        unread.shrinkRetainingCapacity(first);
     }
     return walk.joins.get(root).?;
 }
 
-/// One `++` that `joinedNames` is reading: the `++` its parts name, the next
-/// of them to read, and the numbers Tarjan's algorithm keeps for it.
+/// One `++` that `joinedNames` is reading: where the `++` its parts name are
+/// in `FieldWalk.join_next`, the next of them to read, and the numbers
+/// Tarjan's algorithm keeps for it.
 const JoinVisit = struct {
     join: Ast.Node.Index,
-    next: []const Ast.Node.Index,
+    next_start: usize,
+    next_end: usize,
     at: usize = 0,
     index: u32,
     low: u32,
@@ -1371,7 +1419,8 @@ fn startVisit(
     try number.put(gpa, join, index);
     try open.put(gpa, join, {});
     try unread.append(gpa, join);
-    var next: std.ArrayList(Ast.Node.Index) = .empty;
+    const next = &walk.join_next;
+    const next_start = next.items.len;
     for (try joinedParts(walk, join)) |part| {
         const leaves = &walk.part_leaves;
         leaves.clearRetainingCapacity();
@@ -1380,7 +1429,7 @@ fn startVisit(
             if (walk.source.tree.nodeTag(leaf) == .array_cat) try next.append(gpa, leaf);
         }
     }
-    return .{ .join = join, .next = next.items, .index = index, .low = index };
+    return .{ .join = join, .next_start = next_start, .next_end = next.items.len, .index = index, .low = index };
 }
 
 /// Reads the `++` of one cycle, which name each other through constants.
@@ -1389,7 +1438,8 @@ fn startVisit(
 /// until a pass adds none. So every `++` of the cycle has the same names
 /// whichever one a `@field` call named. A `++` that would get more than
 /// `max_joined` names is an error, never a result, so the passes end, and
-/// `max_joined_bytes` bounds their work.
+/// `max_joined_bytes` bounds their work. Each `++`'s names grow in place in
+/// a list of its own, which the memo holds.
 fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
     const gpa = walk.source.gpa;
     std.mem.sort(Ast.Node.Index, members, {}, struct {
@@ -1398,11 +1448,16 @@ fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
         }
     }.lessThan);
     for (members) |member| try walk.joins.put(gpa, member, &.{});
+    walk.cycle_names.clearRetainingCapacity();
+    walk.in_cycle = true;
+    defer walk.in_cycle = false;
+    const lists = try gpa.alloc(std.ArrayList([]const u8), members.len);
+    @memset(lists, .empty);
     var grew = true;
     while (grew) {
         grew = false;
-        for (members) |member| {
-            const had = walk.joins.get(member).?;
+        for (members, lists) |member, *list| {
+            const had = list.items;
             const found = try joinOnce(walk, member);
             const seen = &walk.cycle_seen;
             const added = &walk.cycle_added;
@@ -1416,10 +1471,8 @@ fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
             }
             if (added.items.len == 0) continue;
             grew = true;
-            const names = try gpa.alloc([]const u8, had.len + added.items.len);
-            @memcpy(names[0..had.len], had);
-            @memcpy(names[had.len..], added.items);
-            try walk.joins.put(gpa, member, names);
+            try list.appendSlice(gpa, added.items);
+            try walk.joins.put(gpa, member, list.items);
         }
     }
 }
@@ -1451,7 +1504,11 @@ fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u
             const found = try seen.getOrPut(gpa, text.items);
             if (found.found_existing) continue;
             if (longer.items.len == max_joined) return error.TooManyNames;
-            found.key_ptr.* = try gpa.dupe(u8, text.items);
+            if (walk.in_cycle) {
+                const copy = try walk.cycle_names.getOrPut(gpa, text.items);
+                if (!copy.found_existing) copy.key_ptr.* = try gpa.dupe(u8, text.items);
+                found.key_ptr.* = copy.key_ptr.*;
+            } else found.key_ptr.* = try gpa.dupe(u8, text.items);
             try longer.append(gpa, found.key_ptr.*);
         };
         std.mem.swap(*std.ArrayList([]const u8), &joined, &longer);

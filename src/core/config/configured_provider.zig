@@ -546,6 +546,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         leave(at);
     }
     const model_metadata = if (value.object.get("model_metadata")) |metadata| try parse_metadata(owned, protocol, metadata, at) else &.{};
+    // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
     return .{
         .id = try owned.dupe(u8, id),
         .protocol = protocol,
@@ -679,6 +680,7 @@ fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) Par
         enter(at, "env");
         const env = try environment_name(try required(slot, "env"));
         leave(at);
+        // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
         headers[index] = .{
             .name = try owned.dupe(u8, name),
             .env = try owned.dupe(u8, env),
@@ -756,6 +758,7 @@ fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: s
         efforts = try parse_efforts(owned, levels, fx_fields, at);
         leave(at);
     }
+    // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
     return .{
         .id = try owned.dupe(u8, id),
         .context_window = context,
@@ -777,6 +780,7 @@ fn parse_efforts(owned: Allocator, value: std.json.Value, fx_fields: []const []c
     while (iterator.next()) |entry| : (index += 1) {
         enter(at, entry.key_ptr.*);
         try validate_effort_name(entry.key_ptr.*);
+        // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
         levels[index] = .{
             .name = try owned.dupe(u8, entry.key_ptr.*),
             .fields = try parse_fragment(owned, entry.value_ptr.*, fx_fields, at),

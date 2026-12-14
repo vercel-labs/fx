@@ -29,7 +29,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
-import { writtenBytes } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
@@ -45,6 +45,7 @@ const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_
 const SEARCH_NO_TEXT_NOTICE = "the search takes only text, and the clipboard holds no text";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const STALLED_PASTE_NOTICE = "The paste stopped before it finished, so fx dropped it. Paste again.";
+const COMPACT_MENU_PASTE_NOTICE = "paste not added while a menu is open; paste again";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
 
@@ -129,7 +130,7 @@ async function startFx(
     `---\nname: review\ndescription: Review the current change\n---\n${MANAGED_REVIEW_BODY}\n`,
   );
   if (duplicateReview) {
-    const workspaceSkillRoot = join(workspace, "skills", "review-workspace");
+    const workspaceSkillRoot = join(workspace, ".fx", "skills", "review-workspace");
     mkdirSync(workspaceSkillRoot, { recursive: true });
     writeFileSync(
       join(workspaceSkillRoot, "SKILL.md"),
@@ -480,6 +481,8 @@ tmuxTest(
     const pane = await active.waitForText(STALLED_PASTE_NOTICE, TIMEOUT);
     expect(pane).not.toContain("keephello");
     await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+    // What the paste sends late is dropped until a second quiet stall.
+    await waitForTraceOrExit(active, "composer paste late input dropped bytes=0 reason=stalled");
 
     // The keys after the stall are the person's again, and a new paste lands whole.
     await active.sendLiteralText("x");
@@ -568,6 +571,73 @@ tmuxTest(
     const pane = await active.waitForText(UNSUPPORTED_BYTES_NOTICE, TIMEOUT);
     expect(hasEmptyComposer(pane)).toBe(true);
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+// `/statusline` draws in the composer's place and takes no text, so a paste
+// there is dropped with a notice and never reaches the draft behind it.
+tmuxTest(
+  "a bracketed paste while /statusline is open adds nothing to the composer behind it",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const payload = "PASTED_BEHIND_STATUSLINE";
+
+    await active.sendText("/statusline");
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await pasteExact(active, payload);
+    // The note shows for five seconds; the composer check below says more
+    // when it never comes.
+    const noticePane = await active
+      .waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), 10_000)
+      .catch(() => "");
+
+    await active.sendKeys("Escape");
+    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    // Input is handled in order, so the key that follows shows what the
+    // composer held behind the menu.
+    await active.sendLiteralText("Z");
+    const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+    const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+    expect(composer?.trimEnd()).toBe("┃ Z");
+    expect(noticePane).toContain(COMPACT_MENU_PASTE_NOTICE);
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`compact menu paste dropped bytes=${payload.length} reason=compact_menu_active`);
+    expect(trace).not.toContain(payload);
+    expect(gateway!.requests).toHaveLength(0);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+// A paste whose end marker is lost over `/statusline` ends after the stall,
+// as any paste does, so Esc and typed keys are the person's again.
+tmuxTest(
+  "a bracketed paste whose end never comes over /statusline ends after a second and gives Esc and typed keys back",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const payload = "STALLED_BEHIND_STATUSLINE";
+
+    await active.sendText("/statusline");
+    await active.waitForPane((pane) => pane.includes("Status line") && pane.includes("↑↓ navigate"), TIMEOUT);
+    await active.sendHexBytes([...PASTE_START, ...textHex(payload)]);
+    await waitForTraceOrExit(active, `compact menu paste dropped bytes=${payload.length} reason=stalled`);
+    const noticePane = await active.waitForPane((pane) => pane.includes(COMPACT_MENU_PASTE_NOTICE), TIMEOUT);
+    expect(noticePane).toContain("↑↓ navigate");
+
+    // Esc is a key even while what the paste sends late is dropped, and a
+    // typed key is the person's once a second quiet stall ends that drop.
+    await active.sendKeys("Escape");
+    await active.waitForPane((pane) => !pane.includes("↑↓ navigate"), TIMEOUT);
+    await waitForTraceOrExit(active, "compact menu paste late input dropped bytes=0 reason=stalled");
+    await active.sendLiteralText("Z");
+    const typed = await active.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+    const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+    expect(composer?.trimEnd()).toBe("┃ Z");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).not.toContain(payload);
+    expect(gateway!.requests).toHaveLength(0);
     expectCleanRuntime(active);
   },
   TIMEOUT,
@@ -1539,7 +1609,7 @@ tmuxTest(
     await active.waitForPane(
       (pane) =>
         composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace skills/"),
+        !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
     await active.sendLiteralText("history skill");
@@ -1558,7 +1628,7 @@ tmuxTest(
       (pane) =>
         composerContains(pane, "history skill") &&
         composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace skills/"),
+        !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
     await active.sendKeys("Enter");
@@ -1592,6 +1662,15 @@ tmuxTest(
   TIMEOUT,
 );
 
+/// fx's writes, once they hold the sent message's row, which shows each
+/// control as text and comes after every draw of the draft. fx records a
+/// write after the terminal takes it, so the tape can lag the screen; the
+/// checks for controls read these bytes, which cover every draw so far.
+async function writtenBytesHoldingSentMessage(tape: string): Promise<Buffer> {
+  return writtenBytesHolding(tape, "the sent message's row", (bytes) =>
+    bytes.includes("pre\\u{0085}post\\u{009b}31m o"), TIMEOUT);
+}
+
 tmuxTest(
   "pasted C1 controls never reach the terminal and still reach the model",
   async () => {
@@ -1607,7 +1686,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(`${pasted}X`);
-    const written = await writtenBytes(tape, TIMEOUT);
+    const written = await writtenBytesHoldingSentMessage(tape);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b", "\u0080"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
@@ -1631,7 +1710,7 @@ tmuxTest(
     await waitForGatewayRequest();
 
     expect(finalUserText()).toBe(typed);
-    const written = await writtenBytes(tape, TIMEOUT);
+    const written = await writtenBytesHoldingSentMessage(tape);
     expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
     for (const control of ["\u0085", "\u009b"]) {
       expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
@@ -1989,6 +2068,82 @@ test(
     // No byte of the reply reached the composer or the screen.
     expect(visibleText(ptyOutput)).not.toContain("status=");
     expect(visibleText(ptyOutput)).not.toContain(ONE_PIXEL_PNG_BASE64.slice(0, 16));
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+// The deep review of #5841 found these two overlaps (PROBE3 and PROBE4):
+// a paste event's listing, or the terminal's image reply, in the same read
+// as the start of a bracketed paste (`input_paste_runtime.pasteArriving`).
+test(
+  "a paste event that comes while a bracketed paste is still arriving asks the terminal for nothing, and the paste arrives whole",
+  async () => {
+    await startFxOnPty();
+    const before = ptyOutput.length;
+    const readRequest = "\x1b]5522;type=read:pw=c2VjcmV0MTIz";
+    writeToFx(
+      "\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~userA",
+    );
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(before)).includes(PASTE_ARRIVING_NOTICE) || ptyOutput.slice(before).includes(readRequest),
+      "the notice or a read request",
+    );
+    const asked = ptyOutput.slice(before).includes(readRequest);
+    // A terminal answers a read request at once, so its reply would land
+    // inside the paste that is still arriving.
+    if (asked) {
+      writeToFx(
+        "\x1b]5522;type=read:status=OK\x1b\\" +
+          `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("cliptext").toString("base64")}\x1b\\` +
+          "\x1b]5522;type=read:status=DONE\x1b\\",
+      );
+    }
+    writeToFx("userB\x1b[201~");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("userB"), "the end of the paste");
+
+    const screen = visibleText(ptyOutput.slice(before));
+    expect(asked).toBe(false);
+    expect(screen).toContain(PASTE_ARRIVING_NOTICE);
+    expect(screen).toContain("userAuserB");
+    expect(screen).not.toContain("5522");
+    expect(screen).not.toContain("cliptext");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl+V over SSH: an image the terminal sends while a bracketed paste is still arriving stays out of the composer, and the paste arrives whole",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    const before = ptyOutput.length;
+    writeToFx(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[200~imgA",
+    );
+    await waitForOutput(
+      () => {
+        const screen = visibleText(ptyOutput.slice(before));
+        return screen.includes(PASTE_ARRIVING_NOTICE) || screen.includes("[Image");
+      },
+      "the notice or the image badge",
+    );
+    writeToFx("imgB\x1b[201~");
+    await waitForOutput(() => visibleText(ptyOutput.slice(before)).includes("imgB"), "the end of the paste");
+
+    const screen = visibleText(ptyOutput.slice(before));
+    expect(screen).not.toContain("[Image");
+    expect(screen).toContain(PASTE_ARRIVING_NOTICE);
+    expect(screen).toContain("imgAimgB");
+    expect(screen).not.toContain("status=");
     expect(ptyFx!.exitCode).toBeNull();
   },
   TIMEOUT,

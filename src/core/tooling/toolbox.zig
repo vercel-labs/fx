@@ -513,6 +513,55 @@ pub const Entry = struct {
     open_as: ?[]const u8 = null,
 };
 
+/// One MCP server's tool names, from a list fx already held when the menu was
+/// made. A model that sees only a server's name cannot tell that a request
+/// for its app is a request for it (`tests/evals/mcp-routing.test.ts`).
+pub const ServerTools = struct {
+    server: []const u8,
+    tools: []const []const u8,
+};
+
+/// The menu entry for MCP server `name`: its tool count and tool names when
+/// `known` holds its list, its name alone otherwise. The description is
+/// allocated in `arena`.
+pub fn mcpServerEntry(arena: Allocator, name: []const u8, known: []const ServerTools) Allocator.Error!Entry {
+    const tools = for (known) |server| {
+        if (std.mem.eql(u8, server.server, name)) break server.tools;
+    } else return .{ .kind = .mcp_server, .name = name };
+    if (tools.len == 0) return .{ .kind = .mcp_server, .name = name };
+    return .{
+        .kind = .mcp_server,
+        .name = name,
+        .tool_count = tools.len,
+        .description = try std.mem.join(arena, ", ", tools),
+    };
+}
+
+test "an MCP server's menu line names its tools when fx holds its list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const known = [_]ServerTools{
+        .{ .server = "paper", .tools = &.{ "create_frame", "get_selection", "write_html" } },
+        .{ .server = "empty", .tools = &.{} },
+    };
+    const entries = [_]Entry{
+        try mcpServerEntry(arena, "paper", &known),
+        try mcpServerEntry(arena, "linear", &known),
+        try mcpServerEntry(arena, "empty", &known),
+    };
+    const menu = try render(arena, &entries, .{});
+    try std.testing.expectEqualStrings(
+        "<toolbox>\n" ++
+            "MCP servers\n" ++
+            "- paper (3 tools): create_frame, get_selection, write_html\n" ++
+            "- linear\n" ++
+            "- empty\n" ++
+            "</toolbox>\n",
+        menu[intro.len + mcp_call_hint.len ..],
+    );
+}
+
 /// The most a rendered menu may take; `renderBounded` lists fewer entries of
 /// each kind until it fits.
 pub const max_menu_bytes = 32 * 1024;
@@ -567,7 +616,7 @@ pub const Limits = struct {
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
     "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
-    "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references. A listed server is not a reason to use MCP.\n";
+    "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
     .{ .kind = .skill, .title = "Skills", .noun = "skills" },
@@ -780,6 +829,13 @@ test "the menu lists each kind under its own title with one short line" {
             "</toolbox>\n",
         menu[intro.len + mcp_call_hint.len ..],
     );
+}
+
+test "the menu never tells the model to pass over a listed MCP server" {
+    // The base prompt routes a request that names a connected server to it
+    // (src/builtins/context.zig "gateway_system_prompt: source routing"); the
+    // menu must not say the opposite.
+    try std.testing.expect(std.mem.find(u8, intro, "not a reason to use MCP") == null);
 }
 
 test "a run names the real tool at any size, and nothing else does" {

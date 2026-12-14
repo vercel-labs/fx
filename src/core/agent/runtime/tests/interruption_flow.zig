@@ -1324,6 +1324,168 @@ test "FXC-4073: a cancel the pulse learns of after a group ran sends no next req
     try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
 }
 
+/// Fails every pulse once the turn is cancelled, as a host whose pulse
+/// breaks after its cancel.
+const FailingAfterCancelPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    after_cancel: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingAfterCancelPulse = @ptrCast(@alignCast(raw));
+        if (!self.cancel_flag.load(.seq_cst)) return;
+        self.after_cancel += 1;
+        return error.TestPulseAfterCancel;
+    }
+};
+
+test "FXC-4370: a group or a call that ends after the turn's cancel pulses no more, so a pulse error then cannot fail the turn" {
+    const alloc = std.testing.allocator;
+    const single = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+    for ([_]enum { group, single }{ .group, .single }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(case)});
+        const calls: []const ToolCall = if (case == .group) &group_calls else &single;
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        // The tool sets the turn's cancel while it runs, and the single
+        // call then ends in error.Cancelled.
+        hooks.cancel_on_execute = &fixture.cancel_flag;
+        const plans = [_]FakeExecPlan{.{ .err = error.Cancelled }};
+        if (case == .single) hooks.exec_plans = &plans;
+        var pulse: FailingAfterCancelPulse = .{ .cancel_flag = &fixture.cancel_flag };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = FailingAfterCancelPulse.run };
+
+        switch (case) {
+            .group => try runGroupPrompt(&gateway, &hooks, &fixture),
+            .single => try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()),
+        }
+
+        try std.testing.expectEqual(@as(usize, 0), pulse.after_cancel);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    }
+}
+
+test "FXC-4370: a cancel the pulse learns of after a single call checks and asks nothing for the group after it" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{ .id = "call_first", .name = "terminal", .arguments_json = "{\"action\":\"exec\",\"command\":\"first\"}" }} ++ group_calls;
+    // The group's check before it validates each call finds the cancel, or,
+    // when the pulses there still find none, its check before each
+    // permission does.
+    for ([_]usize{ 0, 2 }) |skip| {
+        errdefer std.debug.print("failed case: skip={d}\n", .{skip});
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "first ran" } }};
+        hooks.exec_plans = &plans;
+        var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_execution, .skip = skip };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+        try runGroupPrompt(&gateway, &hooks, &fixture);
+
+        // Only the first call asked and ran.
+        try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        if (skip == 0) {
+            // The first check finds the cancel before it checks whether
+            // either group call is available.
+            for (hooks.availability_checked_names.items) |name| {
+                try std.testing.expect(!std.mem.eql(u8, name, "web_fetch"));
+            }
+        }
+    }
+}
+
+test "FXC-4467: a cancel the pulse learns of after a single call settles no blocked call after it" {
+    const alloc = std.testing.allocator;
+    // After the call, one with broken arguments, which the step would
+    // reject on its own before its next cancel check.
+    const calls = [_]ToolCall{
+        toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}"),
+        .{ .id = "call_broken", .name = "terminal", .arguments_json = "{}", .argument_integrity = .malformed_json },
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "first ran" } }};
+    hooks.exec_plans = &plans;
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_execution };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    // A cancel missed after the call would reject the broken call before
+    // the step looks at the flag again.
+    try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
+}
+
+/// Sets the turn's cancel flag in every pulse once the host ran `executions`
+/// tool calls, as `LateCancelPulse` does after the first.
+const CancelAfterExecutionsPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    executions: usize,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelAfterExecutionsPulse = @ptrCast(@alignCast(raw));
+        if (self.hooks.executed_names.items.len >= self.executions) self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-4467: a cancel the pulse learns of after a step's last call ends the turn as cancelled, not as a repeated failure" {
+    const alloc = std.testing.allocator;
+    // The same shell call fails in three steps, which ends the turn as
+    // failed at the third step's end.
+    const failing = [_]ToolCall{toolCall("shell_failing", "shell", "{\"command\":\"false\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &failing },
+        .{ .tool_calls = &failing },
+        .{ .tool_calls = &failing },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const failed: FakeExecPlan = .{ .result = .{ .model_output = "shell failed", .status = .failure } };
+    const plans = [_]FakeExecPlan{ failed, failed, failed };
+    hooks.exec_plans = &plans;
+    var pulse: CancelAfterExecutionsPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .executions = 3 };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = CancelAfterExecutionsPulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 3), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+}
+
 /// A subagent's live authority whose read of the tool's names ends in
 /// error.Cancelled at its `cancelled_at`-th read, while the cancel itself
 /// waits in the one-thread host's pulse from that read on.
@@ -1389,7 +1551,7 @@ test "FXC-4073: a live authority read again after the permission that ends in er
 /// decide whether a steer it holds cuts the step short.
 const PhaseAtPulse = struct {
     hooks: *const FakeAgentRuntimeDeps,
-    phases: [8]?types.TurnPhase = @splat(null),
+    phases: [12]?types.TurnPhase = @splat(null),
     runs: usize = 0,
 
     fn run(raw: *anyopaque) anyerror!void {
@@ -1422,10 +1584,14 @@ test "FXC-3794: a step whose tool calls came whole works on tools at each pulse 
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    // Each call pulses before its permission, after the answer, and again
-    // before it runs.
-    try std.testing.expectEqual(@as(usize, 6), pulse.runs);
-    for (pulse.phases[0..6]) |phase| try std.testing.expectEqual(@as(?types.TurnPhase, .running), phase);
+    // The turn's start and each step's start pulse once, each call pulses
+    // before its permission, after the answer, and again before it runs,
+    // and the step pulses once more after its last call.
+    try std.testing.expectEqual(@as(usize, 10), pulse.runs);
+    // No phase is published before the first step's reply.
+    for (pulse.phases[0..2]) |phase| try std.testing.expectEqual(@as(?types.TurnPhase, null), phase);
+    // From its first call to the next step's start, the step works on tools.
+    for (pulse.phases[2..10]) |phase| try std.testing.expectEqual(@as(?types.TurnPhase, .running), phase);
     try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);

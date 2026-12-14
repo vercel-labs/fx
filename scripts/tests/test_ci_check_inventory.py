@@ -25,7 +25,8 @@ def cut_step(text: str, name: str) -> tuple[str, str]:
     line = f"      - name: {name}\n"
     start = step_index(text, line)
     end = start + len(line) + len(workflow_step(text, line))
-    assert step_start(text[end:], line) == -1, name
+    if step_start(text[end:], line) != -1:
+        raise AssertionError(f"two {name} steps")
     return text[:start] + text[end:], text[start:end]
 
 
@@ -41,14 +42,18 @@ def insert_step(text: str, job: str, step: str) -> str:
 def replace_once(text: str, old: str, new: str) -> str:
     """`text` with its one `old` replaced, so a plant whose pattern ci.yml
     no longer has fails instead of planting nothing."""
-    assert text.count(old) == 1, f"{text.count(old)} matches for {old!r}"
+    if text.count(old) != 1:
+        raise AssertionError(f"{text.count(old)} matches for {old!r}")
     return text.replace(old, new, 1)
 
 
 def add_step_line(text: str, name: str, line: str) -> str:
     """`text` with `line` added to the step named `name`, after its name."""
     name_line = f"      - name: {name}\n"
-    return replace_once(text, name_line, name_line + line)
+    body_start = step_index(text, name_line) + len(name_line)
+    if step_start(text[body_start:], name_line) != -1:
+        raise AssertionError(f"two {name} steps")
+    return text[:body_start] + line + text[body_start:]
 
 
 class InventoryTests(unittest.TestCase):
@@ -179,6 +184,22 @@ class PlantedBugTests(unittest.TestCase):
         step = "      - name: Check\n        run: real\n"
         text = f"on: push\njobs:\n  checks:\n    steps:\n{doc}{step}"
         self.assertEqual((f"on: push\njobs:\n  checks:\n    steps:\n{doc}", step), cut_step(text, "Check"))
+
+    def test_a_step_line_goes_into_the_step_not_a_deeper_copy_of_its_name(self) -> None:
+        # The deep review of #6030: a deeper copy of the name line made two
+        # matches.
+        head = "on: push\njobs:\n  checks:\n    steps:\n      - name: Doc\n        run: |\n          - name: Check\n"
+        text = f"{head}      - name: Check\n        run: real\n"
+        self.assertEqual(
+            f"{head}      - name: Check\n        if: false\n        run: real\n", add_step_line(text, "Check", "        if: false\n")
+        )
+        with self.assertRaisesRegex(AssertionError, "two Check steps"):
+            add_step_line(f"{text}      - name: Check\n        run: again\n", "Check", "        if: false\n")
+
+    def test_a_step_line_for_a_renamed_step_fails_instead_of_editing_a_deeper_copy(self) -> None:
+        text = "on: push\njobs:\n  checks:\n    steps:\n      - name: Doc\n        run: |\n          - name: Check\n      - name: Renamed\n        run: real\n"
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            add_step_line(text, "Check", "        if: false\n")
 
 
 class ReadingTests(unittest.TestCase):

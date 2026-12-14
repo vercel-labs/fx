@@ -84,13 +84,32 @@ pub const State = struct {
         alloc: Allocator,
         bytes: []const u8,
     ) Allocator.Error!void {
+        // A claim that misses clears a stale pending separator; the insert
+        // discards it anyway once it lands, so a failed insert puts it back.
+        const pending_auto_separator = self.entities.pending_auto_separator;
         if (isTypedSpace(bytes) and self.claimAutoSeparator(' ')) return;
-        try self.insertLiteralSlice(alloc, bytes);
+        self.insertLiteralSlice(alloc, bytes) catch |err| {
+            self.entities.pending_auto_separator = pending_auto_separator;
+            return err;
+        };
+    }
+
+    /// Gives the image's separator that ends at the cursor to the person,
+    /// for a paste of only that space, with every effect of a typed space
+    /// that the separator absorbs. False when no image's own separator ends
+    /// at the cursor.
+    pub fn claimImageSeparator(self: State) bool {
+        if (!self.entities.claimImageSeparator(self.edit.input.items, self.edit.cursor)) return false;
+        self.entities.discardPendingAutoSeparator();
+        self.vertical_navigation.reset();
+        self.reconcilePickerAfterEdit();
+        return true;
     }
 
     /// Inserts `bytes` exactly as they are, for a paste: a paste never
-    /// counts as a typed space.
-    pub fn insertLiteralSlice(
+    /// counts as a typed space. Every allocation comes before the first
+    /// change, so an insert that cannot allocate changes nothing.
+    fn insertLiteralSlice(
         self: State,
         alloc: Allocator,
         bytes: []const u8,
@@ -112,10 +131,11 @@ pub const State = struct {
                 insert_start + bytes.len,
             );
         defer prepared.deinit(alloc);
+        try self.edit.input.ensureUnusedCapacity(alloc, bytes.len);
         self.entities.discardPendingAutoSeparator();
         self.vertical_navigation.reset();
         self.entities.convertSkillTokenContaining(alloc, insert_start);
-        try self.edit.insertSlice(alloc, bytes);
+        self.edit.insertSliceAssumeCapacity(bytes);
         self.entities.shiftForInsert(alloc, insert_start, bytes.len);
         self.reconcilePickerAfterEdit();
         self.history.commit(alloc, &prepared);

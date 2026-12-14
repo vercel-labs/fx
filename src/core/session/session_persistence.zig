@@ -141,6 +141,12 @@ pub const SessionPicker = struct {
         return summary.id;
     }
 
+    /// Whether the selected row says its session is open in another fx,
+    /// which `f` forks and Enter retries.
+    pub fn offersFork(self: *const SessionPicker) bool {
+        return self.active and self.selection_failure == .open_elsewhere;
+    }
+
     pub fn isLoading(self: *const SessionPicker) bool {
         return self.active and self.load_state == .loading;
     }
@@ -222,9 +228,11 @@ pub const SessionPicker = struct {
     }
 };
 
-/// `/fork`'s menu: the open session's prompts, oldest first (D58).
+/// `/fork`'s menu: the open session's prompts, oldest first (D58), and below
+/// the newest one a row that forks the session as it stands (D119).
 pub const ForkMenu = struct {
     points: []const session_adapter.Session.ForkPoint = &.{},
+    /// A prompt's index, or `points.len` for the row below the newest one.
     selected: usize = 0,
     /// The first menu line shown. It starts past the end, which shows the
     /// newest prompts, and moves only as far as keeps the selection whole.
@@ -233,6 +241,10 @@ pub const ForkMenu = struct {
     /// had there, while the menu asks whether the fork takes copies of the
     /// ones it can (D97). Null while the prompts show.
     question: ?[]session_adapter.Child = null,
+    /// Once Enter chose the row below the newest prompt: the line where the
+    /// session stood then, so the question's subagents and the fork come
+    /// from that one point while the session grows (D119).
+    pinned: ?u64 = null,
 
     pub fn active(self: *const ForkMenu) bool {
         return self.points.len > 0;
@@ -242,12 +254,32 @@ pub const ForkMenu = struct {
         return self.question != null;
     }
 
-    /// Moves the selection, stopping at the oldest and the newest prompt.
-    /// The question keeps the chosen prompt.
+    /// Moves the selection, stopping at the oldest prompt and at the row
+    /// below the newest one. The question keeps the chosen row.
     pub fn move(self: *ForkMenu, delta: i32) void {
         if (self.points.len == 0 or self.asking()) return;
         const next = @as(i64, @intCast(self.selected)) + delta;
-        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len - 1))));
+        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len))));
+    }
+
+    /// Whether the row below the newest prompt is selected.
+    pub fn forksAsItStands(self: *const ForkMenu) bool {
+        return self.selected >= self.points.len;
+    }
+
+    /// Where Enter forks: before the selected prompt, or the session as it
+    /// stands on the row below the newest prompt, as it stood when Enter
+    /// pinned it.
+    pub fn target(self: *const ForkMenu) session_adapter.Session.ForkAt {
+        if (!self.forksAsItStands()) return .{ .before_turn = self.points[self.selected].turn };
+        return if (self.pinned) |line| .{ .pinned = line } else .now;
+    }
+
+    /// Back to the rows: the question and the point it pinned go.
+    pub fn dropQuestion(self: *ForkMenu, alloc: Allocator) void {
+        if (self.question) |children| session_adapter.freeChildren(alloc, children);
+        self.question = null;
+        self.pinned = null;
     }
 
     pub fn close(self: *ForkMenu, alloc: Allocator) void {
@@ -256,6 +288,24 @@ pub const ForkMenu = struct {
         self.* = .{};
     }
 };
+
+test "the fork menu moves from the oldest prompt to the row below the newest, which forks the session as it stands (D119)" {
+    const alloc = std.testing.allocator;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 2);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    points[1] = .{ .turn = 3, .prompt = try alloc.dupe(u8, "second") };
+    var menu: ForkMenu = .{ .points = points, .selected = points.len };
+    defer menu.close(alloc);
+    try std.testing.expect(menu.target() == .now);
+    menu.move(1);
+    try std.testing.expectEqual(points.len, menu.selected);
+    menu.move(-1);
+    try std.testing.expectEqual(@as(u64, 3), menu.target().before_turn);
+    menu.move(-5);
+    try std.testing.expectEqual(@as(u64, 1), menu.target().before_turn);
+    menu.move(5);
+    try std.testing.expect(menu.target() == .now);
+}
 
 test "the fork menu's question keeps the chosen prompt, and closing frees it (D97)" {
     const alloc = std.testing.allocator;
@@ -798,6 +848,10 @@ pub const SessionPickerOpen = struct {
         /// The person chose to open the session here though it works in
         /// another folder, so the read does not ask again.
         stay_here: bool = false,
+        /// Another fx has the session open, so the read forks it first,
+        /// without its lock (`session_adapter.forkSession`), and opens the
+        /// fork instead.
+        fork: bool = false,
 
         pub fn init(session_id: []const u8, workspace_root: []const u8) !Request {
             const id = try Task.alloc.dupe(u8, session_id);
@@ -852,6 +906,10 @@ pub const SessionPickerOpen = struct {
         /// read stopped before it opened the session, so the person can
         /// choose where it works (D112).
         other_folder: ?[]u8 = null,
+        /// The fork a `fork` request made, which the read opens. The worker
+        /// writes it during the read; the UI thread reads it once the task
+        /// is done.
+        forked_id: ?[]u8 = null,
         failure: ?anyerror = null,
         started_ns: i128,
         read_ns: i128 = 0,
@@ -890,10 +948,25 @@ pub const SessionPickerOpen = struct {
             }
         }
 
+        /// The session the read opens: the fork a `fork` request made, or
+        /// the one the picker chose. Only the worker calls it before `done`.
+        pub fn openId(self: *const Task) []const u8 {
+            return self.forked_id orelse self.request.session_id;
+        }
+
         fn read(self: *Task) !void {
             if (self.cancelled()) return error.Cancelled;
+            if (self.request.fork) {
+                const forked = try session_adapter.forkSession(self.store, alloc, self.request.session_id);
+                alloc.free(forked.workspace_root);
+                self.forked_id = forked.id;
+                debug_trace.logf("session", "event=picker_fork session={s} fork={s}", .{ self.request.session_id, forked.id });
+                // A cancel from here on leaves the fork saved and closed, as
+                // `fx session fork` leaves one.
+                if (self.cancelled()) return error.Cancelled;
+            }
             if (try self.asksForFolder()) return;
-            const id = self.request.session_id;
+            const id = self.openId();
             const workspace = self.request.workspace_root;
             // A session open in another fx shows as busy at once (D38). A
             // conversion tells this task, never the store's hook, which
@@ -926,7 +999,7 @@ pub const SessionPickerOpen = struct {
         /// for the install.
         fn asksForFolder(self: *Task) !bool {
             const here = self.request.workspace_root;
-            const saved = session_adapter.sessionFolder(self.store, alloc, self.request.session_id) catch |err| switch (err) {
+            const saved = session_adapter.sessionFolder(self.store, alloc, self.openId()) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     // The open reports a session it cannot read.
@@ -943,7 +1016,7 @@ pub const SessionPickerOpen = struct {
                 .here => return false,
                 .elsewhere => |folder| {
                     if (!self.request.stay_here) {
-                        if (self.store.sessionBusy(self.request.session_id)) return error.SessionBusy;
+                        if (self.store.sessionBusy(self.openId())) return error.SessionBusy;
                         self.other_folder = try alloc.dupe(u8, folder);
                         return true;
                     }
@@ -1002,6 +1075,7 @@ pub const SessionPickerOpen = struct {
             for (self.notices.items) |text| alloc.free(text);
             self.notices.deinit(alloc);
             if (self.other_folder) |folder| alloc.free(folder);
+            if (self.forked_id) |id| alloc.free(id);
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
@@ -1123,12 +1197,13 @@ pub const SessionPickerOpen = struct {
 
     /// The finished read asks where the session works: its request and
     /// folder move to the question, and the task, which holds nothing
-    /// else, is freed.
+    /// else, is freed. A fork's question is about the fork, which works
+    /// where the session it copies does.
     pub fn ask(self: *SessionPickerOpen) !void {
         const task = self.task.?;
         std.debug.assert(task.future == null and task.stage == .read and self.pending == null);
         const folder = task.other_folder.?;
-        var request = try Request.init(task.request.session_id, task.request.workspace_root);
+        var request = try Request.init(task.openId(), task.request.workspace_root);
         errdefer request.deinit();
         task.other_folder = null;
         self.question = .{ .request = request, .folder = folder };
@@ -1811,8 +1886,15 @@ pub const TranscriptArchiveRead = struct {
         generation: u64,
     };
 
+    /// Once the read runs, its thread owns `turns`, `damaged`, `failure`,
+    /// and `read_ns` until `done`: the input loop reads them only after the
+    /// task's await (`completed`, `reapRetired`, `deinit`). The loop owns the
+    /// rest, and `request` never changes after `start`; `done` and
+    /// `cancel_requested` are the two sides' sync points. A cancel that
+    /// retires a running read touches only what the loop owns.
     pub const Task = struct {
-        /// The read's `std.Io` task, which `completed` and `cancel` await.
+        /// The read's `std.Io` task, which `completed`, `reapRetired`, and
+        /// `deinit` await.
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
@@ -1851,6 +1933,7 @@ pub const TranscriptArchiveRead = struct {
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancel_requested.load(.acquire)) return error.TranscriptArchiveReadCancelled;
                     try visitor.task.turns.ensureUnusedCapacity(alloc, 1);
+                    if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
             };
@@ -1946,8 +2029,14 @@ pub const TranscriptArchiveRead = struct {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
-        debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
-        if (task.future == null) return task.deinit();
+        if (comptime builtin.is_test) ArchiveReadHold.noteCancelled();
+        if (task.future == null) {
+            // It ran here, or `completed` awaited it: its turns are this thread's.
+            debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
+            return task.deinit();
+        }
+        // It may still run, so its turns are its own until it ended: `reapRetired` counts them then.
+        debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled", .{task.request.back});
         task.next = self.retired_head;
         self.retired_head = task;
     }
@@ -1965,6 +2054,7 @@ pub const TranscriptArchiveRead = struct {
                     future.await(io_mod.getIo());
                     finished_wait.end();
                 }
+                debug_trace.logf("full_transcript_cache", "archive_read_retired_ended back={d} turns={d}", .{ task.request.back, task.turns.items.len });
                 task.deinit();
             } else {
                 prev = task;
@@ -2785,6 +2875,9 @@ test "cancelling a running Ctrl+O archive read stops it, and the next read finis
 /// the test lets it go or `hold_ms` passed, as a read that waits on the disk.
 const ArchiveReadHold = struct {
     var armed: std.atomic.Value(bool) = .init(false);
+    /// Holds the read inside its next append, before it writes the turn, as
+    /// `armed` holds it before it reads.
+    var armed_in_append: std.atomic.Value(bool) = .init(false);
     /// 1 while a held read is inside.
     var inside: std.atomic.Value(u32) = .init(0);
     /// 1 once the test let it go.
@@ -2797,8 +2890,23 @@ const ArchiveReadHold = struct {
         armed.store(true, .seq_cst);
     }
 
+    fn armInAppend() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed_in_append.store(true, .seq_cst);
+    }
+
+    fn pauseInAppend() void {
+        if (!armed_in_append.swap(false, .seq_cst)) return;
+        hold();
+    }
+
     fn pause() void {
         if (!armed.swap(false, .seq_cst)) return;
+        hold();
+    }
+
+    fn hold() void {
         const io = io_mod.getIo();
         inside.store(1, .seq_cst);
         io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
@@ -2827,6 +2935,31 @@ const ArchiveReadHold = struct {
     fn letGo() void {
         gate.store(1, .seq_cst);
         io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+
+    /// The cancels of a read, raised by `TranscriptArchiveRead.cancel`.
+    var cancels: std.atomic.Value(u32) = .init(0);
+
+    fn noteCancelled() void {
+        _ = cancels.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &cancels.raw, std.math.maxInt(u32));
+    }
+
+    /// Lets the held read go once a cancel came after `seen`, and returns
+    /// true; after 5 s with none, lets it go anyway and returns false.
+    fn letGoOnceCancelled(seen: u32) bool {
+        defer letGo();
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (cancels.load(.seq_cst) == seen) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            io.futexWaitTimeout(u32, &cancels.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+        return true;
     }
 
     /// The reads that ended, held or not.
@@ -2963,15 +3096,155 @@ test "closing an agent while its Ctrl+O archive read runs waits only at the list
     try home.start(&read, 1);
     ArchiveReadHold.waitInside();
 
-    // As `Persistence.deinit` does when an agent closes: the read sees the
-    // cancel once the hold ends, and the close waits for it.
+    // As `Persistence.deinit` does when an agent closes: the close cancels
+    // the read and waits for it, and the read goes on once the cancel came.
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(ArchiveReadHold.letGoOnceCancelled, .{ArchiveReadHold.cancels.load(.seq_cst)});
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.deinit();
+    input_loop_guard.leave();
+    try std.testing.expect(letter.await(io));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(!read.busy());
+    try std.testing.expect(read.retired_head == null);
+}
+
+test "cancelling a Ctrl+O archive read while it appends turns reads none of them, with tracing on" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "full_transcript_cache");
+    defer debug_trace.resetForTest();
+
+    // Held inside its first append, before it writes the turn. A task of its
+    // own lets it go, so nothing orders that write against the cancel below,
+    // which TSan sees as a race if the cancel reads the turns.
+    ArchiveReadHold.armInAppend();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    const io = io_mod.getIo();
+    var letter = try io.concurrent(ArchiveReadHold.letGo, .{});
+    input_loop_guard.enter();
+    read.cancel();
+    input_loop_guard.leave();
+    letter.await(io);
+
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    read.reapRetired();
+    try std.testing.expect(read.retired_head == null);
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_dropped back=1 reason=cancelled\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_retired_ended back=1 turns=") != null);
+}
+
+test "several retired Ctrl+O archive reads that ended are freed in one pass, with no wait the guard counts" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    // The first read is held, so the start of the second leaves it retired.
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    try home.start(&read, 2);
+    read.cancel();
+    try std.testing.expect(read.retired_head != null);
+    try std.testing.expect(read.retired_head.?.next != null);
+
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 2);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    read.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(read.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "closing an agent whose retired Ctrl+O archive read already ended makes no listed wait" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(3);
+    defer home.deinit();
+    var read: TranscriptArchiveRead = .{};
+    defer read.deinit();
+    defer ArchiveReadHold.letGo();
+    const ended_before = ArchiveReadHold.ended.load(.seq_cst);
+
+    ArchiveReadHold.arm();
+    try home.start(&read, 1);
+    ArchiveReadHold.waitInside();
+    read.cancel();
+    ArchiveReadHold.letGo();
+    try ArchiveReadHold.waitEnded(ended_before + 1);
+    try std.testing.expect(read.retired_head != null);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input_loop");
+    defer debug_trace.resetForTest();
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
     read.deinit();
     input_loop_guard.leave();
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
-    try std.testing.expect(!read.busy());
     try std.testing.expect(read.retired_head == null);
+    debug_trace.shutdown();
+    const trace = tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer alloc.free(trace);
+    // The read had ended: its await is a finished wait, not the listed one.
+    try std.testing.expect(std.mem.find(u8, trace, "archive_read_agent_close") == null);
+}
+
+test "a pending-input restore that a session change retired is freed on the input loop once it ended, with no wait the guard counts" {
+    if (comptime builtin.single_threaded or host_target.is_wasm or !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    var home: ArchiveReadTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    try restore.queue(home.session.id(), home.session.pendingInputsReader());
+    try restore.startQueued();
+    restore.abandonActive("session_changed");
+    const task = restore.retired_head orelse return error.TestRestoreNotRetired;
+    // A failed yield only looks again sooner.
+    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.reapRetired();
+    input_loop_guard.leave();
+    try std.testing.expect(restore.retired_head == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 test "a cancelled Ctrl+O archive read with no newer read is never handed over once it ends" {
@@ -3237,6 +3510,62 @@ test "an open of a session another fx holds in another folder says it is busy, n
     try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
     try std.testing.expectEqual(error.SessionBusy, read.failure.?);
     try std.testing.expect(read.other_folder == null);
+}
+
+test "a fork open of a session another fx holds opens a fork of it, and the holder keeps the session" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    defer holder.close();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    var request = try home.request();
+    request.fork = true;
+    try std.testing.expect(try open.enter(&home.store, request));
+    // The row that shows the open is the session the person chose.
+    try std.testing.expectEqualStrings(home.id, open.openingId().?);
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    const fork_id = try std.testing.allocator.dupe(u8, read.forked_id.?);
+    defer std.testing.allocator.free(fork_id);
+    try std.testing.expect(!std.mem.eql(u8, home.id, fork_id));
+    try std.testing.expectEqualStrings(fork_id, read.session.?.id());
+    try std.testing.expectEqual(@as(usize, 1), read.cycle.items.len);
+    try std.testing.expect(home.store.sessionBusy(fork_id));
+    try std.testing.expect(!try home.lockFree());
+    // Freeing the open gives the fork's lock back; the holder keeps its own.
+    try open.finish();
+    try std.testing.expect(!home.store.sessionBusy(fork_id));
+    try std.testing.expect(!try home.lockFree());
+}
+
+test "a fork open of a session another fx holds in another folder asks about the fork, which works there" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    try moveOpenTestSession(&home, home.home);
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, home.home, .app);
+    defer holder.close();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    var request = try home.request();
+    request.fork = true;
+    try std.testing.expect(try open.enter(&home.store, request));
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.ask, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    try std.testing.expectEqualStrings(home.home, read.other_folder.?);
+    const fork_id = try std.testing.allocator.dupe(u8, read.forked_id.?);
+    defer std.testing.allocator.free(fork_id);
+    try open.ask();
+    const question = open.asking().?;
+    try std.testing.expectEqualStrings(fork_id, question.request.session_id);
+    try std.testing.expect(!question.request.fork);
+    // The question holds nothing: no lock on the fork, and the holder keeps the session.
+    try std.testing.expect(!home.store.sessionBusy(fork_id));
+    try std.testing.expect(!try home.lockFree());
 }
 
 test "Esc during the replay frees the open at once and gives the session's lock back" {

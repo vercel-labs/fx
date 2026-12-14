@@ -183,6 +183,7 @@ fn postCommitResolutionError(
             .invalid_tool_placement => return error.InvalidSettingsFormat,
             .invalid_additional_directories => return error.InvalidSettingsFormat,
             .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -1843,7 +1844,7 @@ pub fn Commands(comptime App: type) type {
                 const waits_for_user = if (comptime @hasDecl(App, "requestWaitsForUser")) app.requestWaitsForUser(agent) else false;
                 if (waits_for_user) {
                     agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
+                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryModelPick")) agent.worker.requestRecoveryModelPick();
                 }
             }
         }
@@ -1935,9 +1936,11 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// The line a model change writes: the view's own for the agent on
-        /// screen, and the subagent's name for a change a view made for a
-        /// subagent, since that choice never reaches the agent on screen.
-        /// `effort_stands` is `PickerChoice.effort_stands`. Caller owns the returned text.
+        /// screen, and the agent's name for a change made for another agent,
+        /// since that choice never reaches the agent on screen. A subagent
+        /// continues its waiting request with the model; another instance
+        /// takes it for its next turn. `effort_stands` is
+        /// `PickerChoice.effort_stands`. Caller owns the returned text.
         fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities, effort_stands: bool) ![]u8 {
             const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
@@ -1950,24 +1953,33 @@ pub fn Commands(comptime App: type) type {
             // A level that stands with no model list read shows as typed:
             // its fit is known only once the list loads.
             const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
+            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             // A catalog's model id and a subagent's name are outside text, so
             // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
-                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                var name_buf: [32]u8 = undefined;
+                const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
+                const verb: []const u8 = if (subagent)
+                    " continues with "
+                else if (active_response)
+                    "'s next turn will use "
+                else
+                    " switched to ";
+                return app.alloc.print("{f}{s}{f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(agentNameOf(app, agent, &name_buf)),
+                    verb,
                     text_utils.terminalSafe(selected),
                     runs_at.displayLabel(),
                     speed,
                 });
             }
-            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
             return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
-        /// The view's name for `agent`, when the app names its subagents.
-        fn subagentNameOf(app: *App, agent: *AppAgent) []const u8 {
-            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent);
+        /// The view's name for `agent`, when the app names its agents. May use `buf`.
+        fn agentNameOf(app: *App, agent: *AppAgent, buf: []u8) []const u8 {
+            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent, buf);
             return "";
         }
 
@@ -4842,14 +4854,15 @@ const ModelNoticeFakeApp = struct {
         return if (who == &self.main_agent) self.fast_mode else self.child_fast;
     }
 
-    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent) []const u8 {
-        return if (who == &self.main_agent) "main" else "payer";
+    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent, _: []u8) []const u8 {
+        return if (who == &self.main_agent) "main" else if (who.role == .subagent) "payer" else "fx 2";
     }
 };
 
 test "wait card: a model change for a subagent is told in its name and its own speed" {
     const alloc = std.testing.allocator;
     var app = ModelNoticeFakeApp{ .alloc = alloc };
+    app.child_agent.role = .subagent;
     const model = "openai/gpt-5-mini";
 
     // The subagent's choice is not the screen's: the line names it, and the
@@ -4863,6 +4876,23 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model change for another instance names it and says it switched, or that its next turn will use the model" {
+    const alloc = std.testing.allocator;
+    var app = ModelNoticeFakeApp{ .alloc = alloc };
+    const model = "openai/gpt-5-mini";
+    const C = Commands(ModelNoticeFakeApp);
+
+    // An instance's request ended, so it does not continue: it switched.
+    const idle_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    defer alloc.free(idle_line);
+    try std.testing.expectEqualStrings("fx 2 switched to openai/gpt-5-mini (effort: default, speed: fast)", idle_line);
+
+    app.child_agent.stream.active = true;
+    const running_line = try C.modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false);
+    defer alloc.free(running_line);
+    try std.testing.expectEqualStrings("fx 2's next turn will use openai/gpt-5-mini (effort: default, speed: fast)", running_line);
 }
 
 test "a model change's line draws escapes in the model id and the subagent's name as text" {
@@ -4880,11 +4910,12 @@ test "a model change's line draws escapes in the model id and the subagent's nam
             return false;
         }
 
-        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent, _: []u8) []const u8 {
             return "pay\x1b[2Jer";
         }
     };
     var app = HostileApp{ .alloc = alloc };
+    app.child_agent.role = .subagent;
     const model = "acme/\x1b[31mred\x1b]0;owned\x07";
 
     const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model), false);

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
-import { fakeGatewayFinalText, fakeGatewayToolCall, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
@@ -103,6 +103,18 @@ function monitorRequests(profile: Profile): string[] {
   return profile.gateway.requests.map((request) => request.body).filter((body) => body.includes('\\"source\\":\\"monitor\\"'));
 }
 
+/// The footer's last row: the model line and, on its right, what runs.
+function footerRow(pane: string): string {
+  return pane.trimEnd().split("\n").at(-1)!.trimEnd();
+}
+
+/// Whether `body` is the request of a subagent whose task holds `task`: its
+/// own user messages hold the task, and its parent's only quote it.
+function subagentRequest(body: string, task: string, parentPrompt: string): boolean {
+  const users = (JSON.parse(body).prompt ?? []).filter((message: { role?: string }) => message.role === "user").map((message: unknown) => JSON.stringify(message));
+  return users.some((text: string) => text.includes(task)) && !users.some((text: string) => text.includes(parentPrompt));
+}
+
 const MONITOR_MENU_LINE = "- monitor: Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder.";
 
 for (const enabled of [false, true]) {
@@ -190,9 +202,10 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the poller.");
   await shell.session.waitForReplyAndTurnEnd("WATCHING_STARTED", 30_000);
-  // The footer counts the running monitor, and its start row reads as a
-  // monitor's, not a shell run's.
-  const started = await shell.session.waitForText(/\b1 monitor\b/, 10_000);
+  // The footer counts the running monitor on its right side, once the
+  // full-access notice there has gone, not in the model line, and its start
+  // row reads as a monitor's, not a shell run's.
+  const started = await shell.session.waitForPane((pane) => /^full access · gpt-5 {2,}1 monitor$/.test(footerRow(pane)), 10_000);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
   openGate(profile);
@@ -230,6 +243,56 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(monitorTrace(profile, "event=event")).toHaveLength(seen);
   expect(monitorTrace(profile, "event=stop id=mon-1 reason=agent_stop")).toHaveLength(1);
   expect(shell.stderrText()).toBe("");
+});
+
+scenario("the footer shows a running monitor beside a working subagent, and a short row keeps both", async (profile) => {
+  const prompt = "Watch and delegate.";
+  const child = heldFakeGatewayFinalText();
+  try {
+    profile.script(prompt, [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "sleep 600", label: "watch" }),
+      () => fakeGatewayToolCall("s1", "subagent", { request: { action: "message", agent: "helper", message: "FOOTER_CHILD_TASK" } }),
+      () => fakeGatewayFinalText("BOTH_STARTED"),
+    ]);
+    profile.route((body) => subagentRequest(body, "FOOTER_CHILD_TASK", prompt), () => child.response);
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText(prompt);
+    await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+    const wide = await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent working · 1 monitor · main ↓"), 15_000);
+    expect(footerRow(wide)).toMatch(/^full access · gpt-5 {2,}1 subagent working · 1 monitor · main ↓$/);
+    // Too short for both whole: both drop the verb, and neither hides the other.
+    await shell.session.resizeWindow(44, 48);
+    const short = await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent · 1 monitor · main ↓"), 15_000);
+    expect(footerRow(short)).toMatch(/^gpt-5 +1 subagent · 1 monitor · main ↓$/);
+    expect(shell.stderrText()).toBe("");
+  } finally {
+    child.release("CHILD_DONE");
+  }
+});
+
+scenario("the counts drop their verb before they cut a long model name", async (profile) => {
+  const prompt = "Watch and delegate with a long model.";
+  const child = heldFakeGatewayFinalText();
+  try {
+    profile.script(prompt, [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "sleep 600", label: "watch" }),
+      () => fakeGatewayToolCall("s1", "subagent", { request: { action: "message", agent: "helper", message: "LONG_MODEL_CHILD_TASK" } }),
+      () => fakeGatewayFinalText("BOTH_STARTED"),
+    ]);
+    profile.route((body) => subagentRequest(body, "LONG_MODEL_CHILD_TASK", prompt), () => child.response);
+    // Eleven columns: wider than the eight a status may cut the model line to.
+    const shell = await profile.launch({ env: { ...TRACED, FX_MODEL: "openai/gpt-6-astra" } });
+    await shell.session.sendText(prompt);
+    await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+    await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent working · 1 monitor · main ↓"), 15_000);
+    // Fifty columns would cut the model name beside both whole counts.
+    await shell.session.resizeWindow(50, 48);
+    const short = await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent · 1 monitor · main ↓"), 15_000);
+    expect(footerRow(short)).toMatch(/^gpt-6-astra +1 subagent · 1 monitor · main ↓$/);
+    expect(shell.stderrText()).toBe("");
+  } finally {
+    child.release("CHILD_DONE");
+  }
 });
 
 scenario("a command that ends at once starts no monitor, and the agent hears why", async (profile) => {
@@ -275,8 +338,9 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
 });
 
 scenario("a monitor that repeats its last words wakes no one", async (profile) => {
+  const finishGate = "while [ ! -e finish ]; do sleep 0.1; done";
   profile.script("Watch the heartbeat.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; sleep 1; echo finished`, label: "beat" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; ${finishGate}; echo finished`, label: "beat" }),
     () => fakeGatewayFinalText("BEAT_STARTED"),
     () => fakeGatewayFinalText("SAW_ALIVE"),
     () => fakeGatewayFinalText("SAW_FINISHED"),
@@ -285,6 +349,11 @@ scenario("a monitor that repeats its last words wakes no one", async (profile) =
   await shell.session.sendText("Watch the heartbeat.");
   await shell.session.waitForReplyAndTurnEnd("BEAT_STARTED", 30_000);
   openGate(profile);
+  // Wait for both repeat skips before letting the command print "finished" and
+  // exit, so a 1-second poll boundary cannot coalesce the third "alive" with
+  // "finished" into one non-repeat event.
+  await waitFor(() => monitorTrace(profile, "reason=repeat").length >= 2, "two repeat skips", 45_000);
+  writeFileSync(join(profile.workspace, "finish"), "");
   await shell.session.waitForText("SAW_FINISHED", 60_000);
   // The second and third "alive" were the same as the first: two events in all.
   expect(monitorTrace(profile, "event=event")).toHaveLength(2);

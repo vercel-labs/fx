@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive as isProcessAlive } from "./process-alive";
+import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
 import {
   existsSync,
   linkSync,
@@ -7375,7 +7375,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   test("the bridge's live file is locked while fx runs, and a kill -9 of fx frees it with a child of the command alive, so a call exits 3 at once", async () => {
     const root = bridgeRoot("bridge-live-kill");
     // The child detaches with setsid, as in the test above, so it outlives fx.
-    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 60 > /dev/null 2>&1 & echo $! > child.pid; while true; do sleep 0.2; done`;
+    // It writes its pid only once it has its own session: a kill of fx before
+    // that would take it too.
+    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; open(my $f, ">", "child.pid") or die; print $f "$$\\n"; close $f; exec @ARGV' sleep 60 > /dev/null 2>&1 & while true; do sleep 0.2; done`;
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     gateway = startFakeGateway([
@@ -7395,8 +7397,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     try {
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
-      pids.push(Number(await waitForFileValue(join(root.workspace, "command.pid"), 5_000)));
-      const childPid = Number(await waitForFileValue(join(root.workspace, "child.pid"), 5_000));
+      // The shell creates each pid file before it writes the pid: wait for
+      // the whole line (FXC-4311).
+      pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
+      const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
       const livePath = join(dirname(socketPath), "live");
       expect(statSync(livePath).mode & 0o777).toBe(0o600);
@@ -7421,7 +7425,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       release();
       if (fx.exitCode === null) fx.kill("SIGKILL");
       await fx.exited;
-      for (const pid of pids) if (pid > 0 && isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (isProcessAlive(pid)) signalProcess(pid, "SIGKILL");
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 60_000);
@@ -7496,13 +7500,11 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
-        const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
+        const clientPid = await pidWrittenTo(join(root.workspace, "client.pid"), { timeoutMs: 5_000 });
         // The bridge's trace says when the call waits for room.
         waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         try {
-          // Only the call's own pid: a pid below 1 would signal a whole process group.
-          if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
-          process.kill(clientPid, "SIGKILL");
+          signalProcess(clientPid, "SIGKILL");
         } catch (error) {
           killError = String(error);
         }
@@ -7882,7 +7884,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       async (body: string) => {
         const sessionId = JSON.parse(toolResultText(body, "run_0")).session_id;
         await review.start;
-        terminalPid = Number(await waitForFileValue(join(root.workspace, "term.pid"), 10_000));
+        terminalPid = await pidWrittenTo(join(root.workspace, "term.pid"), { timeoutMs: 10_000 });
         stopSentAt = Date.now();
         return fakeGatewayToolCall("stop_1", "shell", { action: "stop", session_id: sessionId, force: true });
       },
@@ -7979,6 +7981,78 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     } finally {
       clearTimeout(valve);
       promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  // fx ask in its terminal view, with no --json: its presentation draws the run's rows while the prompt waits.
+  // `line` runs it in the pane's shell.
+  const askInTerminalView = (root: ReturnType<typeof bridgeRoot>, line: (ask: string) => string) => {
+    const ask = `${shellQuote(FX_BIN)} ask --auto "Run the command."`;
+    return TmuxSession.create({
+      cmd: `/bin/sh -c ${shellQuote(line(ask))}`,
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+    });
+  };
+  const heldTtyCall = (reply: Parameters<typeof startFakeGateway>[0][number]) => startFakeGateway([
+    fakeGatewayToolCall("run_0", "shell", {
+      action: "run",
+      tty: true,
+      yield_time_ms: 0,
+      command: `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt`,
+    }),
+    reply,
+  ], {
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: Array.from({ length: 4 }, () => fakeGatewayPermissionDecision("clear")),
+  });
+
+  test.skipIf(!tmuxAvailable())("fx ask in its terminal view exits at once when its run ends while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-exit", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The reply comes once the prompt shows, so the run pushes it while the prompt waits.
+    let promptShown: () => void = () => {};
+    const shown = new Promise<void>((resolve) => { promptShown = resolve; });
+    const valve = setTimeout(promptShown, 20_000);
+    gateway = heldTtyCall(async () => {
+      await shown;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_EXIT");
+    });
+    try {
+      tui = await askInTerminalView(root, (ask) => `${ask}; echo "__ASK_EXIT_$?__"`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      promptShown();
+      // The prompt stays unanswered: the run's end stops it, and the reply shows below it.
+      await tui.waitForText("__ASK_EXIT_0__", 10_000);
+      const screen = await tui.captureFullScrollback();
+      expect(screen.indexOf("BRIDGE_TTY_VIEW_EXIT")).toBeGreaterThan(screen.indexOf("Approve? [y/N]"));
+    } finally {
+      clearTimeout(valve);
+      promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+C ends fx ask in its terminal view while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-interrupt", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The run's reply never comes, so only the Ctrl+C ends it.
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    gateway = heldTtyCall(async () => {
+      await held;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_LATE");
+    });
+    try {
+      // The pane runs fx itself, so its end is fx's: a shell around it would end on the same Ctrl+C.
+      tui = await askInTerminalView(root, (ask) => `exec ${ask}`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      await tui.sendKeys("C-c");
+      await tui.waitForPane(() => tui!.paneStatus().dead, 10_000);
+    } finally {
+      release();
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);

@@ -5,12 +5,14 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
 const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const error_words = @import("../shared/error_words.zig");
@@ -54,6 +56,7 @@ pub const CheckName = enum {
     config,
     env,
     hooks,
+    env_secrets,
     startup,
     profiles,
     auth,
@@ -72,7 +75,7 @@ pub const CheckName = enum {
     pub fn area(name: CheckName) Area {
         return switch (name) {
             .workspace, .install => .install,
-            .config, .env, .hooks, .startup, .profiles => .config,
+            .config, .env, .hooks, .env_secrets, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
             .state, .session, .sessions => .sessions,
@@ -138,7 +141,8 @@ const CollectOptions = struct {
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
     /// fx's tools, so a rule or a profile that names none of them gets a
-    /// warning; null warns only of a name fx no longer uses.
+    /// warning; null leaves out only the warnings that need that list: a name
+    /// that is none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, for the advice of a rule warning
     /// (`control_names.Known`).
@@ -240,6 +244,7 @@ pub fn collect(
     }
     if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
     if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
+    if (areas.contains(.config) and experiments.on(.remove_env_secrets)) try appendEnvSecretsCheck(&checks, alloc, detailed.settings.env_allow orelse &.{});
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -284,7 +289,6 @@ fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, r
 /// longer uses, or no tool of fx (`control_names.writeProfileWarning`), for
 /// every profile `fx --profile` and a subagent could start.
 fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, tools: ?tool_dispatch.Registry) !void {
-    const known = tools orelse tool_dispatch.Registry{ .tools = &.{} };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -293,11 +297,9 @@ fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, work
     for (entries) |entry| {
         const listed = entry.tools orelse continue;
         for (listed) |name| {
-            // With no list of fx's tools, only a retired name is found.
-            if (tools == null and !control_names.isRetired(if (name.len > 1 and name[0] == '!') name[1..] else name)) continue;
             var text: std.Io.Writer.Allocating = .init(alloc);
             errdefer text.deinit();
-            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, known) catch return error.OutOfMemory;
+            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, tools) catch return error.OutOfMemory;
             if (!warned) {
                 text.deinit();
                 continue;
@@ -482,7 +484,7 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
         .gateway => "fx login",
         .codex => "fx login codex",
         .grok => "fx login grok",
-        .google => "set GEMINI_API_KEY",
+        .google => credentials.google_login_options,
         .configured => profile_paths.displayText("check the connection's auth in ~/.fx/settings.json or its mod"),
     };
 }
@@ -936,6 +938,7 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
         .candidate => switch (diagnostic.cause) {
             .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
             .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
+            .link_not_followed => .{ "was skipped: it is a link, and fx follows no links in this folder", "move the skill folder here, or link it from ~/.agents/skills instead" },
             .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
             .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
         },
@@ -1118,6 +1121,47 @@ fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: Check
         .detail = detail,
         .owned_detail = detail,
     });
+}
+
+/// What `remove_env_secrets` takes from the agent's commands, by name only.
+fn appendEnvSecretsCheck(checks: *std.ArrayList(Check), alloc: Allocator, allowed: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environment = try io_mod.cloneEnvironMap(arena);
+    const report = try env_secrets.report(arena, true, allowed, &environment);
+    try appendCheckOwned(checks, alloc, .env_secrets, .ok, try envSecretsDetail(alloc, report));
+}
+
+/// The check's text: the names the agent's commands lose and the names
+/// `env_allow` keeps. Never a value. The caller owns it.
+fn envSecretsDetail(alloc: Allocator, report: env_secrets.Report) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print("the agent's commands lose {d} variable{s} whose names look secret", .{ report.removed.len, if (report.removed.len == 1) "" else "s" });
+    try writeNames(w, "removed", report.removed);
+    try writeNames(w, "kept by env_allow", report.kept_by_you);
+    return out.toOwnedSlice();
+}
+
+fn writeNames(w: *std.Io.Writer, label: []const u8, names: []const []const u8) !void {
+    if (names.len == 0) return;
+    try w.print("; {s}: ", .{label});
+    for (names, 0..) |name, index| {
+        if (index > 0) try w.writeAll(", ");
+        try w.writeAll(name);
+    }
+}
+
+test "the env secrets check names what the agent's commands lose and keep, and no value" {
+    const alloc = std.testing.allocator;
+    const detail = try envSecretsDetail(alloc, .{ .on = true, .removed = &.{ "NPM_TOKEN", "OPENAI_API_KEY" }, .kept_by_you = &.{"GH_TOKEN"} });
+    defer alloc.free(detail);
+    try std.testing.expectEqualStrings("the agent's commands lose 2 variables whose names look secret; removed: NPM_TOKEN, OPENAI_API_KEY; kept by env_allow: GH_TOKEN", detail);
+    const none = try envSecretsDetail(alloc, .{ .on = true });
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("the agent's commands lose 0 variables whose names look secret", none);
 }
 
 const hook_list_hint = "Run fx hook list for details.";
@@ -1895,7 +1939,7 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     defer releaseChecks(alloc, &checks);
     var count: usize = 0;
     for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
-        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
+        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .link_not_followed, .unreadable, .oversized };
         for (causes) |cause| {
             // A mod's skill names its mod, so the place is a second allocation before the detail.
             const places = [_]struct { []const u8, skill_runtime.SkillSource }{
@@ -1910,8 +1954,9 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     }
     try std.testing.expectEqual(count, checks.items.len);
     try std.testing.expectEqualStrings("fix access to that folder", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[8].fix.?);
-    try std.testing.expectEqualStrings("shorten its name and description", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[10].fix.?);
+    try std.testing.expectEqualStrings("move the skill folder here, or link it from ~/.agents/skills instead", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("shorten its name and description", checks.items[18].fix.?);
     try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad could not be read, so some skills may be missing", checks.items[1].detail);
 }
 

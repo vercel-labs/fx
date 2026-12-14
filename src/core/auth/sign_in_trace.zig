@@ -243,12 +243,15 @@ test "sign-in events from several threads at once are all counted, in order" {
         fn write(index: usize) void {
             for (0..per_writer) |n| record(.lock_wait, n % 4 == 0, "writer={d} n={d}", .{ index, n });
         }
+        /// Its buffer has one slot past the ring, so a ring that held more
+        /// than its capacity shows it.
         fn read(done: *std.atomic.Value(bool), ordered: *std.atomic.Value(bool)) void {
-            var events: [ring_capacity]Event = undefined;
+            var events: [ring_capacity + 1]Event = undefined;
             while (!done.load(.acquire)) {
                 const count = snapshot(&events);
+                if (count > ring_capacity) ordered.store(false, .release);
                 if (count < 2) continue;
-                for (1..count) |i| {
+                for (1..@min(count, ring_capacity)) |i| {
                     if (events[i].sequence <= events[i - 1].sequence) ordered.store(false, .release);
                 }
             }

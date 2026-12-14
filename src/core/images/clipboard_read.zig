@@ -229,7 +229,7 @@ pub const Runtime = struct {
     }
 
     /// The loop says how many key fields have opened so far
-    /// (`auth_runtime.Runtime.apiKeyEntriesOpened`) before it starts a read
+    /// (`auth_runtime.Runtime.secretEntriesOpened`) before it starts a read
     /// and before it takes one. When one opened since it last said, the read
     /// still running or waiting to be taken is marked, and it writes nothing
     /// to the composer: the clipboard may hold the key the person copied for

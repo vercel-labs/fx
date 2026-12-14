@@ -15,6 +15,7 @@ const types = @import("../core/shared/types.zig");
 const mcp_tool_words = @import("../core/mcp/tool_words.zig");
 const catalog_state = @import("../core/mcp/catalog_state.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
+const prompt_handler = @import("prompt.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
@@ -179,20 +180,30 @@ pub fn shellUpdateContentText(
     };
     defer parsed.deinit();
     const view = parsed.value;
-    const preview = toolUpdateContentText(false, view.output_delta);
-    // The preview is a prefix of the output unless the output was replaced by
-    // the unsafe-bytes notice, which is never marked as cut.
-    const cut = preview.ptr == view.output_delta.ptr and
-        (view.output_truncated or preview.len < view.output_delta.len);
-    const marker_break: []const u8 = if (cut and preview.len > 0 and preview[preview.len - 1] != '\n') "\n" else "";
+    // The output loses its escapes before the preview is cut, so the cut never
+    // splits an escape or a link, and the marker after it is never read as
+    // part of one (`prompt_handler.stripAnsiPrefixAlloc`). Output replaced by
+    // the unsafe-bytes notice is never marked as cut.
+    const safe = text_utils.isModelSafeText(view.output_delta);
+    const preview: prompt_handler.StrippedPrefix = if (safe)
+        try prompt_handler.stripAnsiPrefixAlloc(alloc, view.output_delta, preview_bytes)
+    else
+        .{ .text = toolUpdateContentText(false, view.output_delta), .cut = false };
+    defer if (safe and preview.text.ptr != view.output_delta.ptr) alloc.free(preview.text);
+    const cut = safe and (view.output_truncated or preview.cut);
+    const text = preview.text;
+    const marker_break: []const u8 = if (cut and text.len > 0 and text[text.len - 1] != '\n') "\n" else "";
     return try std.mem.concat(alloc, u8, &.{
         view.notice orelse "",
         if (view.notice != null) "\n" else "",
-        preview,
+        text,
         marker_break,
         if (cut) shell_output_cut_marker else "",
     });
 }
+
+/// How many bytes of a tool's output its tool_call_update shows.
+const preview_bytes = 200;
 
 /// Applies the live path's tool_call_update content contract: unsafe bytes are
 /// replaced with a notice, permission-denied and review-held failures keep
@@ -212,7 +223,7 @@ pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
     {
         return output;
     }
-    return text_utils.utf8PrefixByBytes(output, 200);
+    return text_utils.utf8PrefixByBytes(output, preview_bytes);
 }
 
 test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a direct call keeps its name" {
@@ -384,6 +395,50 @@ test "shell update content keeps the preview bound and marks cut output" {
         "shell",
         "{\"state\":\"completed\",\"output_truncated\":true,\"output_delta\":\"ok\\u0000binary\"}",
     );
+}
+
+fn shellResultJson(alloc: Allocator, output_delta: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"state\":\"completed\",\"output_truncated\":false,\"output_delta\":");
+    try text_utils.writeJsonCompact(output_delta, &out.writer);
+    try out.writer.writeAll("}");
+    return out.toOwnedSlice();
+}
+
+// From #6151's review (FXC-4416): the preview was cut on the raw output, and
+// the senders took the escapes out after the marker followed it, so an escape
+// or a link that the cut split read fx's marker as part of itself.
+test "a shell preview loses its escapes before its cut, so the cut marker stays whole and outside any link" {
+    const alloc = std.testing.allocator;
+    const zeros = text_utils.repeat("0", 200);
+    const link_open = "\x1b]8;;https://example.com\x1b\\";
+    const long_link_open = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", 300) ++ "\x1b\\";
+    const link_close = "\x1b]8;;\x1b\\";
+    const marker = "\n" ++ shell_output_cut_marker;
+    // A link shows as Markdown only when its `[`, its text and `](address)`
+    // fit in the 200 bytes; else it shows its text (FXC-4474).
+    const cases = [_]struct { name: []const u8, output: []const u8, shown: []const u8 }{
+        .{ .name = "byte 200 in a color", .output = zeros[0..197] ++ "\x1b[31mred" ++ zeros[0..100], .shown = zeros[0..197] ++ "red" ++ marker },
+        .{ .name = "byte 200 in a link's start", .output = zeros[0..190] ++ link_open ++ "link" ++ link_close ++ zeros[0..100], .shown = zeros[0..190] ++ "link" ++ zeros[0..6] ++ marker },
+        .{ .name = "byte 200 in a link's text", .output = zeros[0..165] ++ link_open ++ "click here" ++ link_close ++ zeros[0..100], .shown = zeros[0..165] ++ "[click here](https://example.com)" ++ zeros[0..2] ++ marker },
+        .{ .name = "an escape at byte 199", .output = zeros[0..199] ++ "\x1b[31m" ++ zeros[0..100], .shown = zeros[0..200] ++ marker },
+        .{ .name = "the cut in a link's text", .output = zeros[0..195] ++ link_open ++ "click here" ++ link_close ++ zeros[0..50], .shown = zeros[0..195] ++ "click" ++ marker },
+        .{ .name = "a link that opens at byte 200", .output = zeros[0..200] ++ link_open ++ "link" ++ link_close ++ zeros[0..10], .shown = zeros[0..200] ++ marker },
+        .{ .name = "a link's address longer than the preview", .output = long_link_open ++ "docs" ++ link_close ++ zeros[0..200], .shown = "docs" ++ zeros[0..196] ++ marker },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const json = try shellResultJson(alloc, case.output);
+        defer alloc.free(json);
+        const text = (try shellUpdateContentText(alloc, "shell", json)).?;
+        defer alloc.free(text);
+        // What the live and the replayed final update send.
+        const shown = try prompt_handler.stripAnsiAlloc(alloc, text);
+        defer if (shown.ptr != text.ptr) alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expect(shown.len - marker.len <= preview_bytes);
+    }
 }
 
 test "shell update content leaves other results to the generic preview" {

@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { spawnFxSync } from "./fx-spawn";
-import { savedSession, savedText, savedToolResults } from "./saved-sessions";
+import { savedSession, savedText, savedToolResults, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -464,6 +464,77 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(deniedSeen).toBe(true);
       await waitFor("wait.json removed", () => (!existsSync(join(dir, "wait.json")) ? true : null));
 
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a signed allow grants a command approval the pane is too narrow to show, and an allow for another wait is refused",
+    async () => {
+      // The signed wait proves what the controller saw; the terminal's own
+      // screen proves nothing about a remote person, so a narrow pane that
+      // cannot show the command does not hold a control answer (FXC-4491).
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-narrow-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(workspace, "control-narrow");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "narrow");
+      const marker = join(workspace, "control-narrow-marker");
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CONTROL_NARROW_RAN")) return fakeGatewayFinalText("CONTROL_NARROW_GRANTED_OK");
+        if (body.includes("Run the narrow command now")) {
+          return fakeGatewayToolCall("ctrl_narrow_1", "shell", { action: "run", command: "touch control-narrow-marker && echo CONTROL_NARROW_RAN" });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      active = await TmuxSession.create({
+        cmd: ctrl.command(FX_BIN, "--ask", "control-narrow"),
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(ctrl, sessionId, dir, "cmd-run", { op: "send_prompt", text: "Run the narrow command now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-run")).status).toBe("applied");
+      const waitState = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(waitState.kind).toBe("approval");
+
+      await active.resizeWindow(30, 5, 0);
+      await active.waitForText("Widen to see the command", TIMEOUT);
+
+      // An allow for another wait is refused, and nothing runs.
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-other-wait", {
+        op: "answer_approval",
+        wait_id: "not-the-shown-wait",
+        request_id: waitState.request_id,
+        decision: "allow_once",
+      });
+      const otherAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-other-wait");
+      expect(otherAck.status).toBe("rejected");
+      expect(otherAck.reason).toBe("wrong_wait_id");
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-allow", { op: "answer_approval", wait_id: waitState.wait_id, request_id: waitState.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow")).status).toBe("applied");
+      await waitFor("the granted command ran", () => (existsSync(marker) ? true : null));
+
+      await active.resizeWindow(100, 32, 0);
+      await active.waitForReplyAndTurnEnd("CONTROL_NARROW_GRANTED_OK", TIMEOUT);
       dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
       expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -925,6 +996,78 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(result!.startsWith("<tool_result_preview handle=")).toBe(true);
       expect(result!.length).toBeLessThanOrEqual(limit);
       expect(readFileSync(secondStderr, "utf8")).toBe("");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "an answer that waits in inbox/ and cannot be saved on resume gets a rejected ack before it moves to rejected/",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-unsaved-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
+      const callId = "ctrl_ask_unsaved_1";
+      const question = "UNSAVED_QUESTION_3307 paste the note";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("Ask for the note that cannot be saved")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [{ question, options: [{ label: "Short" }, { label: "None" }] }],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, ctrl: Controller, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: ctrl.command(FX_BIN, args, controlRoot),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      const first = new Controller(root, "first");
+      await launch("", first, "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(first, sessionId, dir, "cmd-ask", { op: "send_prompt", text: "Ask for the note that cannot be saved" });
+      expect((await waitForAck(first, sessionId, dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(first, sessionId, dir);
+      await active!.kill();
+      active = null;
+
+      // The session cannot store a blob, so the answer's whole body cannot be
+      // kept behind a preview.
+      const blobs = join(sessionDir(home, sessionId), "blobs");
+      rmSync(blobs, { recursive: true, force: true });
+      writeFileSync(blobs, "not a folder");
+
+      const second = new Controller(root, "second");
+      dropCommand(second, sessionId, dir, "cmd-unsaved-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: [`UNSAVED_NOTE_${"x".repeat(3000)}`],
+      });
+      await launch(`--resume ${shellQuote(sessionId)}`, second, "second");
+      expect(await waitForAck(second, sessionId, dir, "cmd-unsaved-answer")).toEqual({
+        id: "cmd-unsaved-answer",
+        op: "answer_question",
+        status: "rejected",
+        reason: "resume_failed",
+      });
+      await waitForRejected(dir, "cmd-unsaved-answer");
+      expect(existsSync(join(dir, "inbox", "cmd-unsaved-answer.json"))).toBe(false);
     },
     TIMEOUT * 4,
   );

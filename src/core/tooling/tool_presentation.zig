@@ -1778,13 +1778,14 @@ fn terminalDisplayTargetSessionId(
     return sessionTargetId(scratch, registry, call);
 }
 
-/// The session a call acts on, such as a shell interact or stop or a
-/// monitor stop: its `session_id` argument, read only when the call's
-/// presentation names a session target, as its status line does. Any other
-/// call acts on no session, whatever its arguments hold: a shell `run`
-/// drops a strict-schema model's `"session_id": "null"` before it runs
-/// (src/tools/shell/shell.zig elideKnownNullFields), and a `read_file`
-/// ignores a `session_id` it does not take. Borrows from `scratch`.
+/// The session a call acts on, such as a shell interact or stop: its
+/// `session_id` argument, read only when the call's presentation names a
+/// session target, as its status line does, and never a null placeholder,
+/// which the shell drops before it runs (src/tools/shell/shell.zig
+/// elideKnownNullFields). Any other call acts on no session, whatever its
+/// arguments hold: a shell `run` drops a strict-schema model's
+/// `"session_id": "null"`, a monitor stop names its monitor by `id`, and a
+/// `read_file` ignores a `session_id` it does not take. Borrows from `scratch`.
 pub fn sessionTargetId(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
@@ -1793,7 +1794,7 @@ pub fn sessionTargetId(
     const spec = registry.lookup(call.name) orelse return null;
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (tool_dispatch.presentationForArgs(spec.*, args).label_arg_kind != .session_id) return null;
-    return tool_args.optionalStringArg(args, "session_id");
+    return tool_args.nullablePlaceholderStringArg(args, "session_id");
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2275,7 +2276,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
 
     if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
-        if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
+        if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
             return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
         }
         return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
@@ -2306,16 +2307,11 @@ fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
     var query_buf: [160]u8 = undefined;
-    return switch (progress) {
-        .query_started => |query| alloc.print(
-            "Searching {s}",
-            .{text_utils.clippedLabel(&query_buf, query, 120)},
-        ),
-        .results_received => |entry| alloc.print(
-            "Found {d} result{s} for {s}",
-            .{ entry.result_count, if (entry.result_count == 1) "" else "s", text_utils.clippedLabel(&query_buf, entry.query, 120) },
-        ),
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
     };
+    return formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&query_buf, query, web_search_progress_query_width));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2324,6 +2320,35 @@ pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchPro
     return switch (progress) {
         .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
         .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+    };
+}
+
+/// The columns of the query that a web search progress line shows.
+pub const web_search_progress_query_width: usize = 120;
+/// The columns of the address that a web fetch progress line shows, as
+/// `formatWebFetchProgressPlain` clips it.
+pub const web_fetch_progress_url_width: usize = 96;
+
+/// The line of `formatWebSearchProgressPlain` with `shown` in place of the
+/// query, for a caller that clips the query itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchProgress, shown: []const u8) ![]u8 {
+    return switch (progress) {
+        .query_started => alloc.print("Searching {s}", .{shown}),
+        .results_received => |entry| alloc.print(
+            "Found {d} result{s} for {s}",
+            .{ entry.result_count, if (entry.result_count == 1) "" else "s", shown },
+        ),
+    };
+}
+
+/// The line of `formatWebFetchProgressPlain` with `shown` in place of the
+/// address, for a caller that clips the address itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebFetchProgressShown(alloc: Allocator, progress: types.WebFetchProgress, shown: []const u8) ![]u8 {
+    return switch (progress) {
+        .fetching => alloc.print("Fetching {s}", .{shown}),
+        .converting => alloc.print("Converting {s}", .{shown}),
     };
 }
 
@@ -2574,6 +2599,28 @@ test "tool presentation reads labels from the supplied registry" {
     try std.testing.expectEqualStrings("Inspecting registry metadata", label);
 }
 
+// ACP clips the label itself and writes its line with the `Shown` formatters,
+// so each must write what its `Plain` formatter writes, at its width.
+test "the web progress Shown formatters at their widths write the Plain lines" {
+    const alloc = std.testing.allocator;
+    const long = "https://example.com/docs/" ++ text_utils.repeat("page/", 40);
+    var label_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    for ([_]types.WebSearchProgress{ .{ .query_started = long }, .{ .results_received = .{ .query = long, .result_count = 3 } } }) |progress| {
+        const plain = try formatWebSearchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_search_progress_query_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
+    for ([_]types.WebFetchProgress{ .{ .fetching = long }, .{ .converting = long } }) |progress| {
+        const plain = try formatWebFetchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_fetch_progress_url_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
+}
+
 test "tool presentation formats plain web progress variants" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
@@ -2655,6 +2702,26 @@ test "run command activity projects line boundaries without changing other bytes
         defer alloc.free(activity.detail);
 
         try std.testing.expectEqualStrings(case.expected, activity.detail);
+    }
+}
+
+// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
+// wide characters, and the label was cut inside a character with no "...".
+test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
+    const alloc = std.testing.allocator;
+    const wide = "\u{754c}";
+    const emoji = "\u{1f600}";
+    const Case = struct { query: []const u8, label: []const u8 };
+    inline for ([_]Case{
+        .{ .query = text_utils.repeat(wide, 61), .label = text_utils.repeat(wide, 52) ++ "..." },
+        .{ .query = text_utils.repeat(emoji, 61), .label = text_utils.repeat(emoji, 39) ++ "..." },
+    }) |case| {
+        const searching = try formatWebSearchProgressPlain(alloc, .{ .query_started = case.query });
+        defer alloc.free(searching);
+        try std.testing.expectEqualStrings("Searching " ++ case.label, searching);
+        const found = try formatWebSearchProgressPlain(alloc, .{ .results_received = .{ .query = case.query, .result_count = 2 } });
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings("Found 2 results for " ++ case.label, found);
     }
 }
 
@@ -2862,6 +2929,22 @@ test "a monitor call that runs no command never names a command in its permissio
 
 test "tool presentation formats permission labels" {
     const alloc = std.testing.allocator;
+    // A null placeholder cwd names no folder, as the shell drops it before it
+    // runs. No built-in tool labels a call by its command here, so a test tool does.
+    const command_labeled = comptime blk: {
+        var tool = test_builtin_tools.shell;
+        tool.name = "command_labeled";
+        tool.label_arg_kind = .command;
+        tool.captured_command_action = null;
+        break :blk tool;
+    };
+    const null_cwd = try formatPermissionLabel(alloc, .{ .tools = &.{command_labeled} }, .{
+        .id = "null-cwd",
+        .name = "command_labeled",
+        .arguments_json = "{\"command\":\"ls\",\"cwd\":\"null\"}",
+    });
+    defer alloc.free(null_cwd);
+    try std.testing.expectEqualStrings("command_labeled ls", null_cwd);
     const cwd = try formatPermissionLabel(alloc, test_tool_registry, .{
         .id = "command",
         .name = "run_command",
@@ -3121,6 +3204,9 @@ test "a call acts on the session its presentation names, whatever session_id its
     const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
         .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
         .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
+        // The shell drops a null placeholder session_id, so the call names no session.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"null\"}", .expected = null },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\" NULL \"}", .expected = null },
         // A monitor stop names its monitor by `id`, and the tool reads no `session_id`.
         .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}", .expected = null },
         // A run takes no session id, and a read acts on no session.

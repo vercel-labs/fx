@@ -158,39 +158,37 @@ pub fn InterruptRuntime(comptime App: type) type {
             // ShownCancelKept). A turn with no saved session has nothing a
             // later start could continue, so it says "Cancelled" at once.
             const mark_due = cancelMarkDue(agent);
+            // A press that cancelled no turn, as when the worker ended it on
+            // its own first, writes no "Cancelled" and no "Cancelling…" line,
+            // marks no tool row Cancelled, and keeps no notice: "Cancelled"
+            // would be false, and no turn's end would replace the line
+            // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel,
+            // Settle, `tests/tla/turn_cancel/TurnCancel.tla`
+            // HeldNoticesSettle). Running tool rows still say "Cancelling…"
+            // when a mark is due: that is only their status, which the
+            // turn's drained end replaces with how each call ended.
+            // The "Cancelling…" line's entry, which the settle changes in place.
+            var line_entry: u32 = 0;
             if (tool_active) {
-                _ = if (mark_due)
-                    try shell_runtime.presentActiveToolCancelling(app.alloc, &app.shell)
-                else
-                    try shell_runtime.presentActiveToolCancellation(app.alloc, &app.shell);
-            } else {
-                if (comptime @hasField(App, "metrics")) {
-                    if (mark_due) {
-                        // A press that cancelled no turn asked for no mark,
-                        // so nothing would ever replace its "Cancelling…":
-                        // it writes no line (`tests/tla/cancel_notice/CancelNotice.tla`
-                        // Settle, `tests/tla/turn_cancel/TurnCancel.tla`
-                        // HeldNoticesSettle).
-                        if (cancelled_turn != null) try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question);
-                    } else {
-                        try shell_runtime.writeTurnCancellation(
-                            app.alloc,
-                            &app.shell,
-                            &app.metrics,
-                            true,
-                            question,
-                        );
-                    }
+                if (mark_due) {
+                    _ = try shell_runtime.presentActiveToolCancelling(app.alloc, &app.shell);
+                } else if (cancelled_turn != null) {
+                    _ = try shell_runtime.presentActiveToolCancellation(app.alloc, &app.shell);
+                }
+            } else if (comptime @hasField(App, "metrics")) {
+                if (cancelled_turn != null) {
+                    if (mark_due)
+                        line_entry = try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
+                    else
+                        try shell_runtime.writeTurnCancellation(app.alloc, &app.shell, &app.metrics, true, question);
                 }
             }
-            // A press that cancelled no turn, as when the worker ended it on
-            // its own first, keeps no notice: no turn's end settles it
-            // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
             if (comptime @hasField(AppAgent, "cancel_notice")) {
-                if (mark_due) if (cancelled_turn) |turn| app_worker_runtime.takeCancelNotice(agent, .{
+                if (mark_due) if (cancelled_turn) |turn| try app_worker_runtime.takeCancelNoticeOnScreen(app, agent, .{
                     .turn = turn,
                     .shown_on = if (tool_active) .tool_rows else .line,
                     .asks = question == .ask,
+                    .line = line_entry,
                 });
             }
             if (tool_active) {
@@ -794,8 +792,9 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
                 return 0;
             }
 
-            pub fn writeTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
+            pub fn writeTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !u32 {
                 self.cancelling_lines += 1;
+                return @intCast(self.cancelling_lines);
             }
         } = .{},
 
@@ -823,4 +822,87 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
     try std.testing.expectEqual(@as(usize, 1), app.shell.cancelling_lines);
     try std.testing.expectEqual(@as(u64, 42), agent.cancel_notice.?.turn.id());
     agent.worker.finishProcessing();
+}
+
+test "with no saved session, a press that cancelled no turn writes no Cancelled line and no tool-row Cancelled" {
+    // No mark is due, so a press that cancelled a turn says "Cancelled" at
+    // once; this press cancelled none, so it says nothing
+    // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel, #6032's
+    // deep review).
+    const types = @import("../shared/types.zig");
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const App = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+            approval_prompt: Prompt = .{},
+            question_prompt: Prompt = .{},
+            session_persistence: struct { v2: ?*const u8 = null } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        shell: struct {
+            tools_running: usize = 0,
+            cancelled_lines: usize = 0,
+            cancelled_tool_rows: usize = 0,
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+
+            pub fn activeToolActivityCount(self: *const @This()) usize {
+                return self.tools_running;
+            }
+
+            pub fn writeTurnCancellation(self: *@This(), _: std.mem.Allocator, _: anytype, _: bool, _: anytype) !void {
+                self.cancelled_lines += 1;
+            }
+
+            pub fn presentActiveToolCancellation(self: *@This(), _: std.mem.Allocator) !bool {
+                self.cancelled_tool_rows += 1;
+                return true;
+            }
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+
+    // Turn 41 ends on its own just before the press, with no tool running
+    // and then with one still shown.
+    for ([_]usize{ 0, 1 }) |tools| {
+        app.shell.tools_running = tools;
+        try std.testing.expect(agent.worker.beginDirectProcessing(41));
+        agent.worker.finishProcessing();
+        agent.stream.active = true;
+        try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+    }
+    try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
+    try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_tool_rows);
+    try std.testing.expect(agent.cancel_notice == null);
+
+    // A press that cancels a running turn still says "Cancelled", on its
+    // line and then on its tool rows.
+    for ([_]usize{ 0, 1 }) |tools| {
+        app.shell.tools_running = tools;
+        try std.testing.expect(agent.worker.beginDirectProcessing(42 + tools));
+        agent.stream.active = true;
+        try InterruptRuntime(App).cancelActiveOperation(&app, agent);
+        agent.worker.finishProcessing();
+    }
+    try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_lines);
+    try std.testing.expectEqual(@as(usize, 1), app.shell.cancelled_tool_rows);
 }

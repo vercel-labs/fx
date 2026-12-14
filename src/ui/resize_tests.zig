@@ -10,6 +10,7 @@ const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const usage = @import("../usage/usage.zig");
@@ -2168,6 +2169,113 @@ test "streamed H1 keeps bold underline through shrink and grow" {
     const wide_cell = h.vt.cellAt(wide, 3) orelse return error.TestMissingHeadingCell;
     try std.testing.expect(wide_cell.style.flags.bold);
     try std.testing.expect(wide_cell.style.flags.underline);
+}
+
+/// Streams plain lines that fill the screen, then `span_line`, in pieces of
+/// a few bytes until just after `cut_after` inside its span, so the frame
+/// ends with the span open. One piece then closes the span, ends the line,
+/// and adds a plain line, so that append starts inside the span and the
+/// stream scrolls; the rest goes in small pieces, so later frames scroll
+/// past it. After each frame, every row that shows a plain line must draw
+/// with no style and no link: the span's style belongs only to its row.
+fn expectStreamedSpanLeavesPlainRowsPlain(span_line: []const u8, cut_after: []const u8) !void {
+    const piece_bytes = 5;
+    const plain_line_count = 16;
+    const tail_line_count = 6;
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    for (0..plain_line_count) |index| try source.print(alloc, "- plain {d}\n", .{index});
+    try source.print(alloc, "\n{s}\n\n", .{span_line});
+    for (0..tail_line_count) |index| try source.print(alloc, "- plain tail {d}\n", .{index});
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var formatted: std.ArrayList(u8) = .empty;
+    defer formatted.deinit(alloc);
+    try processor.push(alloc, source.items, &formatted);
+    try processor.flush(alloc, &formatted);
+    const cut_start = std.mem.find(u8, formatted.items, cut_after) orelse return error.TestMissingCut;
+    const cut = cut_start + cut_after.len;
+    const first_tail_line = "plain tail 0";
+    const first_tail_start = std.mem.findPos(u8, formatted.items, cut, first_tail_line) orelse return error.TestMissingTail;
+    const span_piece_end = first_tail_start + first_tail_line.len;
+
+    var start: usize = 0;
+    var plain_rows_checked: usize = 0;
+    while (start < formatted.items.len) {
+        const end = if (start < cut)
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, cut))
+        else if (start < span_piece_end)
+            span_piece_end
+        else
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, formatted.items.len));
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, formatted.items[start..end]);
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        start = end;
+        plain_rows_checked += try expectPlainRowsUnstyled(&h);
+    }
+    try std.testing.expect(plain_rows_checked > 0);
+}
+
+/// `wanted`, moved past any escape sequence or UTF-8 sequence it would cut,
+/// as a model's stream never cuts either.
+fn nextPieceEnd(bytes: []const u8, start: usize, wanted: usize) usize {
+    var end = wanted;
+    var scan = start;
+    while (scan < end) {
+        if (bytes[scan] == 0x1b) {
+            scan = display_width.ansiSequenceEnd(bytes, scan);
+            end = @max(end, scan);
+        } else scan += 1;
+    }
+    while (end < bytes.len and bytes[end] & 0xc0 == 0x80) end += 1;
+    return end;
+}
+
+/// Fails when a row that shows a plain list item has a cell with a style or
+/// a link in its gutter or from its text to the row's end; only its bullet
+/// is dim. Returns how many such rows it checked.
+fn expectPlainRowsUnstyled(h: *Harness) !usize {
+    const gutter_cols = 2;
+    var checked: usize = 0;
+    var row: u16 = 1;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(h.alloc);
+        try h.vt.rowTextTrimmed(row, &text);
+        const text_start = std.mem.find(u8, text.items, "plain ") orelse continue;
+        checked += 1;
+        const text_col: u16 = @intCast(display_width.visibleWidth(text.items[0..text_start]) + 1);
+        var col: u16 = 1;
+        while (col <= h.vt.cols) : (col += 1) {
+            if (col > gutter_cols and col < text_col) continue;
+            const cell = h.vt.cellAt(row, col) orelse return error.TestMissingCell;
+            errdefer std.debug.print("row {d} col {d} \"{s}\" drew with another row's style\n", .{ row, col, text.items });
+            try std.testing.expect(cell.style.eql(.{}));
+        }
+    }
+    return checked;
+}
+
+test "a heading streamed on a full screen leaves the plain rows above it without underline" {
+    try expectStreamedSpanLeavesPlainRowsPlain("### Short heading", "Short he");
+}
+
+test "bold text streamed on a full screen leaves the plain rows above it without bold" {
+    try expectStreamedSpanLeavesPlainRowsPlain("1. **Bold *and italic* span.** Then.", "and ita");
+}
+
+test "a link streamed on a full screen leaves the plain rows above it without its style or link" {
+    try expectStreamedSpanLeavesPlainRowsPlain("See [the doc](https://example.com/doc) end.", "the d");
 }
 
 test "streamed link with parenthesized destination keeps the full URL" {
@@ -4587,8 +4695,10 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\rMK 日", .drawn = "\\x0dMK 日" },
         .{ .cell = "MK\r日", .drawn = "MK\\x0d日" },
         .{ .cell = "\r", .drawn = "\\x0d" },
-        .{ .cell = "MK 日\r\n", .drawn = "MK 日\\x0d\\x0a" },
-        .{ .cell = "MK\n日", .drawn = "MK\\x0a日" },
+        // A line break is the cell's own, from a `<br>` (`table_cell_line_break`):
+        // the cell starts a new line there, inside its column.
+        .{ .cell = "MK 日\r\n", .drawn = "│ MK 日\\x0d │" },
+        .{ .cell = "MK\n日", .drawn = "│ MK │ MK │" },
         .{ .cell = "MK\t日", .drawn = "MK 日" },
         .{ .cell = "MK\x00\x07\x08日", .drawn = "MK\\x00\\x07\\x08日" },
         .{ .cell = "MK\x0b\x0c\x7f日", .drawn = "MK\\x0b\\x0c\\x7f日" },
@@ -6004,6 +6114,153 @@ test "welcome logo stays pinned during footer-reserved overflow" {
     try expectGridContains(&h, "Run /help for commands");
     try expectGridNotContains(&h, "content line 0");
     try expectGridContains(&h, "content line 44");
+}
+
+/// A launch on a 40x7 terminal: the welcome and four rows that a 3-row area
+/// cannot hold, so the first frame pins the welcome above the last row.
+fn startPinnedWelcome(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewportWithReservedRows(&h.metrics, 1, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(h.alloc);
+    defer h.alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, welcome, true, .welcome);
+    try h.shell.writeTranscript(h.alloc, &h.metrics, "note 1\nnote 2\nnote 3\nnote 4\n", true);
+    try fillFrame(h, screen, input, approval);
+}
+
+/// How many of `rows` hold `needle`.
+fn rowsHolding(rows: []const []u8, needle: []const u8) usize {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (std.mem.find(u8, row, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "a first frame that pins the welcome above the last rows writes every row once" {
+    // The pinned welcome shows rows that do not follow each other in the
+    // flow (the welcome, then the last note). Its commit claimed the screen
+    // held the flow's first rows in order, so the next frame scrolled the
+    // last note into scrollback where the first one belonged (FXC-4206).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &.{ "note 1", "note 2", "note 3", "note 4" });
+}
+
+test "a pinned welcome over a long overflow writes every row once" {
+    // The setup of "welcome logo stays pinned during footer-reserved
+    // overflow": 45 rows under the welcome, of which the first frame shows
+    // only the last.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 96, 43, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(96, 43);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(alloc);
+    defer alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, welcome, true, .welcome);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var names: [45][]const u8 = undefined;
+    var name_bufs: [45][24]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| {
+        name.* = try std.mem.print(buf, "content line {d}", .{i});
+        try body.appendSlice(alloc, name.*);
+        try body.append(alloc, '\n');
+    }
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, body.items, true, .subagent_status);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
+}
+
+test "frames after a pinned welcome reach a stable commit while rows keep arriving, and write every row once" {
+    // The pin lasts while no frame reached the terminal whole
+    // (`has_committed_frame`), so a busy terminal that cuts the first frames
+    // repeats it. The first frame after a whole one has no pin and commits
+    // stable, whatever arrives meanwhile.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var names: [12][]const u8 = undefined;
+    var name_bufs: [12][16]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| name.* = try std.mem.print(buf, "note {d}", .{i + 1});
+
+    var cut = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    var next: usize = 4;
+    while (next < 7) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        // No frame reached the terminal whole, so this one pins the welcome
+        // again.
+        errdefer std.debug.print("a cut frame counted as whole before frame {d}\n", .{next});
+        try std.testing.expect(!h.shell.has_committed_frame);
+        var again = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+        h.shell.test_frame_sink = again.sink();
+        try fillFrame(&h, &screen, &input, &approval);
+        h.shell.test_frame_sink = null;
+    }
+
+    var whole_frames: usize = 0;
+    while (h.shell.transcriptCommitDiagnostic().state != .stable) : (whole_frames += 1) {
+        if (whole_frames >= 3) return error.TestPinnedWelcomeNeverStable;
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        next += 1;
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+        // The first whole frame still pins the welcome: none reached the
+        // terminal whole before it.
+        if (whole_frames == 0) {
+            errdefer std.debug.print("the first whole frame did not pin the welcome\n", .{});
+            try std.testing.expect(h.shell.last_visible_transcript_split_active);
+        }
+    }
+    while (next < names.len) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
 }
 
 test "welcome pinning does not hide submitted user prompt" {
@@ -13260,6 +13517,7 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     var frames: usize = 0;
     var frame_due = true;
     var live: usize = 0;
+    var cancel_line: u32 = 0;
     while (frames < 200) : (frames += 1) {
         if (frames > last_step and try fillWritten(&h)) break;
         // What lands before this frame asks for it as it does in fx.
@@ -13285,8 +13543,8 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             if (step.published) try publishLastEntryForTest(&h);
             switch (step.cancel) {
                 .none => {},
-                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics, .ask),
-                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, .ask),
+                .cancelling => cancel_line = try h.shell.writeTurnCancelling(alloc, &h.metrics, .ask),
+                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, cancel_line, .ask),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
             if (step.tail_append) |text| _ = try h.shell.appendReplaceableTranscriptLine(alloc, &h.metrics, text);
@@ -13360,6 +13618,79 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
         if (std.mem.startsWith(u8, row, "history row 00000")) markers += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), markers);
+}
+
+/// Runs the frames a resumed fill asks for, as fx's event loop does, until
+/// none is asked for, and returns how many ran.
+fn runAskedFillFrames(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt, limit: usize) !usize {
+    var frames: usize = 0;
+    while (h.shell.render_requests.hasPending()) : (frames += 1) {
+        if (frames == limit) return error.TestFillDidNotPause;
+        h.shell.render_requests.pending_reasons = .empty;
+        h.shell.render_requests.clearPendingInvalidations();
+        try fillFrame(h, screen, input, approval);
+    }
+    return frames;
+}
+
+/// How a pending Ctrl+O open ends without opening the screen.
+const PendingOpenEnd = enum { cancelled, second_ctrl_o, failed };
+
+test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, and an open that ends unopened resumes it" {
+    // After fx reads Ctrl+O, at most one fill frame commits before the open:
+    // the one already asked for, whose damage the open waits for. The page
+    // the screen needs builds on its own, so more fill frames would only hold
+    // the screen back (RULES.md R2.1).
+    const alloc = std.testing.allocator;
+    for ([_]PendingOpenEnd{ .cancelled, .second_ctrl_o, .failed }) |end| {
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        h.shell.history_slice_bytes = 1024;
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        try installNumberedHistoryForTest(&h, 400);
+        // The first frame shows the live view and asks for the frame that
+        // writes the first slice, which asks for the next.
+        try fillFrame(&h, &screen, &input, &approval);
+        try fillFrame(&h, &screen, &input, &approval);
+        try std.testing.expect(h.shell.historyCatchupPending());
+        try std.testing.expect(h.shell.render_requests.hasPending());
+
+        // No page for the screen is built yet, so the open waits for one.
+        // The frame already asked for commits, and writes no history rows.
+        const history_at_key = h.shell.transcriptCommitDiagnostic().history_visual_offset;
+        try std.testing.expect(!h.shell.requestFullTranscriptOpen());
+        try std.testing.expect(h.shell.full_transcript_open_request != null);
+        try std.testing.expectEqual(@as(usize, 1), try runAskedFillFrames(&h, &screen, &input, &approval, 8));
+        try std.testing.expect(h.shell.historyCatchupPending());
+        try std.testing.expectEqual(history_at_key, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+        // A frame drawn for anything else meanwhile, such as the footer,
+        // writes none either.
+        h.shell.render_requests.request(.footer);
+        _ = try runAskedFillFrames(&h, &screen, &input, &approval, 8);
+        try std.testing.expectEqual(history_at_key, h.shell.transcriptCommitDiagnostic().history_visual_offset);
+
+        switch (end) {
+            // Esc before the screen opens.
+            .cancelled => try std.testing.expect(h.shell.cancelPendingFullTranscriptOpen()),
+            .second_ctrl_o => try std.testing.expect(!h.shell.requestFullTranscriptOpen()),
+            .failed => {
+                h.shell.full_transcript_failure_pending = true;
+                try std.testing.expect(h.shell.takeFullTranscriptPreparationFailure());
+            },
+        }
+        try std.testing.expect(h.shell.full_transcript_open_request == null);
+        // The fill goes on by itself until every row is written once, in order.
+        _ = try runAskedFillFrames(&h, &screen, &input, &approval, 200);
+        try std.testing.expect(try fillWritten(&h));
+        try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
+        try expectFillScrollbackIsStore(&h, &screen, &.{});
+    }
 }
 
 test "a resumed fill asks for every frame it needs, from the first" {
@@ -13535,17 +13866,40 @@ test "the /trace report shows that a rewrite kept the rows owed behind the view"
     // the report, and the keep left none.
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
+    // A replaceable tail line is the forced rewrite that keeps the owed rows.
+    try expectFillSteps(&.{
+        .{ .frame = 1, .tail_append = "status 1\n" },
+        .{ .frame = 2, .tail = "status done\n" },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    var kept: usize = 0;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
+    // Esc's "Cancelled" settles its own pinned line in the live view, and
+    // that rewrite keeps the anchor too.
+    diagnostics.resetForTest();
     try expectFillSteps(&.{
         .{ .frame = 1, .cancel = .cancelling },
         .{ .frame = 2, .cancel = .cancelled },
     });
+    try std.testing.expectEqual(@as(usize, 1), anchorKeepingRewrites());
+}
+
+/// The rewrites in the `/trace` report that kept the anchor: Esc's
+/// "Cancelled" settles its own pinned line in place, a live-view change
+/// that keeps the anchor (`action=preserve`), and a forced rewrite keeps it
+/// with the rows it owes (`action=keep_owed`).
+fn anchorKeepingRewrites() usize {
     var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
-    const count = diagnostics.snapshotRenderEvents(&events);
     var kept: usize = 0;
-    for (events[0..count]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        if (event.kind != .source_rewrite) continue;
+        if (std.mem.startsWith(u8, event.detail(), "action=keep_owed ") or
+            std.mem.startsWith(u8, event.detail(), "action=preserve ")) kept += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), kept);
+    return kept;
 }
 
 test "Esc's Cancelled while the full transcript is open keeps every owed row and the live view" {
@@ -13568,12 +13922,7 @@ test "Esc's Cancelled while the full transcript is open keeps every owed row and
         .{ .frame = 3, .full_transcript = false, .live_rows = 1 },
         .{ .frame = 4, .live_rows = 2 },
     });
-    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
-    var kept: usize = 0;
-    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), kept);
+    try std.testing.expectEqual(@as(usize, 2), anchorKeepingRewrites());
     // An invalidation the full transcript defers keeps them owed the same way.
     try expectFillSteps(&.{
         .{ .frame = 2, .full_transcript = true, .invalidate = true },
@@ -14257,15 +14606,29 @@ const TornTopSink = struct {
     torn: bool,
     take: usize,
     writes: usize = 0,
-    /// The shadow when the frame's first write came, and that shadow fed
-    /// every byte of the frame: what the area's top row held before the
-    /// frame, and what the whole frame writes there (`deferredCutTop`).
-    before: ?vt_emulator.Grid = null,
-    painted: ?vt_emulator.Grid = null,
+    /// Both shadows of the frame's first write, or neither.
+    frame_rows: ?FrameRows = null,
+
+    /// The shadow when the frame's first write came (`before`), and that
+    /// shadow fed every byte of the frame (`painted`): what the area's top
+    /// row held before the frame, and what the whole frame writes there
+    /// (`deferredCutTop`).
+    const FrameRows = struct { before: vt_emulator.Grid, painted: vt_emulator.Grid };
 
     fn deinit(self: *TornTopSink) void {
-        if (self.before) |*grid| grid.deinit();
-        if (self.painted) |*grid| grid.deinit();
+        if (self.frame_rows) |*rows| {
+            rows.before.deinit();
+            rows.painted.deinit();
+        }
+    }
+
+    fn frameRows(shadow: *vt_emulator.Grid, bytes: []const u8) !FrameRows {
+        var before = try shadow.duplicate(shadow.alloc);
+        errdefer before.deinit();
+        var painted = try shadow.duplicate(shadow.alloc);
+        errdefer painted.deinit();
+        try painted.feed(bytes);
+        return .{ .before = before, .painted = painted };
     }
 
     fn sink(self: *TornTopSink) vt_emulator_frame_sink {
@@ -14283,9 +14646,7 @@ const TornTopSink = struct {
         var taken = bytes.len;
         if (self.writes == 1) {
             if (self.shell.shadow_vt) |shadow| {
-                self.before = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
-                self.painted = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
-                self.painted.?.feed(bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.frame_rows = frameRows(shadow, bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
             }
             taken = @min(self.take, bytes.len);
             if (self.torn) {
@@ -14300,6 +14661,21 @@ const TornTopSink = struct {
         return writeToTerminalTaking(self.shell, self.file, metrics, bytes, taken);
     }
 };
+
+fn tornTopFrameRowsAndFree(alloc: Allocator) !void {
+    var shadow = try vt_emulator.Grid.init(alloc, 20, 5);
+    defer shadow.deinit();
+    try shadow.feed("row one\r\nrow two");
+    var rows = try TornTopSink.frameRows(&shadow, "\x1b[1;1Hnew top");
+    rows.before.deinit();
+    rows.painted.deinit();
+}
+
+test "the torn-top sink keeps both of a frame's shadows or neither when memory runs out" {
+    // With `before` made and `painted` not, the test that reads both after
+    // the frame unwrapped an empty `painted`.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, tornTopFrameRowsAndFree, .{});
+}
 
 test "a resumed fill whose deferred frames are cut inside the area's top row, then on a terminal that takes 3000 bytes a write, ends with every row once" {
     // A cut that leaves the area's top row half painted leaves no row known
@@ -14349,11 +14725,11 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
         h.shell.test_frame_sink = cut.sink();
         defer h.shell.test_frame_sink = null;
         try fillFrame(&h, &screen, &input, &approval);
-        const torn = if (cut.before) |*before| deferredCutTop(
-            h.last_frame.cut,
+        const torn = if (cut.frame_rows) |*rows| deferredCutTop(
+            h.last_frame,
             h.shell.shadow_vt orelse return error.TestNoShadow,
-            before,
-            &cut.painted.?,
+            &rows.before,
+            &rows.painted,
             h.shell.committed_frame_layout.transcript_area.top,
         ) == .top_row_torn else false;
         if (torn) {
@@ -14495,7 +14871,7 @@ fn expectReplayCutLeavesTopUnknown(accept: usize) !bool {
         h.shell.test_frame_sink = null;
         const frame_cut = h.last_frame.cut orelse continue;
         if (h.last_frame.document_append_clear_rows == null) continue;
-        switch (frame_cut.phase) {
+        switch (frame_cut) {
             .document_append, .after_document_append => {
                 try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
                 checked = true;
@@ -14578,7 +14954,7 @@ fn expectBlankTopReplayCutProvesShownRows(accept: usize) !bool {
         h.shell.test_frame_sink = null;
         const frame_cut = h.last_frame.cut orelse continue;
         if (h.last_frame.document_append_clear_rows == null) continue;
-        if (frame_cut.phase == .before_document_append or frame_cut.phase == .paint) continue;
+        if (frame_cut == .before_document_append or frame_cut == .paint) continue;
         if (!blank_before or !try fillRowBlank(&screen, top)) continue;
         try expectProvenRowsOnScreen(&h, &screen);
         checked = true;
@@ -14637,7 +15013,7 @@ const BandReplayKind = enum {
 /// The cases one kind's sweep ran: every cut, by the phase it fell in.
 const BandReplaySweep = struct {
     cuts: usize = 0,
-    phases: [std.enums.values(FrameCutPhase).len]usize = @splat(0),
+    phases: [std.enums.values(FrameCut).len]usize = @splat(0),
     /// What each cut that left fx recovering left in the area.
     areas: [std.enums.values(CutArea).len]usize = @splat(0),
 };
@@ -14747,32 +15123,69 @@ fn expectLiveRowsAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *
     try expectFillScrollbackIsStore(h, screen, &.{});
 }
 
-/// Cuts the band replay of `kind` after every byte count below its length,
-/// each on a fresh terminal, and checks after each that live rows land once
-/// and every row of the store is in scrollback or on screen once.
-fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool) !BandReplaySweep {
+/// The length of the band replay of `kind`, the frame after
+/// `setUpBandReplay`, taken whole on a fresh terminal.
+fn bandReplayFrameLen(kind: BandReplayKind, shifted: bool) !usize {
     const alloc = std.testing.allocator;
-    const frame_len = len: {
-        var h = try Harness.init(alloc, 40, 12, 4);
-        defer h.deinit();
-        var screen = try FillScrollback.init(40, 12);
-        defer screen.deinit();
-        var input = InputRuntime{};
-        defer input.deinit(alloc);
-        var approval = approval_prompt.ApprovalPrompt{};
-        defer approval.deinit(alloc);
-        try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
-        var record = RecordFrameSink{ .file = h.file };
-        defer record.deinit();
-        h.shell.test_frame_sink = record.sink();
-        defer h.shell.test_frame_sink = null;
-        try fillFrame(&h, &screen, &input, &approval);
-        if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
-        break :len record.bytes.items.len;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
+    var record = RecordFrameSink{ .file = h.file };
+    defer record.deinit();
+    h.shell.test_frame_sink = record.sink();
+    defer h.shell.test_frame_sink = null;
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
+    return record.bytes.items.len;
+}
+
+/// Part `index` of `count` of a sweep's cuts: the cuts after the byte
+/// counts from `len * index / count` up to `len * (index + 1) / count`. The
+/// `count` parts cut after every byte count below `len` once, so a sweep too
+/// slow for one test runs as several.
+const CutPart = struct {
+    index: usize = 0,
+    count: usize = 1,
+
+    const whole: CutPart = .{};
+
+    fn start(part: CutPart, len: usize) usize {
+        return len * part.index / part.count;
+    }
+
+    fn end(part: CutPart, len: usize) usize {
+        return len * (part.index + 1) / part.count;
+    }
+};
+
+test "the parts of a sweep cut after every byte count once" {
+    for ([_]usize{ 0, 1, 2, 3, 409, 1680 }) |len| for ([_]usize{ 1, 2, 4 }) |count| {
+        var next: usize = 0;
+        for (0..count) |index| {
+            const part: CutPart = .{ .index = index, .count = count };
+            try std.testing.expectEqual(next, part.start(len));
+            try std.testing.expect(part.start(len) <= part.end(len));
+            next = part.end(len);
+        }
+        try std.testing.expectEqual(len, next);
     };
+}
+
+/// Cuts the band replay of `kind` after every byte count of `part`, each on
+/// a fresh terminal, and checks after each that live rows land once and
+/// every row of the store is in scrollback or on screen once.
+fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool, part: CutPart) !BandReplaySweep {
+    const alloc = std.testing.allocator;
+    const frame_len = try bandReplayFrameLen(kind, shifted);
     var sweep: BandReplaySweep = .{};
-    var accept: usize = 0;
-    while (accept < frame_len) : (accept += 1) {
+    var accept = part.start(frame_len);
+    while (accept < part.end(frame_len)) : (accept += 1) {
         errdefer std.debug.print("{t} shifted={}: band replay cut after {d} of {d} bytes\n", .{ kind, shifted, accept, frame_len });
         var h = try Harness.init(alloc, 40, 12, 4);
         defer h.deinit();
@@ -14791,7 +15204,7 @@ fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool) !BandReplaySweep {
         if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
         const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
         sweep.cuts += 1;
-        sweep.phases[@backingInt(frame_cut.phase)] += 1;
+        sweep.phases[@backingInt(frame_cut)] += 1;
         if (h.shell.transcriptCommitDiagnostic().state == .recovering) sweep.areas[@backingInt(try cutAreaAfter(&h))] += 1;
         try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
     }
@@ -14808,7 +15221,7 @@ test "a recovery appends under its proven rows whatever a cut band replay left i
     // in both row parities, so they show the rule for each.
     var areas: [std.enums.values(CutArea).len]usize = @splat(0);
     for ([_]BandReplayKind{ .normal_buffer_recovery, .footer_growth_after_takeover }) |kind| for ([_]bool{ false, true }) |shifted| {
-        const sweep = try sweepBandReplayCuts(kind, shifted);
+        const sweep = try sweepBandReplayCuts(kind, shifted, .whole);
         for (&areas, sweep.areas) |*total, count| total.* += count;
     };
     errdefer std.debug.print("cuts by what they left in the area (proven, other rows, blank): {any}\n", .{areas});
@@ -14819,10 +15232,10 @@ test "a recovery appends under its proven rows whatever a cut band replay left i
 /// that the sweep reached the document and the paint.
 fn expectBandReplaySweep(kind: BandReplayKind) !void {
     for ([_]bool{ false, true }) |shifted| {
-        const sweep = try sweepBandReplayCuts(kind, shifted);
+        const sweep = try sweepBandReplayCuts(kind, shifted, .whole);
         errdefer std.debug.print("{t} shifted={}: {d} cuts, by phase {any}\n", .{ kind, shifted, sweep.cuts, sweep.phases });
-        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.paint)] > 0);
-        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.document_append)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCut.paint)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCut.document_append)] > 0);
     }
 }
 
@@ -14854,15 +15267,38 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expect(h.last_frame.document_append_clear_rows != null);
-    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expectEqual(FrameCut.paint, frame_cut);
     // The shadow proves the blank top row and no row under it.
     try std.testing.expectEqual(@as(u16, 1), try recoveryRunProven(&h));
     try std.testing.expect(try fillRowBlank(&screen, top));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
-test "a resumed fill's slice cut after any byte, then live rows, keeps every row once" {
-    try expectBandReplaySweep(.catch_up_behind_view);
+/// Sweeps one half of the cuts of a resumed fill's slice, in one row
+/// parity, and checks that the half reached `phase`. Its frame is the
+/// longest band replay, so its sweep runs as four tests. The first half of
+/// its cuts reaches the document and the second half the paint, so together
+/// they check what `expectBandReplaySweep` checks for each other kind.
+fn expectResumedFillSliceSweep(shifted: bool, half: usize, phase: FrameCut) !void {
+    const sweep = try sweepBandReplayCuts(.catch_up_behind_view, shifted, .{ .index = half, .count = 2 });
+    errdefer std.debug.print("catch_up_behind_view shifted={} half {d}: {d} cuts, by phase {any}\n", .{ shifted, half, sweep.cuts, sweep.phases });
+    try std.testing.expect(sweep.phases[@backingInt(phase)] > 0);
+}
+
+test "a resumed fill's slice cut after any byte of its first half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(false, 0, .document_append);
+}
+
+test "a resumed fill's slice cut after any byte of its second half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(false, 1, .paint);
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its first half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(true, 0, .document_append);
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its second half, then live rows, keeps every row once" {
+    try expectResumedFillSliceSweep(true, 1, .paint);
 }
 
 test "a replay after a takeover cut after any byte, then live rows, keeps every row once" {
@@ -14881,7 +15317,7 @@ test "a replay of rows owed at the view cut after any byte, then live rows, keep
     try expectBandReplaySweep(.catch_up_at_view);
 }
 
-const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
+const FrameCut = render_engine.terminal_diff.FrameCut;
 
 /// The shape of a rewrite that shrinks a six-row notice to two rows.
 const RewriteShrink = struct {
@@ -14947,7 +15383,7 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     // them, so the endpoint is the view's end, not the old notice's end.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expectEqual(FrameCut.paint, frame_cut);
     // The shadow proves the view's two rows, so the next append starts
     // under them.
     try std.testing.expectEqual(@as(u16, 2), try recoveryRunProven(&h));
@@ -14967,8 +15403,9 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
     // The terminal took none of the frame, so the screen still shows the
     // notice's six old rows: no row of the rewritten flow is on it.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 0);
-    const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    try std.testing.expectEqual(@as(u16, 0), frame_cut.scrolled_rows);
+    if (h.last_frame.cut == null) return error.TestFrameNotCut;
+    try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
+    try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
@@ -15087,36 +15524,89 @@ fn expectBandReplayThenSecondFrameKeepsRows(kind: BandReplayKind, shifted: bool,
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
-test "a band replay cut after any byte, then a second frame cut, then live rows, keeps every row once" {
-    // FXC-3545: after two cuts the clear before the alignment scroll erased
-    // rows the shadow showed, and the scroll put blank rows in scrollback.
-    const alloc = std.testing.allocator;
-    for (std.enums.values(BandReplayKind)) |kind| for ([_]bool{ false, true }) |shifted| {
-        const frame_len = len: {
-            var h = try Harness.init(alloc, 40, 12, 4);
-            defer h.deinit();
-            var screen = try FillScrollback.init(40, 12);
-            defer screen.deinit();
-            var input = InputRuntime{};
-            defer input.deinit(alloc);
-            var approval = approval_prompt.ApprovalPrompt{};
-            defer approval.deinit(alloc);
-            try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
-            var record = RecordFrameSink{ .file = h.file };
-            defer record.deinit();
-            h.shell.test_frame_sink = record.sink();
-            defer h.shell.test_frame_sink = null;
-            try fillFrame(&h, &screen, &input, &approval);
-            break :len record.bytes.items.len;
-        };
-        var first: usize = 0;
-        while (first < frame_len) : (first += 1) {
-            for (std.enums.values(SecondFrameTake)) |second| {
-                errdefer std.debug.print("band replay {t} shifted {} cut after {d} of {d} bytes, second frame takes {t}\n", .{ kind, shifted, first, frame_len, second });
-                try expectBandReplayThenSecondFrameKeepsRows(kind, shifted, first, second);
-            }
+/// Cuts the band replay of `kind` after every byte count of `part`, then
+/// for each cut lands a live row in a second frame that the terminal takes
+/// none of, and in one that it takes part of
+/// (`expectBandReplayThenSecondFrameKeepsRows`).
+fn expectBandReplayThenSecondFrameSweep(kind: BandReplayKind, shifted: bool, part: CutPart) !void {
+    const frame_len = try bandReplayFrameLen(kind, shifted);
+    var first = part.start(frame_len);
+    while (first < part.end(frame_len)) : (first += 1) {
+        for (std.enums.values(SecondFrameTake)) |second| {
+            errdefer std.debug.print("band replay {t} shifted {} cut after {d} of {d} bytes, second frame takes {t}\n", .{ kind, shifted, first, frame_len, second });
+            try expectBandReplayThenSecondFrameKeepsRows(kind, shifted, first, second);
         }
-    };
+    }
+}
+
+// FXC-3545: after two cuts the clear before the alignment scroll erased rows
+// the shadow showed, and the scroll put blank rows in scrollback. Each kind
+// of band replay, in each row parity, has its own test, and the resumed
+// fill's slice, the longest replay, runs as four, so that no test runs for
+// minutes under ThreadSanitizer.
+
+test "a resumed fill's slice cut after any byte of its first quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 0, .count = 4 });
+}
+
+test "a resumed fill's slice cut after any byte of its second quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 1, .count = 4 });
+}
+
+test "a resumed fill's slice cut after any byte of its third quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 2, .count = 4 });
+}
+
+test "a resumed fill's slice cut after any byte of its last quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, false, .{ .index = 3, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its first quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 0, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its second quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 1, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its third quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 2, .count = 4 });
+}
+
+test "a resumed fill's slice one row lower cut after any byte of its last quarter, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_behind_view, true, .{ .index = 3, .count = 4 });
+}
+
+test "a replay after a takeover cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.normal_buffer_recovery, false, .whole);
+}
+
+test "a replay after a takeover one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.normal_buffer_recovery, true, .whole);
+}
+
+test "a replay of rows a taller footer displaced cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth, false, .whole);
+}
+
+test "a replay of rows a taller footer displaced one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth, true, .whole);
+}
+
+test "a replay of rows a taller footer displaced after a takeover cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth_after_takeover, false, .whole);
+}
+
+test "a replay of rows a taller footer displaced after a takeover one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.footer_growth_after_takeover, true, .whole);
+}
+
+test "a replay of rows owed at the view cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_at_view, false, .whole);
+}
+
+test "a replay of rows owed at the view one row lower cut after any byte, then a second frame cut, then live rows, keeps every row once" {
+    try expectBandReplayThenSecondFrameSweep(.catch_up_at_view, true, .whole);
 }
 
 /// Streams rows through fx, cuts a frame, then lands live rows, with the
@@ -15559,7 +16049,10 @@ test "a deferred frame cut anywhere in its paint, after the area grows back and 
         errdefer std.debug.print("deferred frame cut after {d} bytes\n", .{accept});
         seen.insert(try expectDeferredCutLandsRows(accept, &painted));
     }
-    try std.testing.expect(seen.eql(.full));
+    // A deferred frame scrolls no row, so every case but `scrolled`.
+    var every: std.EnumSet(DeferredCutTop) = .full;
+    every.remove(.scrolled);
+    try std.testing.expect(seen.eql(every));
 }
 
 /// The rows the shadow proves from the recovery's progress at the
@@ -15573,20 +16066,23 @@ fn recoveryRunProven(h: *Harness) !u16 {
 }
 
 /// Where a cut deferred frame's bytes stopped, as the area's top row shows.
-const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
+const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, scrolled, whole };
 
 /// Reads the area's top row in the shadow after the frame: the row the
 /// whole frame writes there (`painted`), the row the shadow held before the
-/// frame (`before`), or neither.
+/// frame (`before`), or neither. It compares rows at the same place, so it
+/// tells them apart only for a frame that scrolled no row, as a deferred
+/// frame does; a cut frame that scrolled reads `scrolled`.
 fn deferredCutTop(
-    frame_cut: ?render_engine.terminal_diff.FrameCut,
+    frame: TestFrameObservation,
     shadow: *const vt_emulator.Grid,
     before: *const vt_emulator.Grid,
     painted: *const vt_emulator.Grid,
     area_top: u16,
 ) DeferredCutTop {
-    const cut = frame_cut orelse return .whole;
-    if (cut.phase != .paint) return .before_paint;
+    const cut = frame.cut orelse return .whole;
+    if (cut != .paint) return .before_paint;
+    if (frame.committed_scroll_rows != 0 or frame.unplanned_scroll_rows != 0) return .scrolled;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;
     return .top_row_torn;
@@ -15646,11 +16142,12 @@ fn expectDeferredCutLandsRows(accept: usize, painted: *const vt_emulator.Grid) !
     // The screen's top row stays the progress's next row until the paint
     // changes it, and no row is known there once it is half painted.
     const area_top = h.shell.committed_frame_layout.transcript_area.top;
-    const top = deferredCutTop(h.last_frame.cut, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
+    const top = deferredCutTop(h.last_frame, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
     switch (top) {
         .before_paint, .top_row_unpainted => try std.testing.expect(try recoveryRunProven(&h) > 0),
         .top_row_torn => try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h)),
         .top_row_painted, .whole => {},
+        .scrolled => return error.TestDeferredCutScrolled,
     }
 
     // The draft goes and a ninth row lands: the screen's top row is not the

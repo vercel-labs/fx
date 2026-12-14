@@ -46,8 +46,10 @@ env:
 
 jobs:
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
-  # by test name, and each shard compiles only its own tests. The first shard
-  # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
+  # by test name, and each shard compiles only its own tests. The "other
+  # builds" job runs the rest of `zig build test`, the session manager, fuzz
+  # seed, flight recorder lab, and benchmark tests (`zig build test-other`),
+  # so their compiles do not slow a shard.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -62,6 +64,8 @@ jobs:
             label: "2/3"
           - shard: 2
             label: "3/3"
+          - shard: other
+            label: "other builds"
     env:
       UNIT_SHARD: ${{ matrix.shard }}
       # The whole suite in one job took 940 to 1720 seconds, so this limit
@@ -99,6 +103,15 @@ jobs:
         run: |
           started_at=$SECONDS
           trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The builds of `zig build test` besides fx's own unit tests, which
+          # the shards run (build.zig `addTestOtherStep`).
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            # The same --test-timeout as the shards below, for the same reason
+            # (scripts/unit_test_shards.py `timeout_problems`).
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
+            exit 0
+          fi
           # The list of every test file, so each shard compiles all of its
           # tests; see scripts/unit_test_shards.py.
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
@@ -107,11 +120,12 @@ jobs:
           mapfile -t filters < "$filters_file"
           test "${#filters[@]}" -gt 0
           step="test-fx"
-          if [ "$UNIT_SHARD" = 0 ]; then
-            step="test"
-          fi
           printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all
+          # The test binary prints nothing until it ends, so --test-timeout
+          # names a test that hangs, stops it, and runs the rest, instead of
+          # leaving the job silent until TEST_TIMEOUT_SECONDS. The slowest test
+          # takes about a minute.
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -282,6 +296,9 @@ jobs:
 
       - name: Check that Zig tests sleep no more than before
         run: python3 -m scripts.check_test_sleeps
+
+      - name: Check that no new struct literal leaves an allocation on an error
+        run: python3 -m scripts.check_alloc_literals
 
       - name: Check that every required check runs in the merge queue
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
@@ -2010,6 +2027,7 @@ jobs:
             scripts/delete-older-caches.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
+            scripts/detect-session-compat-need.sh
             scripts/dev-channel-forward.sh
             scripts/download-tla2tools.sh
             scripts/download-verified.sh
@@ -2019,6 +2037,7 @@ jobs:
             scripts/sign-and-notarize-macos.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
+            tests/e2e/session-compat/run.sh
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh

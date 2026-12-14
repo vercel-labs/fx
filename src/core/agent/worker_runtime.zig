@@ -5,6 +5,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const loop_wake = @import("loop_wake.zig");
 const wait = @import("../wait/wait.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -863,6 +864,9 @@ pub const WorkerEvent = union(enum) {
     question_requested,
     open_model_picker,
     open_google_api_key_picker,
+    /// The out-of-credits picker's "Switch provider": `/provider` opens while
+    /// the request waits.
+    open_provider_picker,
     semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
@@ -893,7 +897,9 @@ pub const WorkerEvent = union(enum) {
     restore_failed_prompt: []u8,
 };
 
-pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent);
+/// Each event a push adds wakes the app's loop when it sleeps armed
+/// (`loop_wake.zig`), from this one place, so no push can skip the wake.
+pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent, loop_wake.notify);
 
 pub const WorkerEventBatch = struct {
     /// The taken list; the events from `start` on are the batch, and the
@@ -1108,6 +1114,19 @@ pub const WorkerRuntime = struct {
     /// a new login; the request's recovery reads and clears it
     /// (`RequestRecovery.sign_in_closed_flag`).
     recovery_sign_in_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person switches provider while a request waits for
+    /// their answer; the request's recovery reads and clears it
+    /// (`RequestRecovery.end_flag`).
+    recovery_end_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person picks another model for a waiting subagent
+    /// request; the request's recovery reads and clears it
+    /// (`RequestRecovery.model_pick_flag`).
+    recovery_model_picked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person answers a request that waits for them, and
+    /// cleared when the main loop shows the worker's next recovery status, so
+    /// a provider switch never reads an old wait on the status row while the
+    /// answer's resend is on the wire (`recoveryAnswerUnread`).
+    recovery_answer_unread: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set while the request waits for a follow-up the parent may give
     /// (`noteChildWaiting`); the parent's next message takes it.
     parent_may_continue: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1210,6 +1229,12 @@ pub const WorkerRuntime = struct {
     /// app installs it once, when the agent comes to exist
     /// (`installCooperativePulse`); a threaded host never reads it.
     cooperative_pulse: ?stream_provider.CooperativePulse = null,
+    /// Set while a save on the turn's stack, a compaction's
+    /// (`publishContextCompaction`) or a piece's (`holdTurnPiece`), waits
+    /// behind a finished turn's commit. The host's pulse then also reveals
+    /// paced text, whose boundary can hold that commit; outside the hold it
+    /// reveals none. Guarded by `worker_mutex`.
+    save_held: bool = false,
     /// The main loop let a turn held for the restart return. Guarded by `worker_mutex`.
     yield_released: bool = false,
     /// The running turn holds at its step boundary for the restart. Guarded by `worker_mutex`.
@@ -1698,6 +1723,21 @@ pub const WorkerRuntime = struct {
         return self.last_begun_turn_id != 0 and self.last_begun_turn_id != turn_id;
     }
 
+    /// The turn that began last, or 0 before any began.
+    pub fn lastBegunTurn(self: *WorkerRuntime) u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.last_begun_turn_id;
+    }
+
+    /// Whether turn `turn_id` runs now: it began and has not finished.
+    pub fn turnRuns(self: *WorkerRuntime, turn_id: u64) bool {
+        if (turn_id == 0) return false;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_processing and self.active_turn_id == turn_id;
+    }
+
     /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
     fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
         self.active_turn_id = turn_id;
@@ -1721,7 +1761,20 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
+    }
+
+    /// The person picked another model for a subagent request that waits
+    /// for them: the request goes on with it at once, a daily limit's too,
+    /// since that limit was the old model's. Its caller asks only while one
+    /// waits, so the turn goes on (`began_work`).
+    pub fn requestRecoveryModelPick(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+        self.recovery_model_picked.store(true, .seq_cst);
     }
 
     /// The sign-in fx opened for a request that waits for one closed without
@@ -1736,6 +1789,14 @@ pub const WorkerRuntime = struct {
         self.recovery_sign_in_closed.store(true, .seq_cst);
     }
 
+    /// The person switched provider while a request waits for their answer:
+    /// the request ends on its failure and hands its prompt back, since it
+    /// was built for the old provider and never resends there. A request
+    /// that is not waiting ignores it.
+    pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
+        self.recovery_end_requested.store(true, .seq_cst);
+    }
+
     /// A request that waited for the user goes on without a call above, as
     /// after the out-of-credits picker's retry, or a sign-in another fx
     /// process stored (`began_work`).
@@ -1743,6 +1804,19 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+    }
+
+    /// Whether the person answered a request that waited for them, and the
+    /// status row may still show that wait: its resend can be on the wire.
+    pub fn recoveryAnswerUnread(self: *const WorkerRuntime) bool {
+        return self.recovery_answer_unread.load(.seq_cst);
+    }
+
+    /// The main loop showed a recovery status the worker sent after the
+    /// person's answer, so the status row is current again.
+    pub fn noteRecoveryStatusShown(self: *WorkerRuntime) void {
+        self.recovery_answer_unread.store(false, .seq_cst);
     }
 
     pub fn cancellationStopsTurn(self: *WorkerRuntime) bool {
@@ -1828,7 +1902,15 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
-    /// True once after each time-bounded put-back.
+    /// A loop pass left this worker's events for the next one, which then
+    /// runs without waiting, as after a time-bounded put-back.
+    pub fn noteDrainDeferred(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.worker_events.pending().len > 0) self.drain_continuation_due = true;
+    }
+
+    /// True once after each time-bounded put-back or deferred drain.
     pub fn takeDrainContinuationDue(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -4692,6 +4774,18 @@ pub const WorkerRuntime = struct {
         self.history_publication_response = .committed;
     }
 
+    /// Saves a compaction on the turn's own stack, for a one-thread host,
+    /// which runs no main loop beside the worker. A finished turn's commit
+    /// still waits in the queue when the host's drain stopped before it, as
+    /// it does while paced text holds a boundary, so the save first runs the
+    /// host's pulse until no finish waits: saved first, the compaction would
+    /// come before the finished turn, which its summary covers, and a reload
+    /// would show that turn twice (`tests/tla/subagent/MainMail.tla`
+    /// CommitBeforeCompaction, Cooperative). While the save waits, the pulse
+    /// also reveals the paced text at its pace (`save_held`), so
+    /// the boundary ends as it does between work items (PacerAdvances). A
+    /// stop ends the hold, and so does a pulse that fails, as every other
+    /// one-thread wait treats it.
     pub fn publishContextCompaction(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
@@ -4701,7 +4795,58 @@ pub const WorkerRuntime = struct {
     ) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        try self.holdSaveForFinishesLocked(.compaction);
         try self.publishContextCompactionLocked(alloc, event, ctx, handler);
+    }
+
+    /// Holds a save of the running turn's piece on a one-thread host, as
+    /// `publishContextCompaction` holds a compaction's, until no finished
+    /// turn's finish waits. A finish still waits there only when the commit
+    /// gate gave up on it, as paced text can hold it past the limit. Saved
+    /// first, the piece would be the newer turn's checkpoint, and the earlier
+    /// turn's late commit would clear it (`tests/tla/subagent/MainMail.tla`
+    /// PieceAfterCommit). Returns once the piece may be saved, or
+    /// `error.Aborted` on a stop or a pulse that fails.
+    pub fn holdTurnPiece(self: *WorkerRuntime) error{Aborted}!void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        try self.holdSaveForFinishesLocked(.turn_piece);
+    }
+
+    /// What a one-thread host's turn saves on its own stack behind every
+    /// finished turn's commit.
+    const HeldSave = enum { compaction, turn_piece };
+
+    /// Runs the host's pulse, which commits what waits, until no finish
+    /// waits, with `save_held` set so the pulse also reveals paced text.
+    fn holdSaveForFinishesLocked(self: *WorkerRuntime, save: HeldSave) error{Aborted}!void {
+        self.save_held = true;
+        defer self.save_held = false;
+        while (self.finishWaitsLocked()) {
+            if (self.worker_stop_requested) return error.Aborted;
+            if (self.cooperative_pulse == null) {
+                // No host loop can drain it here, as in a host with a main
+                // loop of its own, which saves through the queue instead.
+                debug_trace.logf("worker", "save before a waiting finish save={t} reason=no_pulse", .{save});
+                return;
+            }
+            self.waitThroughPulse(.none) catch return error.Aborted;
+        }
+    }
+
+    /// Whether a save on the turn's stack waits behind a finished turn's
+    /// commit, so the host's pulse reveals paced text as its loop does
+    /// between work items.
+    pub fn saveHeld(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.save_held;
+    }
+
+    /// A finished turn's finish waits in the queue for the host to commit it.
+    fn finishWaitsLocked(self: *const WorkerRuntime) bool {
+        for (self.worker_events.pending()) |event| if (event == .finish_prompt) return true;
+        return false;
     }
 
     fn publishContextCompactionLocked(
@@ -5419,6 +5564,23 @@ fn recoveryContinuationAdmission(
     return queued_count == 0 and !processing;
 }
 
+test "an answer to a waiting request stays unread until the next recovery status shows" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoveryAnswerUnread());
+
+    runtime.requestRecoveryContinue();
+    // The request takes the answer and resends before the screen shows it.
+    _ = runtime.recovery_continue_requested.swap(false, .seq_cst);
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+    runtime.noteRecoveryStatusShown();
+    try std.testing.expect(!runtime.recoveryAnswerUnread());
+
+    // A picker's retry marks the turn as going on, as Enter does.
+    runtime.markBeganWork();
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+}
+
 test "a queued worker event takes at most 64 bytes, whatever its kind" {
     // A turn can queue tens of thousands of text and output events, and each
     // takes the size of the largest kind, so large payloads stay boxed.
@@ -5444,18 +5606,52 @@ test "permission request ids continue from a relaunched process's count and neve
     try std.testing.expectEqual(@as(u64, 0), runtime.nextPermissionRequestId());
 }
 
-fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
-    try runtime.postMail(alloc, .{
-        .author = .parent,
-        .prompt = try alloc.dupe(u8, "work"),
-        .images = &.{},
-        .model = try alloc.dupe(u8, "test-model"),
-        .api_key = try alloc.dupe(u8, "test-key"),
-        .permission_mode = .auto,
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-        .grants = try alloc.alloc(types.PermissionGrant, 0),
+fn enqueueTestCompaction(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
+    const model = try alloc.dupe(u8, "provider/model");
+    errdefer alloc.free(model);
+    const api_key = try alloc.dupe(u8, "key");
+    errdefer alloc.free(api_key);
+    const task: ContextCompactionTask = .{
         .turn_id = turn_id,
-    });
+        .model = model,
+        .api_key = api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+    };
+    runtime.enqueueContextCompaction(task) catch |err| {
+        types.freeHistoryTurnSlice(alloc, task.history);
+        return err;
+    };
+}
+
+test "the queued work test helpers free what they made when an allocation fails" {
+    // From #6035's deep review: queueTestPrompt and the compaction tasks the
+    // tests built left their earlier copies when a later allocation failed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            {
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try queueTestPrompt(alloc, &runtime, 7);
+                try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
+            }
+            {
+                var runtime = WorkerRuntime{};
+                defer runtime.deinit(alloc);
+                try enqueueTestCompaction(alloc, &runtime, 41);
+                try std.testing.expectEqual(ContextCompactionStatus.queued, runtime.contextCompactionStatus());
+            }
+        }
+    }.run, .{});
+}
+
+fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64) !void {
+    var prompt = try makePrompt(alloc, "work", "test-model");
+    prompt.author = .parent;
+    prompt.turn_id = turn_id;
+    runtime.postMail(alloc, prompt) catch |err| {
+        freeQueuedPrompt(alloc, prompt);
+        return err;
+    };
 }
 
 test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" {
@@ -6123,12 +6319,7 @@ test "manual compaction is a typed worker item and not a prompt" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
 
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
@@ -6148,12 +6339,7 @@ test "session transition queue clearing settles only the dropped compaction iden
         for ([_]bool{ false, true }) |newer_activity| {
             var runtime: WorkerRuntime = .{};
             defer runtime.deinit(alloc);
-            try runtime.enqueueContextCompaction(.{
-                .turn_id = 41,
-                .model = try alloc.dupe(u8, "provider/model"),
-                .api_key = try alloc.dupe(u8, "key"),
-                .history = try alloc.alloc(types.HistoryTurn, 0),
-            });
+            try enqueueTestCompaction(alloc, &runtime, 41);
             const queued = runtime.compactionActivitySnapshot();
             if (newer_activity) _ = runtime.beginCompactionActivity(.manual, null);
             const observed = runtime.compactionActivitySnapshot();
@@ -6187,12 +6373,7 @@ test "queued manual compaction can be cancelled before worker execution" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
 
     try std.testing.expectEqual(ContextCompactionStatus.queued, runtime.contextCompactionStatus());
     try std.testing.expect(runtime.cancelContextCompaction(alloc));
@@ -6207,12 +6388,7 @@ test "running manual compaction cancellation uses the worker cancel flag" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    const task = ContextCompactionTask{
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    };
-    try runtime.enqueueContextCompaction(task);
+    try enqueueTestCompaction(alloc, &runtime, 0);
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
     defer freeWorkItem(alloc, taken);
@@ -6784,6 +6960,227 @@ test "context compaction acknowledgment commits or fails before worker continuat
             try std.testing.expect(runtime.queued_history[0] == .compacted_summary);
         }
     }
+}
+
+test "a compaction the worker hands over waits behind the finish it pushed before, also after a drain gives the events back" {
+    // The main loop takes them in this order, so it commits the finished
+    // turn before it saves the compaction (`tests/tla/subagent/MainMail.tla`
+    // CommitBeforeCompaction).
+    const Probe = struct {
+        failure: ?anyerror = null,
+        commits: usize = 0,
+
+        fn run(self: *@This(), runtime: *WorkerRuntime) void {
+            runtime.commitContextCompaction(std.testing.allocator, .{
+                .summary = @constCast("<context_handoff>checkpoint</context_handoff>"),
+                .removed_turn_count = 1,
+                .compaction_count = 1,
+            }, null, null, 8) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commits += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    // Turn 41 finished, and the main loop has not committed it yet.
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    // The next turn compacts and waits for the save.
+    var probe: Probe = .{};
+    const thread = try std.Thread.spawn(.{}, Probe.run, .{ &probe, &runtime });
+    var joined = false;
+    defer if (!joined) {
+        runtime.requestShutdown();
+        thread.join();
+    };
+    {
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.pending().len < 2) try runtime.waitForChange();
+    }
+    var taken = runtime.takeEvents();
+    var taken_owned = true;
+    errdefer if (taken_owned) {
+        for (taken.items) |event| freeWorkerEvent(alloc, event);
+        taken.deinit(alloc);
+    };
+    try std.testing.expectEqual(@as(usize, 2), taken.items.len);
+    try std.testing.expect(taken.items[0] == .finish_prompt);
+    try std.testing.expect(taken.items[1] == .context_compaction);
+    // A drain stops before either and gives both back, after a newer event came.
+    const notice: types.SemanticNotice = .{ .topic = "", .tone = .neutral, .body = "newer" };
+    try runtime.pushEvent(alloc, .{ .error_text = &notice });
+    try runtime.giveBackEvents(alloc, taken, 0, .{ .head_segment = null, .budget_stop = false });
+    taken_owned = false;
+    var events = runtime.takeEvents();
+    defer events.deinit(alloc);
+    defer for (events.items) |event| freeWorkerEvent(alloc, event);
+    try std.testing.expectEqual(@as(usize, 3), events.items.len);
+    try std.testing.expect(events.items[0] == .finish_prompt);
+    try std.testing.expect(events.items[1] == .context_compaction);
+    try std.testing.expect(events.items[2] == .error_text);
+    runtime.resolveContextCompaction(alloc, events.items[1].context_compaction.*, &probe, Probe.commit);
+    thread.join();
+    joined = true;
+    try std.testing.expect(probe.failure == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.commits);
+}
+
+test "on a one-thread host, a compaction is saved only after the host's pulse committed the finished turn that waited behind paced text" {
+    // The browser terminal: its drain stopped before turn 41's finish while
+    // paced text held a boundary, and turn 42 compacts on the same stack.
+    // Saved at once, the compaction came before turn 41's commit
+    // (`tests/tla/subagent/MainMail.tla` CommitBeforeCompaction, Cooperative).
+    const Host = struct {
+        runtime: *WorkerRuntime,
+        pulses: usize = 0,
+        order: [4]u8 = undefined,
+        len: usize = 0,
+        held_in_pulse: bool = true,
+
+        fn note(self: *@This(), kind: u8) void {
+            self.order[self.len] = kind;
+            self.len += 1;
+        }
+
+        /// The host's loop: its first pass finds the boundary still held and
+        /// drains nothing; the next one commits what waits.
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.pulses += 1;
+            self.held_in_pulse = self.held_in_pulse and self.runtime.saveHeld();
+            if (self.pulses == 1) return;
+            var events = self.runtime.takeEvents();
+            defer events.deinit(std.testing.allocator);
+            for (events.items) |event| {
+                if (event == .finish_prompt) self.note('f');
+                freeWorkerEvent(std.testing.allocator, event);
+            }
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.note('c');
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    var host: Host = .{ .runtime = &runtime };
+    runtime.installCooperativePulse(.{ .ctx = &host, .run = Host.pulse });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+
+    try runtime.publishContextCompaction(alloc, .{
+        .turn_id = 42,
+        .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
+        .max_history_turns = 8,
+    }, &host, Host.commit);
+    try std.testing.expectEqualStrings("fc", host.order[0..host.len]);
+    try std.testing.expectEqual(@as(usize, 2), host.pulses);
+    // The pulse reveals paced text only while the save waits.
+    try std.testing.expect(host.held_in_pulse);
+    try std.testing.expect(!runtime.saveHeld());
+}
+
+test "on a one-thread host, a turn's piece is saved only after the host's pulse committed the finished turn that waited behind paced text" {
+    // The browser terminal: the gate gave up on turn 41's commit while paced
+    // text held it, and turn 42 saves its first piece on the same stack.
+    // Saved at once, turn 41's late commit cleared turn 42's checkpoint
+    // (`tests/tla/subagent/MainMail.tla` PieceAfterCommit).
+    const Host = struct {
+        runtime: *WorkerRuntime,
+        pulses: usize = 0,
+        commits: usize = 0,
+        held_in_pulse: bool = true,
+
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.pulses += 1;
+            self.held_in_pulse = self.held_in_pulse and self.runtime.saveHeld();
+            if (self.pulses == 1) return;
+            var events = self.runtime.takeEvents();
+            defer events.deinit(std.testing.allocator);
+            for (events.items) |event| {
+                if (event == .finish_prompt) self.commits += 1;
+                freeWorkerEvent(std.testing.allocator, event);
+            }
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    var host: Host = .{ .runtime = &runtime };
+    runtime.installCooperativePulse(.{ .ctx = &host, .run = Host.pulse });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+
+    try runtime.holdTurnPiece();
+    try std.testing.expectEqual(@as(usize, 1), host.commits);
+    try std.testing.expectEqual(@as(usize, 2), host.pulses);
+    try std.testing.expect(host.held_in_pulse);
+    try std.testing.expect(!runtime.saveHeld());
+    // With no finish waiting, the piece is saved at once.
+    try runtime.holdTurnPiece();
+    try std.testing.expectEqual(@as(usize, 2), host.pulses);
+}
+
+test "on a one-thread host, a stop ends the hold of a turn's piece behind a finished turn that never commits" {
+    const Host = struct {
+        runtime: *WorkerRuntime,
+
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runtime.requestShutdown();
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    var host: Host = .{ .runtime = &runtime };
+    runtime.installCooperativePulse(.{ .ctx = &host, .run = Host.pulse });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    try std.testing.expectError(error.Aborted, runtime.holdTurnPiece());
+    try std.testing.expect(!runtime.saveHeld());
+}
+
+test "on a one-thread host, a stop ends the hold of a compaction behind a finished turn that never commits" {
+    const Host = struct {
+        runtime: *WorkerRuntime,
+        commits: usize = 0,
+
+        fn pulse(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runtime.requestShutdown();
+        }
+
+        fn commit(raw: *anyopaque, _: ContextCompaction) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commits += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    var host: Host = .{ .runtime = &runtime };
+    runtime.installCooperativePulse(.{ .ctx = &host, .run = Host.pulse });
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    try std.testing.expectError(error.Aborted, runtime.publishContextCompaction(alloc, .{
+        .turn_id = 42,
+        .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
+        .max_history_turns = 8,
+    }, &host, Host.commit));
+    try std.testing.expectEqual(@as(usize, 0), host.commits);
+    try std.testing.expect(!runtime.saveHeld());
 }
 
 test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
@@ -7378,6 +7775,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
+        .open_provider_picker => .open_provider_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .launch_effort_settled => |settled| .{ .launch_effort_settled = try boxOrFree(alloc, settled.*, freeNothing(model_capabilities.SettledLaunchEffort)) },
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
@@ -7418,7 +7816,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker, .open_google_api_key_picker => {},
+        .open_model_picker, .open_google_api_key_picker, .open_provider_picker => {},
         .semantic_notice => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .launch_effort_settled => |settled| alloc.destroy(settled),
         .model_call => |record| freeBox(alloc, record, types.freeModelCallRecordStrings),
@@ -8469,12 +8867,7 @@ test "interactive prompt during running manual compaction waits without cancelli
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    try runtime.enqueueContextCompaction(.{
-        .turn_id = 41,
-        .model = try alloc.dupe(u8, "provider/model"),
-        .api_key = try alloc.dupe(u8, "key"),
-        .history = try alloc.alloc(types.HistoryTurn, 0),
-    });
+    try enqueueTestCompaction(alloc, &runtime, 41);
     const taken = (try runtime.tryTakeNextWork(alloc)) orelse
         return error.TestExpectedQueuedWork;
     defer freeWorkItem(alloc, taken);
@@ -10901,22 +11294,22 @@ test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt ha
     errdefer freeQueuedPrompt(alloc, prompt);
     prompt.skill_bindings = try dupeSkillBindings(alloc, &[_]SkillBinding{.{
         .name = @constCast("review"),
-        .path = @constCast("/tmp/.codex/skills/review"),
+        .path = @constCast("/tmp/.agents/skills/review"),
     }});
     prompt.skill_display_spans = try dupeSkillDisplaySpans(alloc, &[_]SkillDisplaySpan{
         .{
             .raw_start = "raw $review then ".len,
             .raw_end = "raw $review then $review".len,
             .name = @constCast("review"),
-            .path = @constCast("/tmp/.codex/skills/review"),
-            .display_source = .workspace_codex,
+            .path = @constCast("/tmp/.agents/skills/review"),
+            .display_source = .workspace_agents,
             .owns_trailing_separator = true,
         },
         .{
             .raw_start = "raw $review then $review and ".len,
             .raw_end = "raw $review then $review and $review".len,
             .name = @constCast("review"),
-            .path = @constCast("/tmp/.codex/skills/review"),
+            .path = @constCast("/tmp/.agents/skills/review"),
         },
     });
     try runtime.enqueuePrompt(alloc, prompt);
@@ -10931,13 +11324,13 @@ test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt ha
     try std.testing.expectEqualStrings("raw $review then $review and $review", events.items[0].begin_prompt_with_skill_bindings.prompt.text);
     try std.testing.expectEqual(@as(usize, 1), events.items[0].begin_prompt_with_skill_bindings.skill_bindings.len);
     try std.testing.expectEqualStrings("review", events.items[0].begin_prompt_with_skill_bindings.skill_bindings[0].name);
-    try std.testing.expectEqualStrings("/tmp/.codex/skills/review", events.items[0].begin_prompt_with_skill_bindings.skill_bindings[0].path);
+    try std.testing.expectEqualStrings("/tmp/.agents/skills/review", events.items[0].begin_prompt_with_skill_bindings.skill_bindings[0].path);
     try std.testing.expectEqual(@as(usize, 2), events.items[0].begin_prompt_with_skill_bindings.skill_display_spans.len);
     try std.testing.expectEqual(@as(usize, "raw $review then ".len), events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].raw_start);
     try std.testing.expectEqual(@as(usize, "raw $review then $review".len), events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].raw_end);
     try std.testing.expectEqualStrings("review", events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].name);
     try std.testing.expectEqual(
-        skill_contract.SkillSource.workspace_codex,
+        skill_contract.SkillSource.workspace_agents,
         events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].display_source.?,
     );
     try std.testing.expect(events.items[0].begin_prompt_with_skill_bindings.skill_display_spans[0].owns_trailing_separator);
@@ -12872,6 +13265,30 @@ test "question batch snapshot answer and cancellation" {
     try std.testing.expect(cancel_state.err == null);
     try std.testing.expect(cancel_state.answers == null);
     try std.testing.expect(try cancel_runtime.snapshotPendingQuestionBatch(alloc) == null);
+}
+
+var loop_wakes_for_test: std.atomic.Value(u32) = .init(0);
+
+fn countLoopWakeForTest() void {
+    _ = loop_wakes_for_test.fetchAdd(1, .acq_rel);
+}
+
+test "an event a worker queues wakes an armed app loop, once per arm, and a running loop never" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    defer loop_wake.disarm();
+    loop_wakes_for_test.store(0, .release);
+    loop_wake.disarm();
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try std.testing.expectEqual(@as(u32, 0), loop_wakes_for_test.load(.acquire));
+    loop_wake.arm(countLoopWakeForTest);
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try std.testing.expectEqual(@as(u32, 1), loop_wakes_for_test.load(.acquire));
+    loop_wake.arm(countLoopWakeForTest);
+    try runtime.pushTurnFinished(alloc, .{ .turn_id = 1, .outcome = .completed });
+    try std.testing.expectEqual(@as(u32, 2), loop_wakes_for_test.load(.acquire));
 }
 
 /// Joins the thread that asked the user once its call has returned, within
