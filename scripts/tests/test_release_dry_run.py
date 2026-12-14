@@ -16,6 +16,7 @@ from scripts.tests.test_ci_modules import ci_runs_module
 from scripts.tests.test_pgso_concurrency import concurrency, render, top_level_triggers
 from scripts.tests.workflow_text import (
     WORKFLOWS,
+    first_code_line,
     has_line,
     top_level_block,
     workflow_job,
@@ -53,6 +54,15 @@ def dry_run() -> str:
 
 def release() -> str:
     return RELEASE_PATH.read_text(encoding="utf-8")
+
+
+def chmod_before_version(smoke: str) -> bool:
+    """Whether the Intel smoke job makes the binary runnable before it first
+    runs it: the first line that names each command and is not a comment, in
+    any form, so a second real use still counts (R7.4)."""
+    chmod = first_code_line(smoke, "chmod +x zig-out/bin/fx")
+    version = first_code_line(smoke, "./zig-out/bin/fx --version")
+    return chmod != -1 and version != -1 and chmod < version
 
 
 def without_lines(text: str, *prefixes: str) -> str:
@@ -295,7 +305,17 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(has_line(download, "name: unsigned-macos-x86_64"))
         self.assertTrue(has_line(download, "path: zig-out/bin"))
         self.assertTrue(has_line(smoke, "run: chmod +x zig-out/bin/fx"))
-        self.assertLess(smoke.index("chmod +x zig-out/bin/fx"), smoke.index("./zig-out/bin/fx --version"))
+        self.assertTrue(chmod_before_version(smoke))
+
+    def test_a_comment_left_where_the_chmod_was_is_not_the_chmod(self) -> None:
+        # The deep review of #6161: the order read the first copy of each
+        # command anywhere, a comment too.
+        smoke = workflow_job(dry_run(), "smoke-macos-x86_64")
+        chmod = "        run: chmod +x zig-out/bin/fx\n"
+        self.assertIn(chmod, smoke)
+        broken = smoke.replace(chmod, "        # run: chmod +x zig-out/bin/fx\n        run: true\n", 1) + f"      - name: Late chmod\n{chmod}"
+        self.assertFalse(chmod_before_version(broken))
+        self.assertFalse(chmod_before_version(smoke.replace(chmod, "        run: true\n", 1)))
 
     def test_each_candidate_is_smoke_tested(self) -> None:
         workflow = dry_run()

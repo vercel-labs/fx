@@ -669,6 +669,15 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    /// Every line written so far, on disk. The other stores keep their own
+    /// commit points.
+    pub fn syncWritten(self: SessionSink) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| try log.syncWritten(),
+        }
+    }
+
     /// The status a model request's recovery shows.
     pub fn routeRecoveryStatus(self: SessionSink, status: types.RouteRecoveryStatus) !void {
         switch (self) {
@@ -1137,6 +1146,17 @@ pub const SessionSink = union(enum) {
         const journaled = try session_alloc.create(Journaled);
         journaled.* = .{ .log = .{ .wire = wire, .inputs_durable = inputs_durable }, .alloc = session_alloc, .session_id = session_id };
         self.* = .{ .journal = JournalHandle.of(journaled) };
+    }
+
+    /// Puts a journal case's turn progress on record, as the turn's first
+    /// progress does, for the host connection's tests of the cancel mark,
+    /// which goes only while a progress stands (`turnCancelling`).
+    pub fn openProgressForTest(self: SessionSink) void {
+        if (comptime !builtin.is_test) @compileError("openProgressForTest is for tests only");
+        switch (self) {
+            .journal => |journaled| journaled.log().progress_open = true,
+            .none, .v2, .snapshot_store => unreachable,
+        }
     }
 
     /// The journal of a journal case, untyped, for a test host in `src/core`

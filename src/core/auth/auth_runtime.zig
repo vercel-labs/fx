@@ -2844,8 +2844,14 @@ pub const StatusSnapshot = struct {
                 .cli => credentials.missing_grok_credential_message,
                 .interactive => credentials.missing_grok_interactive_credential_message,
             },
-            .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
-            .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
+            .gemini_api_key => switch (surface) {
+                .cli => credentials.missing_google_credential_message,
+                .interactive => credentials.missing_google_interactive_credential_message,
+            },
+            .google_subscription => switch (surface) {
+                .cli => "Sign in to your Google AI Ultra plan with fx login google.",
+                .interactive => "Sign in to your Google AI Ultra plan with /provider google plan.",
+            },
             .host_managed => automatic_help,
             .configured => profile_paths.displayText(configured_or_mod_help),
         };
@@ -3052,6 +3058,10 @@ pub const Runtime = struct {
     secret_store: host.SecretStore = host.unavailable_secret_store,
     auth_mode: credentials.AuthMode = .local,
     selected_credential: ?credentials.Credential = null,
+    /// Held while `selected_credential` changes, and while a worker thread
+    /// reads it (`workerRefreshDecision`). The main thread is its only writer,
+    /// so its own reads need no lock.
+    selection_mutex: std.Io.Mutex = .init,
     /// The configured connection `selected_credential` was resolved for, or null. Every configured connection's
     /// credential has the source `.configured`, so only this says whose it is. `selectForProvider` sets it, and every
     /// other adoption clears it (R4.8).
@@ -3091,6 +3101,11 @@ pub const Runtime = struct {
     api_key_inline: bool = false,
     api_key_returns_to_root: bool = false,
     api_key_target: ApiKeyTarget = .gateway,
+    /// How many secret entries have opened, counting on and wrapping: an
+    /// API key field, inline or staged, or the sign-in code entry. A
+    /// clipboard read compares it to learn that one opened while it ran
+    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`).
+    secret_entries_opened: u32 = 0,
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3165,7 +3180,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 47) {
+            if (@typeInfo(Self).@"struct".field_names.len != 49) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3175,6 +3190,7 @@ pub const Runtime = struct {
         storage.secret_store = secret_store;
         storage.auth_mode = auth_mode;
         storage.selected_credential = null;
+        storage.selection_mutex = .init;
         storage.configured_for = null;
         storage.credential_failure = null;
         storage.source_inventory = .empty;
@@ -3200,6 +3216,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
+        storage.secret_entries_opened = 0;
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -3264,7 +3281,9 @@ pub const Runtime = struct {
         // No worker can start now, so the tokens stay kept and the next start
         // revokes them.
         _ = self.sign_in_flow.cancel(alloc);
+        self.sign_in_flow.awaitRetired(null);
         self.revokeDiscardedSignIn(alloc, .keep_only);
+        self.revokeLateSignIns(alloc, .keep_only);
         self.sign_in_flow.deinit(alloc);
         if (self.team_sign_in) |*request| request.deinit(alloc);
         self.team_sign_in = null;
@@ -3984,6 +4003,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
+        self.secret_entries_opened +%= 1;
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4047,6 +4067,8 @@ pub const Runtime = struct {
         source: credentials.Source,
     ) !bool {
         self.exitSignInStage(alloc);
+        // Before the start, so the attempt's late tokens are revoked as it.
+        self.sign_in_flow.source = source;
         const started = switch (source) {
             .fx_login => try self.sign_in_flow.start(alloc, self.oauth_transport),
             .chatgpt_subscription => try chatgpt_oauth.startSignIn(&self.sign_in_flow, alloc, self.oauth_transport),
@@ -4084,6 +4106,7 @@ pub const Runtime = struct {
 
         self.exitSignInStage(alloc);
         const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
+        self.sign_in_flow.source = .fx_login;
         const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
             .team_id = owned.target.id,
             .checker = if (box) |value| value.checker() else null,
@@ -4136,6 +4159,7 @@ pub const Runtime = struct {
             return false;
         }
         self.sign_in_code_visible = !self.sign_in_code_visible;
+        if (self.sign_in_code_visible) self.secret_entries_opened +%= 1;
         return true;
     }
 
@@ -4154,7 +4178,10 @@ pub const Runtime = struct {
     }
 
     pub fn pollSignInTransition(self: *Self, alloc: Allocator) login_flow.SignInTransition {
-        return self.sign_in_flow.pollTransition(alloc);
+        const transition = self.sign_in_flow.pollTransition(alloc);
+        // A cancelled sign-in that its provider granted after the cancel.
+        self.revokeLateSignIns(alloc, .now);
+        return transition;
     }
 
     pub fn pulseSignIn(self: *Self, alloc: Allocator) void {
@@ -4204,6 +4231,10 @@ pub const Runtime = struct {
 
     pub fn apiKeyEntryActive(self: *const Self) bool {
         return self.picker_active and self.picker_stage == .api_key;
+    }
+
+    pub fn secretEntriesOpened(self: *const Self) u32 {
+        return self.secret_entries_opened;
     }
 
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
@@ -4311,7 +4342,7 @@ pub const Runtime = struct {
             .reload_failed => .reload_failed,
             .saved_while_endpoint_set => blk: {
                 if (!current) {
-                    debug_trace.logf("auth", "api key save stored the key only reason=provider_choice_changed", .{});
+                    debug_trace.logf("auth", "api key save stored the key only reason={t}", .{staleness});
                     break :blk .{ .saved = .{ .adopted = false } };
                 }
                 break :blk .saved_while_endpoint_set;
@@ -4563,11 +4594,23 @@ pub const Runtime = struct {
     /// not ask for it.
     /// The tokens are kept first (`pending_revocation`), so a revocation
     /// that does not finish now runs again at the next start.
-    fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: enum { now, keep_only }) void {
-        var discarded = self.sign_in_flow.takeDiscarded() orelse return;
+    fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: RevokeWhen) void {
+        const discarded = self.sign_in_flow.takeDiscarded() orelse return;
+        self.revokeDroppedSignIn(alloc, discarded, self.sign_in_source, when);
+    }
+
+    /// Revokes the tokens each cancelled sign-in got from its provider after
+    /// the cancel, once its worker ended, as the source it signed in to.
+    fn revokeLateSignIns(self: *Self, alloc: Allocator, when: RevokeWhen) void {
+        while (self.sign_in_flow.takeLate()) |late| self.revokeDroppedSignIn(alloc, late.tokens, late.source, when);
+    }
+
+    const RevokeWhen = enum { now, keep_only };
+
+    fn revokeDroppedSignIn(self: *Self, alloc: Allocator, dropped: login_flow.DiscardedSignIn, source: credentials.Source, when: RevokeWhen) void {
+        var discarded = dropped;
         defer discarded.deinit(alloc);
         if (comptime host_target.is_wasm) return;
-        const source = self.sign_in_source;
         const target = (RemoteRevocation.ofDiscardedSignIn(source, discarded) catch null) orelse {
             debug_trace.logf("auth", "dropped sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
@@ -4638,9 +4681,12 @@ pub const Runtime = struct {
         if (change == .authority) _ = self.cancelProviderPreparation();
         self.cancelPromptCredentialRefresh();
         const source = credential.source;
-        if (self.selected_credential) |*selected| selected.deinit(alloc);
-
-        self.selected_credential = credential.*;
+        {
+            self.selection_mutex.lockUncancelable(io_mod.getIo());
+            defer self.selection_mutex.unlock(io_mod.getIo());
+            if (self.selected_credential) |*selected| selected.deinit(alloc);
+            self.selected_credential = credential.*;
+        }
         self.configured_for = null;
         self.credential_failure = null;
         credential.token = &.{};
@@ -4652,6 +4698,47 @@ pub const Runtime = struct {
         if (source == .fx_login) self.fx_login_session_available = true;
         if (source == .stored_key) self.stored_key_status = .not_attempted;
         return change;
+    }
+
+    /// Decides, on a worker thread, a credential that worker refreshed for
+    /// the request it sent with `job` (`auth_transition.decideWorkerRefresh`).
+    /// It reads the selection under `selection_mutex`, so a switch on the
+    /// main thread never changes it under the read.
+    pub fn workerRefreshDecision(
+        self: *Self,
+        job: auth_transition.WorkerSignIn,
+        refreshed: credentials.Credential,
+    ) auth_transition.WorkerRefresh {
+        self.selection_mutex.lockUncancelable(io_mod.getIo());
+        defer self.selection_mutex.unlock(io_mod.getIo());
+        const selected = if (self.selected_credential) |credential| credentialAuthorityFacts(credential) else null;
+        return auth_transition.decideWorkerRefresh(job, selected, credentialAuthorityFacts(refreshed));
+    }
+
+    /// What `adoptWorkerRefresh` did with a worker's refreshed credential.
+    pub const WorkerAdoption = enum {
+        /// The selection took it.
+        adopted,
+        /// The selection is on another provider, so it stays as it is.
+        other_provider,
+        /// The selection no longer takes it: there is none, such as after
+        /// the person signed out since the worker read it, or it is on the
+        /// same provider with another authority, such as a team the person
+        /// chose since then.
+        authority_changed,
+    };
+
+    /// Adopts, on the main thread, a credential a worker refreshed and sent
+    /// for the selection: only when the selection is on the credential's
+    /// provider and keeps its authority. A selection on another provider,
+    /// such as the fork on screen's while a hidden worker renews its own
+    /// sign-in, stays as it is.
+    pub fn adoptWorkerRefresh(self: *Self, alloc: Allocator, credential: *credentials.Credential) WorkerAdoption {
+        const selected = self.selected_credential orelse return .authority_changed;
+        if (!credentialAuthorityFacts(selected).provider.same_authority(credentialAuthorityFacts(credential.*).provider)) return .other_provider;
+        if (self.preparedCredentialChange(credential.*) == .authority) return .authority_changed;
+        _ = self.adoptPreparedCredential(alloc, credential);
+        return .adopted;
     }
 
     pub fn preparedCredentialChange(
@@ -4784,9 +4871,10 @@ pub const Runtime = struct {
     /// API key save get until then, and the rest ends with the process. A
     /// revocation left this way whose tokens are kept (`pending_revocation`) is
     /// retried at the next start; a key save left this way did not happen. A
-    /// sign-in still running is cancelled and its tokens kept for the next
-    /// start to revoke, as `deinit` does; when its worker does not end, the
-    /// exit's deadline ends fx (`closer.beginExit`).
+    /// sign-in still running is cancelled, its worker gets until the
+    /// deadline, and the tokens its provider granted are kept for the next
+    /// start to revoke, as `deinit` does; a worker still running then ends
+    /// with the process.
     pub fn waitForExit(self: *Self, alloc: Allocator, deadline_ms: i64) void {
         const io = io_mod.getIo();
         for (self.remote_revocation_tasks.items) |task| {
@@ -4813,7 +4901,11 @@ pub const Runtime = struct {
             io_mod.sleep(api_key_save_exit_poll_ms * std.time.ns_per_ms);
         }
         _ = self.sign_in_flow.cancel(alloc);
+        // A cancelled sign-in's worker gets until the deadline, so tokens its
+        // provider granted after the cancel are kept for the next start.
+        self.sign_in_flow.awaitRetired(deadline_ms);
         self.revokeDiscardedSignIn(alloc, .keep_only);
+        self.revokeLateSignIns(alloc, .keep_only);
     }
 
     /// For process exit, which never waits: prompt refreshes still running,
@@ -4943,8 +5035,12 @@ pub const Runtime = struct {
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
     /// selection outlives it (R4.8).
     fn dropSelectedCredential(self: *Self, alloc: Allocator) void {
-        if (self.selected_credential) |*credential| credential.deinit(alloc);
-        self.selected_credential = null;
+        {
+            self.selection_mutex.lockUncancelable(io_mod.getIo());
+            defer self.selection_mutex.unlock(io_mod.getIo());
+            if (self.selected_credential) |*credential| credential.deinit(alloc);
+            self.selected_credential = null;
+        }
         self.configured_for = null;
         self.credential_failure = null;
     }
@@ -5306,6 +5402,124 @@ fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.
         .account_id = credential.accountId(),
         .team = credential.gatewayTeam(),
     };
+}
+
+test "a hidden worker's own refreshed sign-in passes when a sign-out left no selection, and nothing is selected" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // The fork on screen signed out of its fx login, which dropped the
+    // selection, and the person then signed in to Codex.
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    var other_account = try makeTestCredential(alloc, "codex-other", .chatgpt_subscription, null, null);
+    other_account.account_id = try alloc.dupe(u8, "acct_2");
+    defer other_account.deinit(alloc);
+    var fx_login = try makeTestCredential(alloc, "fx-new", .fx_login, "team_1", "team-one");
+    defer fx_login.deinit(alloc);
+
+    const codex_job: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(codex_job, codex));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job, other_account));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(.{ .source = .fx_login, .account_id = null }, fx_login));
+    // A refreshed credential the main thread receives selects nothing.
+    var copy = try codex.clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &copy));
+    try std.testing.expect(runtime.selected_credential == null);
+}
+
+test "a hidden worker's own refreshed sign-in passes another provider's selection, and the selection stays" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // The fork on screen sent a Gateway turn, so the selection is its key.
+    var gateway_key = try makeTestCredential(alloc, "gateway-key", .ai_gateway_api_key, null, null);
+    _ = runtime.adoptCredential(alloc, &gateway_key);
+
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    var google = try makeTestCredential(alloc, "google-new", .google_subscription, null, null);
+    google.account_id = try alloc.dupe(u8, "sub-1");
+    defer google.deinit(alloc);
+
+    const codex_job: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    const google_job: auth_transition.WorkerSignIn = .{ .source = .google_subscription, .account_id = "sub-1" };
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(codex_job, codex));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(google_job, google));
+    // Another provider's or another account's login is never the worker's.
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job, google));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(.{ .source = .chatgpt_subscription, .account_id = "acct_2" }, codex));
+
+    // The selection, on another provider, takes none of it.
+    var copy = try codex.clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.other_provider, runtime.adoptWorkerRefresh(alloc, &copy));
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, runtime.selected_credential.?.source);
+    try std.testing.expectEqualStrings("gateway-key", runtime.selected_credential.?.token);
+
+    // Once the selection is that provider's, it takes the renewed token.
+    var codex_old = try makeTestCredential(alloc, "codex-old", .chatgpt_subscription, null, null);
+    codex_old.account_id = try alloc.dupe(u8, "acct_1");
+    _ = runtime.adoptCredential(alloc, &codex_old);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.share, runtime.workerRefreshDecision(codex_job, codex));
+    var renewed = try codex.clone(alloc);
+    defer renewed.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.adopted, runtime.adoptWorkerRefresh(alloc, &renewed));
+    try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
+    // Another account's login does not replace that selection.
+    var other_account = try makeTestCredential(alloc, "codex-other", .chatgpt_subscription, null, null);
+    other_account.account_id = try alloc.dupe(u8, "acct_2");
+    defer other_account.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &other_account));
+    try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
+}
+
+test "a hidden worker refuses a teamless fx login or a refresh for a request that named no account, with or without a selection" {
+    // The deep review of #6142: another Vercel account's fx login, saved
+    // before its team was chosen, went out on a hidden fx login request with
+    // that request's old team.
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var teamless_fx_login = try makeTestCredential(alloc, "other-account-fx", .fx_login, null, null);
+    defer teamless_fx_login.deinit(alloc);
+    var codex_without_account = try makeTestCredential(alloc, "codex-no-account", .chatgpt_subscription, null, null);
+    defer codex_without_account.deinit(alloc);
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    const fx_job: auth_transition.WorkerSignIn = .{ .source = .fx_login, .account_id = null };
+    const codex_job_without_account: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = null };
+
+    // No selection, such as after `/logout vercel` on the fork on screen.
+    try std.testing.expect(runtime.selected_credential == null);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex_without_account));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex));
+
+    // Another provider's selection: the fork on screen runs Google.
+    var google = try makeTestCredential(alloc, "google-selected", .google_subscription, null, null);
+    google.account_id = try alloc.dupe(u8, "sub-1");
+    _ = runtime.adoptCredential(alloc, &google);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex_without_account));
+    // The request's own account still passes.
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(.{ .source = .chatgpt_subscription, .account_id = "acct_1" }, codex));
+
+    // A teamless fx login selected on the same provider does not let a
+    // teamless refresh through either.
+    var selected_teamless = try teamless_fx_login.clone(alloc);
+    _ = runtime.adoptCredential(alloc, &selected_teamless);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    // The selection's own team does.
+    var team_login = try makeTestCredential(alloc, "fx-team", .fx_login, "team_1", "team-one");
+    defer team_login.deinit(alloc);
+    var selected_team = try team_login.clone(alloc);
+    _ = runtime.adoptCredential(alloc, &selected_team);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.share, runtime.workerRefreshDecision(fx_job, team_login));
 }
 
 fn makeTestCredential(
@@ -7146,6 +7360,43 @@ test "a key saved while the gateway endpoint is set, after a newer choice, store
 
     try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
     try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+}
+
+test "a key saved while the gateway endpoint is set, after a change of routing, names that reason in the trace" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture: ApiKeySaveFixture = .{};
+    var runtime = Runtime.init(fixture.validator(), oauth_transport.unavailable_provider, fixture.secretStore());
+    defer runtime.deinit(alloc);
+    try enterTestApiKey(&runtime, alloc, "vck_saved_for_later");
+    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySaveWithDeps(alloc, .{
+        .ctx = @ptrCast(&fixture),
+        .validator = fixture.validator(),
+        .store = ApiKeySaveFixture.store,
+        .loader = EndpointLoadFixture.load,
+    }));
+    runtime.api_key_save_ticket = .{ .asked = .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 3 }, .switch_provider = true };
+    const result = while (true) {
+        if (runtime.takeApiKeySaveResult(alloc, .{ .choice_generation = 7, .credential_stamp = null, .routing_stamp = 4 })) |value| break value;
+    };
+    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "api key save stored the key only reason=routing_changed") != null);
 }
 
 test "switch credential stage includes the active source and pops to its root action" {

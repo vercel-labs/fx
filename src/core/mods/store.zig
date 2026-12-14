@@ -732,18 +732,49 @@ fn runChangeLocked(
 
     store.ops.step(store.ops.ctx, .locked);
 
+    var copy: VersionCopy = .{};
+    const outcome = switchToNewVersion(alloc, store, kind, name, off_name, source_dir, record, root_dir, seen, &copy) catch |err| {
+        // A cancelled change does no more disk work: it leaves its copy to `collectForMod`, as a crash there would
+        // (`tests/tla/mods/ModStore.tla` Crash).
+        if (err != error.Canceled) copy.dropUnlinked(root_dir, io);
+        return err;
+    };
+    copy.dropUnlinked(root_dir, io);
+    return outcome;
+}
+
+/// The version folder a change copies into, while no link names it yet.
+const VersionCopy = struct {
+    rel_buf: [store_dir_name.len + 1 + manifest.max_name_bytes + 1 + token_hex_bytes]u8 = undefined,
+    rel: []const u8 = "",
+    linked: bool = false,
+
+    /// Deletes the copy unless a link names it. `collectForMod` deletes what this cannot, at the next change of the mod.
+    fn dropUnlinked(self: *const VersionCopy, root_dir: std.Io.Dir, io: std.Io) void {
+        if (self.linked or self.rel.len == 0) return;
+        root_dir.deleteTree(io, self.rel) catch |err| keepCancel(io, err);
+    }
+};
+
+/// The steps of a change once it holds its lock, from its copy to its switch (`runChangeLocked`). Notes the copy
+/// in `copy`, and that a link names it once the switch is done.
+fn switchToNewVersion(
+    alloc: std.mem.Allocator,
+    store: Store,
+    kind: ChangeKind,
+    name: []const u8,
+    off_name: []const u8,
+    source_dir: []const u8,
+    record: ?[]const u8,
+    root_dir: std.Io.Dir,
+    seen: SeenLink,
+    copy: *VersionCopy,
+) !Outcome {
+    const io = store.ops.io;
     var token_hex: [token_hex_bytes]u8 = undefined;
     var folder_name_buf: [manifest.max_name_bytes + 1 + token_hex_bytes]u8 = undefined;
     var folder_name: []const u8 = "";
-    var target_rel_buf: [store_dir_name.len + 1 + manifest.max_name_bytes + 1 + token_hex_bytes]u8 = undefined;
     var target_rel: []const u8 = "";
-
-    var keep_copy = false;
-    var store_rel: []const u8 = "";
-    defer if (!keep_copy and store_rel.len > 0) {
-        // The copy is not linked, so `collectForMod` deletes it at the next change of this mod.
-        root_dir.deleteTree(io, store_rel) catch |err| keepCancel(io, err);
-    };
 
     if (kind == .add or kind == .update) {
         var store_dir = try root_dir.createDirPathOpen(io, store_dir_name, .{
@@ -754,8 +785,8 @@ fn runChangeLocked(
         var dest_dir = try createVersionFolder(store, store_dir, name, &token_hex, &folder_name_buf);
         defer dest_dir.close(io);
         folder_name = formatVersionFolder(&folder_name_buf, name, &token_hex);
-        target_rel = std.mem.print(&target_rel_buf, "{s}/{s}", .{ store_dir_name, folder_name }) catch unreachable;
-        store_rel = target_rel;
+        target_rel = std.mem.print(&copy.rel_buf, "{s}/{s}", .{ store_dir_name, folder_name }) catch unreachable;
+        copy.rel = target_rel;
 
         store.ops.step(store.ops.ctx, .copy_started);
 
@@ -782,11 +813,12 @@ fn runChangeLocked(
                 else => return err,
             };
             // A temp link left here has its own token, so it blocks no later
-            // change, and `collectForMod` deletes it.
-            errdefer root_dir.deleteFile(io, temp_name) catch |err| keepCancel(io, err);
-
+            // change, and `collectForMod` deletes it. A cancelled change leaves it there.
             const live_link = if (seen == .on) name else off_name;
-            try root_dir.rename(temp_name, root_dir, live_link, io);
+            root_dir.rename(temp_name, root_dir, live_link, io) catch |err| {
+                if (err != error.Canceled) root_dir.deleteFile(io, temp_name) catch |e| keepCancel(io, e);
+                return err;
+            };
         },
         .enable => {
             if (seen == .off) {
@@ -804,7 +836,7 @@ fn runChangeLocked(
         },
     }
 
-    keep_copy = true;
+    copy.linked = true;
     store.ops.step(store.ops.ctx, .switched);
 
     // The change is done once the link switched.
@@ -844,9 +876,11 @@ fn createVersionFolder(
             error.PathAlreadyExists => continue,
             else => return err,
         };
-        // An unlinked version folder left here is deleted by `collectForMod`.
-        errdefer store_dir.deleteTree(io, folder_name) catch |err| keepCancel(io, err);
-        return try store_dir.openDir(io, folder_name, .{ .iterate = true, .follow_symlinks = false });
+        // An unlinked version folder left here is deleted by `collectForMod`. A cancelled change leaves it there.
+        return store_dir.openDir(io, folder_name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+            if (err != error.Canceled) store_dir.deleteTree(io, folder_name) catch |e| keepCancel(io, e);
+            return err;
+        };
     }
     return error.VersionTokenCollision;
 }
@@ -1116,7 +1150,7 @@ fn copySingleFile(
     var reader = src_file.readerStreaming(io, &read_buf);
     var transfer_buf: [copy_chunk_bytes]u8 = undefined;
     while (true) {
-        const n = try reader.interface.readSliceShort(&transfer_buf);
+        const n = reader.interface.readSliceShort(&transfer_buf) catch return reader.err orelse error.ReadFailed;
         counters.bytes += n;
         if (counters.bytes > max_copy_bytes) return .too_large;
         try dest_file.writeStreamingAll(io, transfer_buf[0..n]);
@@ -1474,6 +1508,8 @@ pub const testing_cancel = if (builtin.is_test) struct {
         canceled: bool = false,
         failed: bool = false,
         recancels: u32 = 0,
+        /// The calls this Io answered after it reported the cancel or the plain error.
+        calls_after_cancel: u32 = 0,
     };
 
     var plan: *Plan = undefined;
@@ -1501,6 +1537,7 @@ pub const testing_cancel = if (builtin.is_test) struct {
     const Answer = enum { pass, cancel, fail };
 
     fn answer(call: Call, path: []const u8) Answer {
+        if (plan.canceled) plan.calls_after_cancel += 1;
         const matches = if (plan.exact) std.mem.eql(u8, path, plan.cancel_path) else std.mem.find(u8, path, plan.cancel_path) != null;
         if (!plan.canceled and call == plan.cancel and matches) {
             plan.canceled = true;
@@ -2599,6 +2636,69 @@ test "a cleanup inside a change keeps a cancel that reaches it" {
         try std.testing.expect(plan.canceled);
         // Only a cancel is asked for again; another error is not one.
         try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
+}
+
+test "a cancel inside a change ends it as cancelled with no more disk work, and the next change collects what it left" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        name: []const u8,
+        kind: ChangeKind,
+        plan: testing_cancel.Plan,
+        /// The version folders the store holds after a cancel, and after another error.
+        left_cancelled: usize,
+        left_failed: usize,
+    };
+    const cases = [_]Case{
+        // An add's first file read is its copy's streaming read (`copySingleFile`).
+        .{ .name = "copy read", .kind = .add, .plan = .{ .cancel = .file_read }, .left_cancelled = 1, .left_failed = 0 },
+        // The open of the version folder an add just made (`createVersionFolder`).
+        .{ .name = "version folder open", .kind = .add, .plan = .{ .cancel = .open_dir, .cancel_path = "alpha-" }, .left_cancelled = 1, .left_failed = 0 },
+        // An update's switch of its temp link onto the live link; its copy is the second version folder.
+        .{ .name = "temp link switch", .kind = .update, .plan = .{ .cancel = .rename, .cancel_path = temp_link_infix }, .left_cancelled = 2, .left_failed = 1 },
+    };
+    for (cases) |case| for ([_]@FieldType(testing_cancel.Plan, "answer"){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try makeTempDirPath(alloc, &tmp, "mods");
+        defer alloc.free(root);
+        const src = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+        defer alloc.free(src);
+        const store_path = try std.Io.Dir.path.join(alloc, &.{ root, store_dir_name });
+        defer alloc.free(store_path);
+        var state: TestLockState = .{};
+        defer state.steps.deinit(alloc);
+        var s = testStore(root, &state);
+        if (case.kind == .update) try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "alpha", src, null));
+
+        var plan = case.plan;
+        plan.answer = answer;
+        s.ops.io = testing_cancel.io(&plan);
+        const outcome = switch (case.kind) {
+            .add => add(alloc, s, "alpha", src, null),
+            .update => update(alloc, s, "alpha", src, null),
+            else => unreachable,
+        };
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(state.acquires, state.releases);
+        if (answer == .canceled) {
+            // The cancel is the change's own error, passed up, and the change touches the disk no more: it leaves
+            // what it made, as a crash there would.
+            try std.testing.expectError(error.Canceled, outcome);
+            try std.testing.expectEqual(@as(u32, 0), plan.calls_after_cancel);
+            try std.testing.expectEqual(case.left_cancelled, try countEntriesInDir(store_path));
+        } else {
+            // Another error fails the change, which deletes what it made at once.
+            if (outcome) |_| return error.TestExpectedError else |err| try std.testing.expect(err != error.Canceled);
+            try std.testing.expectEqual(case.left_failed, try countEntriesInDir(store_path));
+        }
+
+        // The next change of the mod collects what the first one left.
+        s.ops.io = std.testing.io;
+        const next = if (case.kind == .add) try add(alloc, s, "alpha", src, null) else try update(alloc, s, "alpha", src, null);
+        try std.testing.expectEqual(Outcome.ok, next);
+        try std.testing.expectEqual(@as(usize, 1), try countEntriesInDir(store_path));
     };
 }
 

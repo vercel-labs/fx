@@ -52,7 +52,19 @@ pub const Derived = struct {
     pub fn floor(self: *const Derived) usize {
         return self.floors.projection;
     }
+
+    /// The notes so far, for a write that may have to take back its own.
+    pub fn notes(self: *const Derived) Notes {
+        return self.floors;
+    }
+
+    /// Puts back the notes from before a write that changed nothing in the end.
+    pub fn restoreNotes(self: *Derived, saved: Notes) void {
+        self.floors = saved;
+    }
 };
+
+pub const Notes = floors.Floors;
 
 /// Notes on `notebook` that a write changed its entry at `index`, or the
 /// entries from it on. A notebook without derived state, such as a test's
@@ -68,6 +80,10 @@ pub fn noteEntryId(notebook: anytype, entry_id: u32) void {
     // Nothing lies below 0, and a resumed notebook's appends reach it first.
     if (notebook.derived.floor() == 0) return;
     const entries = notebook.entries.items;
+    // Output chunks repeatedly dirty the same command until the next
+    // preparation. Its first entry can be thousands of rows behind the tail.
+    const floor = notebook.derived.floor();
+    if (floor < entries.len and entries[floor].id() == entry_id) return;
     var index = entries.len;
     while (index > 0) {
         index -= 1;

@@ -59,6 +59,8 @@ const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
+const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
@@ -1421,23 +1423,52 @@ pub fn Runtime(comptime App: type) type {
                     .request = WaitingAnswers.request,
                 }) catch |err| {
                     const reason = if (err == error.AnswerCountMismatch) "answer_count_mismatch" else "submit_failed";
-                    writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
-                    keepRejected(dirs, name, reason);
+                    refuseResumedAnswer(app, dirs, cmd, name, reason);
+                    return null;
+                };
+                defer app.alloc.free(output);
+                // From here the command is seen, so a later poll would take
+                // it for a replay: every failure acks it now (RULES.md R3.8).
+                const answered = answeredResult(app, agent, arena, open, output) catch |err| {
+                    debug_trace.logf("control", "resumed_answer_unsaved id={s} err={s}", .{ cmd.id, @errorName(err) });
+                    refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
                 const taken = dupeResumedAnswer(app.alloc, name, cmd.id) catch {
-                    app.alloc.free(output);
+                    types.freePersistedToolResult(app.alloc, answered);
+                    refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
                     return null;
                 };
-                app.alloc.free(open.result.output);
-                open.result.output = output;
-                open.result.status = .success;
-                open.result.output_bytes = output.len;
-                open.result.stored_output_bytes = output.len;
+                types.freePersistedToolResult(app.alloc, open.result.*);
+                open.result.* = answered;
                 debug_trace.logf("control", "resumed_answer_taken id={s} answers={d}", .{ cmd.id, q.answers.len });
                 return taken;
             }
             return null;
+        }
+
+        /// Acks a waiting answer `takeResumedAnswer` could not apply as
+        /// rejected and keeps its file in rejected/, so the controller learns
+        /// of it and the open question is asked again.
+        fn refuseResumedAnswer(app: *App, dirs: SessionDirs, cmd: Command, name: []const u8, reason: []const u8) void {
+            writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
+            keepRejected(dirs, name, reason);
+        }
+
+        /// The result `output`, the answer that waited for `open`, gives, as
+        /// a live answer's result is made: within the turn's
+        /// `max_tool_result_bytes`, its whole body in the session behind a
+        /// preview's handle when it is larger (RULES.md R3.7). Owned by
+        /// `app.alloc`.
+        fn answeredResult(app: *App, agent: *AppAgent, arena: Allocator, open: OpenAskCall, output: []const u8) !types.PersistedToolResult {
+            const settings = try agent.worker.turnSettingsCopy(arena);
+            const call: types.ToolCall = .{
+                .id = open.result.tool_call_id,
+                .name = types.user_question_tool_name,
+                .arguments_json = open.arguments_json,
+            };
+            const prepared = try runtime_execution_memory.prepareHostAnswer(arena, SessionRt.childCapability(agent), settings.max_tool_result_bytes, call, output);
+            return execution_memory.makePersistedToolResult(app.alloc, open.result.tool_call_id, open.result.tool_name, .success, prepared.model_output, prepared.memory);
         }
 
         /// Acks the answer `takeResumedAnswer` took and removes its file once
@@ -1506,10 +1537,16 @@ pub fn Runtime(comptime App: type) type {
                     if (approvalMismatch(answer, shown, open)) |why| {
                         return .{ .status = .rejected, .reason = why };
                     }
-                    const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
+                    const outcome = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
                     };
-                    return if (applied) .{ .status = .applied } else .{ .status = .rejected, .reason = "no_active_approval" };
+                    return switch (outcome) {
+                        .applied => .{ .status = .applied },
+                        // A file allow also needs the TUI to have shown it; it
+                        // waits, and the controller sends it again.
+                        .not_shown => .{ .status = .busy, .reason = "approval_not_shown" },
+                        .no_active_approval => .{ .status = .rejected, .reason = "no_active_approval" },
+                    };
                 },
                 .answer_recovery => |r| {
                     if (!agent.question_prompt.isActive() or

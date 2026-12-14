@@ -297,9 +297,12 @@
 //!   `high`, or `critical`, when the reviewer decided), `reason` (why no
 //!   decision came, or the error's name), `tool`, `origin` (`root` or
 //!   `subagent`), `reused`, `elapsed_ms` (left out for a reused hold),
-//!   `call_id`, `action_kind` (`command`, `shell_input`, `file_mutation`, or
-//!   `tool`; left out when no review started and the call's arguments stand
-//!   in for the action), `action` (masked; the first 240 bytes of the
+//!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
+//!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
+//!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
+//!   `action_kind` (`command`, `shell_input`, `file_mutation`, or `tool`;
+//!   left out when no review started and the call's arguments stand in for
+//!   the action), `action` (masked; the first 240 bytes of the
 //!   command, file path, or tool arguments), `action_bytes`,
 //!   `action_omitted_bytes`, `rationale` (masked; the reviewer's, at most
 //!   1024 bytes), `rationale_bytes`, `rationale_omitted_bytes`. Reviews are
@@ -332,8 +335,8 @@
 //!   a `skill` per skill fx found: `name` (masked), `source`; then a
 //!   `skill_problem` per skill or skills folder fx could not load: `scope`
 //!   (`candidate` or `root`), `path` (masked), `source`, `cause`
-//!   (`invalid_metadata`, `linked_candidate_unavailable`, `unreadable`, or
-//!   `oversized`), and for invalid metadata `metadata`, what is wrong with it.
+//!   (`invalid_metadata`, `linked_candidate_unavailable`, `link_not_followed`,
+//!   `unreadable`, or `oversized`), and for invalid metadata `metadata`, what is wrong with it.
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
@@ -3056,6 +3059,7 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
                 .elapsed_ms = attempt.elapsed_ms,
                 .@"error" = optText(attempt.errorName()),
                 .http_status = nzU64(attempt.http_status),
+                .gateway_reason = optMasked(attempt.gatewayReason()),
             });
         }
         try r.endArray();
@@ -8680,14 +8684,40 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
 }
 
+test "a review record masks a secret in AI Gateway's reason" {
+    diagnostics.resetSession();
+    defer diagnostics.resetSession();
+    const sends = [_]diagnostics.AutoReviewAttempt{
+        .init(.permanent_failure, 5, "", 401, "Key sk-ant-api03-AbCdEf0123456789AbCdEf0123456789 refused (HTTP 401)"),
+    };
+    diagnostics.recordAutoReview(.{
+        .outcome = .unavailable,
+        .call_id = "call_refused",
+        .tool_name = "shell",
+        .attempts = &sends,
+        .at_ms = 1_700_000_000_000,
+    });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeAutoReviews(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const items = (try trace.nth("auto_review", 0)).get("attempts").?.array.items;
+    const reason = try testString(items[0].object, "gateway_reason");
+    try std.testing.expect(std.mem.find(u8, reason, "sk-ant-api03-AbCdEf") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, reason, "refused (HTTP 401)"));
+}
+
 test "a review record lists each send to the reviewer" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
     const sends = [_]diagnostics.AutoReviewAttempt{
-        .init(.timed_out, 30_001, "Timeout", 0),
-        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0),
-        .init(.transient_failure, 40, "", 503),
-        .init(.answered, 900, "", 0),
+        .init(.timed_out, 30_001, "Timeout", 0, ""),
+        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0, ""),
+        .init(.transient_failure, 40, "", 503, "Provider overloaded. (HTTP 503)"),
+        .init(.answered, 900, "", 0, ""),
     };
     diagnostics.recordAutoReview(.{
         .outcome = .clear,
@@ -8721,9 +8751,12 @@ test "a review record lists each send to the reviewer" {
     try std.testing.expectEqualStrings("ConnectionSetupTimedOut", try testString(items[1].object, "error"));
     try std.testing.expectEqual(@as(i64, 503), try testInt(items[2].object, "http_status"));
     try expectAbsent(items[2].object, "error");
+    // AI Gateway's own reason for a send it refused.
+    try std.testing.expectEqualStrings("Provider overloaded. (HTTP 503)", try testString(items[2].object, "gateway_reason"));
     try std.testing.expectEqualStrings("answered", try testString(items[3].object, "result"));
     try expectAbsent(items[3].object, "error");
     try expectAbsent(items[3].object, "http_status");
+    try expectAbsent(items[3].object, "gateway_reason");
     try std.testing.expectEqual(@as(i64, 2), try testInt(retried, "attempts_omitted"));
     // A review with no recorded sends writes no list.
     const plain = try trace.nth("auto_review", 1);
@@ -8945,7 +8978,7 @@ test "trace skills records list each skill with its source and each load problem
     };
     const problems = [_]skill_runtime.SkillDiagnostic{
         .{ .path = "/Users/example/w/.agents/skills/broken/SKILL.md", .source = .workspace_agents, .scope = .candidate, .cause = .{ .invalid_metadata = .missing_name } },
-        .{ .path = "/Users/example/w/.claude/skills", .source = .workspace_claude, .scope = .root, .cause = .unreadable },
+        .{ .path = "/Users/example/w/.agents/skills", .source = .workspace_agents, .scope = .root, .cause = .unreadable },
     };
     const w = try TestWriter.create();
     defer w.destroy();

@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import os
+import pathlib
 import subprocess
 from collections.abc import Iterator
 from unittest import mock
+
+from scripts.clean_git import clean_git_environment, git_command
 
 # Git's own list of the variables that point it at a repository, the list it
 # clears for a submodule, read once with the real git, since a test may put a
@@ -47,3 +50,13 @@ class PlainGitModule:
 
     def stop(self) -> None:
         self.stack.close()
+
+
+def run_git(root: pathlib.Path, *args: str, **variables: str) -> str:
+    """Run git on the repository at `root` in `clean_git_environment`, with
+    `variables` on top and no personal excludes or attributes file, and
+    return its standard output. Raises CalledProcessError when git fails."""
+    return subprocess.run(
+        git_command(root, *args),
+        env=clean_git_environment(**variables), check=True, capture_output=True, text=True,
+    ).stdout

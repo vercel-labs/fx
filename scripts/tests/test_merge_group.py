@@ -7,6 +7,8 @@ import pathlib
 import re
 import unittest
 
+from scripts.tests.workflow_text import trigger_blocks, workflow_jobs
+
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 
 # The checks branch protection requires on main, and the workflow that reports
@@ -21,10 +23,9 @@ REQUIRED_CHECKS = {
 
 
 def triggers(workflow: str) -> set[str]:
-    block = re.search(r"^on:\n(.*?)(?=^[\"']?[A-Za-z_]|\Z)", workflow, re.MULTILINE | re.DOTALL)
-    if block is None:
-        raise AssertionError("the workflow has no on: block")
-    return set(re.findall(r"^  ([a-z_]+):", block.group(1), re.MULTILINE))
+    """The triggers of the workflow's `on:` block, read from whole header
+    lines. A trigger written another way raises."""
+    return set(trigger_blocks(workflow))
 
 
 def job_names(workflow: str) -> set[str]:
@@ -38,9 +39,9 @@ def job_names(workflow: str) -> set[str]:
 
 def job_condition(workflow: str, check: str) -> str:
     """Returns the `if:` of the job that reports `check`, or "" when it has
-    none."""
-    jobs = re.split(r"^  (?=[A-Za-z0-9_-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
-    for job in jobs:
+    none. Jobs are read with workflow_jobs, so a job header with a comment
+    after it starts a job of its own."""
+    for job in workflow_jobs(workflow).values():
         names = job_names("\n" + job)
         if check in names:
             condition = re.search(r"^    if: (.+)$", job, re.MULTILINE)
@@ -173,9 +174,28 @@ class MergeGroupTests(unittest.TestCase):
         workflow = "on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
         self.assertIn("event_name", job_condition(workflow, "Shellcheck"))
 
+    def test_a_job_header_with_a_comment_is_its_own_job(self) -> None:
+        # The deep review of #6161: the jobs were split only at a header with
+        # nothing after its colon, so a commented header joined the job above,
+        # and that job's `if:` stood in for the check's own.
+        jobs = (
+            "  setup:\n    if: always()\n    runs-on: x\n"
+            "  lint: # the required check\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
+        )
+        for header in ("jobs:\n", "jobs: # all\n"):
+            with self.subTest(header=header):
+                self.assertIn("event_name", job_condition(f"on:\n  merge_group:\n{header}{jobs}", "Shellcheck"))
+
     def test_the_trigger_reader_sees_a_missing_merge_group(self) -> None:
         self.assertEqual({"pull_request", "push"}, triggers("on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n"))
 
+
+    def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
+        # The deep review of #6193: `  merge_group:#note` read as merge_group,
+        # though YAML reads no such key, and `on: # note` read as no on: block.
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            triggers("on:\n  merge_group:#note\njobs:\n")
+        self.assertEqual({"merge_group", "push"}, triggers("on: # note\n  merge_group: # queue\n  push:\njobs:\n"))
 
     def test_a_queue_run_cancels_an_older_run_on_its_ref(self) -> None:
         # The queue builds an entry again on the same base after an entry

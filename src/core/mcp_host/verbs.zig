@@ -700,6 +700,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 const not_plain_words = "isn't a plain file; replace it with one";
 const link_loop_words = "is a link that loops or passes through too many links; replace it with a plain file";
 const too_large_words = std.fmt.comptimePrint("is over {d} MB, the most fx reads; make it smaller", .{config_file.max_read_bytes / (1024 * 1024)});
+const too_large_after_words = std.fmt.comptimePrint("written back, it would be over {d} MB, the most fx reads; make it smaller by hand first", .{config_file.max_read_bytes / (1024 * 1024)});
 const too_deep_words = std.fmt.comptimePrint("is nested more than {d} levels deep; flatten it by hand first", .{json_depth.max_depth});
 
 /// Why a write to `path` failed; a link says what it points to.
@@ -734,6 +735,7 @@ fn refusalWords(arena: Allocator, refusal: config_file.Refusal) ![]const u8 {
             const words = try project_config.misspelledWords(arena, misspelled);
             return fmt_rt.allocPrint(arena, "{s}, and run the command again", .{words});
         },
+        .too_large => return too_large_after_words,
     }
 }
 
@@ -742,6 +744,7 @@ fn refusalToken(refusal: config_file.Refusal) []const u8 {
     return switch (refusal) {
         .entry => |problem| @tagName(problem),
         .misspelled => "misspelled_key",
+        .too_large => "too_large",
     };
 }
 
@@ -1494,7 +1497,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
 /// Starts signing in to `server`. Null once it has started; else the exit
 /// code, having said why it couldn't.
 fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config.zig").Server, name: []const u8, open: bool) !?u8 {
-    host.runtime.login(name, open) catch |err| switch (err) {
+    host.runtime.login(name, open, null) catch |err| switch (err) {
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
             try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });

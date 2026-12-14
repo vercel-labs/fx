@@ -567,6 +567,19 @@ pub const Runtime = struct {
         );
     }
 
+    /// The store of the backend that the first request opened, or null
+    /// before it. Reads the backend under `backend_mutex`, as `endStart`
+    /// does, so a test that learned of a start only from the terminal, such
+    /// as by its launch signal, still sees the store that the request's
+    /// thread made.
+    pub fn storeForTest(self: *Runtime) ?*terminal_store.ProfileStore {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        defer self.backend_mutex.unlock(zio);
+        const backend = self.backend orelse return null;
+        return &backend.store;
+    }
+
     pub fn deinit(self: *Runtime) void {
         self.closeOwnedTerminals();
         if (self.thread) |thread| thread.join();
@@ -1641,7 +1654,7 @@ test "in-process registry starts writes to and stops a real terminal" {
         "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"",
     );
     defer alloc.free(session_id);
-    try std.testing.expect(fixture.runtime.backend != null);
+    try std.testing.expect(fixture.runtime.storeForTest() != null);
 
     try fixture.write(session_id, .acquire, null);
     try fixture.write(session_id, .use, .{ .text = "hello\n" });
@@ -2055,7 +2068,7 @@ test "start in flight: a start keeps its mark for a caller that asks, until the 
             },
             .failure => return error.TestTerminalStartFailed,
         };
-        const store = &fixture.runtime.backend.?.store;
+        const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
         // A caller that did not ask finds the id already visible.
         try std.testing.expectEqual(retain, store.is_starting(session_id));
         fixture.runtime.endStart(session_id);
@@ -2088,7 +2101,7 @@ test "start in flight: a cancelled start ends the mark it kept" {
     try launched.wait(15_000);
     const session_id = try fixture.waitForOnlyRecordedSession(15_000);
     defer alloc.free(session_id);
-    const store = &fixture.runtime.backend.?.store;
+    const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
     try std.testing.expect(store.is_starting(session_id));
 
     try std.testing.expect(fixture.runtime.cancel(correlation_id));
@@ -2118,7 +2131,8 @@ test "start in flight: a start result the executor cannot copy ends the mark it 
     try launched.wait(15_000);
     const session_id = try fixture.waitForOnlyRecordedSession(15_000);
     defer alloc.free(session_id);
-    try std.testing.expect(!fixture.runtime.backend.?.store.is_starting(session_id));
+    const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
+    try std.testing.expect(!store.is_starting(session_id));
 }
 
 test "zsh terminal commands keep words that start with = literal" {
@@ -3031,6 +3045,45 @@ test "a launcher is collected as soon as its terminal ends with nothing left in 
     try std.testing.expect(!process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire)));
     try std.testing.expectEqual(@as(usize, 0), LauncherWatch.kept.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
+}
+
+/// Runs the exit close on a thread of its own, so a test can bound its wait.
+const ExitCloseRun = struct {
+    var done: std.Io.Event = .unset;
+
+    fn run(runtime: *Runtime) void {
+        runtime.closeOwnedTerminals();
+        done.set(io_mod.getIo());
+    }
+};
+
+test "closing owned terminals for exit finishes and collects the launcher once when its command ends as the close begins" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    LauncherWatch.arm();
+    defer LauncherWatch.disarm();
+    var go: GoSignal = undefined;
+    try go.init(fixture.home);
+    defer go.deinit();
+    // The command ends by itself once the close has recorded its tree, so the
+    // launcher ends, and its control thread collects it, while the close runs.
+    const session_id = try fixture.start("read -r _ < ./" ++ GoSignal.name ++ "; exit 0");
+    defer alloc.free(session_id);
+    ExitGate.arm(&go, null, null, session_id);
+    defer ExitGate.disarm();
+
+    ExitCloseRun.done = .unset;
+    const thread = try std.Thread.spawn(.{}, ExitCloseRun.run, .{&fixture.runtime});
+    LauncherWatch.waitFor(&ExitCloseRun.done, 15_000) catch @panic("the exit close did not finish within 15 s");
+    thread.join();
+    if (ExitGate.failure) |err| return err;
+    fixture.runtime.joinExitDrainForTest(15_000);
+    try std.testing.expect(fixture.runtime.backend_drained);
+    try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
+    try std.testing.expect(!process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire)));
 }
 
 test "closing a terminal collects the launcher that was kept for its session" {
