@@ -4643,11 +4643,20 @@ pub fn hasSecretKeyPart(word: []const u8) bool {
 /// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
 /// time asks this after each byte.
 pub fn endsWithSecretKeyPart(text: []const u8) bool {
+    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
     inline for (secret_key_words) |part| {
         if (std.ascii.endsWithIgnoreCase(text, part)) return true;
     }
     return false;
 }
+
+/// The bytes, in lower case, that end a name or part of the key rule, so a
+/// byte-at-a-time scan compares only after one of them.
+const secret_key_word_last_bytes: [256]bool = blk: {
+    var last_bytes: [256]bool = @splat(false);
+    for (secret_key_words) |word| last_bytes[std.ascii.toLower(word[word.len - 1])] = true;
+    break :blk last_bytes;
+};
 
 /// The longest name or part, with its separators, of the key rule.
 pub const secret_key_word_max_bytes: usize = blk: {
