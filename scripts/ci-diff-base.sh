@@ -33,7 +33,7 @@ if ! base="$(jq -er '.merge_group.base_sha | strings | select(test("\\A[0-9a-f]{
   echo "error: the merge_group event has no base_sha" >&2
   exit 1
 fi
-git fetch --quiet --no-tags --depth=1 origin "$base" >&2
+fetch_git . fetch --quiet --no-tags --depth=1 origin "$base" >&2
 if ! clean_git . rev-parse --verify --quiet "$base^{commit}"; then
   echo "error: cannot read the merge queue base $base" >&2
   exit 1

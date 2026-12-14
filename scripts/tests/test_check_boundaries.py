@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_text
-from scripts.tests.git_env import PlainGitModule
+from scripts.tests.git_env import PlainGitModule, run_git
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
@@ -129,7 +129,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    run_git(cwd, *args)
 
 
 # Chains far past any limit the facts could keep, with the name that counts last.
@@ -4331,6 +4331,22 @@ class RepositoryExcludeTests(unittest.TestCase):
         (repo.path / ".git" / "info").mkdir(parents=True, exist_ok=True)
         (repo.path / ".git" / "info" / "exclude").write_text("hidden.zig\n")
         self.assertEqual(["src/probe/hidden.zig"], check_boundaries.Tree(repo.path).files(check_boundaries.pathspec("src/probe")))
+
+
+class TestGitHelperTests(unittest.TestCase):
+    """The tests' own git stages every file a case writes, whatever the
+    developer's config holds (#6334's review: a personal ignore file kept a
+    fixture out of `git add`)."""
+
+    def test_a_file_a_personal_ignore_names_is_staged(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/x.zig": ""})
+        config = repo.path.parent / "config"
+        (config / "git").mkdir(parents=True)
+        (config / "git" / "ignore").write_text("x.zig\n")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            git(repo.path, "add", "-A")
+        self.assertEqual("src/probe/x.zig", run_git(repo.path, "ls-files", "--cached", "--", "src/probe").strip())
 
 
 if __name__ == "__main__":

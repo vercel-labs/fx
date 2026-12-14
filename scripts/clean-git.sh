@@ -8,19 +8,42 @@
 # repository, and GIT_LITERAL_PATHSPECS makes it read `:(exclude)...` as part
 # of a file name. System, global, and personal config and ignore files can
 # change what it lists too.
+#
+# Each variable is dropped with `export -n` in a subshell, which also drops
+# one the shell marked readonly, and starts no other process.
 
-# clean_git ROOT ARGS... runs git with ARGS on the repository at ROOT, in a
-# subshell with no GIT_* variable, no system or global config, no personal
-# excludes or attributes file, and git's messages in English. It returns
-# git's status.
+# clean_git ROOT ARGS... runs git with ARGS on the repository at ROOT with no
+# GIT_* variable, no system or global config, no personal excludes or
+# attributes file, and git's messages in English. It returns git's status,
+# or 1 without running git when the shell will not let it set those (a
+# readonly GIT_CONFIG_GLOBAL, for one).
 clean_git() {
-  local root=$1
+  local root=$1 name
+  shift
+  (
+    # Every variable whose name starts with GIT_, listed by bash itself.
+    for name in "${!GIT_@}"; do
+      export -n "$name"
+    done
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C || exit 1
+    exec git -C "$root" -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null "$@"
+  )
+}
+
+# fetch_git ROOT ARGS... runs a git command that reaches a remote, such as
+# fetch, on the repository at ROOT. It keeps the shell's environment and
+# config, since a fetch can need their credentials (GIT_ASKPASS,
+# GIT_SSH_COMMAND, or a credential helper in the global config), and drops
+# only the variables that point git at another repository, git's own list
+# (`git rev-parse --local-env-vars`), so it fetches into the repository that
+# clean_git reads.
+fetch_git() {
+  local root=$1 name
   shift
   (
     while IFS= read -r name; do
-      unset -- "$name"
-    done < <(compgen -e | grep '^GIT_' || true)
-    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C
-    exec git -C "$root" -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null "$@"
+      export -n "$name"
+    done < <(git rev-parse --local-env-vars)
+    exec git -C "$root" "$@"
   )
 }

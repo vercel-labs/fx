@@ -30,7 +30,7 @@ repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
 
 base="$("$(dirname -- "$0")/ci-diff-base.sh")"
 # The checkout holds only a commit or two; fetch the history the walk reads.
-git fetch --quiet --no-tags --depth="$max_commits" origin "$base"
+fetch_git . fetch --quiet --no-tags --depth="$max_commits" origin "$base"
 commits="$(clean_git . log --first-parent --max-count="$max_commits" --format=%H "$base")"
 
 for commit in $commits; do

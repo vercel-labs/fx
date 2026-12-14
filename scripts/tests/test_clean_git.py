@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import json
 import os
 import pathlib
 import re
@@ -16,7 +17,7 @@ import unittest
 from unittest import mock
 
 from scripts import check_unused_imports, green_main, zig_platform_code
-from scripts.clean_git import command_name, git_command
+from scripts.clean_git import clean_git_environment, command_name, git_command
 from scripts.pgso import repository_copy
 from scripts.tests.git_env import run_git
 
@@ -134,32 +135,33 @@ class GitDoorTests(unittest.TestCase):
         self.assertEqual("gh api", command_name(["gh", "api", "x"]))
 
 
-# The shell twin of DOOR, and git in command position in a shell line: at
-# its start, after a separator or an opening, or after a word that runs the
-# next one.
+# The shell twin of DOOR. Git runs in a shell line where a command starts:
+# at the line's start, after a separator or an opening, after a word that
+# runs the next one (with its options), or after variable assignments; as
+# git, \\git, "git", or a path to it.
 SHELL_DOOR = "scripts/clean-git.sh"
-SHELL_GIT = re.compile(r"(?:^|[;&|({!`]|\$\(|\b(?:then|do|else|if|elif|while|until|exec|command|time|xargs|env)\s)\s*git(?=\s|$)")
-# The bare git commands a shell script may run, by script and command. Each
-# fetches from origin, which can need the developer's or the runner's
-# credentials: GIT_ASKPASS, GIT_SSH_COMMAND, or a credential helper in the
-# global config, which the clean environment drops.
-SHELL_ALLOWED = {
-    ("scripts/ci-diff-base.sh", "git fetch"),
-    ("scripts/sdk-package-size-base.sh", "git fetch"),
+RUNNER = r"(?:then|do|else|if|elif|while|until|exec|command|eval|nohup|time(?:\s+-p)?|nice(?:\s+-n\s*\S+)?|sudo(?:\s+-u\s+\S+|\s+-\S+)*|xargs(?:\s+-\S+)*|env(?:\s+-u\s+\S+|\s+-\S+|\s+\w+=\S*)*|(?:ba)?sh\s+-c)"
+ASSIGNMENTS = r"(?:\w+=(?:'[^']*'|\"[^\"]*\"|\S*)\s+)*"
+SHELL_GIT = re.compile(rf"(?:^|[;&|({{!`]|\$\(|\b{RUNNER}\s)\s*{ASSIGNMENTS}[\"']?\\?(?:[^\s\"';&|()]*/)?git[\"']?(?=\s|$)")
+# The scripts that may fetch with fetch_git, which keeps the shell's
+# environment and config, and how many times: a fetch from origin can need
+# the developer's or the runner's credentials, GIT_ASKPASS, GIT_SSH_COMMAND,
+# or a credential helper in the global config, which clean_git drops.
+FETCH_ALLOWED = {
+    "scripts/ci-diff-base.sh": 1,
+    "scripts/sdk-package-size-base.sh": 1,
 }
+FETCH_GIT = re.compile(r"(?:^|[\s;&|(!{])fetch_git\s+\S+\s+(\S+)")
+
+
+def shell_code(text: str) -> list[str]:
+    """The lines of a shell script without their comments."""
+    return ["" if line.lstrip().startswith("#") else re.sub(r"\s#.*$", "", line) for line in text.split("\n")]
 
 
 def shell_sites(name: str, text: str) -> list[str]:
-    """Each line of the shell script `name` that runs git on its own, and
-    the command, unless SHELL_ALLOWED names it."""
-    found = []
-    for number, line in enumerate(text.split("\n"), 1):
-        code = "" if line.lstrip().startswith("#") else re.sub(r"\s#.*$", "", line)
-        for match in SHELL_GIT.finditer(code):
-            command = " ".join(code[match.end() - 3 :].split()[:2])
-            if (name, command) not in SHELL_ALLOWED:
-                found.append(f"{name}:{number}: {command}")
-    return found
+    """Each line of the shell script `name` that runs git on its own."""
+    return [f"{name}:{number}" for number, code in enumerate(shell_code(text), 1) for _match in SHELL_GIT.finditer(code)]
 
 
 class ShellGitDoorTests(unittest.TestCase):
@@ -173,32 +175,38 @@ class ShellGitDoorTests(unittest.TestCase):
         found = [site for name in names for site in shell_sites(name, (ROOT / name).read_text(encoding="utf-8", errors="surrogateescape"))]
         self.assertEqual([], found)
 
-    def test_each_allowed_command_is_still_there(self) -> None:
-        # An allowed command that a script no longer runs would let a new
-        # bare call of the same words pass unseen.
-        for name, command in sorted(SHELL_ALLOWED):
-            with self.subTest(name):
-                text = (ROOT / name).read_text(encoding="utf-8")
-                self.assertTrue(any(SHELL_GIT.search(line) and command in line for line in text.split("\n")))
+    def test_only_the_allowed_scripts_fetch_with_the_shell_s_environment(self) -> None:
+        fetches = {}
+        for name in self.shell_scripts():
+            for code in shell_code((ROOT / name).read_text(encoding="utf-8", errors="surrogateescape")):
+                for match in FETCH_GIT.finditer(code):
+                    with self.subTest(name):
+                        self.assertEqual("fetch", match.group(1))
+                    fetches[name] = fetches.get(name, 0) + 1
+        self.assertEqual(FETCH_ALLOWED, fetches)
 
-    def test_a_script_that_runs_clean_git_sources_it(self) -> None:
+    def test_a_script_that_runs_git_sources_the_helper(self) -> None:
         for name in self.shell_scripts():
             text = (ROOT / name).read_text(encoding="utf-8", errors="surrogateescape")
-            if re.search(r"(?:^|[\s;&|(!{])clean_git\s", text):
+            if re.search(r"(?:^|[\s;&|(!{])(?:clean|fetch)_git\s", text):
                 with self.subTest(name):
                     self.assertRegex(text, r'\nsource "\$\{[a-z_]+%/\*\}/clean-git\.sh"\n')
 
-    def test_the_shell_guard_reads_git_in_command_position(self) -> None:
-        for line in ('git status', 'x="$(git rev-parse HEAD)"', 'if ! git diff a b; then', '{ git show a; git show b; }', 'printf x | git hash-object --stdin', 'command git log', 'exec git log', 'y=`git log`'):
+    def test_the_shell_guard_reads_git_where_a_command_starts(self) -> None:
+        runs = (
+            "git status", 'x="$(git rev-parse HEAD)"', "if ! git diff a b; then", "printf x | git hash-object --stdin",
+            "command git log", "exec git log", "y=`git log`", '"git" status', "\\git status", "/usr/bin/git status",
+            "env -i git status", "env -u GIT_DIR git status", "FOO=1 git status", "GIT_TERMINAL_PROMPT=0 git fetch x",
+            "nice git status", "nohup git status", "sudo git status", "time -p git log", "xargs -0 git rm",
+            'eval "git status"', "bash -c 'git status'",
+        )
+        for line in runs:
             with self.subTest(line):
-                self.assertNotEqual([], shell_sites("x.sh", line))
-        self.assertEqual(["x.sh:1: git show", "x.sh:1: git show"], shell_sites("x.sh", '{ git show a; git show b; }'))
-        for line in ("printf 'error: git diff failed'", "# git status", "clean_git . status", "gitk", "echo digit", "x=git-thing"):
+                self.assertEqual(["x.sh:1"], shell_sites("x.sh", line))
+        self.assertEqual(["x.sh:1", "x.sh:1"], shell_sites("x.sh", "{ git show a; git show b; }"))
+        for line in ("printf 'error: git diff failed'", "# git status", "clean_git . status", "fetch_git . fetch origin", "gitk", "echo digit", "x=git-thing", "cd /tmp/git"):
             with self.subTest(line):
                 self.assertEqual([], shell_sites("x.sh", line))
-        self.assertEqual([], shell_sites("scripts/ci-diff-base.sh", 'git fetch --quiet origin "$base"'))
-        self.assertEqual(["scripts/ci-diff-base.sh:1: git log"], shell_sites("scripts/ci-diff-base.sh", 'git log "$base"'))
-        self.assertEqual(["scripts/other.sh:1: git fetch"], shell_sites("scripts/other.sh", 'git fetch origin'))
 
 
 class CleanGitScriptTests(unittest.TestCase):
@@ -254,6 +262,31 @@ class CleanGitScriptTests(unittest.TestCase):
         # check read its own patterns and failed a clean tree.
         result = self.public_surface({"scripts/a.txt": "", "notes.txt": "clean\n"}, GIT_LITERAL_PATHSPECS="1")
         self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_merge_queue_base_is_fetched_into_the_repository_read_with_git_dir_set(self) -> None:
+        # The fetch keeps the shell's environment for credentials, but not
+        # GIT_DIR: it fetched into another repository while the next read
+        # used this one (#6347's test review).
+        base = repository(self.temp / "origin", {"a.txt": "base"})
+        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{self.temp / 'origin'}", str(self.temp / "checkout")], check=True, env=clean_git_environment())
+        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        run_git(self.temp / "origin", "commit", "-q", "--allow-empty", "-m", "queued", **identity)
+        repository(self.temp / "other", {"a.txt": "other"})
+        event = self.temp / "event.json"
+        event.write_text(json.dumps({"merge_group": {"base_sha": base}}))
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "ci-diff-base.sh")], cwd=self.temp / "checkout", capture_output=True, text=True,
+            env={**os.environ, "GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": str(event), "GIT_DIR": str(self.temp / "other" / ".git")},
+        )
+        self.assertEqual((0, base), (result.returncode, result.stdout.strip()), result.stderr)
+
+    def test_clean_git_drops_a_readonly_git_variable(self) -> None:
+        mine = self.temp / "mine"
+        repository(mine, {"a.txt": "mine"})
+        repository(self.temp / "other", {"a.txt": "other"})
+        script = f'source "{ROOT / "scripts" / "clean-git.sh"}"; declare -rx GIT_DIR="{self.temp / "other" / ".git"}"; clean_git . rev-parse --absolute-git-dir'
+        result = subprocess.run(["bash", "-c", script], cwd=mine, capture_output=True, text=True)
+        self.assertEqual((0, str((mine / ".git").resolve())), (result.returncode, result.stdout.strip()), result.stderr)
 
     def test_the_platform_check_reads_its_own_repository_with_git_dir_set(self) -> None:
         mine = repository(self.temp / "mine", {"a.txt": "mine"})
