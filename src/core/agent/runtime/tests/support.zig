@@ -6,6 +6,7 @@ const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
+const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
@@ -560,6 +561,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
+    /// Who billed each recorded reply, its strings owned, or null for usage
+    /// tied to no request.
+    recorded_sources: std.ArrayList(?session_usage.Source) = .empty,
     validation_mcp_runtime_generation: ?u64 = null,
     validation_mcp_tool_name: ?[]const u8 = null,
     execute_mutex: std.Io.Mutex = .init,
@@ -921,12 +925,60 @@ pub const FakeAgentRuntimeDeps = struct {
     exit_closes_queue_before_delivery: bool = false,
     exit_count: worker_runtime.ExitQueueCount = .{},
     exit_queue_left: ?usize = null,
+    /// A steer the person types into `steering_worker` once, admitted the way
+    /// the terminal admits a prompt typed while a turn runs.
+    worker_steer: ?WorkerSteer = null,
+    /// The `.model` steering takes so far, which `WorkerSteer.after_model_take` counts.
+    model_takes: usize = 0,
     /// A host whose main loop holds mail for the turn in a hand-off until it
     /// posts it: what the fake does when an empty reply asks it to wait. Null
     /// leaves the hook unset, as in a host with no hand-off.
     handoff_wait: ?HandoffWait = null,
     handoff_wait_calls: usize = 0,
     handoff_wait_bound_ms: i64 = 0,
+
+    pub const WorkerSteer = struct {
+        text: []const u8,
+        at: union(enum) {
+            /// Right after the turn's nth `.model` take of steering found none.
+            after_model_take: usize,
+            /// When the request waits to be sent again.
+            retry_wait,
+        },
+        admitted: bool = false,
+        /// Whether its admission asked the turn to stop at once.
+        cut_short: bool = false,
+        /// Whether the worker read the turn as working on a step's tools as it came.
+        in_tools_phase: bool = false,
+    };
+
+    fn admitWorkerSteer(self: *FakeAgentRuntimeDeps) !void {
+        const steer = &self.worker_steer.?;
+        const worker = self.steering_worker.?;
+        steer.admitted = true;
+        steer.in_tools_phase = worker.tool_phase_step_id != null;
+        const prompt_text = try self.alloc.dupe(u8, steer.text);
+        errdefer self.alloc.free(prompt_text);
+        const model = try self.alloc.dupe(u8, "provider/model");
+        errdefer self.alloc.free(model);
+        const api_key = try self.alloc.dupe(u8, "key");
+        errdefer self.alloc.free(api_key);
+        const history = try self.alloc.alloc(types.HistoryTurn, 0);
+        errdefer self.alloc.free(history);
+        const grants = try self.alloc.alloc(types.PermissionGrant, 0);
+        errdefer self.alloc.free(grants);
+        try worker.admitInteractivePrompt(self.alloc, .{
+            .author = .user,
+            .prompt = prompt_text,
+            .images = &.{},
+            .model = model,
+            .api_key = api_key,
+            .permission_mode = .auto,
+            .history = history,
+            .grants = grants,
+        });
+        steer.cut_short = worker.isCancelRequested();
+    }
 
     pub const HandoffWait = struct {
         /// Mail the main loop posts to `steering_worker` while the turn waits.
@@ -941,6 +993,11 @@ pub const FakeAgentRuntimeDeps = struct {
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
         self.recorded_usages.deinit(self.alloc);
+        for (self.recorded_sources.items) |recorded| if (recorded) |source| {
+            self.alloc.free(source.provider);
+            if (source.request_id) |id| self.alloc.free(id);
+        };
+        self.recorded_sources.deinit(self.alloc);
         freeStringList(self.alloc, &self.capture_log);
         freeStringList(self.alloc, &self.log);
         freeStringList(self.alloc, &self.texts);
@@ -1336,6 +1393,11 @@ pub const FakeAgentRuntimeDeps = struct {
     ) !worker_runtime.SteeringBoundaryResult {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const result = try self.steering_worker.?.takeSteeringBoundary(self.alloc, turn_id, kind);
+        if (kind == .model) self.model_takes += 1;
+        if (self.worker_steer) |steer| if (!steer.admitted and result == .none) switch (steer.at) {
+            .after_model_take => |nth| if (kind == .model and self.model_takes == nth) try self.admitWorkerSteer(),
+            .retry_wait => {},
+        };
         return switch (result) {
             .continue_turn => |owned| blk: {
                 defer worker_runtime.freeSteeringMessages(self.alloc, owned);
@@ -2112,9 +2174,15 @@ pub const FakeAgentRuntimeDeps = struct {
         self.inner_usages.append(self.alloc, usage) catch return;
     }
 
-    fn recordUsage(ctx: *anyopaque, usage: types.Usage) anyerror!void {
+    fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply) anyerror!void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
-        try self.recorded_usages.append(self.alloc, usage);
+        try self.recorded_usages.append(self.alloc, reply.usage);
+        const source = reply.source orelse return self.recorded_sources.append(self.alloc, null);
+        const provider = try self.alloc.dupe(u8, source.provider);
+        errdefer self.alloc.free(provider);
+        const request_id: ?[]const u8 = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null;
+        errdefer if (request_id) |id| self.alloc.free(id);
+        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
@@ -2359,6 +2427,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         // Presses Esc while the request waits after the matching attempt.
         if (status.kind == .waiting) {
+            if (self.worker_steer) |steer| if (!steer.admitted and steer.at == .retry_wait) try self.admitWorkerSteer();
             if (self.cancel_on_auto_retry_status) |flag| {
                 if (self.cancel_on_auto_retry_attempt == null or
                     self.cancel_on_auto_retry_attempt.? == status.attempt)

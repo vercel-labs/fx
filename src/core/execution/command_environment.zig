@@ -249,35 +249,46 @@ pub fn formatApprovalCommand(
     };
 }
 
+/// The environment line an approval command starts with, as
+/// `formatApprovalCommand` wrote it, and where that line ends.
+const ApprovalEnvironmentLine = struct {
+    environment: union(enum) {
+        legacy,
+        workspace_clean,
+        clean: []const u8,
+        user: []const u8,
+    },
+    line_end: usize,
+};
+
+fn approvalEnvironmentLine(approval_command: []const u8) ?ApprovalEnvironmentLine {
+    const line_end = std.mem.findScalar(u8, approval_command, '\n') orelse return null;
+    const line = approval_command[0..line_end];
+    if (std.mem.eql(u8, line, approval_legacy_line)) return .{ .environment = .legacy, .line_end = line_end };
+    if (std.mem.eql(u8, line, approval_workspace_clean_line)) return .{ .environment = .workspace_clean, .line_end = line_end };
+    if (std.mem.cutPrefix(u8, line, approval_clean_prefix)) |shell| return .{ .environment = .{ .clean = shell }, .line_end = line_end };
+    if (std.mem.cutPrefix(u8, line, approval_user_prefix)) |shell| return .{ .environment = .{ .user = shell }, .line_end = line_end };
+    return null;
+}
+
 /// Whether `approval_command` starts with an environment line, which
 /// `writeApprovalDisplay` shows in words above the command itself.
 pub fn hasApprovalEnvironmentLine(approval_command: []const u8) bool {
-    const line_end = std.mem.findScalar(u8, approval_command, '\n') orelse return false;
-    const line = approval_command[0..line_end];
-    return std.mem.eql(u8, line, approval_legacy_line) or
-        std.mem.eql(u8, line, approval_workspace_clean_line) or
-        std.mem.startsWith(u8, line, approval_clean_prefix) or
-        std.mem.startsWith(u8, line, approval_user_prefix);
+    return approvalEnvironmentLine(approval_command) != null;
 }
 
 /// Writes `approval_command` as a person reads it: its environment line in
 /// words, such as "# runs in your shell (/bin/bash)", then the command. Text
 /// without such a line is written as it is.
 pub fn writeApprovalDisplay(writer: *std.Io.Writer, approval_command: []const u8) std.Io.Writer.Error!void {
-    const line_end = std.mem.findScalar(u8, approval_command, '\n') orelse return writer.writeAll(approval_command);
-    const line = approval_command[0..line_end];
-    if (std.mem.eql(u8, line, approval_legacy_line)) {
-        try writer.writeAll("# runs in the default shell");
-    } else if (std.mem.eql(u8, line, approval_workspace_clean_line)) {
-        try writer.writeAll("# runs in a clean shell at the workspace root");
-    } else if (std.mem.cutPrefix(u8, line, approval_clean_prefix)) |shell| {
-        try writer.print("# runs in a clean shell ({s})", .{shell});
-    } else if (std.mem.cutPrefix(u8, line, approval_user_prefix)) |shell| {
-        try writer.print("# runs in your shell ({s})", .{shell});
-    } else {
-        return writer.writeAll(approval_command);
+    const line = approvalEnvironmentLine(approval_command) orelse return writer.writeAll(approval_command);
+    switch (line.environment) {
+        .legacy => try writer.writeAll("# runs in the default shell"),
+        .workspace_clean => try writer.writeAll("# runs in a clean shell at the workspace root"),
+        .clean => |shell| try writer.print("# runs in a clean shell ({s})", .{shell}),
+        .user => |shell| try writer.print("# runs in your shell ({s})", .{shell}),
     }
-    try writer.writeAll(approval_command[line_end..]);
+    try writer.writeAll(approval_command[line.line_end..]);
 }
 
 pub const Host = enum {
@@ -431,10 +442,13 @@ test "an approval's command text keeps its bytes, which grants and hashes read, 
         defer shown.deinit();
         try writeApprovalDisplay(&shown.writer, canonical);
         try std.testing.expectEqualStrings(case.shown, shown.written());
+        try std.testing.expect(hasApprovalEnvironmentLine(canonical));
     }
     // A command with no environment line shows as it is.
     var plain: std.Io.Writer.Allocating = .init(alloc);
     defer plain.deinit();
     try writeApprovalDisplay(&plain.writer, "# shell.run is a comment\ntouch x");
     try std.testing.expectEqualStrings("# shell.run is a comment\ntouch x", plain.written());
+    try std.testing.expect(!hasApprovalEnvironmentLine("# shell.run is a comment\ntouch x"));
+    try std.testing.expect(!hasApprovalEnvironmentLine("# shell.run profile=user shell=/bin/bash"));
 }
