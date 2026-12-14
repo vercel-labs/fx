@@ -21,7 +21,6 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import {
-  composerContains,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   isComposerLine,
@@ -45,24 +44,50 @@ const tmuxTest = test.skipIf(!HAS_TMUX);
 /** The composer's row: the last row that starts like one, below the sent prompts'. */
 const composerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
-/** Resolves once `path`, which grows as fx writes, holds `text`. The test's own timeout bounds the wait. */
-function fileHolds(path: string, text: string): Promise<void> {
-  const holds = () => readFileSync(path, "latin1").includes(text);
-  return new Promise((resolve) => {
+/**
+ * Resolves once `path`, which grows as fx writes, holds `text` at or after
+ * `fromByte`. Fails after `timeoutMs` with the end of the file and the OSC
+ * 7501 reports in it.
+ */
+function fileHolds(path: string, text: string, fromByte = 0, timeoutMs = TIMEOUT): Promise<void> {
+  const read = () => readFileSync(path, "latin1");
+  const holds = () => read().slice(fromByte).includes(text);
+  return new Promise((resolve, reject) => {
     let open = true;
+    const close = () => {
+      if (!open) return false;
+      open = false;
+      clearInterval(poll);
+      clearTimeout(deadline);
+      watcher.close();
+      return true;
+    };
+    const stop = () => {
+      if (close()) resolve();
+    };
     const watcher = watch(path, () => {
       if (open && holds()) stop();
     });
-    const stop = () => {
-      open = false;
-      watcher.close();
-      resolve();
-    };
+    const poll = setInterval(() => {
+      if (open && holds()) stop();
+    }, 25);
+    const deadline = setTimeout(() => {
+      if (close()) reject(new Error(fileHoldsTimeout(read(), text, fromByte, timeoutMs)));
+    }, timeoutMs);
     cleanups.push(() => {
-      if (open) watcher.close();
+      close();
     });
     if (holds()) stop();
   });
+}
+/** Why `fileHolds` gave up: what it waited for, the OSC 7501 reports in the file, and the file's end. */
+function fileHoldsTimeout(content: string, text: string, fromByte: number, timeoutMs: number): string {
+  const reports = [...content.matchAll(/\x1b\]7501;([^\x1b\x07]*)/g)].map((match) => `${match.index}:${match[1]}`);
+  return [
+    `${JSON.stringify(text)} not after byte ${fromByte} within ${timeoutMs} ms; the file has ${content.length} bytes`,
+    `OSC 7501 reports (byte:report): ${reports.join(" ") || "none"}`,
+    `last 2000 bytes: ${JSON.stringify(content.slice(-2000))}`,
+  ].join("\n");
 }
 /** The full transcript's footer, which shows only while it covers the screen. */
 const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
@@ -1441,7 +1466,7 @@ async function switchToGatewayAndSendAgain(run: Awaited<ReturnType<typeof startA
   await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
   await session.sendKeys("Enter");
   await session.waitForText("Switched to", TIMEOUT);
-  await session.waitForPane((value) => composerContains(value, ALLOWANCE_PROMPT), TIMEOUT);
+  await session.waitForPane((value) => composerRow(value).includes(ALLOWANCE_PROMPT), TIMEOUT);
   await session.sendKeys("Enter");
   await session.waitForText("GATEWAY_AFTER_ALLOWANCE", TIMEOUT);
 
@@ -2398,6 +2423,7 @@ tmuxTest(
       height: 34,
     });
     cleanups.push(() => session.kill());
+    session.startPaneOutputCapture(outputPath);
 
     await session.waitForComposer(TIMEOUT);
     await session.sendText("TRANSCRIPT_CODE_TASK start worker");
@@ -2427,10 +2453,13 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes(FULL_TRANSCRIPT_FOOTER), TIMEOUT);
 
     // The turn ends while the transcript shows. fx reports the settled
-    // state (OSC 7501) in the step that ends the turn on screen.
-    session.startPaneOutputCapture(outputPath);
+    // state (OSC 7501) in the step that ends the turn on screen. Wait until
+    // the pipe-pane capture reflects the alternate-screen enter so earlier
+    // turns' OSC 7501 bytes stay strictly before `beforeReportDone`.
+    await fileHolds(outputPath, "\x1b[?1049h");
+    const beforeReportDone = readFileSync(outputPath, "latin1").length;
     releaseReportTurn();
-    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\");
+    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\", beforeReportDone);
     await session.waitForText("TRANSCRIPT_CODE_REPORT_DONE", TIMEOUT);
     expect(await session.capturePane()).toContain(FULL_TRANSCRIPT_FOOTER);
 

@@ -74,6 +74,10 @@ pub const ControlFile = enum {
     /// fx's `settings.json`: a change needs the person only when it changes a
     /// trust or authority key.
     settings,
+    /// fx cannot check an agent folder or its profile files, so it cannot
+    /// tell which file a profile's symlink leads to: until it can, every
+    /// change needs the person.
+    agents_unchecked,
 };
 
 /// Owns the policy-neutral canonical target and filesystem identity proof for
