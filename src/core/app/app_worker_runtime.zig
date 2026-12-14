@@ -7570,6 +7570,30 @@ test "a cancel notice that a new cancel drops keeps the slot until its line's re
     agent.worker.finishProcessing();
 }
 
+test "a new cancel notice takes the slot while the earlier one's release waits for another agent's screen (D108)" {
+    // #6343's gate: an inbox answer's cancel on main can come while a
+    // subagent is on the screen. With the list full, the earlier notice's
+    // release waits for main's screen, and the slot, which holds one
+    // notice, goes to the person's latest cancel.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const slot_line = try fillCancelNotices(&app);
+    const slots = agent.closing_cancel_notices.items.len;
+    try std.testing.expect(agent.worker.beginDirectProcessing(slots + 2));
+    const line = try app.shell.writeTurnCancelling(app.alloc, &app.metrics, .ask);
+
+    app.screen_owner = &app.other_agent;
+    try takeCancelNoticeOnScreen(&app, agent, .{ .turn = agents.NoticeTurn.of(slots + 2).?, .shown_on = .line, .line = line });
+    try std.testing.expectEqual(line, agent.cancel_notice.?.line);
+    // The release changed no line of the screen it waited for.
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+    try std.testing.expectEqual(slots, agent.closing_cancel_notices.len);
+    app.screen_owner = null;
+    agent.worker.finishProcessing();
+}
+
 test "a cancel notice that a later turn's begin finds with the list full keeps the slot until its line's release succeeds (D108)" {
     // #6290's deep review: `finishCancelNotice` emptied the slot before the
     // release, as the settle did before #6290.
