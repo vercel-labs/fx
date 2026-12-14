@@ -28,6 +28,7 @@ const terminal_managed_observer = @import("../terminal/managed_observer.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
+const control_files = @import("../control_files/control_files.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -572,6 +573,7 @@ fn decodeFileMutationInput(
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
+        .control_files_state => try alloc.dupe(u8, "fx keeps its record of your control files itself, and no tool changes it"),
         .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
@@ -665,6 +667,8 @@ fn preflightPreparedFileMutation(
     var input_owned = true;
     defer if (input_owned) input.deinit(arena);
     var targets = prepared.takeTargets();
+    // A control file takes a person's answer in every mode, full access too, and no saved approval stands in.
+    const control_file = targets.control_file;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -690,7 +694,7 @@ fn preflightPreparedFileMutation(
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
     // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
-    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks;
+    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or control_file;
     const read_requires_prompt =
         request.permission_mode != .yolo and
         try fileMutationEqualityDisclosureRequiresPrompt(
@@ -708,6 +712,7 @@ fn preflightPreparedFileMutation(
         // A failed edit here returns before any prompt or review, so it may
         // quote the file only when reading it needs neither.
         .edit_failure_detail = if (read_requires_prompt) .plain else .file_lines,
+        .control_file = control_file,
     };
     const state_may_decide = if (request.session_permission_state) |state|
         state.rules.items.len > 0
@@ -752,8 +757,8 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval.
-                if (!request.hook_asks) {
+                // A hook that asks for a person does not accept a saved approval, and a control file does not.
+                if (!request.hook_asks and !control_file) {
                     input_owned = false;
                     policy_targets_owned = false;
                     return .{ .allowed = authorization };
@@ -763,7 +768,7 @@ fn preflightPreparedFileMutation(
         };
     }
     // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
-    const prompt_required = request.hook_asks or if (file_mutation_contract.preparedMutationIsNoop(
+    const prompt_required = request.hook_asks or control_file or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
         equality_prompt_required
@@ -1359,6 +1364,7 @@ fn unavailableReviewExplanation(
 ) ![]const u8 {
     const ask = "Allow or reject this action yourself.";
     const last = if (log) |value| value.last() else null;
+    const gateway_reason: []const u8 = if (last) |*attempt| attempt.gateway_reason.text() else "";
     var cause_buf: [64]u8 = undefined;
     const cause: []const u8 = if (last) |attempt|
         if (attempt.http_status != 0)
@@ -1374,7 +1380,12 @@ fn unavailableReviewExplanation(
             "Safety review unavailable: no answer after {d} tries ({s}). {s}",
             .{ if (log) |value| value.sends() else 1, cause, ask },
         ),
-        .transport_permanent, .transport_call_failed => arena.print(
+        // The prompt shows this on one row and cuts what does not fit, so the
+        // reason comes first.
+        .transport_permanent, .transport_call_failed => if (gateway_reason.len > 0) arena.print(
+            "Safety review unavailable: {s}. {s}",
+            .{ gateway_reason, ask },
+        ) else arena.print(
             "Safety review unavailable: the reviewer refused the request ({s}). {s}",
             .{ cause, ask },
         ),
@@ -1541,6 +1552,7 @@ fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewReq
         attempt.elapsed_ms,
         attempt.error_name,
         attempt.http_status,
+        attempt.gateway_reason.text(),
     );
     return out;
 }
@@ -1741,6 +1753,16 @@ fn resolveFileMutationPreflightAdmission(
             .execution_authority = .{ .file_mutation = authorization },
         } },
         .permission_required, .prompt => |authorization| blk: {
+            // Only a person changes a control file: no hook, bypass, or review answers for them, and where no
+            // person answers the change does not run.
+            if (authorization.control_file) {
+                const person_answers = if (input.permission_prompter) |prompter| prompter.person_answers else false;
+                if (person_answers) break :blk .{ .prompt = .{ .authorization = authorization } };
+                break :blk .{ .resolved = .{ .tool_failure = try control_files.noPersonRefusal(
+                    arena,
+                    authorization.policy_targets.canonical_target_path,
+                ) } };
+            }
             // A hook that asks for a person takes the prompt, not the automatic bypass or review.
             if (hookPermissionOf(input) == .ask) break :blk .{ .prompt = .{
                 .authorization = authorization,
@@ -2833,8 +2855,12 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
-            // A user's PermissionRequest hook answers in place of a person when it can.
-            if (permissionRequestVerdictOf(input, arena, call, request_view.label)) |verdict| {
+            // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
+            const hook_verdict = if (authorization.control_file)
+                null
+            else
+                permissionRequestVerdictOf(input, arena, call, request_view.label);
+            if (hook_verdict) |verdict| {
                 const hooked: command_admission.PermissionOutcome = switch (verdict) {
                     .allow => allow: {
                         // Like a person's Allow once, the hook's allow records only the exact targets.
@@ -4260,6 +4286,9 @@ test "the shared permission-target failure text refuses a duplicate Vision path 
     try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
 }
 
+/// A read tool's target is the guard's record or a held copy (`permissions.resolveFileToolPath`).
+const control_files_state_read_failure = "fx keeps its record of your control files itself, and no tool reads or changes it";
+
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
@@ -4271,6 +4300,7 @@ pub fn permissionTargetResolutionFailureMessageTexts(
     // permission check resolves them to the same file.
     if (err == error.DuplicateVisionPath) return .{ .model = try arena.dupe(u8, duplicate_vision_path_failure) };
     if (isInvalidToolArgumentsError(err)) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
+    if (err == error.ControlFilesState) return .{ .model = try arena.dupe(u8, control_files_state_read_failure) };
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
         error.NotDir => "Path is not a directory",
@@ -7234,6 +7264,23 @@ test "an unavailable review asks a person who can answer, and says why" {
     const caution = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, caution.denial_reason.?);
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
+
+test "a refused review tells the person AI Gateway's reason, not only the status" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var log: permission_auto_classifier.AttemptLog = .{};
+    log.items[0] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 402, .gateway_reason = .init("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)") };
+    log.len = 1;
+    const text = try unavailableReviewExplanation(arena_state.allocator(), .transport_permanent, &log);
+    try std.testing.expectEqualStrings(
+        "Safety review unavailable: User budget exceeded. (HTTP 402 · quota_for_entity_exceeded). Allow or reject this action yourself.",
+        text,
+    );
+    // A refusal without a reason still names its status.
+    log.items[0].gateway_reason = .{};
+    const bare = try unavailableReviewExplanation(arena_state.allocator(), .transport_permanent, &log);
+    try std.testing.expectEqualStrings("Safety review unavailable: the reviewer refused the request (HTTP 402). Allow or reject this action yourself.", bare);
 }
 
 test "an unavailable review of a file change asks a person who can answer, and says why" {

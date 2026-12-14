@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const frame_layout = @import("frame_layout.zig");
+const frame_recolor = @import("frame_recolor.zig");
 const frame_retention = @import("frame_retention.zig");
 const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
@@ -39,6 +40,14 @@ pub const TranscriptBodyDisposition = frame_retention.TranscriptBodyDisposition;
 
 pub const FramePresentation = frame_surface.FramePresentation;
 
+/// A frame shown in another theme than the one its rows were drawn in, as
+/// while the `/theme` list previews a theme: the cells take `recolor`'s
+/// colors and the terminal takes the theme's own text color and background.
+pub const ScreenTheme = struct {
+    recolor: *const frame_recolor.Recolor,
+    colors: terminal_diff.ScreenColors,
+};
+
 pub const BuildFrameOptions = struct {
     plan: paint_plan.PaintPlan,
     committed_layout: ?frame_layout.CommittedLayoutSnapshot = null,
@@ -59,6 +68,7 @@ pub const BuildFrameOptions = struct {
     transcript_tail_painter: ?SurfacePainter = null,
     footer_painter: ?SurfacePainter = null,
     activity_painter: ?SurfacePainter = null,
+    screen_theme: ?ScreenTheme = null,
     /// `terminal_diff.FrameCommitInput.keep_terminal_background`.
     keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
@@ -124,6 +134,7 @@ pub fn buildAndFlushFrame(
     defer surface.deinit();
 
     try paintFrameSurface(&surface, &movement, &options);
+    if (options.screen_theme) |screen| surface.recolorFxOwnedPresentation(screen.recolor, retainedArea(options.transcript_body));
     if (shell.frame_presentation == .neutral) surface.neutralizeFxOwnedPresentation();
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
@@ -143,6 +154,7 @@ pub fn buildAndFlushFrame(
         .keep_terminal_background = options.keep_terminal_background,
         .sink = shell.frameSink(),
         .metrics = metrics,
+        .screen_colors = if (options.screen_theme) |screen| screen.colors else null,
     });
     if (options.trace_counters) |counters| counters.frame_commits += 1;
 
@@ -150,6 +162,13 @@ pub fn buildAndFlushFrame(
     observeCommittedFrame(alloc, &surface, &plan, result, &options);
     try record_retry_invalidation(shell, result);
     return result;
+}
+
+fn retainedArea(transcript_body: TranscriptBodyDisposition) ?frame_layout.FrameRect {
+    return switch (transcript_body) {
+        .paint => null,
+        .retain => |retained| retained.source_area,
+    };
 }
 
 /// The first row the clear before the frame's scroll erases, or 0 for no

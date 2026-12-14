@@ -75,6 +75,8 @@ pub const Files = struct {
 };
 
 /// Where one trace line goes. A line names the step and the outcome only (U12).
+/// `line` may be called from more than one thread at once, as a stop's kill
+/// and the run it stops are (`exec.sendKill`), so a sink takes its own lock.
 pub const Trace = struct {
     context: ?*anyopaque,
     line: *const fn (context: ?*anyopaque, text: []const u8) void,
@@ -359,13 +361,19 @@ const FakeFiles = struct {
 };
 
 /// A trace sink that keeps every line, for tests that check what was written.
+/// Its writers may run on more than one thread (`Trace`); a test reads
+/// `captured` once they have ended.
 pub const CaptureTrace = struct {
     buffer: [2048]u8 = undefined,
     len: usize = 0,
     overflow: bool = false,
+    mutex: std.Io.Mutex = .init,
 
     fn record(context: ?*anyopaque, text: []const u8) void {
         const self: *CaptureTrace = @ptrCast(@alignCast(context.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.len + text.len + 1 > self.buffer.len) {
             self.overflow = true;
             return;

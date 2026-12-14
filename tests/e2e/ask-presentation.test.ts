@@ -36,7 +36,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { withoutCallDetails } from "./ask-tool-calls";
+import { expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
 
 const TIMEOUT = 30_000;
@@ -3930,7 +3930,8 @@ describe("fx ask web_fetch URLs", () => {
       const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
       for (const call of calls) {
         const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
-        expect(start?.target, call.id).toBe(call.shown);
+        // The target is free text, so a URL that names a secret word, such as `token=`, is cut.
+        expectShownFreeText(start?.target, call.shown, call.id);
         const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
         expect(end, call.id).toBeDefined();
         if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(call.shown);
@@ -4525,6 +4526,37 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(LEFT.exec(ask.pty.output())?.[1]).toBe("");
     expect(ask.trace()).toContain(`[ask] late probe answers: delivery dropped bytes=${Buffer.byteLength(delivery)} reason=not only owed replies`);
     expect(ask.trace()).not.toContain("late probe answers read at=");
+  }, TIMEOUT * 3);
+
+  test("a cursor answer behind a late background reply and a long device attributes reply still reaches the probe, so no answer stays owed and keys reach the shell", async () => {
+    const ask = await startOnTestTerminal({ replyOnly: true });
+    expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    // 25 and 39 bytes: together they filled the probe's old 64-byte buffer,
+    // so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
+    expect(background.length + attributes.length).toBe(64);
+    ask.pty.write(`${background}${attributes}\x1b[1;1R`);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    ask.pty.write("zq");
+    ask.release();
+    expect(await ask.pty.waitForOutput((output) => LEFT.test(output), TIMEOUT)).toBe(true);
+    expect(LEFT.exec(ask.pty.output())?.[1]).toBe("7a71");
+    expect(ask.trace()).not.toContain("late probe answers owed");
+  }, TIMEOUT * 3);
+
+  test("however many keys come while the probe waits, its cursor answer behind them still reaches it, and later keys reach the shell", async () => {
+    const ask = await startOnTestTerminal({ replyOnly: true });
+    expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    // More bytes than the probe ever held in a fixed buffer: it keeps only
+    // the escape it reads now (vercel-labs/fx#5870 review F2).
+    ask.pty.write(`${"x".repeat(1024)}\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c\x1b[1;1R`);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    ask.pty.write("zq");
+    ask.release();
+    expect(await ask.pty.waitForOutput((output) => LEFT.test(output), TIMEOUT)).toBe(true);
+    expect(LEFT.exec(ask.pty.output())?.[1]).toBe("7a71");
+    expect(ask.trace()).not.toContain("late probe answers owed");
   }, TIMEOUT * 3);
 
   test("a y pasted while the approval prompt waits does not approve by itself, and a typed y does", async () => {

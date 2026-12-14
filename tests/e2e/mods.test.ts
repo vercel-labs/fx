@@ -8,7 +8,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { acceptedLineCounts, onlySessionId } from "./saved-sessions";
 import { bearer, fxLoginPath, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
@@ -1684,6 +1684,25 @@ async function openTui(f: Fixture): Promise<TmuxSession> {
   return TmuxSession.create({ cwd: f.workspace, env: f.env, width: 120, height: 40 });
 }
 
+/** The guard's question about a change to the mod links that another process made while no turn ran (`src/core/control_files/guard.zig`). */
+const MODS_QUESTION = "Keep the change to ~/.fx/mods?";
+/** The guard's notice for a change to the mod links that only turns mods off: used at once, never asked. */
+const MODS_NARROWED = "~/.fx/mods changed outside this session. It only takes access away, so fx uses it now.";
+
+/**
+ * A control-file change that another process made while no turn ran is the person's, so the next turn start asks
+ * about it. Waits for `question` or the turn's `reply`, so a missing question fails at once and says what it saw,
+ * checks that each mod in `held` was held until the answer, and keeps the change.
+ */
+async function keepOutsideChange(session: TmuxSession, question: string, reply: string, held: string[] = []): Promise<void> {
+  const pane = await waitForPane(session, p => p.includes(question) || p.includes(reply));
+  expect(pane).toContain(question);
+  expect(pane).toContain("1. Keep this change");
+  expect(pane).toContain("2. Put back");
+  for (const name of held) expect(pane).toContain(`fx did not load the mod ${name} yet: its files changed outside this session.`);
+  await session.sendLiteralText("1");
+}
+
 /** Polls the pane until `check` holds or the deadline passes; returns the last pane. */
 async function waitForPane(session: TmuxSession, check: (pane: string) => boolean, timeoutMs = TIMEOUT_MS): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -1823,18 +1842,23 @@ describe("mods change a running fx", () => {
       const folder = makeModFolder(f, "live", { name: "live", version: "1.0.0", description: "Live" }, { "skills/live-check/SKILL.md": skillMd("live-check", "Live check") });
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
 
-      // The turn's submit asks for a skill refresh; the list follows the new catalog.
+      // The add came from another process between turns, so the turn start asks about it and holds the mod until
+      // the person keeps it. The turn's submit asks for a skill refresh; the list follows the new catalog.
       await session.sendText("first");
-      await session.waitForText("live reply 1", TIMEOUT_MS);
-      await session.waitForComposer(TIMEOUT_MS);
+      await keepOutsideChange(session, MODS_QUESTION, "live reply 1", ["live"]);
+      await session.waitForReplyAndTurnEnd("live reply 1", TIMEOUT_MS);
       await session.sendText("/skills list");
       expect(await waitForPane(session, p => p.includes("live-check"))).toContain("mod live");
       await closeMenu(session);
 
+      // Turning a mod off only takes access away: the next turn uses it at once, without a question.
       expect((await fxMod(f, ["off", "live"])).code).toBe(0);
       await session.sendText("second");
-      await session.waitForText("live reply 2", TIMEOUT_MS);
-      await session.waitForComposer(TIMEOUT_MS);
+      await session.waitForReplyAndTurnEnd("live reply 2", TIMEOUT_MS);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain(MODS_NARROWED);
+      // At most the first turn's question, kept in the transcript: the turn off is never asked.
+      expect(scrollback.split(MODS_QUESTION).length).toBeLessThanOrEqual(2);
       await session.sendText("/skills list");
       // "Workspace" is a filter label of the menu, so the menu has drawn before the list is checked.
       const pane = await waitForPane(session, p => p.includes("Workspace"));
@@ -1873,9 +1897,10 @@ describe("mods change a running fx", () => {
       // The running TUI still pins v1, so the store keeps both version folders.
       expect(storeVersions(f, "pin-check")).toHaveLength(2);
 
+      // The update came from another process between turns: the next turn start holds the mod and asks about it.
       await session.sendText("second");
-      await session.waitForText("pin reply 2", TIMEOUT_MS);
-      await session.waitForComposer(TIMEOUT_MS);
+      await keepOutsideChange(session, MODS_QUESTION, "pin reply 2", ["pin-check"]);
+      await session.waitForReplyAndTurnEnd("pin reply 2", TIMEOUT_MS);
       await session.sendText("/skills list");
       const shown = await waitForPane(session, p => p.includes("pin-v2"));
       expect(shown).toContain("pin-v2");
@@ -1920,13 +1945,21 @@ describe("mods change a running fx", () => {
 
       session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
       await session.waitForComposer(TIMEOUT_MS);
-      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
 
+      // The links came back from another process between turns, so the next turn start holds the mods and asks.
+      // That turn's refresh ran while they were held and pinned none; keeping them lets the next refresh pin them.
+      await session.sendText("keep the mods");
+      await keepOutsideChange(session, MODS_QUESTION, "locked reply 1", mods.map((_, i) => `locked-${i + 1}`));
+      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+
+      // Only this prompt's trace lines count.
+      const traceStart = readFileSync(tracePath, "utf8").length;
       const first = f.requests.length;
       await sendInOneRead(session, "first under locked pins");
-      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
-      const trace = readFileSync(tracePath, "utf8");
+      await session.waitForReplyAndTurnEnd("locked reply 2", TIMEOUT_MS);
+      const trace = readFileSync(tracePath, "utf8").slice(traceStart);
       const at = (event: string) => Number(trace.split("\n").find(line => line.includes(`event=${event} turn_id=`))?.split(" ")[0]);
       const waited = at("pending_prompt_queued") - at("pending_prompt_adopted");
       expect(waited).toBeGreaterThanOrEqual(5000);
@@ -1941,7 +1974,7 @@ describe("mods change a running fx", () => {
       await closeMenu(session);
       const second = f.requests.length;
       await session.sendText("second after the locks");
-      await session.waitForReplyAndTurnEnd("locked reply 2", TIMEOUT_MS);
+      await session.waitForReplyAndTurnEnd("locked reply 3", TIMEOUT_MS);
       expect(sentSince(f, second)).toContain("late-skill");
     } finally {
       locks?.release();
@@ -1950,8 +1983,24 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  // The prompt `launchWithHeldSkillRefresh` sends to keep the relinked mods, and the reply its turn gets.
+  const KEEP_PROMPT = "keep the relinked mods";
+  const KEPT_REPLY = "kept the relinked mods";
+
+  // `respond`, but the keep turn of `launchWithHeldSkillRefresh` gets KEPT_REPLY, so the test's own replies count
+  // only its own prompts.
+  function answerKeepTurn(respond: (body: any) => Response | Promise<Response>): (body: any) => Response | Promise<Response> {
+    return body => {
+      const users = (Array.isArray(body.messages) ? body.messages : []).filter((m: any) => m.role === "user");
+      return JSON.stringify(users.at(-1) ?? "").includes(KEEP_PROMPT) ? completion(body.model, KEPT_REPLY) : respond(body);
+    };
+  }
+
   // The same hold as the test above: a prompt sent now waits about 5 s for its
-  // skill refresh, in the adopted phase. Returns once the composer shows.
+  // skill refresh, in the adopted phase. The links come back from another process
+  // while fx runs, so a first turn asks about them and keeps them; the next
+  // refresh pins them under the held locks. Returns once that turn ended.
+  // The fixture answers through `answerKeepTurn`.
   async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
     for (let i = 1; i <= 4; i++) {
@@ -1968,8 +2017,11 @@ describe("mods change a running fx", () => {
       for (const mod of mods) rmSync(mod.link);
       session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, ...options.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
       await session.waitForComposer(TIMEOUT_MS);
-      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
+      await session.sendText(KEEP_PROMPT);
+      await keepOutsideChange(session, MODS_QUESTION, KEPT_REPLY, mods.map((_, i) => `locked-${i + 1}`));
+      await session.waitForReplyAndTurnEnd(KEPT_REPLY, TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
     } catch (err) {
       locks.release();
       if (session) await session.kill();
@@ -1992,16 +2044,19 @@ describe("mods change a running fx", () => {
     await session.sendLiteral(`${prompt}\r`);
   }
 
+  // Sends `prompt` and waits until fx adopts it: one more adoption than before, as the keep turn adopted its own.
   async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
+    const adoptions = () => readFileSync(tracePath, "utf8").split("event=pending_prompt_adopted turn_id=").length - 1;
+    const before = adoptions();
     await sendInOneRead(session, prompt);
-    expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
+    expect(await waitForCondition(() => adoptions() > before, TIMEOUT_MS)).toBe(true);
   }
 
   test.skipIf(!tmuxAvailable())("/trace runs while a prompt waits for a skill refresh that mod pin locks hold back", async () => {
     // A local command typed while the prompt waits runs at once
     // (`src/core/session/submission_state.zig` pendingEnter).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2032,7 +2087,7 @@ describe("mods change a running fx", () => {
     // The worker does not have the waiting prompt yet, so no session log
     // keeps it, and /new drops it with a notice (RULES.md R3.8).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2062,10 +2117,10 @@ describe("mods change a running fx", () => {
     // wait_grace_ms); no model runs yet, so it never says Thinking.
     let release: () => void = () => {};
     const held_reply = new Promise<void>(resolve => { release = resolve; });
-    const f = fixture(async body => {
+    const f = fixture(answerKeepTurn(async body => {
       await held_reply;
       return completion(body.model, "locked reply 1");
-    });
+    }));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2188,7 +2243,7 @@ describe("mods change a running fx", () => {
   test.skipIf(!tmuxAvailable())("Esc while a turn says Working clears the row at once, and nothing says Working or Thinking until the turn ends", async () => {
     // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
-    const f = fixture(body => completion(body.model, "never sent"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "never sent")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2217,7 +2272,7 @@ describe("mods change a running fx", () => {
   test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
     // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
     // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).
-    const f = fixture(body => completion(body.model, "locked reply"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2246,7 +2301,7 @@ describe("mods change a running fx", () => {
     test.skipIf(!tmuxAvailable())(`a ${signal} that cuts the exit before it is done still says the prompt that had not started was not sent`, async () => {
       // The exit holds while it gives the terminal back, before its waits, and the signal cuts it there. A SIGINT
       // is what a third Ctrl+C sends once the terminal is back. The cut's last words count the waiting prompt (R3.8).
-      const f = fixture(body => completion(body.model, "locked reply"));
+      const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
       const tracePath = join(f.home, "fx-trace.log");
       const heldPath = join(f.home, "shutdown.held");
       const releasePath = join(f.home, "shutdown.release");
@@ -2291,7 +2346,7 @@ describe("mods change a running fx", () => {
     // (`src/core/session/submission_state.zig` pendingEnter), and the worker
     // gets it after the first (`tests/tla/submit_gate/SubmitGate.tla` InOrder).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2330,7 +2385,8 @@ describe("mods change a running fx", () => {
     // configured connection's credential does not say which connection it is for, so that prompt waits for its
     // screen (`src/core/app/app_auth_runtime.zig` credentialCheckHolds).
     const f = fixture();
-    const gateway = startFakeGateway([fakeGatewayFinalText("gateway reply")]);
+    // The launch's keep turn gets KEPT_REPLY; the test's own prompt gets the gateway's reply.
+    const gateway = startDynamicFakeGateway(body => fakeGatewayFinalText(body.includes(KEEP_PROMPT) && !body.includes("first on the first instance") ? KEPT_REPLY : "gateway reply"));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2347,11 +2403,12 @@ describe("mods change a running fx", () => {
         },
       });
       const session = held.session;
+      const sentBefore = gateway.requestCount();
       await sendAndWaitForAdoption(session, tracePath, "first on the first instance");
       await session.sendText("/launch");
       await waitForPane(session, p => p.includes("fx 2/2"));
       await session.waitForComposer(TIMEOUT_MS);
-      expect(gateway.requestCount()).toBe(0);
+      expect(gateway.requestCount()).toBe(sentBefore);
 
       held.locks.release();
       expect(await waitForCondition(() => gateway.requests.some(request => request.body.includes("first on the first instance")), TIMEOUT_MS)).toBe(true);
@@ -2369,19 +2426,21 @@ describe("mods change a running fx", () => {
     // The prompt passed its credential check for the configured connection `local` and waits on screen for its
     // skill refresh. A source choice for AI Gateway now would replace that credential under it, so it waits, as a
     // provider switch does (`src/core/app/app_auth_runtime.zig` rejectCredentialChangeForWaitingPrompt). The prompt
-    // then goes to its own connection and never fails for want of that credential (R4.8).
-    const f = fixture();
+    // then goes to its own connection and never fails for want of that credential (R4.8). The launch's keep turn gets
+    // KEPT_REPLY, so the helper can keep the relinked mods first.
+    const f = fixture(answerKeepTurn(body => completion(body.model, "local reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      const chatsBefore = f.requests.filter(request => request.path === "/v1/chat/completions").length;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
       expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
       await session.sendText("/provider vercel api-key env");
       const refused = "Credential switching is unavailable until active and queued work finishes.";
       expect(await waitForPane(session, p => p.includes(refused) || p.includes("Switched credential to"))).toContain(refused);
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatsBefore);
 
       held.locks.release();
       const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
@@ -2429,7 +2488,8 @@ describe("mods change a running fx", () => {
     // /provider google plan signs in to Google, and with one saved it chooses that plan. Either would change the
     // credential under the prompt, so each waits (`src/core/app/app_auth_runtime.zig` beginGoogleSignInForProviderPicker,
     // `src/core/app/provider_picker_runtime.zig` commitGooglePlanSource), and the prompt then reaches its own connection (R4.8).
-    const f = fixture();
+    // The launch's keep turn gets KEPT_REPLY, so the helper can keep the relinked mods first.
+    const f = fixture(answerKeepTurn(body => completion(body.model, "local reply")));
     Object.assign(f.settings, { experimental: { mods: true, google: true } });
     f.save();
     const tracePath = join(f.home, "fx-trace.log");
@@ -2450,6 +2510,7 @@ describe("mods change a running fx", () => {
         },
       });
       const session = held.session;
+      const chatsBefore = f.requests.filter(request => request.path === "/v1/chat/completions").length;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
       expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
 
@@ -2464,7 +2525,7 @@ describe("mods change a running fx", () => {
       await session.sendText("/provider google plan");
       const refused = await waitForPane(session, p => p.includes(choiceWaits) || signInOpened(p));
       expect(refused).toContain(choiceWaits);
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatsBefore);
 
       held.locks.release();
       const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
@@ -2487,7 +2548,7 @@ describe("mods change a running fx", () => {
     // /provider vercel oauth signs in to Vercel, which would change the credential under the prompt, so it waits
     // (`src/core/app/app_auth_runtime.zig` refuseCredentialChange). Once Ctrl+C withdrew the prompt, nothing holds
     // the credential, and the same command opens the sign-in (R4.8).
-    const f = fixture();
+    const f = fixture(answerKeepTurn(body => completion(body.model, "local reply")));
     const tracePath = join(f.home, "fx-trace.log");
     // A device-flow issuer whose code is never approved, so an opened sign-in waits for authorization.
     const deviceRequests: string[] = [];
@@ -2517,6 +2578,8 @@ describe("mods change a running fx", () => {
         env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}` },
       });
       const session = held.session;
+      // The keep turn of `launchWithHeldSkillRefresh` went out; no request after it may.
+      const chatBefore = f.requests.filter(request => request.path === "/v1/chat/completions").length;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
       expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
 
@@ -2525,7 +2588,7 @@ describe("mods change a running fx", () => {
       expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
       expect(signInOpened(await session.capturePane())).toBe(false);
       expect(deviceRequests).toHaveLength(0);
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatBefore);
 
       // Ctrl+C withdraws the waiting prompt, so nothing holds the credential now: the sign-in opens.
       await session.sendKeys("C-c");
@@ -2535,7 +2598,7 @@ describe("mods change a running fx", () => {
       expect(await waitForCondition(() => deviceRequests.length > 0, TIMEOUT_MS)).toBe(true);
       await session.sendKeys("Escape");
       expect(await waitForPane(session, p => !signInOpened(p))).not.toContain("Sign in with Vercel");
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatBefore);
       expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
     } finally {
       held?.locks.release();
@@ -2566,7 +2629,8 @@ describe("mods change a running fx", () => {
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
-    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply after the refused sign-out")]);
+    // The first reply is the keep turn's (`launchWithHeldSkillRefresh`).
+    const gateway = startFakeGateway([fakeGatewayFinalText(KEPT_REPLY), fakeGatewayFinalText("vercel reply after the refused sign-out")]);
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
@@ -2601,7 +2665,8 @@ describe("mods change a running fx", () => {
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
-    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply before the sign-out")]);
+    // The first reply is the keep turn's (`launchWithHeldSkillRefresh`).
+    const gateway = startFakeGateway([fakeGatewayFinalText(KEPT_REPLY), fakeGatewayFinalText("vercel reply before the sign-out")]);
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
@@ -2632,7 +2697,7 @@ describe("mods change a running fx", () => {
   test.skipIf(!tmuxAvailable())("a Vercel sign-in refused while a prompt waits for a skill refresh says in /trace why it waited, with no token", async () => {
     // The refusal writes one sign-in trace line with its reason (`src/core/app/app_auth_runtime.zig`
     // noteSignInRefused), which /trace keeps after the prompt went out.
-    const f = fixture(body => completion(body.model, "configured reply after the refused sign-in"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "configured reply after the refused sign-in")));
     const tracePath = join(f.home, "fx-trace.log");
     const reports = join(f.home, "tmp");
     mkdirSync(reports, { recursive: true });
@@ -2670,7 +2735,7 @@ describe("mods change a running fx", () => {
     // The first held prompt takes the cancelled one's place, with its
     // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2702,7 +2767,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("/quit counts another instance's prompts that had not started in the exit line", async () => {
     // Every agent's prompts that no worker had are counted, not only the first instance's (RULES.md R3.8).
-    const f = fixture(body => completion(body.model, "locked reply"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2730,7 +2795,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("/close on an instance whose prompts wait for a skill refresh says on the instance left that they were not sent", async () => {
     // The worker never had them, so no session keeps them (RULES.md R3.8).
-    const f = fixture(body => completion(body.model, "locked reply"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2776,7 +2841,57 @@ describe("mods change a running fx", () => {
     JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
   const MCP_RELOADING = "loading the changed config…";
   const MCP_RELOAD_SKIPPED = "The MCP config is still loading, so this prompt uses the servers fx had.";
-  const reloadsApplied = (tracePath: string) => (readFileSync(tracePath, "utf8").match(/MCP config reload applied outcome=\w+/g) ?? []);
+  /** The trace from byte `from` on: what the test's own steps did, after the launch's. */
+  const traceSince = (tracePath: string, from: number) => readFileSync(tracePath, "utf8").slice(from);
+  const reloadsApplied = (tracePath: string, from = 0) => (traceSince(tracePath, from).match(/MCP config reload applied outcome=\w+/g) ?? []);
+  const RELOAD_LOADED = "MCP config reload applied outcome=loaded";
+  const RELOAD_CANCELLED = "MCP config reload applied outcome=cancelled";
+
+  /**
+   * Waits until every MCP reload that started has applied. The launch's "keep" turn starts one that waits about 8 s
+   * on the locked pins; the test's own steps start after it, so each reload the test counts is its own.
+   */
+  async function waitForReloadsSettled(tracePath: string): Promise<number> {
+    const counts = () => {
+      const trace = readFileSync(tracePath, "utf8");
+      return { started: trace.split("MCP config reload started").length - 1, applied: trace.split("MCP config reload applied outcome=").length - 1 };
+    };
+    expect(await waitForCondition(() => counts().started > 0 && counts().started === counts().applied, TIMEOUT_MS)).toBe(true);
+    return readFileSync(tracePath, "utf8").length;
+  }
+
+  /** The guard's question about a change to `~/.fx/mcp.json` that the test made while no turn ran. */
+  const MCP_QUESTION = "Keep the change to the file ~/.fx/mcp.json?";
+
+  // The prompt of a turn that only runs the guard's check, and the reply its turn gets, with the turn's number.
+  const CHECK_PROMPT = "run the control-file check";
+  const CHECKED_REPLY = "ran the control-file check";
+
+  // `answerKeepTurn`, and the nth turn of `keepMcpChange` or `runCheckTurn` gets `CHECKED_REPLY n`, so the test's own
+  // replies count only its own prompts.
+  function answerGuardTurns(respond: (body: any) => Response | Promise<Response>): (body: any) => Response | Promise<Response> {
+    let checks = 0;
+    return answerKeepTurn(body => {
+      const users = (Array.isArray(body.messages) ? body.messages : []).filter((m: any) => m.role === "user");
+      return JSON.stringify(users.at(-1) ?? "").includes(CHECK_PROMPT) ? completion(body.model, `${CHECKED_REPLY} ${++checks}`) : respond(body);
+    });
+  }
+
+  /** Turn `n` of its own, so the guard's check at its start plans a change the test made to a control file. */
+  async function runCheckTurn(session: TmuxSession, n: number): Promise<void> {
+    await session.sendText(CHECK_PROMPT);
+    await session.waitForReplyAndTurnEnd(`${CHECKED_REPLY} ${n}`, TIMEOUT_MS);
+  }
+
+  /**
+   * The test's write to `~/.fx/mcp.json` is the person's, and no agent process runs, so it is held until the next
+   * turn start asks about it: check turn `n` asks, and the test keeps the change. The keep starts the reload.
+   */
+  async function keepMcpChange(session: TmuxSession, n: number): Promise<void> {
+    await session.sendText(CHECK_PROMPT);
+    await keepOutsideChange(session, MCP_QUESTION, `${CHECKED_REPLY} ${n}`);
+    await session.waitForReplyAndTurnEnd(`${CHECKED_REPLY} ${n}`, TIMEOUT_MS);
+  }
 
   /** Types `text` and presses Enter, then types `zq`; returns how long the keys after Enter took to show in the composer. */
   async function msUntilTypingShows(session: TmuxSession, text: string): Promise<number> {
@@ -2793,14 +2908,14 @@ describe("mods change a running fx", () => {
     const prompt = "prompt under locked pins";
     let releaseFirst: (() => void) | null = null;
     let replies = 0;
-    const f = fixture(body => {
+    const f = fixture(answerGuardTurns(body => {
       const text = `mcp reload reply ${++replies}`;
       // The prompt's reply waits until the test lets it go, so its turn runs while the reload reads the config.
       if (releaseFirst === null && JSON.stringify(body.messages).includes(prompt)) {
         return new Promise<Response>(resolve => { releaseFirst = () => resolve(completion(body.model, text)); });
       }
       return completion(body.model, text);
-    });
+    }));
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2808,7 +2923,11 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      await waitForReloadsSettled(tracePath);
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      // The keep starts the reload of the changed config, which waits on the locked pins.
+      await keepMcpChange(session, 1);
+      const mark = readFileSync(tracePath, "utf8").length;
       const first = f.requests.length;
 
       // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
@@ -2817,9 +2936,10 @@ describe("mods change a running fx", () => {
       await session.sendKeys("BSpace");
 
       // The prompt waits, typing live; at the limit it goes with the servers fx had, and says so.
+      expect(await waitForCondition(() => traceSince(tracePath, mark).includes("event=pending_prompt_mcp_reload_skipped"), TIMEOUT_MS)).toBe(true);
       expect(await waitForPane(session, p => p.includes(MCP_RELOAD_SKIPPED), TIMEOUT_MS)).toContain(MCP_RELOAD_SKIPPED);
       expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
-      const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(readFileSync(tracePath, "utf8"));
+      const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(traceSince(tracePath, mark));
       expect(skipped).not.toBeNull();
       expect(Number(skipped![1])).toBeGreaterThanOrEqual(5000);
       expect(Number(skipped![1])).toBeLessThan(7500);
@@ -2828,19 +2948,19 @@ describe("mods change a running fx", () => {
 
       // The turn runs. Once the pins are free, the reload reads the config, and waits for the turn to end.
       held.locks.release();
-      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
-      expect(reloadsApplied(tracePath)).toEqual([]);
+      expect(await waitForCondition(() => traceSince(tracePath, mark).includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath, mark)).toEqual([]);
       releaseFirst!();
       await session.waitForReplyAndTurnEnd("mcp reload reply 1", TIMEOUT_MS);
 
-      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
-      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded"]);
+      expect(await waitForCondition(() => reloadsApplied(tracePath, mark).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath, mark)).toEqual([RELOAD_LOADED]);
       // The next prompt has the change, with no wait and no notice.
       const second = f.requests.length;
       await session.sendText("prompt after the reload");
       await session.waitForReplyAndTurnEnd("mcp reload reply 2", TIMEOUT_MS);
       expect(sentSince(f, second)).toContain("second-srv");
-      expect(readFileSync(tracePath, "utf8").match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
+      expect(traceSince(tracePath, mark).match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
       await session.sendText("/mcp");
       const menu = await waitForPane(session, p => p.includes("second-srv"));
       expect(menu).toContain("first-srv");
@@ -2855,7 +2975,7 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("/mcp opens at once while a changed config waits on mod pin locks, says it loads, then shows the change, and exit stops a waiting reload at once", async () => {
-    const f = fixture(body => completion(body.model, "unused"));
+    const f = fixture(answerGuardTurns(body => completion(body.model, "unused")));
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2863,7 +2983,11 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      await waitForReloadsSettled(tracePath);
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      // The keep starts the reload of the changed config, which waits on the locked pins.
+      await keepMcpChange(session, 1);
+      const mark = readFileSync(tracePath, "utf8").length;
 
       // Before, the menu opened only after the reload, about 8 s later.
       await session.sendLiteral("/mcp");
@@ -2882,6 +3006,7 @@ describe("mods change a running fx", () => {
 
       // A reload that still waits on the pins at exit is cancelled, and its pin wait ends at once.
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv", "third-srv"));
+      await keepMcpChange(session, 2);
       await session.sendText("/mcp");
       expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
       await closeMenu(session);
@@ -2889,9 +3014,11 @@ describe("mods change a running fx", () => {
       await session.sendText("/quit");
       expect(await waitForCondition(() => !session.isAlive(), 15_000)).toBe(true);
       expect(Date.now() - quit).toBeLessThan(3000);
-      const trace = readFileSync(tracePath, "utf8");
+      const trace = traceSince(tracePath, mark);
       expect(trace).toContain("event=mcp_reload_cancel");
-      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=cancelled"]);
+      // The first change loads; the second check turn's prompt reloads while the guard still holds the change, which
+      // reads nothing and keeps the servers; the reload the keep started is cancelled at exit.
+      expect(reloadsApplied(tracePath, mark)).toEqual([RELOAD_LOADED, RELOAD_LOADED, RELOAD_CANCELLED]);
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
@@ -2903,7 +3030,7 @@ describe("mods change a running fx", () => {
   // that wait is still in what the reload loads, so the stamp fx keeps must be of the profile it read: then the next
   // check sees the removal and loads it, and the removed server is not left callable.
   test.skipIf(!tmuxAvailable())("a profile server another session removes while a changed config waits on mod pin locks goes at the next check", async () => {
-    const f = fixture(body => completion(body.model, "unused"));
+    const f = fixture(answerGuardTurns(body => completion(body.model, "unused")));
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2911,7 +3038,11 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      await waitForReloadsSettled(tracePath);
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      // The keep starts the reload of the changed config, which waits on the locked pins.
+      await keepMcpChange(session, 1);
+      const mark = readFileSync(tracePath, "utf8").length;
       await session.sendText("/mcp");
       expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
       // Closed, so no check runs while the reload waits.
@@ -2919,13 +3050,17 @@ describe("mods change a running fx", () => {
       // `fx mcp remove first-srv` in another session, while the reload waits on the pins.
       writeFileSync(mcpPath, mcpServersJson("second-srv"));
       held.locks.release();
-      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(await waitForCondition(() => reloadsApplied(tracePath, mark).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath, mark)).toEqual([RELOAD_LOADED]);
 
+      // The removal only takes access away, so the guard's next check, at a turn's start, takes it at once, and the
+      // reload after it drops the server.
+      await runCheckTurn(session, 2);
       await session.sendText("/mcp");
       const menu = await waitForPane(session, p => p.includes("second-srv") && !p.includes("first-srv") && !p.includes(MCP_RELOADING), TIMEOUT_MS);
       expect(menu).toContain("second-srv");
       expect(menu).not.toContain("first-srv");
-      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=loaded"]);
+      expect(reloadsApplied(tracePath, mark).every(line => line === RELOAD_LOADED)).toBe(true);
       await closeMenu(session);
     } finally {
       held?.locks.release();
@@ -3401,7 +3536,7 @@ describe("mod MCP servers", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("updating a mod from another process restarts its server on the next prompt and collects the old version", async () => {
+  test.skipIf(!tmuxAvailable())("updating a mod from another process is asked at the next prompt, and once kept its server restarts for the prompt after and the old version is collected", async () => {
     let phase = 0;
     const f = fixture(body => {
       const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -3413,7 +3548,9 @@ describe("mod MCP servers", () => {
         const lastTool = messages.findLast((m: any) => m.role === "tool")?.content ?? "";
         return completion(body.model, `GOT1:${lastTool}`);
       }
-      if (toolCount === 2) return toolCompletion(body.model, "toolbox", { run: "mcp_modsrv_echo", arguments: { text: "go2" } }, "call_2");
+      // The turn that asks about the update only answers; the next one calls the server.
+      if (JSON.stringify(messages.findLast((m: any) => m.role === "user")?.content ?? "").includes("second turn")) return completion(body.model, "KEPT_TURN_DONE");
+      if (messages.at(-1)?.role !== "tool") return toolCompletion(body.model, "toolbox", { run: "mcp_modsrv_echo", arguments: { text: "go2" } }, "call_2");
       const lastTool = messages.findLast((m: any) => m.role === "tool")?.content ?? "";
       return completion(body.model, `GOT2:${lastTool}`);
     });
@@ -3438,9 +3575,9 @@ describe("mod MCP servers", () => {
       session = await openTui(f);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendText("first turn");
-      await session.waitForText("V1_MOD_SERVER", TIMEOUT_MS);
+      await session.waitForReplyAndTurnEnd("V1_MOD_SERVER", TIMEOUT_MS);
 
-      // Update mod alpha to v2 from outside the TUI.
+      // Update mod alpha to v2 from outside the TUI, after the turn ended: the person's change, asked at the next turn.
       writeFile(folder, "bin/server.mjs", modServerFile("V2_MOD_SERVER"));
       writeFile(folder, "mod.json", JSON.stringify({
         name: "alpha",
@@ -3451,8 +3588,13 @@ describe("mod MCP servers", () => {
       const v2Dir = realpathSync(join(modsDir(f), "alpha"));
       expect(v2Dir).not.toBe(v1Dir);
 
-      // Next prompt reloads the host, calls the v2 server, and collects v1 after v1's server exits.
+      // The next prompt asks about the update and the person keeps it: the terminal derives its MCP servers again on
+      // its next tick, so that turn runs on what it started with. The prompt after it calls the v2 server, and v1 is
+      // collected after v1's server exits.
       await session.sendText("second turn");
+      await keepOutsideChange(session, MODS_QUESTION, "KEPT_TURN_DONE", ["alpha"]);
+      await session.waitForReplyAndTurnEnd("KEPT_TURN_DONE", TIMEOUT_MS);
+      await session.sendText("third turn");
       await session.waitForText("V2_MOD_SERVER", TIMEOUT_MS);
 
       await waitForCondition(() => !existsSync(v1Dir), 10_000, 100);
@@ -4106,6 +4248,8 @@ describe("mod connections in fx models and fx provider", () => {
 
   test.skipIf(!tmuxAvailable())("/provider to a connection whose base_url changed on disk after startup names the change and keeps the provider", async () => {
     const f = fixture(() => completion("local-model", "unused"));
+    // The gateway answers the turn that keeps the change.
+    const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_TURN_DONE")]);
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -4113,10 +4257,27 @@ describe("mod connections in fx models and fx provider", () => {
       f.settings.provider = "gateway";
       f.save();
 
-      session = await openTui(f);
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: {
+          ...f.env,
+          AI_GATEWAY_API_KEY: "gateway-test-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+        width: 120,
+        height: 40,
+      });
       await session.waitForComposer(TIMEOUT_MS);
+      // The person moves the connection in settings.json between turns. `providers` is a guarded key, so fx keeps
+      // the connection it started with until the next turn start asks, and the person keeps the change.
       f.settings.providers.local.base_url = `${f.settings.providers.local.base_url}/moved`;
       f.save();
+      await session.sendText("hello before the switch");
+      await keepOutsideChange(session, "Keep the change to providers in ~/.fx/settings.json?", "GATEWAY_TURN_DONE");
+      await session.waitForReplyAndTurnEnd("GATEWAY_TURN_DONE", TIMEOUT_MS);
 
       await session.sendLiteral("/provider ");
       const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
@@ -4136,6 +4297,7 @@ describe("mod connections in fx models and fx provider", () => {
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
     } finally {
       if (session) await session.kill();
+      gateway.stop();
       f.close();
     }
   }, 60000);

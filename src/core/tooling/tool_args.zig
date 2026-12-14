@@ -121,13 +121,31 @@ pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
     return command;
 }
 
-/// Whether a shell call runs a command, as the shell reads its `action`: a
-/// call with no action is a run, and an action that is not the string "run",
-/// such as JSON null or a number, is refused before anything runs
-/// (src/tools/shell/shell.zig inferAction).
+/// Whether a shell call runs a command, as the shell reads it. An action that
+/// is not the string "run", such as JSON null or a number, is refused before
+/// anything runs. A call with no action is a run only when it names a command
+/// and its `session_id`, `chars`, and `force` ask for nothing: the shell
+/// places such a call by its fields (src/tools/shell/shell.zig inferAction),
+/// and refuses a command beside a session field, which could start a run or
+/// act on the session. Unlike inferAction, this rule does not refuse a field
+/// that no action takes. Borrows from `args`.
 pub fn shellActionIsRun(args: std.json.ObjectMap) bool {
-    const action = args.get("action") orelse return true;
-    return action == .string and std.mem.eql(u8, action.string, "run");
+    if (args.get("action")) |action| return action == .string and std.mem.eql(u8, action.string, "run");
+    if (nullablePlaceholderStringArg(args, "command") == null) return false;
+    for ([_][]const u8{ "session_id", "chars", "force" }) |key| {
+        if (shellFieldAsks(args, key)) return false;
+    }
+    return true;
+}
+
+/// Whether a shell field asks for something, as inferAction reads it: a
+/// field of any type does, unless it is absent, JSON null, a null placeholder
+/// such as "null", or empty (`isEmptyArgumentValue`).
+fn shellFieldAsks(args: std.json.ObjectMap, key: []const u8) bool {
+    const value = args.get(key) orelse return false;
+    if (value == .null) return false;
+    if (value == .string and isNullPlaceholderText(value.string)) return false;
+    return !isEmptyArgumentValue(value);
 }
 
 /// The input a shell `interact` call sends, as the shell reads it: none for
@@ -324,6 +342,23 @@ test "a shell call runs a command only with no action or the action run" {
         .{ .json = "{\"action\":\"stop\",\"command\":\"ls\"}", .runs = false },
         .{ .json = "{\"action\":null,\"command\":\"ls\"}", .runs = false },
         .{ .json = "{\"action\":7,\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":\"null\",\"command\":\"ls\"}", .runs = false },
+        // With no action, the shell places a call by its fields (inferAction):
+        // a command beside a session field could start a run or act on the
+        // session, so the shell refuses it, and nothing names no action.
+        .{ .json = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":true}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":\"y\"}", .runs = false },
+        // A session field of the wrong type still asks for something, so the shell refuses the call.
+        .{ .json = "{\"command\":\"ls\",\"session_id\":7}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":\"true\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":5}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"session_id\":\"\",\"chars\":\"\",\"force\":false}", .runs = true },
+        .{ .json = "{\"session_id\":\"shell-1\",\"chars\":\"y\\n\"}", .runs = false },
+        .{ .json = "{}", .runs = false },
+        .{ .json = "{\"command\":null}", .runs = false },
+        // Empty or null placeholder session fields ask for nothing.
+        .{ .json = "{\"command\":\"python3\",\"session_id\":null,\"chars\":\"null\",\"force\":false}", .runs = true },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.json});
         try std.testing.expectEqual(case.runs, shellActionIsRun(try parseToolArgsObject(arena, case.json)));

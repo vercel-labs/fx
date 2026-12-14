@@ -87,6 +87,10 @@ export class Acp {
   private waiters: Array<(line: string) => void> = [];
   private closed = false;
   private nextId = 1;
+  // A read that a pump left waiting, so the next reader takes its line.
+  private pending: Promise<any> | null = null;
+  // Answers that arrived while a pump waited for something else.
+  private readonly early = new Map<number, any>();
   stderr = "";
   permissionRequests = 0;
   readonly exited: Promise<number>;
@@ -152,32 +156,71 @@ export class Acp {
 
   /// Reads until request `id` is answered, answering fx's requests on the way.
   async finish(id: number, method: string): Promise<any> {
+    const early = this.early.get(id);
+    if (early) {
+      this.early.delete(id);
+      return early;
+    }
     while (true) {
-      const message = await this.readLine();
-      if ("method" in message && "id" in message) {
-        // Agent-to-client request. Permission requests are declined with the
-        // reject option fx offers, so an "ask" turn never runs the tool.
-        if (message.method === "session/request_permission") {
-          this.permissionRequests += 1;
-          const options: any[] = message.params?.options ?? [];
-          const reject = options.find((option) => String(option?.kind ?? "").startsWith("reject"));
-          this.log({ dir: "in-request", method: message.method, options: options.map((option) => option?.kind), chose: reject?.optionId ?? "cancelled" });
-          this.send({
-            jsonrpc: "2.0",
-            id: message.id,
-            result: { outcome: reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" } },
-          });
-        } else {
-          this.log({ dir: "in-request", method: message.method, answered: "error" });
-          this.send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
-        }
-        continue;
-      }
-      if (message.id === id) {
-        this.log({ dir: "in", id, method, error: message.error ?? null, result: message.result ?? null });
-        return message;
+      const message = await this.nextMessage();
+      if (this.take(message, id, method)) return message;
+    }
+  }
+
+  /// Answers fx's requests until `until` resolves or request `id` is
+  /// answered, which `answered` then reports. A guard question at a turn's
+  /// start comes before the model's tool call, so a caller that waits for
+  /// that call must keep answering.
+  async pump(id: number, method: string, until: Promise<void>): Promise<void> {
+    const stop = until.then(() => null);
+    while (true) {
+      const next = this.nextMessage(false);
+      const got = await Promise.race([next.then((message) => ({ message }), (error) => ({ error })), stop]);
+      if (got === null) return;
+      this.pending = null;
+      if ("error" in got) throw got.error;
+      if (this.take(got.message, id, method)) {
+        this.early.set(id, got.message);
+        return;
       }
     }
+  }
+
+  answered(id: number): boolean {
+    return this.early.has(id);
+  }
+
+  private nextMessage(consume = true): Promise<any> {
+    const next = this.pending ?? this.readLine();
+    this.pending = consume ? null : next;
+    return next;
+  }
+
+  /// Answers an agent-to-client request, and reports whether `message`
+  /// answers request `id`.
+  private take(message: any, id: number, method: string): boolean {
+    if ("method" in message && "id" in message) {
+      // Permission requests are declined with the reject option fx offers,
+      // so an "ask" turn never runs the tool.
+      if (message.method === "session/request_permission") {
+        this.permissionRequests += 1;
+        const options: any[] = message.params?.options ?? [];
+        const reject = options.find((option) => String(option?.kind ?? "").startsWith("reject"));
+        this.log({ dir: "in-request", method: message.method, options: options.map((option) => option?.kind), chose: reject?.optionId ?? "cancelled" });
+        this.send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { outcome: reject ? { outcome: "selected", optionId: reject.optionId } : { outcome: "cancelled" } },
+        });
+      } else {
+        this.log({ dir: "in-request", method: message.method, answered: "error" });
+        this.send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+      }
+      return false;
+    }
+    if (message.id !== id) return false;
+    this.log({ dir: "in", id, method, error: message.error ?? null, result: message.result ?? null });
+    return true;
   }
 
   async close(): Promise<{ exit: number; stderr: string }> {
@@ -266,7 +309,7 @@ export class Fixture {
       FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
       FX_TEST_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-      ...(this.traceLog ? { FX_TRACE_LOG: this.traceLog, FX_TRACE_SCOPES: "acp,permission,host_config" } : {}),
+      ...(this.traceLog ? { FX_TRACE_LOG: this.traceLog, FX_TRACE_SCOPES: "acp,permission,host_config,control_files" } : {}),
     }))) {
       if (value === undefined || STRIPPED_ENV.includes(key)) continue;
       env[key] = value;
@@ -327,8 +370,9 @@ export class Fixture {
     try {
       const promptId = acp.begin("session/prompt", { sessionId, prompt: [{ type: "text", text: "write the probe marker" }] });
       if (during) {
-        await asked;
-        await during(acp);
+        await acp.pump(promptId, "session/prompt", asked);
+        // A turn that ended before its tool call gets no change.
+        if (!acp.answered(promptId)) await during(acp);
         release();
       }
       response = await acp.finish(promptId, "session/prompt");

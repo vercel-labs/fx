@@ -9415,11 +9415,19 @@ test.skipIf(!tmuxAvailable())(
       const sessionsBeforeFork = rootSessionIds(f.home).length;
       await active.sendText("/fork");
       await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
       expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
       await active.waitForComposer(TIMEOUT);
       await active.sendText("FOURTH_PROMPT");
+      // The test wrote its whole settings object back, over what `/model` saved: a person's edit between turns of a
+      // key that names where requests go, so fx asks at the turn's start. The person keeps it.
+      const asked = await active.waitForText("Keep the change to", TIMEOUT);
+      expect(stripAnsi(asked)).toContain("in ~/.fx/settings.json?");
+      expect(stripAnsi(asked)).toContain("It changed outside this session.");
+      await active.sendLiteralText("1");
       await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
       const fourth = f.requests.at(-1)!;
       expect({ model: fourth.body.model, authorization: fourth.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
@@ -14179,8 +14187,9 @@ test.skipIf(!tmuxAvailable())(
         height: 40,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("What can fx do differently?", TIMEOUT);
-      const resumedGrid = await active.capturePaneGrid();
+      const resumedGrid = (await active.waitForAllText(["What can fx do differently?", "▪ Cancelled"], TIMEOUT))
+        .replace(/\n$/, "")
+        .split("\n");
       const footer = findFooterBlocks(resumedGrid).at(-1);
       const cancelledRow = resumedGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
@@ -14455,9 +14464,9 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      const resumed = stripAnsi(await waitForScrollback(
+      const resumed = stripAnsi(await waitForScrollbackMarkers(
         active,
-        "What can fx do differently?",
+        ["What can fx do differently?", "▪ Cancelled"],
         timeout,
       ));
       const cancelledIndex = resumed.indexOf("Cancelled");
@@ -14586,7 +14595,7 @@ for (const scenario of cancelledRowCases) {
         await active.sendText("Run the commands.");
         await waitForCondition(() => existsSync(readyPath), "the command's readiness file", timeout);
         await active.sendInterruptEscapePair(timeout);
-        const live = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const live = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         await waitForCondition(
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
           "the interrupted turn on disk",
@@ -14614,7 +14623,7 @@ for (const scenario of cancelledRowCases) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const resumed = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toEqual([CANCELLED_COMMAND_NOTICE]);
         expect(resumed.join("\n")).not.toContain(scenario.command);
@@ -14709,7 +14718,9 @@ for (const scenario of cancelledCallCases) {
         await active.sendText("Make the call.");
         await active.waitForText("esc cancel", timeout);
         await active.sendKeys("Escape");
-        const live = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const live = compactToolRows(
+          await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled", scenario.row], timeout),
+        );
         await waitForCondition(
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
           "the interrupted turn on disk",
@@ -14733,7 +14744,9 @@ for (const scenario of cancelledCallCases) {
         await active.waitForComposer(TIMEOUT);
         // The row, and the notice under it, read as they did live, with no
         // second notice of the turn's own.
-        const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const resumed = compactToolRows(
+          await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled", scenario.row], timeout),
+        );
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toHaveLength(1);
         // Ctrl+O gains the call's line, as it has live.
@@ -14823,7 +14836,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       // A resume shows no row for it either, only the turn's notice.
-      const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+      const resumed = compactToolRows(await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled"], timeout));
       expect(resumed).toEqual(["▪ Cancelled · What can fx do differently?"]);
       // Ctrl+O shows no line of the call's own, and no raw arguments.
       await active.sendKeys("C-o");
@@ -19116,6 +19129,8 @@ test.skipIf(!tmuxAvailable())("a forked prompt that ends in a $ word comes back 
     await terminal.waitForComposer(TIMEOUT);
     await terminal.sendText("/fork");
     await terminal.waitForPane((pane) => pane.includes("enter fork") && pane.includes("run $s1"), TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await terminal.sendKeys("Up");
     await terminal.sendKeys("Enter");
     await waitForDollarPromptList(terminal);
   });

@@ -51,6 +51,7 @@ const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_commands = @import("../session/session_commands.zig");
 const render_engine = @import("../../ui/render_engine.zig");
+const app_theme_preview_runtime = @import("app_theme_preview_runtime.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
@@ -1075,7 +1076,10 @@ pub fn Runtime(comptime App: type) type {
             const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             if (comptime agents.hasAgentField(App, "routed_model")) {
-                if (pending_model == null) statusline.routed_model = agent.routed_model.routedFor(visible_model);
+                if (pending_model == null) {
+                    const shown_provider = provider_runtime.providerOf(app, agent);
+                    statusline.routed_model = agent.routed_model.routedFor(shown_provider.label(), visible_model);
+                }
             }
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
@@ -1362,6 +1366,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
+            // The `/theme` list's preview damages the screen before the
+            // frame reads its requests.
+            if (comptime @hasField(App, "theme_preview")) app_theme_preview_runtime.Runtime(App).sync(app, agent);
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
@@ -2208,6 +2215,10 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const screen_theme = if (comptime @hasField(App, "theme_preview"))
+                (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
+            else
+                null;
             var frame_shell = SurfaceFrameShell.init(
                 &app.shell,
                 presentation_shell,
@@ -2235,6 +2246,7 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
+                    .screen_theme = screen_theme,
                     .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
@@ -2247,6 +2259,11 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
+            if (comptime @hasField(App, "theme_preview")) {
+                if (screen_theme != null and scroll_commit.physical_terminal_scroll_rows > 0) {
+                    app_theme_preview_runtime.Runtime(App).noteScrolledIntoHistory(app);
+                }
+            }
             if (frame_diff_trace) {
                 debug_trace.logf(
                     "frame_diff",

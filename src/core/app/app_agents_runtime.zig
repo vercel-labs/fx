@@ -3537,7 +3537,7 @@ pub fn Runtime(comptime App: type) type {
         /// turn waits for a sign-in, and keeps that sign-in open: it is the
         /// profile's, the person goes on with it on the fork's screen, and its
         /// completion continues the turn in its own session
-        /// (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        /// (`forkAtSelection` in `app_session_runtime.zig`).
         pub fn showKeepingSignIn(app: *App, target: *ChildAgent) !void {
             return showWith(app, target, .keep);
         }
@@ -3831,9 +3831,14 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether `agent`'s request waits for the person right now, which is
         /// when a view's picker choice continues it (`tests/tla/subagent/
-        /// ViewWaits.tla` ActionReachesOwner).
+        /// ViewWaits.tla` ActionReachesOwner). Only a subagent's: a resend
+        /// takes the model a view chose only for a subagent's request
+        /// (`orchestrator.applyContinuedSelection`). An instance's wait is
+        /// its own, as the first instance's is, so a pick for it is its next
+        /// turn's model and never sends the waiting request again.
         pub fn agentRequestWaitsForUser(app: *App, agent: *AppAgent) bool {
             const child = hostedOf(app, agent) orelse return false;
+            if (child.agent.role != .subagent) return false;
             return requestWaitsForUser(app, child);
         }
 

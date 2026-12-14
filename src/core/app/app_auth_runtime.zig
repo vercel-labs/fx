@@ -3592,7 +3592,7 @@ pub fn Runtime(comptime App: type) type {
         /// The sign-in is the profile's, so every request that waits for it
         /// continues with it: `agent`'s, and each other agent's on the same
         /// provider, such as the turn a `/fork` left waiting in its own
-        /// session (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        /// session (`forkAtSelection` in `app_session_runtime.zig`).
         /// The sign-in applied the credential of `agent`'s provider,
         /// switching it first when the sign-in was for another, so an agent
         /// on another provider waits for its own sign-in still. Each agent is

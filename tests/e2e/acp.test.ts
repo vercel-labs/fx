@@ -2226,6 +2226,10 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
   });
   (fixture.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
   fixture.settings.providers.remote.base_url = target.settings.providers.local.base_url;
+  // A chat saved on a connection whose token the ACP process lacks: fx keeps settings.json as the person accepted it
+  // while ACP runs, so the credential that fails comes from the environment, not from an edit during the prompt.
+  (fixture.settings.providers as any).broken = { ...fixture.settings.providers.local, auth: { type: "bearer", env: "MISSING_PROVIDER_SLOT" } };
+  (fixture.settings.models as any).broken = "local-model";
   fixture.save();
   const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "alpha-token" };
   let client: AcpClient | undefined;
@@ -2234,6 +2238,9 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
     const saved = await runFx(["ask", "--json", "--provider", targetProvider, "saved target"], { cwd: fixture.workspace, env });
     if (saved.code !== 0) throw new Error(saved.stdout + saved.stderr);
     const targetId = JSON.parse(saved.stdout).session_id;
+    const brokenSaved = await runFx(["ask", "--json", "--provider", "broken", "saved broken"], { cwd: fixture.workspace, env: { ...env, MISSING_PROVIDER_SLOT: "broken-token" } });
+    if (brokenSaved.code !== 0) throw new Error(brokenSaved.stdout + brokenSaved.stderr);
+    const brokenId = JSON.parse(brokenSaved.stdout).session_id;
     fixture.requests.length = 0;
     target.requests.length = 0;
     client = await AcpClient.create({ cwd: fixture.workspace, env });
@@ -2242,15 +2249,9 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
     if (active.error) throw new Error(JSON.stringify(active));
     client.send({ jsonrpc: "2.0", id: 900, method: "session/prompt", params: { prompt: [{ type: "text", text: "hold this" }] } });
     await waitForCondition("active configured stream", () => client!.rawLines.some(line => line.includes("alpha pending")), 5000);
-    const definition = (fixture.settings.providers as any)[targetProvider];
-    const originalAuth = definition.auth;
-    definition.auth = { type: "bearer", env: "MISSING_PROVIDER_SLOT" };
-    fixture.save();
-    const rejected = await client.request("session/load", { sessionId: targetId, cwd: fixture.workspace, mcpServers: [] }, 901) as any;
+    const rejected = await client.request("session/load", { sessionId: brokenId, cwd: fixture.workspace, mcpServers: [] }, 901) as any;
     expect(rejected.error).toBeDefined();
     expect(client.rawLines.some(line => JSON.parse(line).id === 900)).toBe(false);
-    definition.auth = originalAuth;
-    fixture.save();
     const loaded = await client.request("session/load", { sessionId: targetId, cwd: fixture.workspace, mcpServers: [] }, 902) as any;
     if (loaded.error) throw new Error(JSON.stringify(loaded));
     const messages = client.rawLines.map(line => JSON.parse(line));
@@ -2555,6 +2556,56 @@ test("ACP shell previews cut at an escape or a link keep the cut marker whole an
   }
 }, 60000);
 
+test("ACP reply chunks keep only the text of a link whose address could hide part of it, and keep a valid link, live and after session/load", async () => {
+  // FXC-4387: a model reply's links reach the client as Markdown. An address
+  // with an escape byte, a control byte, or a character that turns text
+  // around keeps only its text (#6131); a valid one stays a link. A reloaded
+  // chat replays the reply the same way (#6218).
+  const reply = [
+    "A \x1b]8;;a\x1bb\x07ESC_TEXT\x1b]8;;\x07",
+    " B \x1b]8;;https://a.example/\x01x\x1b\\CTRL_TEXT\x1b]8;;\x1b\\",
+    " C \x1b]8;;https://b.example/\u202egpj.exe\x07BIDI_TEXT\x1b]8;;\x07",
+    " D \x1b]8;;https://ok.example/path\x07OK_TEXT\x1b]8;;\x07 end",
+  ].join("");
+  const shown = "A ESC_TEXT B CTRL_TEXT C BIDI_TEXT D [OK_TEXT](https://ok.example/path) end";
+  const fixture = createConfiguredProviderFixture(body => configuredCompletion(body.model, reply));
+  const chunks = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.sessionUpdate === "agent_message_chunk")
+    .map((message: any) => message.params.update.content?.text ?? "");
+  const expectShown = (texts: string[]) => {
+    expect(texts.join("")).toBe(shown);
+    for (const text of texts) {
+      expect(text).not.toContain("\x1b");
+      expect(text).not.toContain("\x01");
+      expect(text).not.toContain("\u202e");
+    }
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const prompt = await runPrompt(client, "Show the links.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    expectShown(chunks(prompt.messages));
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    expectShown(chunks(client.rawLines.map(line => JSON.parse(line))));
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
@@ -2562,6 +2613,8 @@ test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, an
       action: "run",
       command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
     } }, "call_ids"));
+  Object.assign(fixture.settings, { experimental: { child_cooperation: true } });
+  fixture.save();
   let client: AcpClient | undefined;
   try {
     // The outer fx's values: its chat reaches the command only as
@@ -5571,7 +5624,10 @@ describe("acp: model-independent", () => {
         const sessionId = saved.result.sessionId as string;
         sendPrompt(client, 3, "Save this chat.");
         expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
-        await client.close();
+        // A clean exit: fx takes a change made between two runs only after one, as a kill may leave an agent's
+        // process behind.
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
         client = undefined;
 
         // fx now starts on AI Gateway, whose catalog is held, and the client
@@ -13058,6 +13114,9 @@ describe("acp: model-independent", () => {
           const prompt = await runPrompt(client, "Run b_c and c.", TIMEOUT);
           expect(prompt.promptResult.result.stopReason).toBe("end_turn");
           expect(client.stderr).toBe("");
+          // A clean exit, so the next start takes the settings written between the two runs.
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
           return prompt;
         } finally {
           await client?.close();
@@ -13647,7 +13706,9 @@ describe("acp: model-independent", () => {
         await client.readLine();
         expect(existsSync(pidPath)).toBe(false);
         expect(existsSync(wirePath)).toBe(false);
-        await client.close();
+        // A clean exit, so the next start takes the trust given between the two runs.
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
         client = null;
 
         const trusted = await runFx(
@@ -18178,7 +18239,7 @@ describe("acp: model-independent", () => {
             type: "content",
             content: {
               type: "text",
-              text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+              text: "Safety review unavailable: unauthorized (HTTP 401). Allow or reject this action yourself.",
             },
           }]);
           expect(readFileSync(target, "utf-8")).toBe("FX_ACP_PERSON_ALLOWED");
@@ -22796,7 +22857,7 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
         expect(asked).toHaveLength(1);
-        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain("Safety review unavailable: the reviewer refused the request (HTTP 403).");
+        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(`Safety review unavailable: ${message} (HTTP 403 · no_providers_available).`);
         expect(existsSync(marker)).toBe(false);
         expect(gateway.classifierRequests.map((request) => JSON.parse(request.body).providerOptions?.gateway?.only)).toEqual([["azure"]]);
         expect(client.stderr).toBe("");
@@ -23300,7 +23361,7 @@ describe("acp: model-independent", () => {
           type: "content",
           content: {
             type: "text",
-            text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+            text: "Safety review unavailable: unauthorized (HTTP 401). Allow or reject this action yourself.",
           },
         }]);
         // The child's review and main's check each asked the reviewer once.
@@ -27784,6 +27845,114 @@ test("ACP shell progress keeps the character after an ESC whole for 2-, 3- and 4
     expect(result.exitCode).toBe(0);
   }
 }, 60000);
+
+/// Text with escapes, cut in two inside an escape or inside a link's text,
+/// with what the client gets for each part: no part of an escape, and a link
+/// cut in two as two links to the same address.
+function escapeSplits(): Array<{ text: string; cut: number; before: string; after: string }> {
+  const open = "\x1b]8;;https://a.example\x1b\\";
+  const close = "\x1b]8;;\x1b\\";
+  const linked = `${open}link${close}`;
+  const link = (text: string) => `[${text}](https://a.example)`;
+  const red = "\x1b[31mred\x1b[0m";
+  const range = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => from + index);
+  return [
+    ...range(1, 5).map(cut => ({ text: red, cut, before: "", after: "red" })),
+    ...range(1, open.length).map(cut => ({ text: linked, cut, before: "", after: link("link") })),
+    { text: linked, cut: open.length + 2, before: link("li"), after: link("nk") },
+    ...range(open.length + 4 + 1, linked.length).map(cut => ({ text: linked, cut, before: link("link"), after: "" })),
+  ];
+}
+
+/// `text` as a printf format: each byte that is not a letter, digit, or
+/// space as an octal escape.
+function printfFormat(text: string): string {
+  return [...text].map(char => /[A-Za-z0-9 ]/.test(char) ? char : `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`).join("");
+}
+
+// From FXC-4433: each chunk of command output lost its escapes alone, so an
+// escape that a chunk cut off showed its end, such as "31m", and a link cut
+// off showed the rest of its opener or lost its address.
+test("ACP shell progress holds an escape split across chunks and keeps a split link a link", async () => {
+  // Each first write fills the runner's 4096-byte chunk and ends inside an
+  // escape or a link's text; the command holds until the test has seen its
+  // progress, so the rest of the line arrives as the next chunk.
+  const splits = escapeSplits();
+  const gates = shellGates(splits.length);
+  try {
+    const command = splits.flatMap(({ text, cut }, index) => [
+      `printf '%${4096 - cut}s${printfFormat(text.slice(0, cut))}' ' '`,
+      gates.hold(index),
+      `printf '${printfFormat(text.slice(cut))}\\n'`,
+    ]).join("; ");
+    let shown = "";
+    const after: string[] = [];
+    for (const split of splits) {
+      shown += " ".repeat(4096 - split.cut) + split.before;
+      after.push(shown);
+      shown += `${split.after}\n`;
+    }
+    const result = await runShellProgress(command, "call_escape_split", { after, release: gates.release });
+    expect(result.invalid.map(line => line.subarray(0, 120).toString("latin1"))).toEqual([]);
+    expect(result.progress).toBe(shown);
+    expect(result.statuses.at(-1)).toBe("completed");
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  } finally {
+    gates.remove();
+  }
+}, 90000);
+
+test("ACP holds an escape split across a reply's deltas and keeps a split link a link", async () => {
+  // The model's reply streams each part of a split text as its own delta: the
+  // fake provider sends the second part only once the client shows the first.
+  const splits = escapeSplits();
+  const encoder = new TextEncoder();
+  const event = (value: unknown) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let model = "";
+  const fixture = createConfiguredProviderFixture(body => {
+    model = body.model;
+    return new Response(new ReadableStream<Uint8Array>({ start: controller => { stream = controller; } }), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const delta = (content: string) => event({ id: "chat-split", model, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] });
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  const replyText = () => client.rawLines
+    .map(line => JSON.parse(line))
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.sessionUpdate === "agent_message_chunk")
+    .map((message: any) => message.params.update.content?.text ?? "")
+    .join("");
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sendPrompt(client, 3, "Reply.");
+    await waitForCondition("the reply's request", () => stream !== undefined, TIMEOUT);
+    let shown = "";
+    for (const [index, { text, cut, before, after }] of splits.entries()) {
+      stream!.enqueue(delta(`${index}:${text.slice(0, cut)}`));
+      shown += `${index}:${before}`;
+      await waitForCondition(`the reply's text through delta ${index}`, () => replyText().length >= shown.length, 10_000)
+        .catch(err => { throw new Error(`${err.message}: got ${JSON.stringify(replyText())}, want ${JSON.stringify(shown)}`); });
+      stream!.enqueue(delta(`${text.slice(cut)} `));
+      shown += `${after} `;
+    }
+    stream!.enqueue(event({ id: "chat-split", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    stream!.enqueue(event({ id: "chat-split", model, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } }));
+    stream!.enqueue(encoder.encode("data: [DONE]\n\n"));
+    stream!.close();
+    const { responses } = await readUntilResponses(client, [3], TIMEOUT);
+    expect(responses.get(3)!.result.stopReason).toBe("end_turn");
+    expect(replyText()).toBe(shown);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+}, 90000);
 
 test("ACP keeps a yielded command's held character until the rest of it prints", async () => {
   // The command writes the first half of a 2-byte character, yields, and

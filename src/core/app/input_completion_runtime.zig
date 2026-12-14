@@ -6,6 +6,7 @@ const file_picker_path = @import("../input/file_picker_path.zig");
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
+const composer_text_replacement = @import("../input/composer_text_replacement.zig");
 const recent_files = @import("../input/recent_files.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const picker_columns = @import("../input/picker_columns.zig");
@@ -201,6 +202,69 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
             const rows = try slashCompletionVisibleRows(app, agent, count);
             list_window.advanceSelectionWithin(&app.input_runtime.picker.draft.slash_completion_index, &app.input_runtime.picker.draft.slash_completion_window_start, count, delta, rows);
+            app.input_runtime.picker.draft.slash_completion_moved = true;
+        }
+
+        /// The `/theme` list the composer shows: its rows, the one it
+        /// highlights, and the filter typed after `/theme `.
+        pub const ThemeList = struct {
+            registry: command_specs.SlashRegistry,
+            prefix: []const u8,
+            count: usize,
+            index: usize,
+            /// The arrows moved the highlight since the text last changed.
+            moved: bool,
+            query: []const u8,
+
+            /// The theme the highlighted row names. Borrows the registry.
+            pub fn highlighted(self: ThemeList) ?[]const u8 {
+                return self.nameAt(self.index);
+            }
+
+            /// The row that names `name`, or null.
+            pub fn rowOf(self: ThemeList, name: []const u8) ?usize {
+                if (name.len == 0) return null;
+                for (0..self.count) |row| {
+                    if (std.mem.eql(u8, self.nameAt(row) orelse continue, name)) return row;
+                }
+                return null;
+            }
+
+            fn nameAt(self: ThemeList, row: usize) ?[]const u8 {
+                const full = command_specs.nthSlashCompletion(self.registry, self.prefix, row) orelse return null;
+                return command_specs.themeArgCompletionPrefix(full);
+            }
+        };
+
+        pub fn themeList(app: *App, agent: *AppAgent) ?ThemeList {
+            const count = visibleSlashCompletionCount(app, agent);
+            if (count == 0) return null;
+            const registry = app.slashRegistry();
+            const prefix = command_specs.slashCompletionPrefix(registry, app.input_runtime.edit_state.input.items) orelse return null;
+            const query = command_specs.themeArgCompletionPrefix(prefix) orelse return null;
+            const draft = &app.input_runtime.picker.draft;
+            return .{
+                .registry = registry,
+                .prefix = prefix,
+                .count = count,
+                .index = draft.slash_completion_index % count,
+                .moved = draft.slash_completion_moved,
+                .query = query,
+            };
+        }
+
+        /// Highlights slash list row `row` and scrolls the list to show it,
+        /// as the arrows would, without counting as a move.
+        pub fn highlightSlashCompletion(app: *App, agent: *AppAgent, row: usize) void {
+            const count = visibleSlashCompletionCount(app, agent);
+            if (row >= count) return;
+            const draft = &app.input_runtime.picker.draft;
+            if (draft.slash_completion_index == row) return;
+            // Without a footer to measure, the highlight stays where it is.
+            const rows = slashCompletionVisibleRows(app, agent, count) catch return;
+            draft.slash_completion_index = row;
+            draft.slash_completion_window_start = list_window.updateEdgeStart(draft.slash_completion_window_start, count, row, rows);
+            app.shell.render_requests.request(.footer);
         }
 
         /// The rows the footer shows slash completions in now, so the window
@@ -1455,6 +1519,12 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         const navigatePickerOptions = list_window.advanceSelectionWithin;
 
+        fn prepareModelComposerText(app: *App, comptime fmt: []const u8, args: anytype) !composer_text_replacement.Prepared {
+            const text = try app.alloc.print(fmt, args);
+            defer app.alloc.free(text);
+            return app.input_runtime.textReplacementState().prepare(app.alloc, text);
+        }
+
         fn setModelComposerText(app: *App, comptime fmt: []const u8, args: anytype) !void {
             const text = try app.alloc.print(fmt, args);
             defer app.alloc.free(text);
@@ -1733,7 +1803,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn beginModelPickerOptions(app: *App, agent: *AppAgent, model: []const u8) !void {
             const raw = model_capabilities.resolveForApp(App, app, model);
             if (try openModelOptionColumn(app, model, raw)) return;
+            try applyModelPickWithoutOptions(app, agent, model, raw);
+        }
 
+        /// Applies a pick of `model`, which has no level and no speed to
+        /// pick, with `raw`, its capabilities.
+        pub fn applyModelPickWithoutOptions(app: *App, agent: *AppAgent, model: []const u8, raw: model_capabilities.Capabilities) !void {
             // The query text leaves the composer first, so the choice can
             // give the person's draft back in its place.
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -1745,18 +1820,35 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// column, from `raw`, the model's capabilities. Returns false, and
         /// writes nothing, when the model has no level and no speed to pick.
         fn openModelOptionColumn(app: *App, model: []const u8, raw: model_capabilities.Capabilities) !bool {
+            var prepared = (try prepareModelOptionColumn(app, model, raw)) orelse return false;
+            defer prepared.deinit(app.alloc);
+            commitModelOptionColumn(app, &prepared);
+            return true;
+        }
+
+        /// Stages the text that opens `model`'s first column after the model
+        /// column without changing the composer, or returns null when the
+        /// model has no level and no speed to pick. The caller owns the
+        /// result and frees it with `deinit`.
+        fn prepareModelOptionColumn(app: *App, model: []const u8, raw: model_capabilities.Capabilities) !?composer_text_replacement.Prepared {
             const capabilities = pickerCapabilitiesFrom(model, raw);
             if (capabilities.reasoning_efforts.len > 0) {
-                try setModelComposerText(app, "/model {s} ", .{model});
-            } else if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
+                return try prepareModelComposerText(app, "/model {s} ", .{model});
+            }
+            if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                 // A model without levels runs at its default, so the text
                 // names it and the speed column opens at once.
                 const default_level: types.ReasoningEffort = .auto;
-                try setModelComposerText(app, "/model {s} {s} ", .{ model, default_level.displayLabel() });
-            } else return false;
+                return try prepareModelComposerText(app, "/model {s} {s} ", .{ model, default_level.displayLabel() });
+            }
+            return null;
+        }
+
+        /// Puts the staged option column text in the composer. It cannot fail.
+        pub fn commitModelOptionColumn(app: *App, prepared: *composer_text_replacement.Prepared) void {
+            app.input_runtime.textReplacementState().commit(app.alloc, prepared);
             // The next column starts on the level or speed in use, so Enter keeps it.
             app.shell.render_requests.request(.footer);
-            return true;
         }
 
         /// The capabilities the model picker offers for `model`, from
@@ -1805,8 +1897,29 @@ pub fn CompletionRuntime(comptime App: type) type {
             return session_commands.Commands(App).fastModeOf(app, pickerTarget(app, agent));
         }
 
-        pub fn beginExactModelSelection(app: *App, agent: *AppAgent, model: []const u8) !void {
-            try beginModelPickerOptions(app, agent, model);
+        /// What a pick of `model` in the model menu does next, read and
+        /// staged before anything changes, so the menu can stay open with
+        /// its query when the pick cannot allocate.
+        pub const ExactModelPick = union(enum) {
+            /// The text that opens the model's first option column, not yet
+            /// in the composer (`commitModelOptionColumn`).
+            option_column: composer_text_replacement.Prepared,
+            /// The model has no level and no speed to pick, so the pick
+            /// applies with these capabilities (`applyModelPickWithoutOptions`).
+            apply: model_capabilities.Capabilities,
+
+            pub fn deinit(self: *ExactModelPick, alloc: std.mem.Allocator) void {
+                switch (self.*) {
+                    .option_column => |*prepared| prepared.deinit(alloc),
+                    .apply => {},
+                }
+            }
+        };
+
+        pub fn prepareExactModelPick(app: *App, model: []const u8) !ExactModelPick {
+            const raw = model_capabilities.resolveForApp(App, app, model);
+            if (try prepareModelOptionColumn(app, model, raw)) |prepared| return .{ .option_column = prepared };
+            return .{ .apply = raw };
         }
 
         pub fn stepBackModelPicker(app: *App, _: *AppAgent) !bool {

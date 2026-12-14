@@ -128,6 +128,8 @@ class ShellScriptTests(unittest.TestCase):
                     names += [path for path, _ in getattr(rule, "allowed_decls", ())]
                     # The files whose functions a start-door rule names.
                     names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
+                    # The files an own-imports rule allows besides its own.
+                    names += list(getattr(rule, "paths", ()))
                     # A reach rule's banned and step-banned files and folders.
                     for place in (*getattr(rule, "banned", ()), *getattr(rule, "step_banned", ())):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")

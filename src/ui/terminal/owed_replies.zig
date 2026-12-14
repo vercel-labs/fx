@@ -198,7 +198,8 @@ fn classifyPlainAnswer(sequence: []const u8) PlainAnswer {
     if (sequence[1] != '[') return .invalid;
     var digits: usize = 0;
     var row_done = false;
-    for (sequence[2..]) |byte| {
+    const body = sequence[2..];
+    for (body, 0..) |byte, index| {
         switch (byte) {
             '0'...'9' => {
                 digits += 1;
@@ -209,7 +210,9 @@ fn classifyPlainAnswer(sequence: []const u8) PlainAnswer {
                 row_done = true;
                 digits = 0;
             },
-            'R' => return if (row_done and digits > 0) .complete else .invalid,
+            // The answer ends at its `R`: any byte after it makes the slice
+            // no answer, for a caller that reads a whole slice.
+            'R' => return if (row_done and digits > 0 and index + 1 == body.len) .complete else .invalid,
             else => return .invalid,
         }
     }
@@ -220,6 +223,13 @@ fn classifyPlainAnswer(sequence: []const u8) PlainAnswer {
 
 const testing = std.testing;
 const answer_row_3 = "\x1b[3;1R\x1b[3;2R";
+
+test "a plain cursor answer is complete only when it ends at its R" {
+    try testing.expectEqual(PlainAnswer.complete, classifyPlainAnswer("\x1b[12;1R"));
+    try testing.expectEqual(PlainAnswer.invalid, classifyPlainAnswer("\x1b[12;1Rx"));
+    try testing.expectEqual(PlainAnswer.invalid, classifyPlainAnswer("\x1b[12;1R\x1b[3;1R"));
+    try testing.expectEqual(PlainAnswer.prefix, classifyPlainAnswer("\x1b[12;1"));
+}
 const light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
 const fence = "\x1b[?62;22c";
 
