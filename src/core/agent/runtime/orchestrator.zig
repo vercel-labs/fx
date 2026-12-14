@@ -792,6 +792,39 @@ fn continue_steering_after_stop(
     return true;
 }
 
+/// Whether the turn goes on once fx's own Stop let the reply end: steering
+/// that waited out that Stop, a continue request from the user's Stop hooks,
+/// which run only now, or steering that stopped those hooks, which joins the
+/// turn as steering before them does. False ends the turn with the reply.
+fn continueAfterFxStopAllowed(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    stop_state: *CommonStopState,
+    user_hooks: *runtime_user_hooks.TurnHooks,
+    user_stop_message: ?[]const u8,
+    reply: []const u8,
+    can_continue: bool,
+) !bool {
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state)) return true;
+    const message = user_stop_message orelse if (can_continue)
+        user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
+    else
+        null;
+    if (message) |text| {
+        stop_state.user_stop_continuations += 1;
+        try within_turn_suffix.append(arena, .{
+            .role = .user,
+            .content = text,
+            .recovery_prompt = true,
+        });
+        return true;
+    }
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state);
+}
+
 /// The resend a step's request planned after a failed attempt.
 const PlannedResend = struct {
     strategy: *?resend_strategy.Strategy,
@@ -12448,7 +12481,10 @@ fn processQueuedPromptLoop(
             // NothingSentAfterCancel and RecoveryNeverFailsOnCancel). A build
             // or a capability question that sees the cancel comes back here
             // too. No attempt before this one gave a reply the step kept, so
-            // steering seen here joins this step.
+            // steering seen here joins this step. A failed attempt's tool
+            // calls never run, so its tools phase ends first, and the steer
+            // that waited for them is seen here too.
+            if (reset_stream_for_next_attempt) runtime_assistant_stream.endToolsPhase(&stream_ctx);
             if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
                 .steered => {
                     steering_joins_step = true;
@@ -15393,23 +15429,8 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
-                    // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
-                    const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
-                        user_hooks.stop(arena, rendered, stop_state.user_stop_continuations)
-                    else
-                        null;
-                    if (message) |text| {
-                        stop_state.user_stop_continuations += 1;
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = text,
-                            .recovery_prompt = true,
-                        });
-                        continue :agent_steps_loop;
-                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
@@ -18429,23 +18450,8 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
-                    // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
-                    const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
-                        user_hooks.stop(arena, rendered, stop_state.user_stop_continuations)
-                    else
-                        null;
-                    if (message) |text| {
-                        stop_state.user_stop_continuations += 1;
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = text,
-                            .recovery_prompt = true,
-                        });
-                        continue :agent_steps_loop;
-                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
