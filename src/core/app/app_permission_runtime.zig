@@ -149,8 +149,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s permission mode: an instance's own, or a subagent's as
-        /// its tool calls resolve it: the one chosen on its screen, else
-        /// its profile's, else its parent's current one. A subagent whose
+        /// its tool calls resolve it: the one chosen on its screen, else the
+        /// stricter of its profile's and its parent's current one. A subagent whose
         /// run can't resolve it shows the mode the run was admitted with,
         /// and one with no run its root instance's. Never call it for a
         /// subagent while holding the authority lock, which resolving a
@@ -327,7 +327,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A fork that opens in an instance of its own takes `source`'s mode
         /// and whether the person chose it, as an in-place fork keeps its
-        /// agent's (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`),
+        /// agent's (`forkAtSelection` in `app_session_runtime.zig`),
         /// never the launch's. Runs before the fork's worker starts.
         pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
             if (comptime !per_instance) return;

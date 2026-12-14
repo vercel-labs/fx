@@ -169,6 +169,7 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
                         .{@tagName(cause)},
                     ),
                     .linked_candidate_unavailable => try writer.writeAll("its linked skill directory could not be resolved to an authorized readable directory; repair or remove the link, or authorize its external location, then reload skills"),
+                    .link_not_followed => try writer.writeAll("it is a link, and fx follows no links in this folder; move the skill folder here, or link it from ~/.agents/skills instead, then reload skills"),
                     .unreadable => try writer.writeAll("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills"),
                     .oversized => try writer.print(
                         "its frontmatter exceeds the supported {d}-byte metadata header; shorten the name/description header, then reload skills",
@@ -214,6 +215,11 @@ pub fn traceDiagnostics(surface: []const u8, diagnostics: []const SkillDiagnosti
             .linked_candidate_unavailable => debug_trace.logf(
                 "skills",
                 "discovery_diagnostic surface={s} source={s} scope={s} kind=io cause=linked_candidate_unavailable path=\"{f}\" path_bytes={d}",
+                .{ surface, @tagName(diagnostic.source), @tagName(diagnostic.scope), path, diagnostic.path.len },
+            ),
+            .link_not_followed => debug_trace.logf(
+                "skills",
+                "discovery_diagnostic surface={s} source={s} scope={s} kind=io cause=link_not_followed path=\"{f}\" path_bytes={d}",
                 .{ surface, @tagName(diagnostic.source), @tagName(diagnostic.scope), path, diagnostic.path.len },
             ),
             .unreadable => debug_trace.logf(
@@ -329,17 +335,19 @@ fn freeSkillEntries(alloc: Allocator, entries: *std.ArrayList(SkillEntry)) void 
     entries.deinit(alloc);
 }
 
+/// Lists every folder and link in a root. A root with no read authority
+/// follows no links, but still lists them, so each one gets a diagnostic
+/// instead of a silent skip.
 fn collectSkillEntries(
     alloc: Allocator,
     dir: *std.Io.Dir,
-    allow_linked: bool,
 ) !std.ArrayList(SkillEntry) {
     var entries: std.ArrayList(SkillEntry) = .empty;
     errdefer freeSkillEntries(alloc, &entries);
     var it = dir.iterate();
     while (try it.next(io_mod.getIo())) |entry| {
         const linked = entry.kind == .sym_link;
-        if (entry.kind != .directory and !(linked and allow_linked)) continue;
+        if (entry.kind != .directory and !linked) continue;
         const name = try alloc.dupe(u8, entry.name);
         entries.append(alloc, .{ .name = name, .linked = linked }) catch |err| {
             alloc.free(name);
@@ -698,7 +706,7 @@ fn candidateDirectoryDigest(
 ) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
     var dir = try openSkillRoot(alloc, root, .{ .iterate = true });
     defer dir.close(io_mod.getIo());
-    var entries = try collectSkillEntries(alloc, &dir, root.read_authority != null);
+    var entries = try collectSkillEntries(alloc, &dir);
     defer freeSkillEntries(alloc, &entries);
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -706,12 +714,13 @@ fn candidateDirectoryDigest(
         hash.update(entry.name);
         hash.update(if (entry.linked) "\x01" else "\x00");
         const stat = if (entry.linked) linked: {
+            const read_authority = root.read_authority orelse continue;
             const candidate_path = try std.Io.Dir.path.join(alloc, &.{ root.path, entry.name });
             defer alloc.free(candidate_path);
             var candidate_dir = openContainedDir(
                 alloc,
                 candidate_path,
-                root.read_authority.?,
+                read_authority,
                 .{},
             ) catch {
                 hash.update("unavailable");
@@ -972,7 +981,7 @@ fn appendSkillsFromDir(
     };
     defer dir.close(io_mod.getIo());
 
-    var entries = collectSkillEntries(alloc, &dir, root.read_authority != null) catch |err| {
+    var entries = collectSkillEntries(alloc, &dir) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable);
         return;
@@ -1112,7 +1121,10 @@ fn appendSkillCandidate(
     defer alloc.free(candidate_path);
 
     var candidate_dir = if (linked) linked_candidate: {
-        const read_authority = root.read_authority orelse return;
+        const read_authority = root.read_authority orelse {
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .link_not_followed);
+            return;
+        };
         break :linked_candidate openContainedDir(alloc, candidate_path, read_authority, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .linked_candidate_unavailable);
@@ -4740,6 +4752,54 @@ test "skill refresh publishes one generation and coalesces one latest request" {
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
 }
 
+test "skill refresh reports links added to a clean managed root without following them, and forgets them once removed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "home/.fx/skills/real-one/SKILL.md", "---\nname: real-one\ndescription: real\n---\nbody\n");
+    try writeTempFile(&tmp, "home/src/orc-worker/SKILL.md", "---\nname: orc-worker\ndescription: linked\n---\nbody\n");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+
+    // The folder's old mtime goes back after the links land, as on a file
+    // system with coarse timestamps, so only the candidate digest sees them.
+    const before = try tmp.dir.statFile(io_mod.getIo(), "home/.fx/skills", .{});
+    try createTempSymlinkOrSkip(&tmp, "../../src/orc-worker", "home/.fx/skills/orc-worker");
+    try createTempSymlinkOrSkip(&tmp, "../../src/missing", "home/.fx/skills/dangling");
+    try tmp.dir.setTimestamps(io_mod.getIo(), "home/.fx/skills", .{ .modify_timestamp = .{ .new = before.mtime } });
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("real-one", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 2), runtime.diagnostics.len);
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ managed, "dangling" });
+    defer alloc.free(dangling_path);
+    const linked_path = try std.Io.Dir.path.join(alloc, &.{ managed, "orc-worker" });
+    defer alloc.free(linked_path);
+    try std.testing.expectEqualStrings(dangling_path, runtime.diagnostics[0].path);
+    try std.testing.expectEqualStrings(linked_path, runtime.diagnostics[1].path);
+    for (runtime.diagnostics) |diagnostic| {
+        try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, diagnostic.cause);
+    }
+
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/skills/orc-worker");
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/skills/dangling");
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+}
+
 test "a prompt being written starts one draft refresh while no agent works, and an empty composer forgets it" {
     var runtime = Runtime{};
     try std.testing.expect(!runtime.draftRefreshWanted(false, false));
@@ -7364,6 +7424,43 @@ test "loadVisibleSkills diagnoses an unavailable linked workspace candidate" {
     try writeDiagnosticSummary(alloc, &summary.writer, discovery.diagnostics);
     try std.testing.expect(std.mem.find(u8, summary.written(), "linked skill directory could not be resolved to an authorized readable directory") != null);
     try std.testing.expect(std.mem.find(u8, summary.written(), "repair or remove the link") != null);
+}
+
+test "loadVisibleSkills names a linked folder in the managed root that it does not follow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(&tmp, "home/src/orc-worker/SKILL.md", "---\nname: orc-worker\ndescription: linked\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/.fx/skills/real-one/SKILL.md", "---\nname: real-one\ndescription: real\n---\n\nbody\n");
+    try createTempSymlinkOrSkip(&tmp, "../../src/orc-worker", "home/.fx/skills/orc-worker");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace");
+
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace_root);
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
+    defer alloc.free(managed_root);
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ managed_root, "orc-worker" });
+    defer alloc.free(logical_path);
+
+    var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
+    defer discovery.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), discovery.skills.len);
+    try std.testing.expectEqualStrings("real-one", discovery.skills[0].name);
+    try std.testing.expectEqual(@as(usize, 1), discovery.diagnostics.len);
+    try std.testing.expectEqualStrings(logical_path, discovery.diagnostics[0].path);
+    try std.testing.expectEqual(SkillSource.global_fx, discovery.diagnostics[0].source);
+    try std.testing.expectEqual(SkillDiagnosticScope.candidate, discovery.diagnostics[0].scope);
+    try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, discovery.diagnostics[0].cause);
+
+    var summary: std.Io.Writer.Allocating = .init(alloc);
+    defer summary.deinit();
+    try writeDiagnosticSummary(alloc, &summary.writer, discovery.diagnostics);
+    try std.testing.expect(std.mem.find(u8, summary.written(), logical_path) != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "fx follows no links in this folder") != null);
 }
 
 test "loadVisibleSkills discovers a contained linked workspace root" {

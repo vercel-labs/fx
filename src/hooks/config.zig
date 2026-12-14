@@ -34,8 +34,11 @@ pub const Hook = struct {
     where: []u8,
 };
 
-/// One problem fx found in a file. Owns its memory.
-const Diagnostic = struct { where: []u8, message: []u8 };
+/// One problem fx found in a file. Owns its memory. `cause` is the error that
+/// made it, such as `SyntaxError` for a file that is not JSON; the engine has
+/// no words for errors, so the host that shows the problem says it in words
+/// after `message`.
+const Diagnostic = struct { where: []u8, message: []u8, cause: ?anyerror = null };
 
 /// Everything fx read from one file. Owns its memory; free it with deinit.
 pub const File = struct {
@@ -70,9 +73,9 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions)
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            const message = try alloc.print("not valid JSON: {s}", .{@errorName(err)});
-            defer alloc.free(message);
-            return singleDiagnostic(alloc, "", message);
+            var file = try singleDiagnostic(alloc, "", "not valid JSON");
+            file.diagnostics[0].cause = err;
+            return file;
         },
     };
     defer parsed.deinit();
@@ -962,7 +965,8 @@ test "a file that is not JSON is reported" {
         defer file.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), file.hooks.len);
         try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-        try std.testing.expect(std.mem.startsWith(u8, file.diagnostics[0].message, "not valid JSON: "));
+        try std.testing.expectEqualStrings("not valid JSON", file.diagnostics[0].message);
+        try std.testing.expectEqual(@as(?anyerror, error.UnexpectedEndOfInput), file.diagnostics[0].cause);
     }
     {
         var file = try parse(alloc, "[]", .{ .layer = .profile });

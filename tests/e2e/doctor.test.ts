@@ -2,7 +2,7 @@
 // that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -81,6 +81,28 @@ function env(r: Root, extra: Record<string, string | undefined> = {}): Record<st
     ...extra,
   };
   return Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined)) as Record<string, string>;
+}
+
+/** setpriv's flags that drop every capability, so a file's mode decides who reads it. */
+const DROP_CAPABILITIES = "--inh-caps=-all --ambient-caps=-all --bounding-set=-all";
+
+/** The full path of a setpriv whose `DROP_CAPABILITIES` leave a file of mode
+ * 0111 unreadable, as it is for a user who is not root; null when this machine
+ * has none, such as macOS. */
+function setprivThatDropsReads(): string | null {
+  if (!existsSync("/proc/self/exe")) return null;
+  const setpriv = Bun.which("setpriv");
+  if (!setpriv) return null;
+  const dir = mkdtempSync(join("/tmp", "fx-doctor-setpriv-"));
+  try {
+    const probe = join(dir, "probe");
+    writeFileSync(probe, "");
+    chmodSync(probe, 0o111);
+    const run = spawnSync("/bin/sh", ["-c", `exec "$1" ${DROP_CAPABILITIES} /bin/sh -c 'test ! -r "$1"' sh "$2"`, "sh", setpriv, probe]);
+    return run.status === 0 ? setpriv : null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** doctor's text report: a check line is two spaces, its mark, its name in
@@ -634,6 +656,47 @@ describe("fx doctor exit code and output", () => {
     expect(install[0].detail).toContain(` at ${binary} (`);
   }, TIMEOUT);
 
+  test.skipIf(!existsSync("/proc/self/exe"))("a named pipe where the kernel names the replaced fx does not hold up doctor", () => {
+    const r = makeRoot();
+    const installed = join(r.bin, "fx");
+    copyFileSync(FX_BIN, installed);
+    chmodSync(installed, 0o755);
+    const staged = join(r.bin, "fx.new");
+    copyFileSync(FX_BIN, staged);
+    chmodSync(staged, 0o755);
+    // A pipe that no one writes: fx looks at what is there, and never opens it.
+    expect(spawnSync("mkfifo", [`${installed} (deleted)`]).status).toBe(0);
+    // A doctor that waits on the pipe is stopped, and fails the test.
+    const run = spawnSync("/bin/sh", ["-c", 'exec 3< "$1"; /bin/mv "$2" "$1"; exec /proc/self/fd/3 doctor install --json', "sh", installed, staged], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    expect(run.signal, "doctor waited on the pipe").toBeNull();
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${installed} (`);
+  }, TIMEOUT);
+
+  const setpriv = setprivThatDropsReads();
+  test.skipIf(setpriv === null)("an fx that its user may run but not read, whose own file name ends in \" (deleted)\", is named by that whole name", () => {
+    const r = makeRoot();
+    const binary = join(r.bin, "fx (deleted)");
+    copyFileSync(FX_BIN, binary);
+    chmodSync(binary, 0o111);
+    const run = spawnSync("/bin/sh", ["-c", `exec "$1" ${DROP_CAPABILITIES} "$2" doctor install --json`, "sh", setpriv!, binary], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 30_000,
+    });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${binary} (`);
+  }, TIMEOUT);
+
   test("--help names every area, --all, --fix, and --deep, and a bad flag still exits 2, named as the flag that is wrong", async () => {
     const r = makeRoot();
     const help = await doctor(r, env(r), ["--help"]);
@@ -851,6 +914,34 @@ describe("fx doctor local checks", () => {
     writeFileSync(join(skill, "SKILL.md"), "---\nname: not a safe name/../x\n---\nbody\n");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["skills"]);
     expect(result.stdout).toMatch(/^  ! skills +.*broken/m);
+  }, TIMEOUT);
+
+  test("a linked skill folder in the fx skills folder is named with why it was skipped, and its fix clears it", async () => {
+    const r = makeRoot();
+    const source = join(r.home, "src", "orc-worker");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "SKILL.md"), "---\nname: orc-worker\ndescription: linked\n---\nbody\n");
+    const managedLink = join(r.home, ".fx", "skills", "orc-worker");
+    mkdirSync(join(r.home, ".fx", "skills"), { recursive: true });
+    symlinkSync(source, managedLink, "dir");
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+
+    const text = await doctor(r, environment, ["skills"]);
+    expect(text.stdout).toContain(`${managedLink} was skipped: it is a link, and fx follows no links in this folder`);
+    expect(text.stdout).toContain(`${FIX}move the skill folder here, or link it from ~/.agents/skills instead`);
+
+    const json = JSON.parse((await doctor(r, environment, ["skills", "--json"])).stdout);
+    expect(json.checks).toContainEqual(expect.objectContaining({
+      status: "warn",
+      detail: `${managedLink} was skipped: it is a link, and fx follows no links in this folder`,
+      fix: "move the skill folder here, or link it from ~/.agents/skills instead",
+    }));
+
+    rmSync(managedLink);
+    mkdirSync(join(r.home, ".agents", "skills"), { recursive: true });
+    symlinkSync(source, join(r.home, ".agents", "skills", "orc-worker"), "dir");
+    const fixed = await doctor(r, environment, ["skills"]);
+    expect(fixed.stdout).toMatch(/^  ✓ skills +every skill file loads$/m);
   }, TIMEOUT);
 });
 

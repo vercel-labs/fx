@@ -3,6 +3,7 @@ const display_width = @import("../shared/display_width.zig");
 const builtin = @import("builtin");
 const child_wait = @import("../shared/child_wait.zig");
 const child_env = @import("../child_env/child_env.zig");
+const experiments = @import("../config/experiments.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -12,6 +13,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const testing_timeout = @import("../shared/testing_timeout.zig");
 
 pub const direct_output_limit_bytes: usize = 65_536;
 const direct_output_read_chunk_bytes: usize = 4096;
@@ -282,7 +284,7 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try child_env.apply(&environment, execution_cfg.identity);
+        try child_env.apply(&environment, execution_cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
 
         // The first stage leads the pipeline's group; the door stops a later
         // stage, which joins that group, by its pid alone.
@@ -535,6 +537,32 @@ test "direct commands receive fx agent environment" {
     try std.testing.expect(std.mem.find(u8, with_session.output, "FX_SESSION_ID=direct-session-1") != null);
     try std.testing.expect(std.mem.find(u8, with_session.output, "FX_AGENT=reviewer") != null);
     try std.testing.expect(std.mem.find(u8, with_session.output, "DIRECT_EXTRA_SECRET=") == null);
+}
+
+test "while child_cooperation is off, a direct command learns no chat or agent" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+
+    const stages = [_]command_effect.DirectStage{.{
+        .executable = "/usr/bin/env",
+        .argv = &.{"/usr/bin/env"},
+        .environment_profile = .basic_read_only,
+    }};
+    const result = try executeDirectReadOnly(.{
+        .max_command_output_bytes = 4096,
+        .identity = .{ .session_id = "direct-session-1", .agent = "reviewer", .executable = "/opt/fx/bin/fx" },
+    }, std.testing.allocator, .{
+        .command = "env",
+        .cwd = "/tmp",
+        .stages = &stages,
+    });
+    defer std.testing.allocator.free(result.output);
+
+    try std.testing.expect(std.mem.find(u8, result.output, "AI_AGENT=fx") != null);
+    for ([_][]const u8{ "FX_SESSION_ID=", "FX_AGENT=", "FX_PARENT_SESSION_ID=", "FX_BIN=" }) |name| {
+        try std.testing.expect(std.mem.find(u8, result.output, name) == null);
+    }
 }
 
 const DirectTerminationCause = enum {
@@ -1946,29 +1974,53 @@ test "a captured direct run returns its stdout and status, and stops at its time
 test "direct executor flushes partial callback output before timeout" {
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(dir);
+    // The command writes `ready` after its output, so a run that its timeout
+    // stopped before then checks nothing (`testing_timeout`). Its 10 s sleep
+    // outlasts every timeout the test gives it.
     const argv = [_][]const u8{
         "/bin/sh",
         "-c",
-        "trap 'exit 0' TERM; printf PARTIAL; sleep 10",
+        "trap 'exit 0' TERM; printf PARTIAL; : > ready; sleep 10",
+    };
+    const Run = struct {
+        dir: []const u8,
+        ready_path: []const u8,
+        stages: []const command_effect.DirectStage,
+        capture: CallbackCapture = .{},
+
+        fn attempt(self: *@This(), timeout_ms: usize) !bool {
+            self.capture = .{};
+            try std.testing.expectError(
+                error.TimeoutExpired,
+                executeDirectReadOnly(.{
+                    .max_command_output_bytes = 1,
+                    .timeout_ms = timeout_ms,
+                    .timeout_started_ms = io_mod.milliTimestamp(),
+                    .output_chunk_ctx = &self.capture,
+                    .on_output_chunk = CallbackCapture.onChunk,
+                }, std.testing.allocator, injectedPlan(self.dir, self.stages)),
+            );
+            std.Io.Dir.accessAbsolute(io_mod.getIo(), self.ready_path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            return true;
+        }
     };
     const stages = [_]command_effect.DirectStage{.{
         .executable = "/bin/sh",
         .argv = &argv,
         .environment_profile = .basic_read_only,
     }};
-    var capture = CallbackCapture{};
-
-    try std.testing.expectError(
-        error.TimeoutExpired,
-        executeDirectReadOnly(.{
-            .max_command_output_bytes = 1,
-            .timeout_ms = 500,
-            .timeout_started_ms = io_mod.milliTimestamp(),
-            .output_chunk_ctx = &capture,
-            .on_output_chunk = CallbackCapture.onChunk,
-        }, std.testing.allocator, injectedPlan("/tmp", &stages)),
-    );
-    try std.testing.expectEqualStrings("PARTIAL", capture.stdout[0..capture.stdout_len]);
+    const ready_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ dir, "ready" });
+    defer std.testing.allocator.free(ready_path);
+    var run: Run = .{ .dir = dir, .ready_path = ready_path, .stages = &stages };
+    _ = try testing_timeout.doubleUntilStarted(500, 4000, &run, Run.attempt);
+    try std.testing.expectEqualStrings("PARTIAL", run.capture.stdout[0..run.capture.stdout_len]);
 }
 
 test "direct executor notifies process start and exit around child collection on success, failure, and cancel" {
@@ -2129,29 +2181,42 @@ test "direct executor notifies process start and exit around child collection on
         try probe.assertVerified();
     }
 
-    // 5. Timeout path.
+    // 5. Timeout path. The executor checks its control before it spawns, so
+    // a run that stalls past its timeout before then starts nothing and
+    // checks nothing (`testing_timeout`). The 10 s sleep outlasts every
+    // timeout it gets.
     {
-        var probe = ProcessObserverProbe{};
         const argv = [_][]const u8{ "/bin/sleep", "10" };
         const stages = [_]command_effect.DirectStage{.{
             .executable = "/bin/sleep",
             .argv = &argv,
             .environment_profile = .basic_read_only,
         }};
-        try std.testing.expectError(
-            error.TimeoutExpired,
-            executeDirectReadOnlyWithLimitAndTestControls(.{
-                .max_command_output_bytes = 1024,
-                .timeout_ms = 25,
-                .timeout_started_ms = io_mod.milliTimestamp(),
-                .process_observer_ctx = &probe,
-                .on_process_started = ProcessObserverProbe.onStarted,
-                .on_process_exited = ProcessObserverProbe.onExited,
-            }, std.testing.allocator, injectedPlan("/tmp", &stages), direct_output_limit_bytes, .{
-                .context = &probe,
-                .after_spawn = ProcessObserverProbe.afterSpawn,
-            }),
-        );
-        try probe.assertVerified();
+        const Run = struct {
+            stages: []const command_effect.DirectStage,
+
+            fn attempt(self: *@This(), timeout_ms: usize) !bool {
+                var probe = ProcessObserverProbe{};
+                try std.testing.expectError(
+                    error.TimeoutExpired,
+                    executeDirectReadOnlyWithLimitAndTestControls(.{
+                        .max_command_output_bytes = 1024,
+                        .timeout_ms = timeout_ms,
+                        .timeout_started_ms = io_mod.milliTimestamp(),
+                        .process_observer_ctx = &probe,
+                        .on_process_started = ProcessObserverProbe.onStarted,
+                        .on_process_exited = ProcessObserverProbe.onExited,
+                    }, std.testing.allocator, injectedPlan("/tmp", self.stages), direct_output_limit_bytes, .{
+                        .context = &probe,
+                        .after_spawn = ProcessObserverProbe.afterSpawn,
+                    }),
+                );
+                if (probe.started_count == 0) return false;
+                try probe.assertVerified();
+                return true;
+            }
+        };
+        var run: Run = .{ .stages = &stages };
+        _ = try testing_timeout.doubleUntilStarted(25, 3200, &run, Run.attempt);
     }
 }

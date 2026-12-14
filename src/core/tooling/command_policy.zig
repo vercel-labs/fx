@@ -2340,6 +2340,29 @@ fn nestInSuScripts(gpa: std.mem.Allocator, depth: usize, opening: []const u8, in
     return text;
 }
 
+/// The size of this binary's static TLS block on Linux, and 0 elsewhere.
+/// glibc takes the block from the stack that a thread asks for, so the
+/// thread gets that much less, and when the block is larger than the stack,
+/// `pthread_create` fails with EINVAL, which `std.Thread.spawn` takes as
+/// unreachable. Each `threadlocal` of every test in the binary is in it.
+fn staticTlsBytes() usize {
+    if (@import("builtin").target.os.tag == .linux) {
+        for (std.posix.getSelfPhdrs()) |phdr| {
+            if (phdr.type == .TLS) return @intCast(phdr.memsz);
+        }
+    }
+    return 0;
+}
+
+/// The stack of fx-core.wasm (`build.zig`), which the thread below gets.
+const small_stack_bytes = 1024 * 1024;
+
+/// The least stack that the thread below must keep after the static TLS:
+/// twice what the notes of these commands take. On Linux x86_64, lowering
+/// the thread's stack until they failed showed that they take 270,304 bytes
+/// beyond the static TLS in ReleaseSafe, and 212,936 in Debug.
+const min_stack_left_bytes = 528 * 1024;
+
 /// The notes of each command, read on a thread with the 1 MiB stack of
 /// fx-core.wasm (`build.zig`).
 const SmallStackNotes = struct {
@@ -2376,8 +2399,16 @@ test "command notes read a deep nest of su -c, sudo, and doas on a 1 MiB stack" 
     try wrappers.appendSlice(gpa, "rm -rf /tmp/x");
     commands.appendAssumeCapacity(try wrappers.toOwnedSlice(gpa));
 
+    // A large `threadlocal` of any test in this binary, such as a fuzz
+    // test's scratch buffers, would leave this thread less stack, or none.
+    const tls_bytes = staticTlsBytes();
+    const stack_left = small_stack_bytes -| tls_bytes;
+    if (stack_left < min_stack_left_bytes) {
+        std.debug.print("the 1 MiB thread keeps {d} bytes of stack after {d} bytes of static TLS, under the {d} it needs; keep large buffers out of `threadlocal`\n", .{ stack_left, tls_bytes, min_stack_left_bytes });
+        return error.StaticTlsTooLarge;
+    }
     var notes: SmallStackNotes = .{ .commands = commands.items };
-    const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, SmallStackNotes.run, .{&notes});
+    const thread = try std.Thread.spawn(.{ .stack_size = small_stack_bytes }, SmallStackNotes.run, .{&notes});
     thread.join();
     for (commands.items, 0..) |command, i| {
         errdefer std.debug.print("command {d}, {d} bytes\n", .{ i, command.len });

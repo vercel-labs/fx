@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { createInterface } from "node:readline";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -28,6 +29,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   shellQuote,
+  type FakeGatewayOptions,
 } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
@@ -42,21 +44,30 @@ const tmuxTest = test.skipIf(!HAS_TMUX);
 /** The composer's row: the last row that starts like one, below the sent prompts'. */
 const composerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
-/** Resolves once `path`, which grows as fx writes, holds `text`. The test's own timeout bounds the wait. */
-function fileHolds(path: string, text: string): Promise<void> {
-  const holds = () => readFileSync(path, "latin1").includes(text);
+/** Resolves once `path`, which grows as fx writes, holds `text` at or after `fromByte`. The test's own timeout bounds the wait. */
+function fileHolds(path: string, text: string, fromByte = 0): Promise<void> {
+  const holds = () => readFileSync(path, "latin1").slice(fromByte).includes(text);
   return new Promise((resolve) => {
     let open = true;
-    const watcher = watch(path, () => {
-      if (open && holds()) stop();
-    });
     const stop = () => {
+      if (!open) return;
       open = false;
+      clearInterval(poll);
       watcher.close();
       resolve();
     };
+    const watcher = watch(path, () => {
+      if (open && holds()) stop();
+    });
+    const poll = setInterval(() => {
+      if (open && holds()) stop();
+    }, 25);
     cleanups.push(() => {
-      if (open) watcher.close();
+      if (open) {
+        open = false;
+        clearInterval(poll);
+        watcher.close();
+      }
     });
     if (holds()) stop();
   });
@@ -297,14 +308,14 @@ function startFakeGoogleOAuth(options: {
 
 function spawnFxLoginGoogle(
   env: Record<string, string | undefined>,
-  options: { pipeStdin?: boolean } = {},
+  options: { pipeStdin?: boolean; args?: string[] } = {},
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) delete childEnv[k];
     else childEnv[k] = v;
   }
-  const proc = spawnFx(["login", "google"], {
+  const proc = spawnFx(options.args ?? ["login", "google"], {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [options.pipeStdin ? "pipe" : "ignore", "pipe", "pipe"],
@@ -363,6 +374,108 @@ afterEach(async () => {
     await cleanups.pop()!();
   }
 });
+
+function googleEditor(home: string, env: Record<string, string | undefined>) {
+  const args = ["acp", "--provider", "google"];
+  const child = spawnFx(args, { cwd: home, env: fxChildEnv({ HOME: home, GEMINI_API_KEY: undefined, ...env }), stdio: ["pipe", "pipe", "pipe"] });
+  const reader = createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
+  const exit = new Promise(resolve => child.on("close", resolve));
+  cleanups.push(async () => {
+    child.stdin!.end();
+    await exit;
+  });
+  let sequence = 0;
+  async function call(method: string, params: object) {
+    const id = ++sequence;
+    child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    for (;;) {
+      const next = await reader.next();
+      if (next.done) throw new Error(`fx closed before ${method} returned`);
+      const reply = JSON.parse(next.value);
+      if (reply.id === id) return reply;
+    }
+  }
+  return { args, call };
+}
+
+test("Google editor offers terminal sign-in only to a capable client and reads the new login without restarting ACP", async () => {
+  const home = createIsolatedTestHome("fx-google-editor-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "editor@example.com", sub: "editor" });
+  cleanups.push(() => google.stop());
+  const open = { cwd: home, mcpServers: [] };
+  const legacy = googleEditor(home, google.env);
+  const legacyInit = await legacy.call("initialize", { protocolVersion: 1, clientCapabilities: { terminal: true } });
+  expect(legacyInit.error).toBeUndefined();
+  expect(legacyInit.result.authMethods).toEqual([]);
+  expect((await legacy.call("session/new", open)).error.code).toBe(-32000);
+  const expectedMethods = [
+    { type: "terminal", id: "google", name: "Sign in with Google (AI Ultra)", args: ["login", "google"] },
+    { type: "terminal", id: "google-api-key", name: "Gemini API key", args: ["login", "google", "--api-key"] },
+  ];
+  const editor = googleEditor(home, google.env);
+  const init = await editor.call("initialize", { protocolVersion: 1, clientCapabilities: { auth: { terminal: true } } });
+  expect(init.error).toBeUndefined();
+  expect(init.result.authMethods).toEqual(expectedMethods);
+  const metaEditor = googleEditor(home, google.env);
+  const metaInit = await metaEditor.call("initialize", { protocolVersion: 1, clientCapabilities: { _meta: { "terminal-auth": true } } });
+  expect(metaInit.error).toBeUndefined();
+  expect(metaInit.result.authMethods).toEqual(expectedMethods);
+  expect((await editor.call("session/new", open)).error.code).toBe(-32000);
+  expect((await editor.call("authenticate", { methodId: "google" })).error.code).toBe(-32000);
+  expect((await editor.call("authenticate", { methodId: "terminal-login" })).error.code).toBe(-32602);
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env }, { args: [...editor.args, ...init.result.authMethods[0].args] });
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const session = await editor.call("session/new", open);
+  expect(session.error).toBeUndefined();
+  expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
+  expect(session.result.configOptions).toContainEqual(expect.objectContaining({ id: "model", currentValue: "gemini-4-hydrogen" }));
+  const authed = await metaEditor.call("authenticate", { methodId: "google" });
+  expect(authed.error).toBeUndefined();
+  expect(authed.result).toEqual({});
+  const metaSession = await metaEditor.call("session/new", open);
+  expect(metaSession.error).toBeUndefined();
+  expect(metaSession.result.configOptions).toContainEqual(expect.objectContaining({ id: "provider", currentValue: "google" }));
+}, TIMEOUT);
+
+test("Google editor reads only the active session's monthly allowance on demand", async () => {
+  const home = createIsolatedTestHome("fx-google-editor-usage-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "editor@example.com", sub: "editor" });
+  cleanups.push(() => google.stop());
+  const requests: string[] = [];
+  const usage = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    requests.push(`${req.method} ${new URL(req.url).pathname}`);
+    return Response.json({ remainingPercentage: 75, modelUsages: [{ modelId: "gemini-4-hydrogen", usedPercentage: 100 }] });
+  } });
+  cleanups.push(() => usage.stop(true));
+  const env = { HOME: home, ...google.env, FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${usage.port}` };
+  const login = spawnFxLoginGoogle(env);
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const { call } = googleEditor(home, env);
+  const init = await call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  expect(init.result.authMethods).toEqual([]);
+  const session = await call("session/new", { cwd: home, mcpServers: [] });
+  const { sessionId } = session.result;
+  expect((await call("_fx/session/usage", { sessionId: "unrelated" })).error).toBeDefined();
+  expect(requests).toEqual([]);
+  const report = await call("_fx/session/usage", { sessionId });
+  expect(report.error).toBeUndefined();
+  expect(requests).toEqual(["GET /v1alpha:getUsagePerUserQuota"]);
+  expect(report.result.source).toBe("google");
+  expect(report.result.google.remaining_percent).toBe(75);
+  expect(report.result.google.used_percent).toBe(25);
+  expect(report.result.google.models).toEqual([{ model_id: "gemini-4-hydrogen", used_percent: 100 }]);
+  expect(init.result.agentCapabilities._meta.fx.sessionUsage).toBe(true);
+  google.setAccount("other@example.com", "other");
+  const other = spawnFxLoginGoogle(env);
+  expect((await fetch(await other.urlPromise)).status).toBe(200);
+  expect((await other.closePromise).code).toBe(0);
+  expect((await call("_fx/session/usage", { sessionId })).error).toBeDefined();
+  expect(requests).toHaveLength(1);
+}, TIMEOUT);
 
 test("fx login google completes via loopback callback, verifies PKCE and code-hash DPoP jti, and saves google-auth.json", async () => {
   const home = createIsolatedTestHome("fx-google-login-");
@@ -788,7 +901,41 @@ test("fx ask on the Google plan stops at the monthly allowance once, with its re
   expect(gemini.modelRequests()).toBe(1);
 }, TIMEOUT);
 
-test("fx usage on the Google plan says Google reports no plan usage, in text and in JSON", async () => {
+test("direct Google rejects a key-only model on the plan before sending", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-model-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "models@example.com", sub: "models" });
+  cleanups.push(() => google.stop());
+  const gemini = startScriptedGemini([], "unexpected");
+  gemini.succeed();
+  cleanups.push(() => gemini.stop());
+  const env = { HOME: home, ...google.env, FX_TEST_GEMINI_BASE_URL: gemini.baseUrl };
+  const login = spawnFxLoginGoogle(env);
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const result = await runFx(["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "hello"], { cwd: home, env, timeoutMs: TIMEOUT });
+  expect(gemini.bodies).toHaveLength(0);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("not available on the Google AI Ultra plan");
+}, TIMEOUT);
+
+test("Google diagnostics distinguish the built-in plan list from a verified login", async () => {
+  const home = createIsolatedTestHome("fx-google-plan-doctor-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "doctor@example.com", sub: "sub-doctor" });
+  cleanups.push(() => google.stop());
+  const env = { HOME: home, ...google.env };
+  const login = spawnFxLoginGoogle(env);
+  expect((await fetch(await login.urlPromise)).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+  const result = await runFx(["doctor", "auth", "--json"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
+  const { checks } = JSON.parse(result.stdout);
+  expect(checks).toContainEqual(expect.objectContaining({ name: "auth", status: "warn", detail: expect.stringContaining("not verified") }));
+  expect(result.stdout).not.toContain("accepted the credential");
+  expect(result.stdout).not.toContain("is available");
+}, TIMEOUT);
+
+test("fx usage and /usage on the Google plan read the monthly allowance and model shares", async () => {
   const home = createIsolatedTestHome("fx-google-plan-usage-");
   cleanups.push(() => cleanupIsolatedTestHome(home));
   const google = startFakeGoogleOAuth({ email: "usage@example.com", sub: "sub-usage-1" });
@@ -798,16 +945,135 @@ test("fx usage on the Google plan says Google reports no plan usage, in text and
   expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
   expect((await login.closePromise).code).toBe(0);
 
-  const env = { HOME: home, ...google.env };
+  const usageRequests: Array<{
+    method: string;
+    path: string;
+    authorization: string | null;
+    dpop: string | null;
+    team: string | null;
+    apiKey: string | null;
+  }> = [];
+  const geminiServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1alpha:getUsagePerUserQuota") {
+        usageRequests.push({
+          method: request.method,
+          path: url.pathname,
+          authorization: request.headers.get("authorization"),
+          dpop: request.headers.get("dpop"),
+          team: request.headers.get("x-vercel-ai-gateway-team"),
+          apiKey: request.headers.get("x-goog-api-key"),
+        });
+        return Response.json({
+          remainingPercentage: 94.9,
+          resetTime: "2027-01-01T08:00:00Z",
+          modelUsages: [
+            { modelId: "gemini-4-hydrogen", usedPercentage: 30.0 },
+            { modelId: "gemini-4-neon", usedPercentage: 70.0 },
+          ],
+        });
+      }
+      if (url.pathname === "/v1beta/models") {
+        return Response.json({
+          models: [{ name: "models/gemini-4-hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true }],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  cleanups.push(() => geminiServer.stop(true));
+
+  const gatewayHits: string[] = [];
+  const gatewayTrap = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(request) {
+      gatewayHits.push(new URL(request.url).pathname);
+      return new Response("unexpected gateway hit", { status: 500 });
+    },
+  });
+  cleanups.push(() => gatewayTrap.stop(true));
+
+  const env = {
+    HOME: home,
+    TZ: "UTC",
+    FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+    FX_GATEWAY_BASE_URL: `http://127.0.0.1:${gatewayTrap.port}`,
+    FX_AUTO_UPGRADE: "0",
+    ...google.env,
+  };
+
   const text = await runFx(["usage"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
-  expect(text.stdout).toContain(
-    "Google doesn't report how much of your monthly Google AI Ultra plan allowance is left. fx tells you when you reach it.",
-  );
-  expect(text.stdout).not.toContain("isn't shown for this provider yet");
+  expect(text.code).toBe(0);
+  expect(text.stderr).toBe("");
+  expect(text.stdout).toContain("Usage: Google AI Ultra plan");
+  expect(text.stdout).toContain("5.1% used, 94.9% left this month, resets Jan 1, 2027 08:00 UTC");
+  expect(text.stdout).toContain("Share of usage by model");
+  expect(text.stdout).toContain("gemini-4-neon");
+  expect(text.stdout).toContain("70%");
+  expect(text.stdout).toContain("gemini-4-hydrogen");
+  expect(text.stdout).toContain("30%");
+  expect(text.stdout).not.toContain("AI Gateway");
+  expect(usageRequests.length).toBeGreaterThanOrEqual(1);
+  expect(usageRequests[0]).toEqual({
+    method: "GET",
+    path: "/v1alpha:getUsagePerUserQuota",
+    authorization: "Bearer ya29.fake-access-1",
+    dpop: null,
+    team: null,
+    apiKey: null,
+  });
+  expect(gatewayHits).toEqual([]);
 
   const json = await runFx(["usage", "--json"], { cwd: REPO_ROOT, env, timeoutMs: TIMEOUT });
-  expect(JSON.parse(json.stdout).reason).toBe("google_plan");
-}, TIMEOUT);
+  expect(json.code).toBe(0);
+  expect(json.stderr).toBe("");
+  const payload = JSON.parse(json.stdout) as Record<string, unknown>;
+  expect(payload).toMatchObject({
+    kind: "usage",
+    schema_version: 2,
+    source: "google",
+    status: "ready",
+    reason: null,
+    codex: null,
+    grok: null,
+    google: {
+      remaining_percent: 94.9,
+      used_percent: 5.1,
+      reset_time: "2027-01-01T08:00:00Z",
+      models: [
+        { model_id: "gemini-4-neon", used_percent: 70 },
+        { model_id: "gemini-4-hydrogen", used_percent: 30 },
+      ],
+    },
+  });
+  expect(typeof payload.fetched_at_ms).toBe("number");
+  expect(gatewayHits).toEqual([]);
+
+  if (HAS_TMUX) {
+    const session = await TmuxSession.create({ width: 120, height: 40, env });
+    cleanups.push(() => session.kill());
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/usage");
+    const pane = await session.waitForText("5.1% used, 94.9% left this month", TIMEOUT);
+    expect(pane).toContain("Usage: Google AI Ultra plan");
+    expect(pane).toContain("Share of usage by model");
+    expect(pane).toContain("gemini-4-neon");
+    expect(pane).toContain("70%");
+    expect(pane).toContain("gemini-4-hydrogen");
+    expect(pane).toContain("30%");
+    expect(pane).toContain("ctrl+r refresh");
+    expect(pane).toContain("esc close");
+    expect(pane).not.toContain("tab period");
+    expect(pane).not.toContain("AI Gateway");
+    await session.sendKeys("Escape");
+    await session.waitForPane((p) => !p.includes("5.1% used, 94.9% left this month"), TIMEOUT);
+    expect(gatewayHits).toEqual([]);
+  }
+}, TIMEOUT * 2);
 
 test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
   const home = createIsolatedTestHome("fx-google-plan-review-");
@@ -1023,7 +1289,7 @@ test("fx ask on the Google plan resends a 503 or 504 twice, 2 s and then 4 s lat
 }, TIMEOUT);
 
 tmuxTest(
-  "TUI on the Google plan stops at the monthly allowance with no retry, offers only the API key, and opens /provider google api-key",
+  "TUI on the Google plan stops at the monthly allowance with no retry, offers the API key and no other model, and opens /provider google api-key",
   async () => {
     const home = createIsolatedTestHome("fx-google-tui-monthly-");
     cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -1106,6 +1372,276 @@ tmuxTest(
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
+);
+
+const ALLOWANCE_PROMPT = "Answer after the allowance runs out";
+
+/// Starts fx on the Google plan, sends a prompt that gets the monthly
+/// allowance 429, and waits for the allowance question. `env` adds to fx's
+/// environment, such as a second instance, `beforePrompt` runs on the
+/// session before the prompt goes, and `gatewayOptions` shape the fake AI
+/// Gateway, such as its model list.
+async function startAtMonthlyAllowance(
+  retryAfter: string,
+  env: Record<string, string> = {},
+  beforePrompt?: (session: TmuxSession) => Promise<void>,
+  gatewayOptions: FakeGatewayOptions = {},
+) {
+  const home = createIsolatedTestHome("fx-google-allowance-switch-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")], gatewayOptions);
+  cleanups.push(() => gateway.stop());
+  const google = startFakeGoogleOAuth({ email: "allowance-switch@example.com", sub: "sub-allowance-switch-1" });
+  cleanups.push(() => google.stop());
+  const gemini = startMonthlyAllowanceGemini(retryAfter);
+  const geminiServer = gemini.server;
+  cleanups.push(() => geminiServer.stop(true));
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  const session = await TmuxSession.create({
+    cmd: shellQuote(FX_BIN),
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "test-gateway-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+      FX_AUTO_UPGRADE: "0",
+      ...google.env,
+      ...env,
+    },
+    stderrPath,
+    width: 110,
+    height: 30,
+  });
+  cleanups.push(() => session.kill());
+
+  await session.waitForComposer(TIMEOUT);
+  if (beforePrompt) await beforePrompt(session);
+  await session.sendText(ALLOWANCE_PROMPT);
+  const question = await session.waitForPane(
+    (value) => value.includes("Monthly Google AI Ultra plan allowance used up. What should fx do?"),
+    TIMEOUT,
+  );
+  expect(question).toContain("Switch provider");
+  expect(question).not.toContain("Switch to another model");
+  expect(gemini.modelRequests()).toBe(1);
+  return { session, gateway, gemini, stderrPath };
+}
+
+/// Picks AI Gateway with the environment's key in the open provider picker,
+/// then checks that the switch handed the waiting prompt back, that Enter
+/// sends it to AI Gateway once, and that Google got nothing after the first.
+async function switchToGatewayAndSendAgain(run: Awaited<ReturnType<typeof startAtMonthlyAllowance>>): Promise<void> {
+  const { session, gateway, gemini, stderrPath } = run;
+  await session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+  await session.sendLiteral("vercel api-key");
+  await session.waitForText("/provider vercel api-key", TIMEOUT);
+  await session.sendKeys("Enter");
+  await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
+  await session.sendKeys("Enter");
+  await session.waitForText("Switched to", TIMEOUT);
+  await session.waitForPane((value) => composerRow(value).includes(ALLOWANCE_PROMPT), TIMEOUT);
+  await session.sendKeys("Enter");
+  await session.waitForText("GATEWAY_AFTER_ALLOWANCE", TIMEOUT);
+
+  const scrollback = await session.captureFullScrollback();
+  expect(scrollback).not.toContain("Provider switching is unavailable");
+  expect(gemini.modelRequests()).toBe(1);
+  expect(gateway.requests.filter((request) => request.body.includes(ALLOWANCE_PROMPT))).toHaveLength(1);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}
+
+// The plan's allowance covers every Gemini model, so the way out is another
+// provider: "Switch provider" opens /provider while the request waits, and the
+// switch ends the wait with the prompt back. Google gets nothing more.
+for (const retryAfter of ["30", "86400"] as const) {
+  tmuxTest(
+    `TUI on the Google plan: Switch provider at the monthly allowance (Retry-After ${retryAfter}) sends the prompt to AI Gateway alone`,
+    async () => {
+      const run = await startAtMonthlyAllowance(retryAfter);
+      // The second choice: API key, another provider, cancel.
+      await run.session.sendKeys("2");
+      await switchToGatewayAndSendAgain(run);
+    },
+    90_000,
+  );
+}
+
+// Closing the picker leaves the wait as it was. Enter on the empty composer
+// then has nothing to continue, since the allowance wait takes no resend, so
+// /provider still opens and switches.
+tmuxTest(
+  "TUI on the Google plan: after the provider picker closes at the monthly allowance, Enter on an empty composer leaves /provider able to switch",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("2");
+    await run.session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+    await run.session.sendKeys("Escape");
+    await run.session.sendKeys("C-u");
+    await run.session.sendKeys("Enter");
+    await run.session.sendText("/provider");
+    await switchToGatewayAndSendAgain(run);
+  },
+  90_000,
+);
+
+// Esc ends the allowance wait, as it ends every wait for the user, and
+// nothing goes to Google or to AI Gateway.
+tmuxTest(
+  "TUI on the Google plan: Esc on the allowance question ends the wait with no request to Google or AI Gateway",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("Escape");
+    await run.session.waitForPane((value) => !value.includes("Usage limit reached"), TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+    expect(run.gemini.modelRequests()).toBe(1);
+    expect(run.gateway.requests).toHaveLength(0);
+    expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// With the question answered by "Switch provider" and the picker closed, the
+// wait stays, and Esc on the composer ends it.
+tmuxTest(
+  "TUI on the Google plan: after the provider picker closes at the monthly allowance, Esc on the composer ends the wait with no request",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("2");
+    await run.session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+    await run.session.sendKeys("Escape");
+    await run.session.sendKeys("C-u");
+    await run.session.waitForPane((value) => value.includes("Usage limit reached") && composerRow(value) === "┃", TIMEOUT);
+    await run.session.sendKeys("Escape");
+    await run.session.waitForPane((value) => !value.includes("Usage limit reached"), TIMEOUT);
+    await run.session.waitForComposer(TIMEOUT);
+    expect(run.gemini.modelRequests()).toBe(1);
+    expect(run.gateway.requests).toHaveLength(0);
+    expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// A composer of blanks sends nothing either, so its Enter leaves /provider
+// open to a switch too.
+tmuxTest(
+  "TUI on the Google plan: Enter on a composer of blanks at the monthly allowance sends nothing, and /provider still switches after it",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400");
+    await run.session.sendKeys("2");
+    await run.session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+    await run.session.sendKeys("Escape");
+    await run.session.sendKeys("C-u");
+    await run.session.sendLiteral("   ");
+    await run.session.sendKeys("Enter");
+    // No Ctrl+U: the Enter leaves no blanks in front of the command, so the
+    // composer reads exactly "/provider".
+    await run.session.sendLiteral("/provider");
+    await run.session.waitForPane((value) => composerRow(value) === "┃ /provider", TIMEOUT);
+    await run.session.sendKeys("Enter");
+    await switchToGatewayAndSendAgain(run);
+  },
+  90_000,
+);
+
+// A second instance's request waits and ends on a switch as the first's does.
+tmuxTest(
+  "TUI on the Google plan: Switch provider at the monthly allowance in a second instance hands its prompt back and sends it to AI Gateway alone",
+  async () => {
+    const run = await startAtMonthlyAllowance("86400", { FX_TEST_INSTANCES: "2" }, async (session) => {
+      // Ctrl+X lists the open instances; the second is below the first.
+      await session.waitForText("fx 1/2", TIMEOUT);
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 2/2", TIMEOUT);
+    });
+    await run.session.sendKeys("2");
+    await switchToGatewayAndSendAgain(run);
+  },
+  90_000,
+);
+
+// A switch is for the instance that asked for it. One still preparing when
+// the person moves to another instance is cancelled, with a notice on the
+// screen that asked, and its wait stays open for another /provider; it never
+// lands on the instance shown next.
+tmuxTest(
+  "TUI on the Google plan: a provider switch still preparing when the person leaves its instance is cancelled there, and the next /provider switches",
+  async () => {
+    const enterSecond = async (session: TmuxSession) => {
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 2/2", TIMEOUT);
+    };
+    // AI Gateway's model list, held once armed: the switch prepares until the
+    // test lets it go.
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    const run = await startAtMonthlyAllowance(
+      "86400",
+      { FX_TEST_INSTANCES: "2" },
+      async (session) => {
+        await session.waitForText("fx 1/2", TIMEOUT);
+        await enterSecond(session);
+      },
+      {
+        models: async () => {
+          if (armed) {
+            armed = false;
+            listAsked();
+            await released;
+          }
+          return [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }];
+        },
+      },
+    );
+    const { session } = run;
+    try {
+      await session.sendKeys("2");
+      await session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+      await session.sendLiteral("vercel api-key");
+      await session.waitForText("/provider vercel api-key", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      // To the first instance while the second's switch still prepares.
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Up");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 1/2", TIMEOUT);
+      releaseList();
+      await session.waitForComposer(TIMEOUT);
+      await enterSecond(session);
+      await session.waitForText("Provider not changed: you left this chat before the switch finished.", TIMEOUT);
+      const firstLeft = await session.captureFullScrollback();
+      expect(firstLeft).not.toContain("Switched to");
+      // The second instance's request still waits, so /provider switches it.
+      await session.sendText("/provider");
+      await switchToGatewayAndSendAgain(run);
+    } finally {
+      releaseList();
+    }
+  },
+  90_000,
 );
 
 // The last case's draft reads as a `/provider` line itself, so no image
@@ -1559,6 +2095,154 @@ tmuxTest(
   60_000,
 );
 
+const KEY_FIELD_TYPING_NOTE = "typing not added while the key field is open";
+const KEY_FIELD_PASTE_NOTE = "paste not added while the key field is open; paste again";
+
+// The full transcript hides a key field whose line holds the composer, so
+// fx drops what is typed or pasted there and says so on the transcript's
+// footer (R3.8), never with the key's text (R4.8).
+tmuxTest(
+  "TUI: keys and pastes a subagent's Gemini key field drops under the full transcript show their note on its footer",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-transcript-key-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    const tapePath = join(home, "transcript-key.fxtape");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([]);
+    cleanups.push(() => gateway.stop());
+    const google = startFakeGoogleOAuth({ email: "tui-transcript-key@example.com", sub: "sub-tui-transcript-key-1" });
+    cleanups.push(() => google.stop());
+    const typedKey = "AIzaTRANSCRIPTTYPEDKEY";
+    const pastedKey = "AIzaTRANSCRIPTPASTEDKEY";
+
+    // Main starts the subagent, then main's next request waits for the test,
+    // so the subagent asks for its key under main's running turn.
+    let releaseMain!: () => void;
+    const mainWaits = new Promise<void>((resolve) => (releaseMain = resolve));
+    cleanups.push(() => releaseMain());
+    let mainHeld!: () => void;
+    const mainIsHeld = new Promise<void>((resolve) => (mainHeld = resolve));
+    const geminiServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        if (request.method !== "POST") return Response.json({ models: [] });
+        const body = await request.json();
+        const instruction = typeof body.system_instruction === "string" ? body.system_instruction : "";
+        if (instruction.includes("Generate a short title")) return textReply(body.model, "int_tk_title", "Key");
+        const sent = JSON.stringify(body);
+        if (sent.includes("TRANSCRIPT_KEY_TASK")) {
+          if (sent.includes("call_transcript_key")) {
+            mainHeld();
+            await mainWaits;
+            return textReply(body.model, "int_tk_main_done", "TRANSCRIPT_KEY_MAIN_DONE");
+          }
+          return functionCallReply({
+            model: body.model,
+            id: "int_tk_main",
+            callId: "call_transcript_key",
+            name: "subagent",
+            args: { request: { action: "message", agent: "payer", message: "TRANSCRIPT_KEY_CHILD" } },
+          });
+        }
+        await mainIsHeld;
+        return Response.json(monthlyAllowanceBody, { status: 429, headers: { "retry-after": "30" } });
+      },
+    });
+    cleanups.push(() => geminiServer.stop(true));
+
+    const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "test-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+        FX_AUTO_UPGRADE: "0",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "auth,input,ui",
+        FX_RECORD: tapePath,
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 34,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TRANSCRIPT_KEY_TASK start payer");
+    await mainIsHeld;
+    const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
+    const choice = card.match(/(\d)\) Use a Gemini API key/)?.[1] ?? "1";
+
+    // A shown key field takes every key, Ctrl+O too. The field opens once
+    // the child's worker reads the answer, so Ctrl+O right behind the
+    // answer opens the full transcript first, and the field opens under it.
+    await session.sendHexBytes([Buffer.from(choice).toString("hex"), "0f"]);
+    await session.waitForPane((value) => value.includes(FULL_TRANSCRIPT_FOOTER), TIMEOUT);
+    const footerRow = (pane: string) => pane.trimEnd().split("\n").at(-1) ?? "";
+    const footerSays = (note: string) =>
+      session.waitForPane((value) => {
+        const row = footerRow(value);
+        return row.includes(FULL_TRANSCRIPT_FOOTER) && row.includes(note);
+      }, TIMEOUT);
+
+    // Each typed key, edit, and paste that the hidden field drops says so on
+    // the transcript's footer; a newer note takes the older one's place.
+    await session.sendLiteralText(typedKey);
+    await fileHolds(tracePath, "composer key dropped kind=byte reason=key_field_takes_keys");
+    expect(await session.capturePane()).not.toContain("enter save");
+    await footerSays(KEY_FIELD_TYPING_NOTE);
+    await session.sendHexBytes(["16"]);
+    await footerSays(KEY_FIELD_PASTE_NOTE);
+    await session.sendHexBytes(["1b", "7f"]);
+    await footerSays(KEY_FIELD_TYPING_NOTE);
+    await session.pasteText(pastedKey);
+    const pasted = await footerSays(KEY_FIELD_PASTE_NOTE);
+    expect(pasted).not.toContain(typedKey);
+    expect(pasted).not.toContain(pastedKey);
+
+    // Ctrl+O closes the transcript, and the field shows again, empty.
+    await session.sendHexBytes(["0f"]);
+    const shownAgain = await session.waitForPane(
+      (value) => !value.includes(FULL_TRANSCRIPT_FOOTER) && value.includes("enter save") && value.includes("Paste or type a key"),
+      TIMEOUT,
+    );
+    expect(shownAgain).toMatch(/^┃ \/provider google api-key\s*$/m);
+    expect(shownAgain).not.toContain("\u2022\u2022");
+
+    await session.sendKeys("Escape");
+    await session.waitForPane((value) => !value.includes("enter save"), TIMEOUT);
+    releaseMain();
+    await session.waitForText("TRANSCRIPT_KEY_MAIN_DONE", TIMEOUT);
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("composer key dropped kind=byte reason=key_field_takes_keys");
+    expect(trace).toContain("composer paste dropped");
+    for (const secret of [typedKey, pastedKey]) {
+      expect(trace).not.toContain(secret);
+      expect(tapeHoldsText(tapePath, secret)).toBe(false);
+    }
+    expect(existsSync(join(home, ".fx", "gemini-api-key"))).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 // A turn that does not wait for the sign-in hides the sign-in picker
 // (`composer_menu.SignInPicker.place`), so a key typed under it goes to the
 // composer, never to the hidden code entry, and the entry shows again with
@@ -1722,6 +2406,7 @@ tmuxTest(
       height: 34,
     });
     cleanups.push(() => session.kill());
+    session.startPaneOutputCapture(outputPath);
 
     await session.waitForComposer(TIMEOUT);
     await session.sendText("TRANSCRIPT_CODE_TASK start worker");
@@ -1751,10 +2436,13 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes(FULL_TRANSCRIPT_FOOTER), TIMEOUT);
 
     // The turn ends while the transcript shows. fx reports the settled
-    // state (OSC 7501) in the step that ends the turn on screen.
-    session.startPaneOutputCapture(outputPath);
+    // state (OSC 7501) in the step that ends the turn on screen. Wait until
+    // the pipe-pane capture reflects the alternate-screen enter so earlier
+    // turns' OSC 7501 bytes stay strictly before `beforeReportDone`.
+    await fileHolds(outputPath, "\x1b[?1049h");
+    const beforeReportDone = readFileSync(outputPath, "latin1").length;
     releaseReportTurn();
-    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\");
+    await fileHolds(outputPath, "\x1b]7501;state=done:app=fx\x1b\\", beforeReportDone);
     await session.waitForText("TRANSCRIPT_CODE_REPORT_DONE", TIMEOUT);
     expect(await session.capturePane()).toContain(FULL_TRANSCRIPT_FOOTER);
 

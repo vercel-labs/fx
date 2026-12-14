@@ -1441,7 +1441,9 @@ describe.skipIf(!PYTHON)("the driver's needle wait", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-planted-")));
     // Its stderr has a terminal of its own, so closing it ends the wait. Only the closed stdin terminal ends the read.
     const planted = join(root, "closes-stderr-then-reads");
-    writeFileSync(planted, "#!/bin/sh\nexec 2>&-\nwhile read -r _; do :; done\nexit 3\n", { mode: 0o700 });
+    // macOS's /bin/sh, bash 3.2, takes the terminal as its controlling terminal, so the hang-up would end it
+    // with SIGHUP before its read ends. It ignores SIGHUP, so only the closed terminal ends its read.
+    writeFileSync(planted, "#!/bin/sh\ntrap '' HUP\nexec 2>&-\nwhile read -r _; do :; done\nexit 3\n", { mode: 0o700 });
     try {
       await expect(runPty({ mode: "separate_err", bin: planted, argv: [], cwd: root, env: {}, needle: "READY" })).rejects.toThrow(
         'never showed "READY" on its terminal or in its stderr file before it ended 3,',

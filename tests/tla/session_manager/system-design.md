@@ -671,7 +671,7 @@ The figures are medians from 2026-09-27 on a Mac (APFS, SSD).
 | Child with a log but no finish | `child_finished{outcome: interrupted}` |
 | Orphan blob, `.tmp` or `.trash` entry | Harmless; removed by rebuild |
 | A blob the log names is missing, or its bytes fail their hash | The session is damaged, as for a bad line: resume refuses (`InvalidSessionFormat` in fx), `verify` counts it, and `recover` forks up to the last turn before the first line that names it (D39) |
-| Stale index | `list` self-heals entries whose folder is missing; rebuild fixes the rest |
+| Stale index | `list` and `resolve` recover missing entries from published folders and check stale entries against their logs (D107) |
 
 - **Stickiness:** "ask after an unclean exit" is carried by the last
   interrupted turn's `reason: crash` until the user starts a new turn.
@@ -1731,7 +1731,12 @@ rewriting a cached prompt prefix):
     instructions again, and a file that a saved note covers and that
     changed since goes whole, so no older note contradicts the
     instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
-    p6-mutant-edit-in-instructions.cfg).
+    p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
+    outside-read policy before it stats a file, so nothing about a file it
+    may not read reaches the model; a file it cannot stat keeps its copy, and
+    only a missing or empty file counts as deleted. A file the total limit
+    left out of the instructions holds no copy, and updates that do not fit
+    in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -2554,7 +2559,13 @@ not drop the cached prompt):
     the common case costs no re-read. Nothing else writes between them but
     a turn's first message when it comes after the start (D110), so a long
     turn still writes two or three entries, not one per line.
-  - **Read:** `list` and `resolve` stat each live root's log, one stat per
+  - **Read:** A crash can leave a published folder without its first index
+    entry. `list` and `resolve` check the folder names against the index,
+    including its tombstones. For a missing entry they read the log and use
+    its summary even if the index still cannot take a write. Only the creating
+    host and time are known for `-c` in this case. A v1 conversion does not
+    count as work by the host that converted it (D104).
+    For indexed sessions, `list` and `resolve` stat each live root's log, one stat per
     entry, and re-read the log of the entries whose stamp differs. The
     re-read is the same backward scan a resume does, and the entry is
     written again from it with the host times the index alone holds
@@ -2815,8 +2826,9 @@ not drop the cached prompt):
   listing can show the row, such as when the listing fails, fx opens the
   session here with the line that says it moved (`SessionOpen.tla`
   LaunchAsksWhenShown). A session whose folder is gone resumes here at once
-  with the line that says so, and one another fx holds fails busy, as
-  before. The launch's first prompt (`fx -r <id> "<prompt>"`) waits for the
+  with the line that says so, and one another fx holds opens the picker on
+  its busy row (D120). The launch's first prompt
+  (`fx -r <id> "<prompt>"`) waits for the
   answer, and goes only in the launch's own session: `n` sends it there,
   and the restart passes it on as `fx --resume <id> -- <prompt>`. Another
   session the person opens gets it in its composer, unsent, as a picker
@@ -2995,57 +3007,6 @@ not drop the cached prompt):
   rules before S; or copy the source's rules in each host that forks,
   which every new fork path would have to repeat.
 
-- **D116 Decision:** a question that a stop left open is asked again when
-  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
-  direct or through `toolbox`, whose result was not recorded when fx
-  stopped, so a resume answers it as one that may have partly run (D28).
-  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
-  - **When:** a continued turn asks each such call of its newest step
-    before its first model request, on every host that continues a stopped
-    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
-    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
-    control dir answer that waits for the call (the Mac app) answers it
-    first, and then nothing is asked.
-  - **What:** the same call, under the id and arguments the model gave it,
-    goes through the host's own question path, so it gets the answer a live
-    call gets: the terminal's box with the same questions and options in
-    the same order, laid out for the terminal's size now; on ACP and libfx,
-    which ask no one, the answer that no question can be shown. Drafts are
-    not saved, so the box starts empty.
-  - **Once:** no model request goes out before the answer. The answer takes
-    the place of the may-have-partly-run result, and the save before the
-    first request holds it, so a later stop keeps it and asks nothing. A
-    stop while the question shows again leaves the call open, and the next
-    resume asks again.
-  - **Count:** before the question shows again, the continuation writes the
-    turn as it stands, so its count of abrupt deaths reaches the log first,
-    and with it every answer the step already holds, such as a control dir
-    answer to another question of the step, which is acked and deleted once
-    the turn is queued. A question that kills fx each time it shows still
-    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
-    and a turn at the guard asks nothing. The continuation writes the whole
-    turn (the copy format), since its answer replaces the one the stopped
-    turn holds; the save after the answer writes a fresh copy of it, which
-    keeps its count.
-  - **Same call:** a question that `toolbox` ran is asked as the question
-    itself, as the live loop runs it, and its answer comes back under the
-    `toolbox` call. The answer gets a live answer's size limit and stored
-    body (`max_tool_result_bytes`).
-  - **Cancel:** Esc on the question cancels the turn, as it does live: the
-    turn ends cancelled, and the next launch does not resume it. A turn
-    cancelled before its question shows asks nothing and writes nothing.
-  - **Subagents:** a subagent's question goes to its parent as a message,
-    which is not safe to send twice, so a subagent's open call keeps the
-    may-have-partly-run result. When the parent asks the person for it,
-    that question is the parent's own and is asked again.
-  - **Host tools:** only a call that runs fx's own question tool is asked
-    again. A libfx host's own tool with that name may have effects outside
-    fx, so it keeps its host's rule for running again (`onAmbiguous`).
-
-  **Why:** the box closed with the window, and the resumed turn told the
-  model the question may have partly run, so the turn went on without the
-  person's answer. **Alternative:** show the box from the app before the
-  turn is queued, which needs a second question path beside the worker's.
 - **D117 Decision:** a session log keeps blocks held past its end, so the
   open turn's cancel mark (D108) lands on a full disk
   (`tests/tla/turn_cancel/design/SPACE.md`).
@@ -3078,6 +3039,127 @@ not drop the cached prompt):
   `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
   file beside the log, which is a second record of the truth that every
   reader must know (SPACE.md, option B).
+
+- **D118 Decision:** a question that a stop left open is asked again when
+  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
+  direct or through `toolbox`, whose result was not recorded when fx
+  stopped, so a resume answers it as one that may have partly run (D28).
+  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  - **When:** a continued turn asks each such call of its newest step
+    before its first model request, on every host that continues a stopped
+    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
+    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
+    control dir answer that waits for the call (the Mac app) answers it
+    first, and then nothing is asked.
+  - **What:** the same call, under the id and arguments the model gave it,
+    goes through the host's own question path, so it gets the answer a live
+    call gets: the terminal's box with the same questions and options in
+    the same order, laid out for the terminal's size now; on ACP and libfx,
+    which ask no one, the answer that no question can be shown. Drafts are
+    not saved, so the box starts empty.
+  - **Once:** no model request goes out before the answer. The answer takes
+    the place of the may-have-partly-run result, and the save before the
+    first request holds it, so a later stop keeps it and asks nothing. A
+    stop while the question shows again leaves the call open, and the next
+    resume asks again.
+  - **Count:** before each question shows again, the continuation writes
+    the turn as it stands, so its count of abrupt deaths reaches the log
+    first, and with it every answer the step already holds: a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued, and the answer to a question of the step that
+    showed again before this one. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`), and so does a control dir answer that
+    waited for the call.
+  - **Cancel:** Esc on the question cancels the turn, as it does live: the
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
+  - **Subagents:** a subagent's question goes to its parent as a message,
+    which is not safe to send twice, so a subagent's open call keeps the
+    may-have-partly-run result. When the parent asks the person for it,
+    that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
+
+  **Why:** the box closed with the window, and the resumed turn told the
+  model the question may have partly run, so the turn went on without the
+  person's answer. **Alternative:** show the box from the app before the
+  turn is queued, which needs a second question path beside the worker's.
+
+Settled for forking a chat as it stands (2026-12-11, after a person could
+fork only before a prompt, which took the last reply away and put the
+prompt back in the input box):
+- **D119 Decision (amends D58):** `/fork`'s menu has one more row, `Fork
+  at this exact point`, below the newest prompt, without a number, and the
+  menu opens on it. It forks the session as it stands: the manager's fork
+  point `.now` ends at the source's last line, before any damage, where no
+  turn is open. So the fork holds every turn with its reply and tool
+  results, and every line after the last turn, such as a `/model` change,
+  a `/rename`, or a compaction, and it takes the preferences the source has
+  now. A close line is never that end, since it is the source's and the
+  fork writes its own. The input box keeps what it holds: nothing goes back
+  into it. The rows above work as D58 says. While a turn runs, its lines
+  are not whole, so the row does not fork: `/fork` does not open, and when
+  a turn starts while the menu is open, such as one a subagent's report
+  opens, Enter on the row says `/fork is available once the current turn
+  finishes` and the menu stays. A subagent question the row asked closes
+  then too, so it holds no key and covers no sign-in picker, and Enter
+  asks again once the turn ends. `.now` moves as the session grows, so
+  Enter on the row pins it: the manager names the line `.now` ends at
+  (`forkPointLine`), and the question's subagents, the preferences, and
+  the copied lines all read that line, `ForkPoint.line`, which is a fork
+  point only while it is a line where no turn is open. A subagent that
+  finishes while the question waits is then copied as it stood at the pin,
+  with the outcome its registration says. `Fork.tla` already lets a fork
+  end at any line where no turn is open, and `trace/ForkLog.tla`
+  AtBoundary checks a kept fork's copied lines. **Why:** the last reply is
+  part of what the person forks, and a fork that ends at a turn's end loses
+  what was set after it. **Alternative:** a fork after the newest turn's
+  end, which loses the lines after it; a fork of the finished part while a
+  turn runs, which loses what the person sees that turn write; or reading
+  `.now` again for each step, which let a subagent's copy and its
+  registration disagree when it finished in between.
+- **D120 Decision (amends D38, D112):** a terminal launch that names a
+  session another fx holds (`fx -c`, `fx --resume last`, or
+  `fx --resume <id>`) does not exit. When its open finds the session busy,
+  after the launch's usual 2 s lock wait, fx reads the id the target names
+  without any lock (`session_adapter.targetSessionId`) and opens the
+  picker on it, as D112's launch does: in this folder for `-c` and
+  `last`, which name only its sessions, and in every folder for an id.
+  The listing that shows the row starts its open, which fails busy at
+  once (D38), so the row says what `/resume` says for a held session.
+  That busy row, in `/resume`, `fx -r`, and such a launch, takes keys as
+  the folder question does: Enter tries the open again, `f` forks the
+  session, and Esc goes back to the list. Typed text, an edit, or a
+  paste changes nothing while it shows, so the search, and with it the
+  row the key acts on, stays. `f` starts a picker open whose read first
+  forks the session with `forkSession` (D5), which reads the source
+  without its lock, and then opens the fork, off the UI thread as every
+  picker open is. The fork works in the source's folder, so its open asks
+  about that folder like any other (D112), and the restart names the
+  fork. A fork that opens at once says it is a fork and how to resume
+  the source; one opened after that question shows its title marked as a
+  fork (D58).
+  An Esc after the fork was made leaves it saved and closed, as
+  `fx session fork` does. A launch prompt goes to the fork's composer,
+  unsent, as for any session the launch did not name.
+  `tests/tla/session_picker/SessionOpen.tla` models the fork (`Fork`,
+  NoLockOnHeld) and the launch on a held session of this folder
+  (`design-b-busy-launch.cfg`). **Why:** a second window on a session
+  ended in an error with no way on; the person had to find the other
+  window or start over. **Alternative:** keep the exit and name
+  `fx session fork` in it, which leaves the person to copy an id and run
+  two commands; open the session read-only, which fx has no mode for;
+  or let `f` edit the search while the row shows, which forks when the
+  person meant to search for a word that starts with f.
 
 ## Design Risks And Failure Behavior
 

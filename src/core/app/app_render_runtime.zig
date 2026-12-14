@@ -4,6 +4,7 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -37,6 +38,7 @@ const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
@@ -50,6 +52,7 @@ const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_commands = @import("../session/session_commands.zig");
 const render_engine = @import("../../ui/render_engine.zig");
+const app_theme_preview_runtime = @import("app_theme_preview_runtime.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
@@ -88,11 +91,42 @@ const FrameAttemptResult = struct {
     yolo_warning_visible: bool = false,
     pending_prompt_presented: bool = false,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
+    /// What this frame showed of an inline approval, recorded once it commits.
+    approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
 
     fn is_committed(self: FrameAttemptResult) bool {
         return self.shadow_state.is_committed();
     }
 };
+
+/// What an inline frame showed of `approval`, or null when the footer could
+/// not hold the whole panel. Inline is chosen only when the panel fits, so a
+/// footer band at its natural height shows the command, or the request, whole.
+fn inlineApprovalReceipt(
+    approval: ?approval_prompt.Projection,
+    layout: types.Layout,
+    footer_shown: bool,
+    footer_band: render_engine.paint_plan.FrameBand,
+    footer_natural_rows: ?u16,
+) ?interaction_state.ApprovalScreenCommit {
+    const shown = approval orelse return null;
+    if (!footer_shown or shown.request.file != null) return null;
+    const natural_rows = footer_natural_rows orelse return null;
+    if (footer_band.isEmpty() or footer_band.bottom < footer_band.top) return null;
+    if (footer_band.bottom - footer_band.top + 1 < natural_rows) return null;
+    const labels_whole = approval_ui.approvalChoiceLabelsWhole(shown, layout.cols);
+    return .{
+        .request_id = shown.request.id,
+        .rows = layout.rows,
+        .cols = layout.cols,
+        .identity_visible = true,
+        .all_decision_controls_visible = labels_whole[0] and labels_whole[1] and labels_whole[2],
+        .changed_or_notice_visible = false,
+        .document_scrollable = false,
+        .choice_index = shown.choice_index,
+        .choice_labels_whole = labels_whole,
+    };
+}
 
 const InlineRenderReconciliation = struct {
     alternate_screen_owns_rendering: bool = false,
@@ -872,6 +906,8 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
+            // A switch ends a wait for the person's answer, so its pickers show during the turn.
+            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
             // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             // The model the open `/model` column picked in the text, which the
@@ -1071,6 +1107,12 @@ pub fn Runtime(comptime App: type) type {
 
             const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
+            if (comptime agents.hasAgentField(App, "routed_model")) {
+                if (pending_model == null) {
+                    const shown_provider = provider_runtime.providerOf(app, agent);
+                    statusline.routed_model = agent.routed_model.routedFor(shown_provider.label(), visible_model);
+                }
+            }
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
             else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
@@ -1086,11 +1128,15 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // Shares the buffer: the footer shows it only without a waiting note.
-            const working_note: []const u8 = if (comptime @hasDecl(App, "hiddenAgentWorkingNote"))
-                (if (waiting_note.len == 0) app.hiddenAgentWorkingNote(waiting_note_buf) else "")
-            else
-                "";
+            // A waiting note takes the subagents' count's place, and the
+            // monitors stay beside it.
+            const background: render_input.BackgroundWork = .{
+                .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
+                    (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
+                else
+                    0,
+                .monitors = monitorCount(app, agent),
+            };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
@@ -1147,9 +1193,10 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .auth_picker = app.auth.pickerView(),
                 .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn()
+                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
                 else
                     false,
+                .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
@@ -1241,7 +1288,7 @@ pub fn Runtime(comptime App: type) type {
                 .upgrade_status = upgrade_label,
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
-                .working_note = working_note,
+                .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
@@ -1300,10 +1347,13 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
-            if (comptime @hasField(App, "monitor_enabled") and agents.hasAgentField(App, "monitors")) {
-                if (app.monitor_enabled) items.monitor_count = agent.monitors.count();
-            }
             return items;
+        }
+
+        /// The running monitors of the agent on screen.
+        fn monitorCount(app: *App, agent: *AppAgent) usize {
+            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
+            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would
@@ -1348,6 +1398,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
+            // The `/theme` list's preview damages the screen before the
+            // frame reads its requests.
+            if (comptime @hasField(App, "theme_preview")) app_theme_preview_runtime.Runtime(App).sync(app, agent);
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
@@ -1463,6 +1516,11 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
+            }
+            if (comptime @hasField(App, "approval_screen")) {
+                if (result.approval_receipt) |receipt| {
+                    app.approval_screen.recordScreenCommit(receipt.request_id, receipt);
+                }
             }
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {
@@ -1739,6 +1797,10 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const visible_approval = shownApproval(app, agent);
+            // An approval counts as shown only once this frame commits it.
+            if (comptime @hasField(App, "approval_screen")) {
+                if (visible_approval != null) app.approval_screen.invalidateScreenCommit();
+            }
             {
                 footer_ctx.transcript_depth = presentation_shell.transcriptPresentationDepth();
                 if (presentation_shell.fullTranscriptActive()) {
@@ -2194,6 +2256,10 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const screen_theme = if (comptime @hasField(App, "theme_preview"))
+                (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
+            else
+                null;
             var frame_shell = SurfaceFrameShell.init(
                 &app.shell,
                 presentation_shell,
@@ -2221,6 +2287,7 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
+                    .screen_theme = screen_theme,
                     .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
@@ -2233,6 +2300,11 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
+            if (comptime @hasField(App, "theme_preview")) {
+                if (screen_theme != null and scroll_commit.physical_terminal_scroll_rows > 0) {
+                    app_theme_preview_runtime.Runtime(App).noteScrolledIntoHistory(app);
+                }
+            }
             if (frame_diff_trace) {
                 debug_trace.logf(
                     "frame_diff",
@@ -2284,6 +2356,7 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
+                    if (comptime @hasDecl(App, "noteScreenRepainted")) app.noteScreenRepainted();
                 }
                 if (transcript_transition == null) {
                     presentation_shell.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
@@ -2317,6 +2390,16 @@ pub fn Runtime(comptime App: type) type {
                 // The committed pending UI permits adoption even when its preview
                 // would overwrite the flow endpoint. Adoption writes the real card.
                 .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                .approval_receipt = if (result.is_committed())
+                    inlineApprovalReceipt(
+                        visible_approval,
+                        app.shell.layout,
+                        presentation_commits_transcript and !presentation_shell.fullTranscriptActive(),
+                        footer_frame.paint.footer_band,
+                        if (footer_measurement) |*measurement| measurement.frameLayoutMeasurement().natural_rows else null,
+                    )
+                else
+                    null,
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
                     footer_measurement.?.picker_kind == .file and footer_measurement.?.picker_rows > 0)
@@ -2406,10 +2489,12 @@ pub fn Runtime(comptime App: type) type {
                 .request_id = request.id,
                 .rows = app.shell.layout.rows,
                 .cols = app.shell.layout.cols,
-                .file_identity_visible = screen.file_identity_visible,
+                .identity_visible = screen.file_identity_visible or screen.command_identity_visible,
                 .all_decision_controls_visible = screen.all_decision_controls_visible,
                 .changed_or_notice_visible = screen.changed_or_notice_visible,
                 .document_scrollable = screen.document_scrollable,
+                .choice_index = approval.choice_index,
+                .choice_labels_whole = screen.choice_labels_whole,
             });
             app.shell.ui_observer.observeAlternateScreen(app.alloc, .{
                 .request_id = request.id,
@@ -8977,7 +9062,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(!app.approval_screen.screen_commit.?.document_scrollable);
     try std.testing.expect(app.terminal.alternate_mouse_tracking_active);
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -8992,7 +9077,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(resized_len > first_len);
     try std.testing.expectEqual(@as(u16, 80), app.shell.shadow_vt.?.cols);
     try std.testing.expectEqual(@as(u16, 20), app.shell.shadow_vt.?.rows);
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9006,7 +9091,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     ));
     try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     app.shell.render_requests.request(.modal);
-    try std.testing.expect(!approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(!approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9016,7 +9101,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
 
     try std.testing.expect((try file.length(io_mod.getIo())) > resized_len);
     try std.testing.expect(!app.shell.render_requests.hasPending());
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9323,7 +9408,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(!app.shell.fullTranscriptActive());
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -10130,10 +10215,12 @@ test "approval screen clear decision rebuilds first request replacements and res
         .request_id = request_a.id,
         .rows = layout.rows,
         .cols = layout.cols,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = false,
         .changed_or_notice_visible = false,
         .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(false),
     };
 
     try std.testing.expect(approvalScreenNeedsClear(false, request_a, layout, commit));
@@ -10220,4 +10307,36 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
     try std.testing.expect(try coordinatorRowHasText(terminal, 1));
     try std.testing.expect(try coordinatorGridContains(terminal, "WRAPPED_TAIL"));
     try std.testing.expect(try coordinatorGridContains(terminal, "run /login"));
+}
+
+test "an inline approval counts as shown only when its frame held the whole footer" {
+    const alloc = std.testing.allocator;
+    var prompt = approval_prompt.ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{
+        .id = 9,
+        .label = "shell.run touch inline-receipt",
+        .command = "touch inline-receipt",
+    }));
+    const wide: types.Layout = .{ .rows = 24, .cols = 80, .content_bottom = 12, .divider_top_row = 13, .input_row = 14, .divider_bottom_row = 15, .hint_row = 16 };
+    const band: render_engine.paint_plan.FrameBand = .{ .top = 13, .bottom = 24, .owner = .footer };
+
+    const receipt = inlineApprovalReceipt(prompt.projection(), wide, true, band, 12).?;
+    try std.testing.expectEqual(@as(u64, 9), receipt.request_id);
+    try std.testing.expect(receipt.identity_visible);
+    try std.testing.expectEqual([3]bool{ true, true, true }, receipt.choice_labels_whole);
+    try std.testing.expectEqual(@as(u8, 0), receipt.choice_index);
+
+    // A footer band shorter than the footer's own rows cut some of the panel.
+    try std.testing.expect(inlineApprovalReceipt(prompt.projection(), wide, true, band, 13) == null);
+    // A frame the footer was not on, such as the full transcript, showed none of it.
+    try std.testing.expect(inlineApprovalReceipt(prompt.projection(), wide, false, band, 12) == null);
+    try std.testing.expect(inlineApprovalReceipt(null, wide, true, band, 12) == null);
+
+    // A narrow pane cuts the second choice's label, which states its scope.
+    var narrow = wide;
+    narrow.cols = 40;
+    const cut = inlineApprovalReceipt(prompt.projection(), narrow, true, band, 12).?;
+    try std.testing.expectEqual([3]bool{ true, false, true }, cut.choice_labels_whole);
+    try std.testing.expect(!cut.all_decision_controls_visible);
 }

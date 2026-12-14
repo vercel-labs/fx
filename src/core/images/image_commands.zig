@@ -176,6 +176,10 @@ pub fn Commands(comptime App: type) type {
         /// reported in both modes.
         fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
             if (comptime !@hasField(App, "clipboard_read")) return .no_image;
+            // The read learns that a key field opened only after it began.
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "secretEntriesOpened")) {
+                app.clipboard_read.noteKeyEntriesOpened(app.auth.secretEntriesOpened());
+            }
             const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app), on_no_image) catch |err| {
                 try writeClipboardPasteFailure(app, err);
                 return .handled;

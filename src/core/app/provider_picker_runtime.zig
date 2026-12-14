@@ -29,6 +29,10 @@ const app_auth_runtime = @import("app_auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
+
+/// What `Runtime.lateComposerWrite` decides for a write.
+pub const LateComposerWrite = enum { lands, entry_holds_composer, entry_opened_since };
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
@@ -681,6 +685,54 @@ pub fn Runtime(comptime App: type) type {
         pub fn keyFieldTakesKeys(app: *App) bool {
             if (comptime !supported(App)) return false;
             return app.auth.apiKeyInlineActive();
+        }
+
+        /// Whether a secret entry holds the composer now: the inline key
+        /// field, whose line holds it until its key saves, or, while the
+        /// sign-in picker shows, its staged key field or its sign-in code
+        /// entry. A picker that a running turn hides waits unseen, and the
+        /// composer takes the person's own keys and pastes then
+        /// (`composer_menu.SignInPicker.place`).
+        pub fn keyEntryHoldsComposer(app: *App) bool {
+            if (comptime supported(App)) {
+                if (app.input_runtime.picker.key_field_open) return true;
+            }
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "apiKeyEntryActive")) return false;
+            const code_entry_open = if (comptime @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive"))
+                app.auth.signInCodeEntryActive()
+            else
+                false;
+            if (!app.auth.apiKeyEntryActive() and !code_entry_open) return false;
+            return composer_menu.Menus(App).signInPlace(app, agents.screenAgentOf(app)) != .hidden;
+        }
+
+        /// How many key fields, and sign-in code entries, have opened so
+        /// far. The act that starts a write, such as a paste, Ctrl+V, or a
+        /// paste event, keeps the count so its result can learn that one
+        /// opened since.
+        pub fn keyEntriesOpened(app: *App) u32 {
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "secretEntriesOpened")) return 0;
+            return app.auth.secretEntriesOpened();
+        }
+
+        pub fn keyFieldOpenedSince(app: *App, opened_at_start: u32) bool {
+            return keyEntriesOpened(app) != opened_at_start;
+        }
+
+        /// The one rule for a write that reaches the composer after the act
+        /// that asked for it: a paste's end, a terminal's reply, or a
+        /// clipboard read (`RULES.md` R1.8, R4.8). It lands only when no key
+        /// entry holds the composer now and no key field opened since the
+        /// act began. A paste or Ctrl+V the person makes while a turn hides
+        /// a staged key field so lands in the composer they see, as typed
+        /// keys do, and a result whose act began before a key field opened
+        /// never lands: the clipboard may hold the key the person copied for
+        /// it (`tests/tla/clipboard_read/ClipboardRead.tla` KeyFieldUntouched,
+        /// NoWriteAfterKeyFieldOpened).
+        pub fn lateComposerWrite(app: *App, key_field_opened_since: bool) LateComposerWrite {
+            if (keyEntryHoldsComposer(app)) return .entry_holds_composer;
+            if (key_field_opened_since) return .entry_opened_since;
+            return .lands;
         }
 
         /// Closes the key column once nothing holds it open: the field took
