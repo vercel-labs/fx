@@ -5090,11 +5090,6 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
-        // The checkpoint keeps a turn in progress whose text only its part
-        // records hold. An fx that knows only the first format would save
-        // that turn from the line alone, so from this line on the session
-        // opens read-only there (R3.5).
-        if (summary.open_turn_in_parts) self.handle.raiseVersion(sm.open_turn_version);
         _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
             // Some or all of the line may be in the log, and the session
             // refuses every later write (D29, D40): only a reopen reads what
@@ -15711,9 +15706,9 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
 }
 
-test "a compaction whose checkpoint keeps a turn in progress in part records raises the session's format version from its line on, even one that cuts no turn (R3.5)" {
-    const Case = enum { whole_turns, inside_turn, no_open_turn };
-    for ([_]Case{ .whole_turns, .inside_turn, .no_open_turn }) |case| {
+test "a compaction inside a turn, or of whole turns, writes every line in the first format, so an older fx resumes the session (R3.5)" {
+    const Case = enum { whole_turns, inside_turn };
+    for ([_]Case{ .whole_turns, .inside_turn }) |case| {
         var t: TestHome = undefined;
         try t.init();
         defer t.deinit();
@@ -15727,31 +15722,25 @@ test "a compaction whose checkpoint keeps a turn in progress in part records rai
         try commitPlainTurn(s, "first");
         const steps = try stepsUpTo(a, 2);
         try s.appendProgress(user, .{ .tool_steps = steps }, .{});
-        // The compactor says whether its checkpoint keeps the turn in
-        // progress in part records; the session's own cut does not.
-        const parts = case != .no_open_turn;
         const cut: types.ContextHistoryCut = switch (case) {
-            .whole_turns, .no_open_turn => .{ .turns = 1 },
+            .whole_turns => .{ .turns = 1 },
             .inside_turn => .{ .turns = 1, .tool_steps = 1 },
         };
-        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1, .open_turn_in_parts = parts }, true, cut);
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, cut);
         try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         s.close();
-        // Every line from that compaction on has the raised version, so an
-        // fx that knows only the first one opens the session read-only.
         const io = io_mod.getIo();
         const log_path = try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
         const bytes = try t.tmp.dir.readFileAlloc(io, log_path, a, .limited(1 << 20));
-        var raised = false;
+        var compacted = false;
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
         while (lines.next()) |line| {
-            const is_raised = std.mem.startsWith(u8, line, "{\"v\":2,");
-            if (parts and std.mem.find(u8, line, "\"kind\":\"compacted\"") != null) raised = true;
-            try testing.expectEqual(raised, is_raised);
+            if (std.mem.find(u8, line, "\"kind\":\"compacted\"") != null) compacted = true;
+            try testing.expect(std.mem.startsWith(u8, line, "{\"v\":1,"));
         }
-        try testing.expectEqual(parts, raised);
+        try testing.expect(compacted);
     }
 }
 
