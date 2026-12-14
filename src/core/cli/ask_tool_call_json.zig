@@ -911,12 +911,15 @@ fn beforeSecretCut(text: []const u8) []const u8 {
     return text[0..at];
 }
 
-/// Shown text holds no name or part of the key rule in any escape reading
-/// of the oracle's own (`escapeReadingsHoldSecretWord`), on the whole string
-/// without the line scan, so a word the scan split, skipped, or misread
-/// still fails.
+/// Shown text holds no name or part of the key rule: on the whole string,
+/// without the line scan, so a word the scan split or skipped still fails;
+/// in every escape reading the scan makes; and in every escape reading of
+/// the oracle's own (`escapeReadingsHoldSecretWord`), so a word the scan
+/// misread still fails.
 fn expectNoSecretWordIn(alloc: Allocator, text: []const u8) !void {
     const shown = beforeSecretCut(text);
+    try std.testing.expect(!text_utils.hasSecretKeyPart(shown));
+    try std.testing.expect(!holdsSecretWord(shown));
     const holds = escapeReadingsHoldSecretWord(alloc, shown) catch |err| switch (err) {
         // The fuzz target's fixed buffer ran out: this round checks nothing more.
         error.OutOfMemory => return,
