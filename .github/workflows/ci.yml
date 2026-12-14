@@ -300,6 +300,9 @@ jobs:
       - name: Check that Zig tests sleep no more than before
         run: python3 -m scripts.check_test_sleeps
 
+      - name: Check that no new struct literal leaves an allocation on an error
+        run: python3 -m scripts.check_alloc_literals
+
       - name: Check that every required check runs in the merge queue
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 

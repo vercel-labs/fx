@@ -884,6 +884,7 @@ RAW_STDERR = {
         ),
         "adds the script's own constant lists and line numbers to parts made with display()",
     ),
+    ("scripts/check_alloc_literals.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),

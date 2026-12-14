@@ -555,6 +555,20 @@
     },
     {
       "job": "checks",
+      "step": "Check that no new struct literal leaves an allocation on an error",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "python3 -m scripts.check_alloc_literals"
+    },
+    {
+      "job": "checks",
       "step": "Check that every required check runs in the merge queue",
       "job_if": "",
       "if": "",

@@ -2108,9 +2108,11 @@ fn runWithParsedOptions(
                     try text_utils.writeJsonCompact(value, &members.writer);
                 }
                 try members.writer.writeAll(",\"action\":\"held\"");
-                var notice = [_]JsonNotice{.{ .topic = "control_file", .tone = "warning", .text = try alloc.dupe(u8, text), .extra = try alloc.dupe(u8, members.written()) }};
-                defer alloc.free(notice[0].text);
-                defer alloc.free(notice[0].extra.?);
+                const notice_text = try alloc.dupe(u8, text);
+                defer alloc.free(notice_text);
+                const notice_extra = try alloc.dupe(u8, members.written());
+                defer alloc.free(notice_extra);
+                var notice = [_]JsonNotice{.{ .topic = "control_file", .tone = "warning", .text = notice_text, .extra = notice_extra }};
                 const encoded = try renderResultObject(alloc, .{ .exit_code = 1, .assistant_output = &.{}, .error_code = @errorName(err), .notices = &notice }, options.stream_events);
                 defer alloc.free(encoded);
                 try deps.write_stdout(deps.stdout_ctx, encoded);
