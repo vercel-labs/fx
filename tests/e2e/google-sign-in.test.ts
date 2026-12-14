@@ -89,6 +89,37 @@ function fileHoldsTimeout(content: string, text: string, fromByte: number, timeo
     `last 2000 bytes: ${JSON.stringify(content.slice(-2000))}`,
   ].join("\n");
 }
+
+// FXC-4672: only a wait planted by hand ever ran the failure path of `fileHolds`.
+test("fileHoldsTimeout names each OSC 7501 report by its byte, ended by BEL or ST, and keeps the last 2000 bytes escaped", () => {
+  expect(fileHoldsTimeout("", "done", 0, 50).split("\n")).toEqual([
+    `"done" not after byte 0 within 50 ms; the file has 0 bytes`,
+    "OSC 7501 reports (byte:report): none",
+    `last 2000 bytes: ""`,
+  ]);
+  const reports = "\x1b]7501;state=working\x07mid\x1b]7501;state=done\x1b\\";
+  const lines = fileHoldsTimeout(`${"h".repeat(2100)}${reports}`, "done", 7, 50).split("\n");
+  expect(lines).toEqual([
+    `"done" not after byte 7 within 50 ms; the file has 2143 bytes`,
+    "OSC 7501 reports (byte:report): 2100:state=working 2124:state=done",
+    `last 2000 bytes: ${JSON.stringify(`${"h".repeat(1957)}${reports}`)}`,
+  ]);
+  expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+});
+
+test("fileHolds gives up at its deadline when the text is only before fromByte", async () => {
+  const dir = createIsolatedTestHome();
+  cleanups.push(() => cleanupIsolatedTestHome(dir));
+  const path = join(dir, "capture");
+  const before = "needle\x1b]7501;state=working\x07";
+  writeFileSync(path, before);
+  const failure = await fileHolds(path, "needle", before.length, 50).then(() => null, (error: Error) => error);
+  expect(failure?.message.split("\n")).toEqual([
+    `"needle" not after byte 27 within 50 ms; the file has 27 bytes`,
+    "OSC 7501 reports (byte:report): 6:state=working",
+    `last 2000 bytes: ${JSON.stringify(before)}`,
+  ]);
+}, 5_000);
 /** The full transcript's footer, which shows only while it covers the screen. */
 const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
 const CLIENT_ID = "test-google-client-id";

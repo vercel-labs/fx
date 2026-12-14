@@ -19,6 +19,7 @@ test {
     _ = @import("core/auth/google_oauth.zig");
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
+    _ = @import("core/session_usage/session_usage.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
@@ -175,5 +176,6 @@ test {
     _ = @import("core/shared/theme_retint.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/regex/regex_fuzz.zig");
+    _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
 }
