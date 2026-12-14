@@ -378,11 +378,7 @@ fn commandOutputBlockHasDetail(
 ) bool {
     if (comptime !hasNotebookField(@TypeOf(self.*), "tool_details")) return false;
     for (self.notebook.tool_details.items) |detail| {
-        if (detail.command_output_entry_id) |entry_id| {
-            if (command_output_runtime.commandBlockOwnsEntry(block, entry_id)) {
-                return true;
-            }
-        }
+        if (command_output_runtime.commandBlockOwnsDetailOutput(block, detail)) return true;
         if (detail.lifecycle_id != null and block.lifecycle_id != null and
             command_output_runtime.sameLifecycleId(detail.lifecycle_id, block.lifecycle_id))
         {
@@ -3027,17 +3023,19 @@ pub fn lookupAssistantSegments(self: anytype, id: u32) ?*AssistantTurnSegments {
 /// The text of the last entry when it is a shown reply, for its caller to
 /// add to: it notes the reply as changed (`derived/derived.zig`).
 pub fn tailAssistantSegments(self: anytype) ?*AssistantTurnSegments {
+    const index = shownTailAssistantIndex(self) orelse return null;
+    derived.noteAt(&self.notebook, index);
+    return &self.notebook.entries.items[index].assistant_turn.segments;
+}
+
+/// The index of the last entry when it is a shown reply.
+fn shownTailAssistantIndex(self: anytype) ?usize {
     if (self.notebook.entries.items.len == 0) return null;
     const index = self.notebook.entries.items.len - 1;
-    const last = &self.notebook.entries.items[index];
-    switch (last.*) {
-        .assistant_turn => |*e| {
-            if (e.inline_hidden) return null;
-            derived.noteAt(&self.notebook, index);
-            return &e.segments;
-        },
-        else => return null,
-    }
+    return switch (self.notebook.entries.items[index]) {
+        .assistant_turn => |entry| if (entry.inline_hidden) null else index,
+        else => null,
+    };
 }
 
 /// Entry id of every tail entry. A committed entry never has it, so a cache
@@ -3217,16 +3215,16 @@ fn commitAssistantStreamChunkFast(
     metrics: *Metrics,
     text: []const u8,
 ) !AssistantStreamAdmission {
-    const tail_segments = tailAssistantSegments(self);
-    const entry_id = if (tail_segments != null)
-        self.notebook.entries.items[self.notebook.entries.items.len - 1].id()
+    const tail_index = shownTailAssistantIndex(self);
+    const entry_id = if (tail_index) |index|
+        self.notebook.entries.items[index].id()
     else
         self.notebook.next_entry_id;
 
     var pending_segments: AssistantTurnSegments = .{};
     defer pending_segments.deinit(alloc);
-    if (tail_segments) |segments| {
-        try segments.text.ensureUnusedCapacity(alloc, text.len);
+    if (tail_index) |index| {
+        try self.notebook.entries.items[index].assistant_turn.segments.text.ensureUnusedCapacity(alloc, text.len);
     } else {
         try pending_segments.text.appendSlice(alloc, text);
         try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
@@ -3239,8 +3237,9 @@ fn commitAssistantStreamChunkFast(
     try self.notebook.transcript.ensureTotalCapacity(alloc, transcript_capacity);
     try self.writeTranscriptBytesFrom(alloc, metrics, text, true, entry_id);
 
-    if (tail_segments) |segments| {
-        segments.text.appendSliceAssumeCapacity(text);
+    if (tail_index) |index| {
+        derived.noteAt(&self.notebook, index);
+        self.notebook.entries.items[index].assistant_turn.segments.text.appendSliceAssumeCapacity(text);
     } else {
         derived.noteAppend(&self.notebook, null);
         self.notebook.entries.appendAssumeCapacity(.{ .assistant_turn = .{
@@ -3255,7 +3254,7 @@ fn commitAssistantStreamChunkFast(
 
     return .{
         .entry_id = entry_id,
-        .opened_new_turn = tail_segments == null,
+        .opened_new_turn = tail_index == null,
     };
 }
 
@@ -4100,6 +4099,34 @@ test "an in-place write that fails an allocation leaves the dirty floor as it wa
     try expectFailedWriteKeepsFloor(updateFirstRow);
     try expectFailedWriteKeepsFloor(replaceFirstStatus);
     try expectFailedWriteKeepsFloor(appendRowInPlace);
+}
+
+test "a reply chunk that fails an allocation leaves the dirty floor as it was" {
+    // #6466's deep review: the chunk noted the reply before the steps that
+    // can fail.
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+        defer runtime.deinit(alloc);
+        const reply_id = try runtime.appendAssistantTurnEntry(alloc);
+        const reply = runtime.lookupAssistantSegments(reply_id).?;
+        try reply.text.appendSlice(alloc, "one");
+        runtime.notebook.derived.settle();
+
+        var metrics: Metrics = .{};
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        _ = commitAssistantStreamChunkFast(&runtime, failing.allocator(), &metrics, " two") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqualStrings("one", reply.text.items);
+            try std.testing.expectEqual(derived.clean, runtime.notebook.derived.floor());
+            continue;
+        };
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqualStrings("one two", reply.text.items);
+        try std.testing.expect(runtime.notebook.derived.floor() != derived.clean);
+        return;
+    }
 }
 
 test "refreshFoldedCommandSummaryIndices uses final preparation indices" {
