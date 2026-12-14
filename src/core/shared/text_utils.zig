@@ -2978,10 +2978,6 @@ const SecretSpan = struct {
     /// between them. Either way a wrapped row can hold a piece of it that
     /// matches no edge of the value.
     inexact: bool = false,
-    /// Where the quoted part of an assignment's value opens when the value
-    /// runs on into it from a word that ends in `=`, as `"y z"` does in
-    /// `KEY=x="y z"` (`AssignmentValueSpan.quoted_from`).
-    quoted_from: ?usize = null,
 };
 
 const TerminalSafeToken = struct {
@@ -3242,10 +3238,14 @@ const cover_work_floor = 64 * 1024;
 /// a span, so without this a span that ends inside `API_TOKEN="x y"`, as the
 /// value `PASSWORD=` of `OPENAI_API_KEY=PASSWORD="x y"` does, or a quoted
 /// value that runs into the next line and ends at the next field's opening
-/// quote, would hide that field's key and show its value. It reads the span's
-/// units once; a line inside it starts after each line break it reads, and an
-/// inner secret's value is stepped over or searched as `coverResumesAt` says,
-/// so a run such as `TOKEN=TOKEN=...` costs time in proportion to its length.
+/// quote, would hide that field's key and show its value. It looks for a
+/// secret at each unit of the span, as it grows, and a line inside it starts
+/// after each line break it reads. The rules read their values within the
+/// read budget (`Segment.takeWork`), and each key or token value it finds
+/// pays its length from the same budget, so a run such as `TOKEN=TOKEN=...`,
+/// whose values all reach its end, costs time in proportion to its length.
+/// When the budget runs out the span runs to its segment's end, `inexact`, so
+/// it fails closed.
 fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     var work: usize = cover_work_per_unit * (span_seg.end -| span.prefix_end) + cover_work_floor;
     var seg = span_seg;
@@ -3255,22 +3255,23 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     var prev: ?u8 = null;
     var line_start: ?usize = null;
     var command: CommandStart = .{ .start = null };
-    var skip_to = at;
     while (at < covered.prefix_end + covered.value_len and at < seg.end) {
-        if (at >= skip_to) {
-            // As `SegmentReader.ruleAt` does, a line start more than
-            // max_field_line_bytes back is not known.
-            const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
-            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
-            const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
-            if (inner) |found| {
-                const inner_end = found.prefix_end + found.value_len;
-                if (inner_end > covered.prefix_end + covered.value_len) {
-                    covered.value_len = inner_end - covered.prefix_end;
-                    covered.quote = found.quote;
-                    covered.inexact = covered.inexact or found.inexact;
-                }
-                skip_to = coverResumesAt(at, found);
+        // As `SegmentReader.ruleAt` does, a line start more than
+        // max_field_line_bytes back is not known.
+        const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
+        const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
+        const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
+        if (inner) |found| {
+            const inner_end = found.prefix_end + found.value_len;
+            if (!found.structured and !seg.takeWork(inner_end - at)) {
+                covered.value_len = seg.end - covered.prefix_end;
+                covered.inexact = true;
+                return covered;
+            }
+            if (inner_end > covered.prefix_end + covered.value_len) {
+                covered.value_len = inner_end - covered.prefix_end;
+                covered.quote = found.quote;
+                covered.inexact = covered.inexact or found.inexact;
             }
         }
         const unit = seg.unitAt(at);
@@ -3280,24 +3281,6 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
         at += unit.len;
     }
     return covered;
-}
-
-/// Where `coverSecrets` reads on after `found`, a secret it found at `at`.
-/// A token's value, or a cookie's, which runs to its line's end, holds nothing
-/// that ends later, and neither does an unquoted value, which ends at its
-/// word, so each is stepped over. A value that a quote ends can hold a field
-/// whose own value holds that quote, as `'{"password":"it's"}'` does, so it is
-/// searched; a value that runs on into a quoted part from a word, as `x='...'`
-/// does in `KEY=x='...'`, is searched from that part, since every name in the
-/// word takes a value that ends with the value's own end, and stepping over
-/// the word keeps a run such as `TOKEN=TOKEN=...` linear. A password value
-/// ends at its quote or word with a flag or key inside it that can take a
-/// longer value, so it is searched, within the read budget
-/// (`Segment.takeWork`).
-fn coverResumesAt(at: usize, found: SecretSpan) usize {
-    if (std.mem.eql(u8, found.kind, "cookie") or (!found.structured and found.quote == null)) return found.prefix_end + found.value_len;
-    if (found.structured) return at;
-    return found.quoted_from orelse found.prefix_end;
 }
 
 /// Whether `text` holds a credential token that `maskSecrets` masks on its
@@ -3360,7 +3343,7 @@ fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
     const assignment = sensitiveAssignmentFrom(text, key_start) orelse return token;
     const value_end = assignment.prefix_end + assignment.value_len;
     if (value_end <= end) return token;
-    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind, .quote = assignment.quote, .inexact = assignment.inexact, .quoted_from = assignment.quoted_from };
+    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind, .quote = assignment.quote, .inexact = assignment.inexact };
 }
 
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
@@ -3429,7 +3412,7 @@ fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.quoted_from != null, .quoted_from = value.quoted_from };
+        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.runs_on };
     }
     return null;
 }
@@ -4570,10 +4553,10 @@ const AssignmentValueSpan = struct {
     /// The quote that ends the value: its own opening quote, or the `"` of
     /// a `"KEY=value"` assignment; null when whitespace ends it.
     quote: ?u8 = null,
-    /// Where the quoted part opens of a value that runs on into it from a
-    /// word that ends in `=`, as in `KEY=x="y z"`. The word holds no
-    /// whitespace or quote.
-    quoted_from: ?usize = null,
+    /// Whether the value runs on from a word that ends in `=` into the quoted
+    /// part after it, as in `KEY=x="y z"`, so it holds the quote between them
+    /// (`SecretSpan.inexact`).
+    runs_on: bool = false,
 };
 
 fn secretAssignmentValueSpan(
@@ -4673,7 +4656,7 @@ fn assignmentValueSpan(
     const opens_quote = end < text.len and (text[end] == '"' or text[end] == '\'');
     if (opens_quote and text[end - 1] == '=') {
         if (assignmentValueSpan(text, end - 1, end)) |inner| {
-            return .{ .prefix_end = value_start, .value_len = inner.prefix_end + inner.value_len - value_start, .quote = inner.quote, .quoted_from = end };
+            return .{ .prefix_end = value_start, .value_len = inner.prefix_end + inner.value_len - value_start, .quote = inner.quote, .runs_on = true };
         }
     }
     return .{ .prefix_end = value_start, .value_len = end - value_start };
@@ -6580,14 +6563,26 @@ test "an assignment value that ends in a nested assignment's name is masked thro
         }
     }
 
-    // A long run of names that ends in a quoted part is read once, not once
-    // for each name in it.
+    // A long run of names that ends in a quoted part costs time in
+    // proportion to its length: its cover runs out of budget and masks to the
+    // end instead of reading the run again for each name.
     const names = try arena.alloc(u8, 6 * 100_000);
     for (0..100_000) |i| @memcpy(names[6 * i ..][0..6], "TOKEN=");
     const chain = try std.mem.concat(arena, u8, &.{ names, "x=\"opaque secret+value\" after" });
     for ([_][]const u8{ try maskSecrets(arena, chain), try maskSecretsCutShort(arena, chain) }) |masked| {
         try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-        try std.testing.expect(std.mem.endsWith(u8, masked, "\" after"));
+    }
+
+    // A cookie inside a quoted value can end at the quote that opens a later
+    // password's value; that password is masked too.
+    for ([_][]const u8{
+        "MY_TOKEN='Cookie: \"sid=abc' PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=x='Cookie: \"sid=abc' PASSWORD=\"opaque secret+value\"",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
     }
 
     // An empty quoted value holds nothing, and the text after it stays.

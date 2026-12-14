@@ -1823,6 +1823,8 @@ test "the denied web_search trace masks a key the query cut short" {
     traceDeniedWebSearch(.{}, apostrophe, .user_denied);
     const plain_name: message.ToolCall = .{ .id = "c5", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=x=\\\"plain name pass\\\" docs\"}" };
     traceDeniedWebSearch(.{}, plain_name, .user_denied);
+    const cookie: message.ToolCall = .{ .id = "c6", .name = "web_search", .arguments_json = "{\"query\":\"MY_TOKEN='Cookie: \\\"sid=abc' PASSWORD=\\\"cookie quote pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, cookie, .user_denied);
     debug_trace.shutdown();
 
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
@@ -1840,6 +1842,8 @@ test "the denied web_search trace masks a key the query cut short" {
     try std.testing.expect(std.mem.find(u8, trace, "quoted json pass") == null);
     try std.testing.expect(std.mem.find(u8, trace, "call_id=c5") != null);
     try std.testing.expect(std.mem.find(u8, trace, "plain name pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c6") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "cookie quote pass") == null);
 }
 
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {
