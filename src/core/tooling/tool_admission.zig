@@ -673,7 +673,7 @@ fn preflightPreparedFileMutation(
     // or rule stands in for it (`control_file_targets.zig`). A settings change needs the person only when it changes
     // an authority key, which only the prepared change can tell.
     const control = targets.control_file;
-    const whole_control_file = control == .person_only;
+    const whole_control_file = control == .person_only or control == .agents_unchecked;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -768,7 +768,7 @@ fn preflightPreparedFileMutation(
     };
     const control_file = switch (control) {
         .none => false,
-        .person_only => true,
+        .person_only, .agents_unchecked => true,
         .settings => try control_file_targets.settingsChangeNeedsPerson(
             arena,
             switch (authorization.prepared.?.preimage) {

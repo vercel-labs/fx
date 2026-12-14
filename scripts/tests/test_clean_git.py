@@ -45,6 +45,8 @@ def starts_a_program(node: ast.AST) -> str | None:
         return "names git"
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith("/git"):
         return "names a path to git"
+    if isinstance(node, ast.Constant) and isinstance(node.value, bytes) and node.value.endswith(b"/git"):
+        return "names a path to git"
     if isinstance(node, ast.keyword) and node.arg == "shell" and not (isinstance(node.value, ast.Constant) and node.value.value is False):
         return "runs a shell"
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
@@ -54,6 +56,8 @@ def starts_a_program(node: ast.AST) -> str | None:
         return "imports a program start from os"
     if isinstance(node, ast.Attribute) and node.attr in SHELL_CALLS:
         return f"runs a shell with {node.attr}"
+    if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "asyncio") and any(alias.name in SHELL_CALLS for alias in node.names):
+        return "imports a shell call"
     return None
 
 
@@ -109,11 +113,15 @@ class GitDoorTests(unittest.TestCase):
             "from os import system": "imports a program start from os",
             'subprocess.getoutput("git status")': "runs a shell with getoutput",
             'asyncio.create_subprocess_shell("git status")': "runs a shell with create_subprocess_shell",
+            'subprocess.run([b"/usr/bin/git", b"status"])': "names a path to git",
+            "from subprocess import getoutput": "imports a shell call",
+            "from subprocess import run, getstatusoutput": "imports a shell call",
+            "from asyncio import create_subprocess_shell": "imports a shell call",
         }
         for source, why in cases.items():
             with self.subTest(source):
                 self.assertIn(f"x.py:2: {why}", sites("x.py", "import os\n" + source + "\n"))
-        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path"):
+        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path", "from subprocess import run", "from asyncio import create_subprocess_exec"):
             with self.subTest(source):
                 self.assertEqual([], sites("x.py", source))
 
@@ -304,6 +312,17 @@ class CleanGitScriptTests(unittest.TestCase):
         script = f'source "{ROOT / "scripts" / "clean-git.sh"}"; declare -rx GIT_DIR="{self.temp / "other" / ".git"}"; clean_git . rev-parse --absolute-git-dir'
         result = subprocess.run(["bash", "-c", script], cwd=mine, capture_output=True, text=True)
         self.assertEqual((0, str((mine / ".git").resolve())), (result.returncode, result.stdout.strip()), result.stderr)
+
+    def test_green_main_names_a_deleted_working_folder_as_git_s_error(self) -> None:
+        # Making "." absolute asked the OS for the working folder, which
+        # raised FileNotFoundError when it was deleted (#6338's review).
+        gone = self.temp / "gone"
+        gone.mkdir()
+        with contextlib.chdir(gone):
+            gone.rmdir()
+            self.assertEqual(os.curdir, git_command(os.curdir, "status")[2])
+            with self.assertRaisesRegex(green_main.GreenMainError, "^git rev-list failed with status"):
+                green_main.first_parent_history("HEAD", green_main.run_child)
 
     def test_the_platform_check_reads_its_own_repository_with_git_dir_set(self) -> None:
         mine = repository(self.temp / "mine", {"a.txt": "mine"})
