@@ -2436,6 +2436,10 @@ pub const ForkPoint = union(enum) {
     /// turn is open, so a setting after the last turn comes too and a turn
     /// that runs stays out. A close line is never the end (D119).
     now,
+    /// The line with this seq, one that `.now` named: it stays the end
+    /// while the source grows, so every read of a fork chosen at `.now`
+    /// sees one point (`forkPointLine`, D119).
+    line: u64,
 };
 
 const ForkOptions = struct {
@@ -2557,7 +2561,8 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
     session.batch.clearRetainingCapacity();
     session.bounds.clearRetainingCapacity();
     const created = env.nowMs();
-    session.frameMarked(1, created, .{ .session_created = session.identity.created() }) catch |err| return forkError(err);
+    // Folded, so a fork that copies no line still holds line 1 as its last.
+    session.frameFolded(1, created, .{ .session_created = session.identity.created() }, point.seq) catch |err| return forkError(err);
     session.created_ms = created;
     const copied = try gpa.alloc(u8, @intCast(point.end - point.line1_end));
     defer gpa.free(copied);
@@ -2687,7 +2692,8 @@ fn openChildCopy(env: *const Env, options: ChildCopyOptions) ForkError!*Session 
     session.batch.clearRetainingCapacity();
     session.bounds.clearRetainingCapacity();
     const created = env.nowMs();
-    session.frameMarked(1, created, .{ .session_created = session.identity.created() }) catch |err| return forkError(err);
+    // Folded, so a copy that copies no line still holds line 1 as its last.
+    session.frameFolded(1, created, .{ .session_created = session.identity.created() }, cut.seq) catch |err| return forkError(err);
     session.created_ms = created;
     const copied = try gpa.alloc(u8, @intCast(cut.end - cut.line1_end));
     defer gpa.free(copied);
@@ -2746,6 +2752,16 @@ fn findChildCut(env: *const Env, source: []const u8, src: storage.File, end: u64
         cut = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .line1_end = line1_end, .ts_ms = line.header.ts_ms };
     }
     return cut;
+}
+
+/// The seq of the line where fork point `at` of `source` ends now, as
+/// `.line` names it, so a fork chosen at `.now` keeps that end while the
+/// source grows (D119).
+pub fn forkPointLine(env: *const Env, source: []const u8, at: ForkPoint) ForkError!u64 {
+    const source_log = try SourceLog.open(env, source);
+    defer source_log.close(env.s);
+    const point = try findForkPoint(env, source, source_log.file, source_log.end, at);
+    return point.seq;
 }
 
 /// The source's state just past fork point `at`, as its fold stood then:
@@ -2897,6 +2913,9 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
     var turn_open = false;
     var last_end: ?ForkPointFound = null;
     var last_idle = before_first_turn;
+    // Line 1 opens no turn and is no close line, so it is a line `.now` can
+    // name, as it does while the first turn runs.
+    if (at == .line and at.line == before_first_turn.seq) return before_first_turn;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     while (true) {
@@ -2936,12 +2955,15 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
             else => {},
         }
         if (!turn_seen) before_first_turn = here;
-        if (!turn_open and kind != .closed) last_idle = here;
+        const idle = !turn_open and kind != .closed;
+        if (idle) last_idle = here;
+        if (at == .line and at.line == here.seq) return if (idle) here else error.InvalidForkPoint;
     }
     return switch (at) {
         .turn => |turn| if (turn == 0) before_first_turn else error.InvalidForkPoint,
         .last_good => last_end orelse error.InvalidForkPoint,
         .now => last_idle,
+        .line => error.InvalidForkPoint,
     };
 }
 
@@ -5793,6 +5815,91 @@ const session_tests = struct {
         defer gpa.free(fork_id);
         try closeAndDestroy(f);
         return t.kinds(fork_id);
+    }
+
+    test "a fork at line 1, which .now names while the first turn runs, holds no turn, also once the source grows, and line 0 is no end (D119)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+        try testing.expectEqual(@as(u64, 1), try session_mod.forkPointLine(&t.env, id, .now));
+
+        var state = try session_mod.stateAt(&t.env, id, .{ .line = 1 });
+        try testing.expectEqual(@as(u64, 0), state.committed);
+        state.deinit(gpa);
+        // The first turn ends and a second one runs: line 1 is still the end.
+        _ = try s.append(&.{ .turn_committed, .turn_started });
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 1 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        try expectKinds(&t, fork_id, &.{ .session_created, .closed });
+
+        try testing.expectError(error.InvalidForkPoint, session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 0 }, .workspace = "/w", .host = .app }));
+        try closeAndDestroy(s);
+    }
+
+    test "a fork or a child copy that copies no line has folded its line 1, as a read of its log does" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 1 }, .workspace = "/w", .host = .app });
+        try testing.expectEqual(@as(u64, 1), f.state.last_seq);
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        var read = try session_mod.readSummary(&t.env, fork_id);
+        defer read.deinit(gpa);
+        try testing.expectEqual(read.state.last_seq, f.state.last_seq);
+        try closeAndDestroy(f);
+
+        const k = try newChild(&t, s.id());
+        _ = try k.append(&.{ .turn_started, item, .turn_committed });
+        const kid = try gpa.dupe(u8, k.id());
+        defer gpa.free(kid);
+        try closeAndDestroy(k);
+        // A cut before line 2 copies no line of the child.
+        const copy = try openChildCopy(&t.env, .{ .source = kid, .parent = s.id(), .workspace = "/w", .cut_ms = 0 });
+        try testing.expectEqual(@as(u64, 1), copy.state.last_seq);
+        try closeAndDestroy(copy);
+        try closeAndDestroy(s);
+    }
+
+    test "a fork at the line .now named keeps that end while its source grows, and a line in a turn or a close line is no end (D119)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{.{ .set = .{ .key = .title, .value = "\"pinned here\"" } }});
+        const line = try session_mod.forkPointLine(&t.env, id, .now);
+        // The source grows: a turn runs, ends, and a setting follows.
+        _ = try s.append(&.{ .turn_started, item });
+        const in_turn = line + 2;
+        _ = try s.append(&.{ .turn_committed, .{ .set = .{ .key = .title, .value = "\"later\"" } } });
+
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = line }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        try expectKinds(&t, fork_id, &.{ .session_created, .turn_started, .item, .turn_committed, .set, .closed });
+
+        try testing.expectError(error.InvalidForkPoint, session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = in_turn }, .workspace = "/w", .host = .app }));
+        try testing.expectError(error.InvalidForkPoint, session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 1000 }, .workspace = "/w", .host = .app }));
+        try closeAndDestroy(s);
+        const kinds = try t.kinds(id);
+        defer gpa.free(kinds);
+        try testing.expectEqual(schema.Kind.closed, kinds[kinds.len - 1]);
+        try testing.expectError(error.InvalidForkPoint, session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = kinds.len }, .workspace = "/w", .host = .app }));
     }
 
     test "a fork now holds every line up to a running turn, and no close line of its source (D119)" {

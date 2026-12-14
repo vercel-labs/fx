@@ -149,8 +149,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s permission mode: an instance's own, or a subagent's as
-        /// its tool calls resolve it: the one chosen on its screen, else
-        /// its profile's, else its parent's current one. A subagent whose
+        /// its tool calls resolve it: the one chosen on its screen, else the
+        /// stricter of its profile's and its parent's current one. A subagent whose
         /// run can't resolve it shows the mode the run was admitted with,
         /// and one with no run its root instance's. Never call it for a
         /// subagent while holding the authority lock, which resolving a

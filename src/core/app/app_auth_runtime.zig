@@ -2548,6 +2548,28 @@ pub fn Runtime(comptime App: type) type {
             holdPromptAfterPreparationFailure(app, agent);
         }
 
+        /// Cancels a provider switch still preparing when the screen moves
+        /// to another agent: the switch was for `agent`, the one leaving, and
+        /// its result would land on the agent shown next. The notice goes on
+        /// `agent`'s screen, still shown, and a wait for the person's answer
+        /// stays open for another /provider. A team change is the app's, so
+        /// it goes on. Never fails.
+        pub fn dropPreparationForScreenChange(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind") or host_target.is_wasm) return;
+            if (app.auth.providerPreparationKind() != .provider) return;
+            if (!app.auth.cancelProviderPreparation()) return;
+            _ = app.auth.takeCancelledProviderPreparation();
+            holdPromptAfterPreparationFailure(app, agent);
+            debug_trace.logf("provider", "preparation dropped reason=screen_changed", .{});
+            app.writeDomainNotice(.{
+                .topic = "provider",
+                .tone = .warning,
+                .body = "Provider not changed: you left this chat before the switch finished. Run /provider again.",
+            }, true) catch |err| {
+                debug_trace.logf("provider", "preparation drop notice dropped err={s}", .{@errorName(err)});
+            };
+        }
+
         fn holdPromptAfterPreparationFailure(app: *App, agent: *AppAgent) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             if (agent.submission.pending) |*pending| {
@@ -2573,16 +2595,27 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
-                if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
-            }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) {
-                if (requestWaitsForAnswer(app, agent)) {
-                    debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
-                    agent.worker.requestRecoveryEnd();
+                if (agent != &app.main_agent) {
+                    try provider_runtime.replaceSelectionFor(app, agent, target, model);
+                    endWaitForSwitch(app, agent, target);
+                    return;
                 }
             }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
+            endWaitForSwitch(app, agent, target);
+        }
+
+        /// Ends `agent`'s request that waits for the person's answer, once the
+        /// switch stored its new provider, so the prompt goes back to the
+        /// composer. Every conversation that `requestWaitsForAnswer` lets
+        /// switch ends its wait the same way, a second instance's or a fork's
+        /// too.
+        fn endWaitForSwitch(app: *App, agent: *AppAgent, target: model_provider.ProviderId) void {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return;
+            if (!requestWaitsForAnswer(app, agent)) return;
+            debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
+            agent.worker.requestRecoveryEnd();
         }
 
         fn finishProviderSwitch(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
@@ -3559,8 +3592,9 @@ pub fn Runtime(comptime App: type) type {
             return agent.stream.active and !requestWaitsForAnswer(app, agent);
         }
 
-        /// Whether the main conversation's request waits for the person's
-        /// answer after a failure other than an expired sign-in, such as a
+        /// Whether `agent`'s request waits for the person's answer, in any
+        /// conversation but a subagent's, after a failure other than an
+        /// expired sign-in, such as a
         /// refusal or running out of credits, with no answer given yet. A
         /// subagent's wait continues on its own pick instead
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
@@ -4140,26 +4174,30 @@ const ProviderSwitchFakeApp = struct {
     }
 };
 
-test "a provider switch ends the main conversation's wait for an answer, and no other" {
+test "a provider switch ends the wait for an answer of every conversation but a subagent" {
     const alloc = std.testing.allocator;
-    const Case = struct { waits: bool, continue_given: bool, subagent: bool, ends: bool };
+    const Target = enum { main, instance, subagent };
+    const Case = struct { waits: bool, continue_given: bool, target: Target, ends: bool };
     const cases = [_]Case{
-        .{ .waits = true, .continue_given = false, .subagent = false, .ends = true },
+        .{ .waits = true, .continue_given = false, .target = .main, .ends = true },
+        // A second instance or a fork's waits and ends as the first's does.
+        .{ .waits = true, .continue_given = false, .target = .instance, .ends = true },
         // Nothing waits, or Enter already sent it again, before the status
         // row shows it: no wait to end.
-        .{ .waits = false, .continue_given = false, .subagent = false, .ends = false },
-        .{ .waits = true, .continue_given = true, .subagent = false, .ends = false },
+        .{ .waits = false, .continue_given = false, .target = .main, .ends = false },
+        .{ .waits = true, .continue_given = true, .target = .main, .ends = false },
+        .{ .waits = false, .continue_given = false, .target = .instance, .ends = false },
         // A subagent's wait continues on its own pick (`ViewWaits.tla` ModelChosen).
-        .{ .waits = true, .continue_given = false, .subagent = true, .ends = false },
+        .{ .waits = true, .continue_given = false, .target = .subagent, .ends = false },
     };
     for (cases) |case| {
         var app = ProviderSwitchFakeApp.init(alloc);
         defer app.deinit();
         try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
         app.waits_for_answer = case.waits;
-        const target = if (case.subagent) &app.child_agent else &app.main_agent;
-        if (case.subagent) {
-            target.role = .subagent;
+        const target = if (case.target == .main) &app.main_agent else &app.child_agent;
+        if (case.target != .main) {
+            target.role = if (case.target == .subagent) .subagent else .instance;
             target.session_persistence.session_preferences = .{
                 .provider = .gateway,
                 .model = try alloc.dupe(u8, "openai/gpt-5"),
@@ -4177,6 +4215,33 @@ test "a provider switch ends the main conversation's wait for an answer, and no 
         try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini");
 
         try std.testing.expectEqual(case.ends, target.worker.recovery_end_requested.load(.seq_cst));
+    }
+}
+
+test "a provider switch that cannot store its provider leaves the wait for an answer" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_instance| {
+        var app = ProviderSwitchFakeApp.init(alloc);
+        defer app.deinit();
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        app.waits_for_answer = true;
+        const target = if (second_instance) &app.child_agent else &app.main_agent;
+        if (second_instance) {
+            target.role = .instance;
+            target.session_persistence.session_preferences = .{
+                .provider = .gateway,
+                .model = try alloc.dupe(u8, "openai/gpt-5"),
+                .effort = .auto,
+                .fast_mode = false,
+            };
+        }
+        // The store runs out of memory: the request keeps waiting on the
+        // provider it has, and the person can try again or press Esc.
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+        app.alloc = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini"));
+        app.alloc = alloc;
+        try std.testing.expect(!target.worker.recovery_end_requested.load(.seq_cst));
     }
 }
 
@@ -5298,6 +5363,7 @@ const TestAuth = struct {
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
     provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
+    preparation_cancelled: bool = false,
 
     pub fn providerPreparationPending(self: *const TestAuth) bool {
         return self.provider_preparation != null;
@@ -5305,6 +5371,19 @@ const TestAuth = struct {
 
     pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
         return self.provider_preparation;
+    }
+
+    fn cancelProviderPreparation(self: *TestAuth) bool {
+        if (self.provider_preparation == null) return false;
+        self.preparation_cancelled = true;
+        return true;
+    }
+
+    fn takeCancelledProviderPreparation(self: *TestAuth) bool {
+        if (!self.preparation_cancelled) return false;
+        self.preparation_cancelled = false;
+        self.provider_preparation = null;
+        return true;
     }
 
     fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
@@ -7152,6 +7231,27 @@ test "a prompt waits while a provider or team switch the person started prepares
         try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
         try std.testing.expect(!app.auth.picker_opened);
         try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+    }
+}
+
+test "a screen change cancels a provider switch still preparing, with a notice, and leaves a team change" {
+    const cases = [_]struct { kind: ?auth_runtime.ProviderPreparationKind, cancels: bool }{
+        .{ .kind = .provider, .cancels = true },
+        // A team change is the app's, not the leaving screen's.
+        .{ .kind = .team, .cancels = false },
+        .{ .kind = null, .cancels = false },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.provider_preparation = case.kind;
+
+        Runtime(TestApp).dropPreparationForScreenChange(&app, (&app).agent());
+
+        const left: ?auth_runtime.ProviderPreparationKind = if (case.cancels) null else case.kind;
+        try std.testing.expectEqual(left, app.auth.provider_preparation);
+        try std.testing.expectEqual(@as(usize, if (case.cancels) 1 else 0), app.notice_write_count);
+        try std.testing.expectEqual(case.cancels, std.mem.find(u8, app.transcript.items, "Provider not changed: you left this chat") != null);
     }
 }
 

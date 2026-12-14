@@ -126,7 +126,8 @@ SetBlob(s, b) ==
 \* open, and only over lines whose blobs the source still has (`.last_good`
 \* ends before the first that names a lost one, D39). `.turn` ends at a
 \* turn's end; `.now` at the last such line, so a setting after the last
-\* turn comes too (D119). Line 1 is new; lines 2..at are copied unchanged;
+\* turn comes too, and `.line` at a line `.now` named earlier, which must
+\* still be such a line (D119). Line 1 is new; lines 2..at are copied unchanged;
 \* every source blob is hard-linked. When the source saved its rules after
 \* `at`, the first batch ends with its newest value (D116).
 Fork(src, f, at) ==

@@ -15,6 +15,7 @@ const frame_layout = @import("render_engine/frame_layout.zig");
 const cursor_probe = @import("terminal/cursor_probe.zig");
 const cooked_typeahead = @import("terminal/cooked_typeahead.zig");
 pub const launch_cursor = @import("terminal/launch_cursor.zig");
+const ready_read = @import("terminal/ready_read.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
@@ -152,6 +153,9 @@ pub const TerminalState = struct {
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
+    /// Test only: how many of the next reads report `error.WouldBlock`, as a
+    /// terminal that reads without waiting can after a poll said it was ready.
+    test_would_block_reads: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
     /// The one tty writer, from the moment the interactive shell exists
     /// until it shuts down (`app_lifecycle.bootstrapInteractiveApp`). The
     /// control writes below go through it, after any bytes a busy terminal
@@ -239,6 +243,29 @@ pub const TerminalState = struct {
         self.typeahead = .{};
         if (!found.canonical or !found.cr_to_nl) return;
         self.typeahead = typeaheadFromQueue(found, queuedInputBytes(self.stdin_fd));
+        self.holdTypeahead();
+    }
+
+    /// Reads the type-ahead into its hold now, while every byte of it waits
+    /// in the tty. A type-ahead that leaves nothing to hand on, such as one
+    /// of escape sequences and an Enter, is then done before the first
+    /// `read`, which would otherwise wait for the next key with no frame
+    /// drawn, as on a resume from a job-control stop.
+    fn holdTypeahead(self: *TerminalState) void {
+        while (self.typeahead.holding()) {
+            const n = self.readTty(self.typeahead.holdSpace()) catch |err| {
+                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={s} bytes={d}", .{ @errorName(err), self.typeahead.left });
+                self.typeahead = .{};
+                return;
+            };
+            if (n == 0) {
+                debug_trace.logf("input", "event=typeahead_dropped reason=terminal_gone bytes={d}", .{self.typeahead.left});
+                self.typeahead = .{};
+                return;
+            }
+            self.typeahead.took(n);
+        }
+        self.traceTypeaheadSequences();
     }
 
     pub fn disableRawMode(self: *TerminalState) void {
@@ -356,9 +383,12 @@ pub const TerminalState = struct {
                 continue;
             }
             var byte: [1]u8 = undefined;
-            const n = self.read(&byte) catch return launch.giveUp(.terminal_closed);
-            if (n == 0) return launch.giveUp(.terminal_closed);
-            launch.feed(byte[0]);
+            switch (ready_read.afterReady(self.read(&byte))) {
+                .bytes => launch.feed(byte[0]),
+                // Past the deadline, nothing waits after all.
+                .again => if (remaining_ms == 0) return launch.giveUp(.no_answer),
+                .ended, .failed => return launch.giveUp(.terminal_closed),
+            }
         }
     }
 
@@ -408,8 +438,13 @@ pub const TerminalState = struct {
             }
 
             var byte: [1]u8 = undefined;
-            const n = try self.read(&byte);
-            if (n == 0) break;
+            switch (ready_read.afterReady(self.read(&byte))) {
+                .bytes => {},
+                // Past the deadline, nothing waits after all.
+                .again => if (remaining_ms == 0) break else continue,
+                .ended => break,
+                .failed => |err| return err,
+            }
             if (remaining_ms == 0) late_bytes += 1;
             // A sequence longer than any answer is no answer.
             if (byte[0] == 0x1b or len == window.len) len = 0;
@@ -539,23 +574,40 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
         }
-        // Cooked type-ahead goes on as one paste (`cooked_typeahead.zig`):
-        // its markers and first bytes wait in fx, the rest in the tty.
+        if (comptime builtin.is_test) {
+            if (self.test_would_block_reads > 0) {
+                self.test_would_block_reads -= 1;
+                return error.WouldBlock;
+            }
+        }
+        // Cooked type-ahead goes on as one paste of its text, without its
+        // escape sequences (`cooked_typeahead.zig`): its markers and held
+        // bytes wait in fx, the rest in the tty.
         while (true) {
             if (self.typeahead.waiting()) return self.typeahead.handOn(out);
             if (self.typeahead.holding()) {
                 const n = try self.readTty(self.typeahead.holdSpace());
                 if (n == 0) return 0;
                 self.typeahead.took(n);
+                self.traceTypeaheadSequences();
                 continue;
             }
             const n = try self.readTty(out[0..self.typeahead.readLimit(out.len)]);
             if (n == 0) return 0;
             const kept = self.typeahead.take(out[0..n]);
+            self.traceTypeaheadSequences();
             // Type-ahead that kept nothing, such as its final line feed,
             // hands on nothing: its end marker or the next bytes follow.
             if (kept > 0) return kept;
         }
+    }
+
+    /// Says, once the type-ahead was read, how many escape sequences it
+    /// dropped, terminal replies among them, by count and never by content.
+    fn traceTypeaheadSequences(self: *TerminalState) void {
+        const dropped = self.typeahead.report() orelse return;
+        if (dropped == 0) return;
+        debug_trace.logf("input", "event=typeahead_sequences_dropped count={d}", .{dropped});
     }
 
     fn readTty(self: TerminalState, out: []u8) !usize {
@@ -1031,7 +1083,8 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
-    try std.testing.expectEqual(@as(usize, 11), terminal.typeahead.left);
+    // The type-ahead went to its hold at once, and its paste waits in fx.
+    try std.testing.expect(terminal.typeahead.waiting());
 
     // Typed after raw mode turned on: Enter, Ctrl+J, then a paste.
     const later = "\r\n\x1b[200~p\nq\x1b[201~";
@@ -1048,6 +1101,70 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
         len += try terminal.read(got[len..][0..1]);
     }
     try std.testing.expectEqualStrings(expected, got[0..len]);
+}
+
+test "terminal replies and other escape sequences queued before raw mode are dropped whole, and the typed text reads as one paste" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+
+    // A color-scheme report that came before raw mode, typed text around a
+    // background color reply, a kitty Enter and a paste end inside it, and
+    // the Enter that ended the line.
+    try writeTestBytes(pty.master, "\x1b[?997;1nhi\x1b]11;rgb:0000/0000/0000\x1b\\x\x1b[13u\x1b[201~y\r");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    try std.testing.expect(terminal.typeahead.waiting());
+
+    const later = "\r";
+    try writeTestBytes(pty.master, later);
+    const expected = "\x1b[200~hixy\x1b[201~" ++ later;
+    var got: [64]u8 = undefined;
+    var len: usize = 0;
+    while (len < expected.len) {
+        try std.testing.expect((try terminal.pollInput(5_000)).readable);
+        len += try terminal.read(got[len..][0..1]);
+    }
+    try std.testing.expectEqualStrings(expected, got[0..len]);
+}
+
+test "replies queued while fx was stopped hand on nothing when it resumes, so no digit of theirs answers an approval" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+    try terminal.enableRawMode();
+    // Job control stops fx: its terminal goes back to the cooked mode found.
+    terminal.disableRawMode();
+
+    // vercel-labs/fx/168: a private CSI past the key decoder's 32-byte
+    // discard bound that ends in digits, an OSC 11 with no color, and the
+    // Enter that a person typed.
+    try writeTestBytes(pty.master, "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07\r");
+    try waitTestInput(pty.slave);
+    // As `resumeTerminalAfterJobControl` does (`app_lifecycle.zig`).
+    try terminal.captureOriginalTermios();
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    // All of it was read and dropped at the switch: nothing waits in fx or
+    // in the tty, so no read waits on it with no frame drawn.
+    try std.testing.expect(!terminal.typeahead.waiting());
+    try std.testing.expect(!(try terminal.pollInput(0)).readable);
+
+    // A key typed after the resume reads as it came, and nothing before it.
+    try writeTestBytes(pty.master, "z");
+    var got: [8]u8 = undefined;
+    try std.testing.expect((try terminal.pollInput(5_000)).readable);
+    var len = try terminal.read(&got);
+    while (len < 1) {
+        try std.testing.expect((try terminal.pollInput(5_000)).readable);
+        len += try terminal.read(got[len..]);
+    }
+    try std.testing.expectEqualStrings("z", got[0..len]);
 }
 
 /// Queues "a\n" in a tty whose found mode `adjust` changed, turns raw mode
@@ -1153,6 +1270,19 @@ test "the startup cursor query reads a reply that waited past its deadline" {
     try std.testing.expectEqual(@as(u16, 5), position.col);
 }
 
+test "the startup cursor query waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+    const answer = "\x1b[12;5R";
+    try std.testing.expectEqual(@as(isize, answer.len), std.c.write(stdin_pipe[1], answer, answer.len));
+
+    const position = try terminal.readCursorPositionUntilDeadline(io_mod.milliTimestamp() + 10_000);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
+}
+
 test "the startup cursor query ends at its deadline when nothing waits" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
@@ -1240,6 +1370,20 @@ test "the launch cursor wait reads an answer that waited past its deadline, and 
     // the terminal had nothing more, not at the answer.
     try std.testing.expectEqualStrings("hi!", launch.heldBytes());
     try std.testing.expectEqual(@as(usize, 0), testBytesLeft(stdin_pipe[0]));
+}
+
+test "the launch cursor wait waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+    const answer = "\x1b[12;1R\x1b[12;2R";
+    try std.testing.expectEqual(@as(isize, answer.len), std.c.write(stdin_pipe[1], answer, answer.len));
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqual(CursorPosition{ .row = 12, .col = 1 }, launch.position orelse return error.TestExpectedPosition);
 }
 
 /// Test only: the held bytes after which a delivery ended, as the input loop takes them.

@@ -270,6 +270,31 @@ scenario("the footer shows a running monitor beside a working subagent, and a sh
   }
 });
 
+scenario("the counts drop their verb before they cut a long model name", async (profile) => {
+  const prompt = "Watch and delegate with a long model.";
+  const child = heldFakeGatewayFinalText();
+  try {
+    profile.script(prompt, [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "sleep 600", label: "watch" }),
+      () => fakeGatewayToolCall("s1", "subagent", { request: { action: "message", agent: "helper", message: "LONG_MODEL_CHILD_TASK" } }),
+      () => fakeGatewayFinalText("BOTH_STARTED"),
+    ]);
+    profile.route((body) => subagentRequest(body, "LONG_MODEL_CHILD_TASK", prompt), () => child.response);
+    // Eleven columns: wider than the eight a status may cut the model line to.
+    const shell = await profile.launch({ env: { ...TRACED, FX_MODEL: "openai/gpt-6-astra" } });
+    await shell.session.sendText(prompt);
+    await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+    await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent working · 1 monitor · main ↓"), 15_000);
+    // Fifty columns would cut the model name beside both whole counts.
+    await shell.session.resizeWindow(50, 48);
+    const short = await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent · 1 monitor · main ↓"), 15_000);
+    expect(footerRow(short)).toMatch(/^gpt-6-astra +1 subagent · 1 monitor · main ↓$/);
+    expect(shell.stderrText()).toBe("");
+  } finally {
+    child.release("CHILD_DONE");
+  }
+});
+
 scenario("a command that ends at once starts no monitor, and the agent hears why", async (profile) => {
   profile.script("Watch the bad command.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo 'fatal: not a git repository' >&2; exit 128", label: "bad" }),

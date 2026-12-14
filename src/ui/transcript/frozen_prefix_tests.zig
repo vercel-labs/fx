@@ -698,6 +698,34 @@ fn commandRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Met
     } });
 }
 
+test "output into the running command renders its own block, not the finished ones in its tool run" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const prompt = try alloc.dupe(u8, "Run the jobs");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    var name: [16]u8 = undefined;
+    for (0..20) |index| try commandRun(alloc, &runtime, &metrics, try std.mem.print(&name, "call-{d}", .{index}), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", true);
+    try prepare(alloc, &runtime);
+
+    const rendered = source_preparation.override_blocks_rendered_for_test;
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "eight\n", true);
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 1), source_preparation.override_blocks_rendered_for_test - rendered);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 fn editStarted(alloc: Allocator, runtime: *TranscriptRuntime, call_id: []const u8) !void {
     _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = .{ .turn_id = 1, .call_id = call_id },

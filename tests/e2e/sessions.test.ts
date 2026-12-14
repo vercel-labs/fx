@@ -372,6 +372,13 @@ function enableWorkspaceCapture(fixture: Fixture) {
   writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each command its
+/// session in FX_SESSION_ID and makes `fx session current` read it.
+function enableChildCooperation(fixture: Fixture) {
+  mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+  writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: true } }));
+}
+
 /// Each turn left a start and an end record of the repository, the secret
 /// left out, and the end tree holding the uncommitted work in fx's store.
 function expectTurnCaptures(fixture: Fixture, id: string, head: string, turns: number) {
@@ -3641,6 +3648,109 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
   }
 }, TIMEOUT * 4);
 
+/// The app on a chat whose subagent works on a held request, with /fork's
+/// question open on the row below the newest prompt (D119). With
+/// `holdReport`, the turn the subagent's report opens runs until
+/// `releaseReport`.
+async function openForkQuestionOverWorkingSubagent(prefix: string, holdReport: boolean) {
+  const fixture = createFixture(prefix);
+  const typed = ["Stands delegate prompt."];
+  let releaseChild = () => {};
+  let releaseReport = () => {};
+  let childHeld = false;
+  let reportStarted = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isAppChildRequest(body, typed)) {
+      childHeld = true;
+      return new Promise<Response>((resolve) => {
+        releaseChild = () => resolve(fakeGatewayFinalText("STANDS_CHILD_DONE"));
+      });
+    }
+    if (isReportTurn(body)) {
+      reportStarted = true;
+      if (!holdReport) return fakeGatewayFinalText("STANDS_REPORT_READ");
+      return new Promise<Response>((resolve) => {
+        releaseReport = () => resolve(fakeGatewayFinalText("STANDS_REPORT_READ"));
+      });
+    }
+    if (body.includes("stands-delegate")) return fakeGatewayFinalText("STANDS_PARENT_SENT");
+    if (body.includes("Stands delegate prompt.")) {
+      return fakeGatewayToolCall("stands-delegate", "subagent", { request: { action: "message", agent: "worker", message: "Work on STANDS_TASK." } });
+    }
+    return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+  }, { classifierDecision: "clear" });
+  const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access" });
+  await app.session.sendText("Stands delegate prompt.");
+  await scrollbackContains(app.session, "STANDS_PARENT_SENT");
+  await app.session.waitForPane(turnSettled, TIMEOUT);
+  await app.session.waitForPane(() => childHeld, TIMEOUT);
+  await app.session.waitForStableComposer();
+  await app.session.sendText("/fork");
+  await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+  await app.session.sendKeys("Enter");
+  await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+  return {
+    fixture,
+    gateway,
+    app,
+    source: rootSessionIds(fixture.home)[0]!,
+    releaseChild: () => releaseChild(),
+    releaseReport: () => releaseReport(),
+    reportStarted: () => reportStarted,
+  };
+}
+
+test.skipIf(!tmuxAvailable())("/fork's subagent question on the row below the newest prompt closes when a turn starts, so Esc then closes the menu (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-turn-", true);
+  try {
+    // The subagent finishes, and its report opens a turn in the chat.
+    run.releaseChild();
+    await run.app.session.waitForPane(() => run.reportStarted(), TIMEOUT);
+    // Esc answers the question; the turn runs, so the fork waits and the
+    // question closes, leaving the rows.
+    await run.app.session.sendKeys("Escape");
+    const waited = await run.app.session.waitForPane((pane) => pane.includes("/fork is available once the current turn finishes") && !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(waited).toContain("enter fork");
+    await run.app.session.sendKeys("Escape");
+    await run.app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    run.releaseReport();
+    await run.app.session.waitForReplyAndTurnEnd("STANDS_REPORT_READ", TIMEOUT);
+    expect(rootSessionIds(run.fixture.home)).toEqual([run.source]);
+    await quitApp(run.app);
+  } finally {
+    run.releaseChild();
+    run.releaseReport();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("/fork's row below the newest prompt forks the chat as it stood when Enter asked about its subagents, not as it grew while the question waited (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-grows-", false);
+  try {
+    // While the question waits, the subagent finishes and its report's turn
+    // runs and ends in the source.
+    run.releaseChild();
+    await waitForCommits(run.fixture, run.source, 2, TIMEOUT);
+    await run.app.session.sendKeys("y");
+    await run.app.session.waitForPane((pane) => pane.includes("session forked") && hasEmptyComposer(pane), TIMEOUT);
+    const fork = rootSessionIds(run.fixture.home).find((id) => id !== run.source)!;
+    // The fork holds the one turn there was when Enter asked, and its copy
+    // of the subagent is registered as that point showed it: still working,
+    // so cancelled where the copy ends.
+    expect(logLines(run.fixture.home, fork).filter((line) => line.kind === "turn_committed")).toHaveLength(1);
+    expect(ownChildLines(run.fixture.home, fork).filter((line) => line.kind === "child_finished").map((line) => line.outcome)).toEqual(["cancelled"]);
+    await quitApp(run.app);
+    for (const id of savedSessionIds(run.fixture.home)) expectWholeLog(run.fixture, id);
+  } finally {
+    run.releaseChild();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 /// Starts the app on a session whose subagent's request never answers, for
 /// `switchAway` to leave while the subagent still works. `after` is typed in
 /// the session the switch opens, and its answer shows the app still runs.
@@ -4192,6 +4302,44 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
     }
   }, TIMEOUT * 6);
 }
+
+// `/fork`'s question is a decision. A paste that starts over it and stalls
+// stays open until its end marker, and an Esc byte it sends may be its own, so
+// that Esc only closes the question and never forks (vercel-labs/fx/181).
+test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
+  const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
+  let open: { session: TmuxSession; stderrPath: string } | undefined = app;
+  try {
+    const sessions = savedSessionIds(fixture.home).length;
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Copy prompt four.");
+    await app.session.sendKeys("Enter");
+    await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+
+    // A paste start and one byte, then nothing: the paste stalls open.
+    await app.session.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", "78"]);
+    await app.session.waitForPane((pane) => pane.includes("A paste is still open"), TIMEOUT);
+    // An Esc byte, which may be the paste's own.
+    await app.session.sendHexBytes(["1b"]);
+    // A fork would happen in the same step that closes the question, and
+    // its notice would draw with it.
+    const closed = await app.session.waitForPane((pane) => !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(closed).not.toContain(FORK_RESUME_LABEL);
+    expect(savedSessionIds(fixture.home)).toHaveLength(sessions);
+    expect(rootSessionIds(fixture.home)).toEqual([source]);
+    // The paste's end marker ends the quarantine.
+    await app.session.sendHexBytes(["1b", "5b", "32", "30", "31", "7e"]);
+    await app.session.waitForStableComposer();
+    expect(savedSessionIds(fixture.home)).toHaveLength(sessions);
+    await quitApp(app);
+    open = undefined;
+  } finally {
+    await open?.session.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 test.skipIf(!tmuxAvailable())("/fork asks nothing when no subagent existed at the fork point", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-before-children-");
@@ -7364,6 +7512,7 @@ function shellOutput(bodies: string[], call: string): string | undefined {
 
 test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
   const fixture = createFixture("fx-v2-current-");
+  enableChildCooperation(fixture);
   // Main's command and then its subagent's each read their own session.
   const readCurrent = (call: string) =>
     fakeGatewayToolCall(call, "shell", { request: { action: "run", command: `"${FX_BIN}" session current --json` } });
@@ -7426,31 +7575,37 @@ test("fx session current reads the session a command of fx's agent runs in, and 
 }, TIMEOUT * 3);
 
 test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
-  const fixture = createFixture("fx-v2-current-auto-");
-  const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
-  const gateway = startDynamicFakeGateway((body) => {
-    if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
-    if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
-    return run("current-read", "fx session current --json");
-  }, { classifierDecision: "clear" });
-  try {
-    // The agent's bare `fx` is this build, as a person's is the fx they run.
-    const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
-    const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
-    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
-    const id: string = JSON.parse(asked.stdout).session_id;
-    const bodies = gateway.requests.map((request: any) => request.body as string);
-    const read = shellOutput(bodies, "current-read");
-    expect(read).toBeDefined();
-    expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
-    const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
-    expect(reviewed.some((body: string) => body.includes("fx session current"))).toBe(false);
-    expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
-  } finally {
-    gateway.stop();
-    rmSync(fixture.root, { recursive: true, force: true });
+  // With experimental.child_cooperation off, `current` is a session id like
+  // any other, so the read gets the review that `fx session last` gets.
+  for (const experiment of [true, false]) {
+    const fixture = createFixture("fx-v2-current-auto-");
+    if (experiment) enableChildCooperation(fixture);
+    const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+      if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+      return run("current-read", "fx session current --json");
+    }, { classifierDecision: "clear" });
+    try {
+      // The agent's bare `fx` is this build, as a person's is the fx they run.
+      const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+      const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+      expect({ experiment, code: asked.code, stderr: asked.stderr }).toMatchObject({ experiment, code: 0 });
+      const id: string = JSON.parse(asked.stdout).session_id;
+      const bodies = gateway.requests.map((request: any) => request.body as string);
+      const read = shellOutput(bodies, "current-read");
+      expect(read).toBeDefined();
+      if (experiment) expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+      else expect(JSON.parse(read!).kind).not.toBe("session_detail");
+      const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: !experiment });
+      expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
   }
-}, TIMEOUT * 2);
+}, TIMEOUT * 4);
 
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";

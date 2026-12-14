@@ -2612,6 +2612,8 @@ test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, an
       action: "run",
       command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
     } }, "call_ids"));
+  Object.assign(fixture.settings, { experimental: { child_cooperation: true } });
+  fixture.save();
   let client: AcpClient | undefined;
   try {
     // The outer fx's values: its chat reaches the command only as
@@ -7124,6 +7126,61 @@ describe("acp: model-independent", () => {
 
           expect((await noticeTurn(client, "Continue after compact.")).stopReason).toBe("end_turn");
           expect(gateway.requests[4]!.body).not.toContain("saved thinking");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  // A /compact runs outside a request, so a model whose provider writes
+  // compaction blocks gets fx's own summary, and fx says so first.
+  for (const notices of [true, false]) {
+    test(
+      `ACP /compact on GPT-6 ${notices ? "with" : "without"} client notices says the provider compacts only right before a request`,
+      async () => {
+        const model = "openai/gpt-6.1-sol";
+        const warning = "The provider compacts only right before a request, so fx is writing its own summary of every turn. This can take a few minutes.";
+        const root = createIsolatedRoot("fx-acp-manual-compact-own-summary-");
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_OWN_SUMMARY_LINE\n".repeat(3_500));
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("compact_own_summary_read", "read_file", { path: "notes.txt" }),
+          finalText("Read notes.txt."),
+          finalText("Second reply."),
+          finalText("Condensed notes from reading notes.txt."),
+          finalText("Condensed notes from reading notes.txt."),
+          finalText("ACP_AFTER_COMPACT_OWN_SUMMARY"),
+        ], {
+          models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 128_000 }],
+        });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model } });
+          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+          expect((await noticeTurn(client, "Read notes.txt.")).stopReason).toBe("end_turn");
+          expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
+          const before = gateway.requests.length;
+
+          const compact = await noticeTurn(client, "/compact");
+          expect(compact.stopReason).toBe("end_turn");
+          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text)];
+          // Without client notices the warning joins the turn's text after a blank line.
+          expect(shown.filter((text) => text.trim() === warning)).toHaveLength(1);
+          if (notices) expect(compact.notices.filter((notice) => notice.title === warning).map((notice) => notice.severity)).toEqual(["warning"]);
+          else expect(compact.notices).toEqual([]);
+          const summaries = gateway.requests.slice(before);
+          expect(summaries.length).toBeGreaterThanOrEqual(1);
+          for (const request of summaries) expect(request.body).not.toContain("compacts only right before a request");
+
+          const afterCompact = gateway.requests.length;
+          const next = await noticeTurn(client, "Continue after compact.");
+          expect(next.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(afterCompact + 1);
+          expect(gateway.requests[afterCompact]!.body).not.toContain("compacts only right before a request");
+          expect(next.messages.map((message) => message.text).join("")).toContain("ACP_AFTER_COMPACT_OWN_SUMMARY");
           expect(client.stderr).toBe("");
         } finally {
           await client?.close();

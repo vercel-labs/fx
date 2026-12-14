@@ -24,6 +24,7 @@ const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const derived = @import("derived/derived.zig");
+const replaceable_line = @import("replaceable_line.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -634,12 +635,13 @@ pub fn applyDecodedCommandOutputInPlace(
 }
 
 /// What a decoded write can change, saved before it: the write only appends
-/// entries, blocks, lines, and entry ids, and edits the open line of its
-/// stream and the block's own fields. The open line's text is kept, not
+/// entries, blocks, lines, and entry ids, edits the open line of its stream
+/// and the block's own fields, and ends the replaceable line when it appends. The open line's text is kept, not
 /// copied: the sink hands it here instead of freeing it.
 const DecodeUndo = struct {
     entries_len: usize,
     next_entry_id: u32,
+    replaceable: replaceable_line.Saved,
     blocks_len: usize,
     display: transcript_blocks.CommandOutputDisplayState,
     render: CommandOutputRenderPolicy,
@@ -664,6 +666,7 @@ const DecodeUndo = struct {
         var undo: DecodeUndo = .{
             .entries_len = notebook.entries.items.len,
             .next_entry_id = notebook.next_entry_id,
+            .replaceable = replaceable_line.save(notebook),
             .blocks_len = notebook.command_output_blocks.items.len,
             .display = notebook.command_output_display,
             .render = shell.command_output_render,
@@ -706,6 +709,7 @@ const DecodeUndo = struct {
         for (notebook.entries.items[self.entries_len..]) |*entry| entry.deinit(alloc);
         notebook.entries.shrinkRetainingCapacity(self.entries_len);
         notebook.next_entry_id = self.next_entry_id;
+        replaceable_line.restore(notebook, self.replaceable);
         notebook.command_output_display = self.display;
         shell.command_output_render = self.render;
     }
@@ -888,6 +892,7 @@ fn applyCanonicalCommandOutputBatch(
         if (first_entry_id == null) first_entry_id = entry_id;
     }
     batch.records.clearRetainingCapacity();
+    if (retained_count > 0) replaceable_line.end(&shell.notebook);
 
     const dropped_count = batch.total_record_count - retained_count;
     block.total_lines +|= batch.total_record_count;
@@ -1752,8 +1757,7 @@ fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) voi
             derived.noteMoved(&shell.notebook, i);
             var removed = shell.notebook.entries.orderedRemove(i);
             removed.deinit(alloc);
-            shell.notebook.replaceable_last_line = false;
-            shell.notebook.replaceable_start = 0;
+            replaceable_line.end(&shell.notebook);
             continue;
         }
         i += 1;

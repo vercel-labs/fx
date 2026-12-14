@@ -1787,6 +1787,196 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  /// Starts fx with `settings` and the theme files in `themeFiles`, recording
+  /// what it draws.
+  async function startSavedThemeSession(label: string, settings: Record<string, unknown>, themeFiles: Record<string, string> = {}) {
+    const paths = await startThemePreviewSession({}, label);
+    writeFileSync(join(paths.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, ...settings }));
+    mkdirSync(join(paths.home, ".fx", "themes"), { recursive: true });
+    for (const [name, body] of Object.entries(themeFiles)) writeFileSync(join(paths.home, ".fx", "themes", name), body);
+    gateway = startFakeGateway([]);
+    session = await TmuxSession.create({
+      cwd: paths.workspace,
+      env: {
+        HOME: paths.home,
+        AI_GATEWAY_API_KEY: "fake-theme-preview-saved-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_RECORD: paths.tapePath,
+        NO_COLOR: undefined,
+        COLORTERM: "truecolor",
+        COLORFGBG: "15;0",
+      },
+      width: 100,
+      height: 30,
+      stderrPath: paths.stderrPath,
+    });
+    await session.waitForComposer(10_000);
+    return paths;
+  }
+
+  const drawnSince = (tapePath: string, start: number) =>
+    Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("latin1").slice(start);
+  const drawnLength = (tapePath: string) => Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).length;
+  const HOLLY = JSON.stringify({ type: "dark", background: "#0B3D0B", colors: { hint: "#E0FFE0", divider: "#3C8C3C", statusline: "#9CC79C" } });
+
+  test(
+    "opening /theme on a theme with a background keeps that background and never shows another theme first",
+    async () => {
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("open", { theme: "holly" }, { "holly.json": HOLLY });
+      const s = session!;
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;156;199;156m"), 5_000);
+      await waitForSettledPane(s, () => true);
+      const start = drawnLength(tapePath);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "holly");
+      await waitForSettledPane(s, () => true);
+      const drawn = drawnSince(tapePath, start);
+      // No frame gave the terminal its own background back, and none showed
+      // `off`'s colors, which the list's first row would show.
+      expect(drawn).not.toContain("\x1b]111");
+      expect(drawn).not.toContain("\x1b[90m");
+      expect(savedTheme(home)).toBe("holly");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme and Enter typed at once keep the theme in use",
+    async () => {
+      const { home, stderrPath } = await startSavedThemeSession("burst", { theme: "dotmatrix" });
+      const s = session!;
+      // One write: no frame runs between the space and Enter.
+      await s.sendLiteralText("/theme \r");
+      await s.waitForText("theme: dotmatrix", 5_000);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      // The first Enter opens the list and the second chooses its row, the
+      // theme in use, so the composer is empty again.
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme\r\r");
+      await s.waitForPane((pane) => hasEmptyComposer(pane) && !pane.includes("olive greens"), 5_000);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme opens on fx, whose colors show, when the saved theme does not load",
+    async () => {
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("unloaded", { theme: "gone" });
+      const s = session!;
+      await waitForSettledPane(s, () => true);
+      const start = drawnLength(tapePath);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "fx");
+      await waitForSettledPane(s, () => true);
+      // No frame showed `off`, the list's first row.
+      const drawn = drawnSince(tapePath, start);
+      expect(drawn).not.toContain("\x1b]111");
+      expect(drawn).not.toContain("\x1b[90m");
+      await s.sendKeys("Escape");
+      await s.waitForPane((pane) => !pane.includes("olive greens"), 5_000);
+      expect(savedTheme(home)).toBe("gone");
+      // Enter at once chooses fx, the colors on screen, never `off`.
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme \r");
+      await s.waitForText("theme: fx", 5_000);
+      expect(savedTheme(home)).toBe("fx");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "moving the /theme preview between two themes with the same colors keeps showing those colors",
+    async () => {
+      // Two files, one palette: the second preview frees the first one's
+      // theme, so the shown colors must not borrow from it. The first file
+      // is large, so the memory that held its theme goes back to the system.
+      const colors = { dim: "#C8A0F0", hint: "#E0FFE0", divider: "#3C8C3C", statusline: "#9CC79C" };
+      const large = JSON.stringify({ $schema: `https://example.com/${"x".repeat(400_000)}`, type: "dark", colors });
+      const small = JSON.stringify({ type: "dark", colors });
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("twins", {}, { "twin-a.json": large, "twin-b.json": small });
+      const s = session!;
+      await waitForSettledPane(s, () => true);
+      await s.sendLiteralText("/theme twin");
+      await waitForThemeHighlight(s, "twin-a");
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;200;160;240m"), 5_000);
+      await waitForSettledPane(s, () => true);
+      for (const [key, name] of [["Down", "twin-b"], ["Up", "twin-a"], ["Down", "twin-b"]] as const) {
+        const start = drawnLength(tapePath);
+        await s.sendKeys(key);
+        await waitForThemeHighlight(s, name);
+        await waitForSettledPane(s, () => true);
+        // The two rows the highlight left and reached are painted again,
+        // their descriptions in the twins' dim color.
+        const drawn = drawnSince(tapePath, start);
+        expect(drawn).toContain("\x1b[38;2;200;160;240m");
+        expect(drawn).not.toContain("\x1b[38;5;245m");
+        expect(drawn).not.toContain("\xaa");
+      }
+      await s.sendKeys("Escape");
+      await waitForSettledPane(s, () => true);
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /theme preview shows the status line in the colors the real switch gives it",
+    async () => {
+      const { home, stderrPath } = await startSavedThemeSession("status", {});
+      const s = session!;
+      // The status row up to the model; a notice can follow it on the right.
+      const statusRow = (escapes: string) => {
+        const row = escapes.split("\n").find((line) => line.includes("gpt-5")) ?? "";
+        return row.slice(0, row.indexOf("gpt-5") + "gpt-5".length);
+      };
+      await s.sendLiteralText("/theme dotmatrix");
+      await waitForThemeHighlight(s, "dotmatrix");
+      const previewed = statusRow(await s.waitForEscapes((escapes) => TRUECOLOR_SGR.test(statusRow(escapes)), 5_000));
+      await s.sendKeys("Enter");
+      await s.waitForText("theme: dotmatrix", 5_000);
+      const chosen = statusRow(await s.waitForEscapes((escapes) => escapes.includes(DOTMATRIX_STATUSLINE), 5_000));
+      expect(previewed).toBe(chosen);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a theme file edited after a preview shows its new colors the next time /theme previews it",
+    async () => {
+      const green = JSON.stringify({ type: "dark", colors: { statusline: "#00FF00", divider: "#00FF00" } });
+      const red = JSON.stringify({ type: "dark", colors: { statusline: "#FF0000", divider: "#FF0000" } });
+      const { home, stderrPath } = await startSavedThemeSession("edit", {}, { "mine.json": green });
+      const s = session!;
+      await s.sendLiteralText("/theme mine");
+      await waitForThemeHighlight(s, "mine");
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;0;255;0m"), 5_000);
+      await s.sendKeys("Escape");
+      await s.waitForEscapes((escapes) => !escapes.includes("\x1b[38;2;0;255;0m"), 5_000);
+      writeFileSync(join(home, ".fx", "themes", "mine.json"), red);
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme mine");
+      await waitForThemeHighlight(s, "mine");
+      const pane = await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;255;0;0m"), 5_000);
+      expect(pane).not.toContain("\x1b[38;2;0;255;0m");
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "rows that scroll off while /theme previews keep no color of the preview in the scrollback",
     async () => {

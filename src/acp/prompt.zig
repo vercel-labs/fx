@@ -2114,7 +2114,7 @@ pub fn handlePrompt(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
-    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
+    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null, null);
 }
 
 /// A prompt that runs one of fx's own commands instead of a turn. ACP
@@ -2450,6 +2450,7 @@ fn handleRename(
     captured_mode: []const u8,
     captured_permission_mode: PermissionMode,
     prompt_text: []const u8,
+    launch_sign_in_failure: ?anyerror,
 ) !TerminalOutcome {
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     var ctx = AcpContext{
@@ -2470,7 +2471,7 @@ fn handleRename(
     var generated: ?[]u8 = null;
     defer if (generated) |title| alloc.free(title);
     const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
-        switch (try titleFromRecentMessages(state, alloc, session)) {
+        switch (try titleFromRecentMessages(state, alloc, session, launch_sign_in_failure)) {
             .title => |title| generated = title,
             .cancelled => return .{ .stop_reason = .cancelled },
             .kept => |kept| {
@@ -2582,18 +2583,15 @@ fn titleFromRecentMessages(
     state: *server.ServerState,
     alloc: Allocator,
     session: *server.ActiveSessionState,
+    launch_sign_in_failure: ?anyerror,
 ) !RecentTitle {
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
         return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
     defer alloc.free(excerpt);
     // A provider with no title model needs no sign-in to say so.
     if (!providerNamesTitles(state, session)) return .{ .kept = .{ .why = session_title_generation.no_title_model_text } };
-    // A turn fails on a sign-in it cannot read; a bare `/rename` keeps the
-    // title and names the error.
-    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| switch (err) {
-        error.OutOfMemory, error.Cancelled => return err,
-        else => return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text, .detail = @errorName(err) } },
-    };
+    if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| return titleWithoutSignIn(err);
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     const call = switch (acpTitleCall(state, session)) {
         .ready => |ready| ready,
@@ -2694,6 +2692,9 @@ pub fn handlePromptWithInputId(
     usage_total: *types.Usage,
     v2_input_id: ?u64,
     preclassified: ?Preclassified,
+    /// Why the launch credential read gave a bare `/rename` no sign-in, if
+    /// it did (`server.preparePrompt`). The prompt reads no sign-in again.
+    launch_sign_in_failure: ?anyerror,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -2713,7 +2714,7 @@ pub fn handlePromptWithInputId(
     const renames = classified == .command and classified.command.renames();
     if (!renames) {
         const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
-            return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
+            return turnSignInFailure(err, session.provider);
         if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
         if (!ultrafastPromptAllowed(state, session)) {
             return .{ .rpc_error = .{
@@ -2806,7 +2807,7 @@ pub fn handlePromptWithInputId(
             scope.unused_v2_input_id = null;
             return switch (command) {
                 .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
-                .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+                .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text, launch_sign_in_failure),
             };
         },
     }
@@ -3240,6 +3241,52 @@ const AcpTitleCall = union(enum) {
     },
     unavailable: []const u8,
 };
+
+/// What a bare `/rename` does when reading its sign-in failed with `err`: a
+/// turn fails on such a sign-in, but `/rename` keeps the title and names the
+/// error. A cancelled read is the person's cancel, not a failure
+/// (`auth_runtime.prepareCredential`), so the prompt ends cancelled.
+fn titleWithoutSignIn(err: anyerror) error{OutOfMemory}!RecentTitle {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Cancelled => .cancelled,
+        error.StartupCredentialMissing, error.ProviderCredentialUnavailable => .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } },
+        else => .{ .kept = .{ .why = session_title_generation.needs_sign_in_text, .detail = @errorName(err) } },
+    };
+}
+
+/// Whether a bare `/rename` sends a title request at all, and so needs the
+/// sign-in: a session with no message, or a provider with no title model,
+/// keeps its title without one.
+pub fn renameAsksModel(state: *server.ServerState, session: *const server.ActiveSessionState) bool {
+    return session_title_generation.hasRecentMessages(session.session_rt.agent.history.items) and providerNamesTitles(state, session);
+}
+
+/// Whether a prompt sends any model request, and so waits for what one
+/// needs, such as the Token Pass answer: a turn and `/compact` do,
+/// `/rename <title>` never does, and a bare `/rename` only when it has a
+/// sign-in and something to name.
+pub fn promptAsksModel(
+    state: *server.ServerState,
+    session: *const server.ActiveSessionState,
+    command: ?PromptCommand,
+    launch_sign_in_failure: ?anyerror,
+) bool {
+    return switch (command orelse return true) {
+        .compact => true,
+        .rename => false,
+        .rename_from_messages => launch_sign_in_failure == null and renameAsksModel(state, session),
+    };
+}
+
+/// A turn's answer when reading its sign-in failed with `err`: a cancelled
+/// read is the person's cancel, not a failure (`auth_runtime.prepareCredential`),
+/// so the turn ends cancelled; a missing sign-in is the client's error; any
+/// other error is the caller's.
+fn turnSignInFailure(err: anyerror, provider: model_provider.ProviderId) !TerminalOutcome {
+    if (err == error.Cancelled) return .{ .stop_reason = .cancelled };
+    return .{ .rpc_error = server.signInRequiredError(err, provider) orelse return err };
+}
 
 /// Whether the session's provider has a model that writes titles, and a
 /// route to send it on.
@@ -12096,6 +12143,67 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
     for (cases) |case| try std.testing.expectEqualStrings(case.text, manualCompactFailureMessage(case.err));
 }
 
+test "only a prompt that sends a model request asks for one" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var state: server.ServerState = .{
+        .alloc = alloc,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    var session: server.ActiveSessionState = .{
+        .session_id = @constCast("s1"),
+        .model = @constCast("test/model"),
+        .api_key = @constCast(""),
+        .mode = "ask",
+        .workspace_root = @constCast("/Users/example/work"),
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = .init(false),
+        .pending_prompt_id = null,
+    };
+    try std.testing.expect(promptAsksModel(&state, &session, null, null));
+    try std.testing.expect(promptAsksModel(&state, &session, .compact, null));
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename, null));
+    // A bare `/rename` in a chat with nothing to name sends nothing.
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename_from_messages, null));
+    try session.session_rt.appendHistoryEntry(std.testing.allocator, .{ .assistant = .{
+        .user = .{ .text = @constCast("fix the resize test") },
+        .assistant = @constCast("done"),
+    } });
+    defer session.session_rt.deinit(std.testing.allocator);
+    // Nor with no sign-in, or with no title model.
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename_from_messages, error.StartupCredentialMissing));
+    state.cfg.provider_set.gateway.title_model = null;
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename_from_messages, null));
+    state.cfg.provider_set.gateway.title_model = "test/title";
+    state.cfg.provider_set.gateway.agent_stream = .{ .stream_fn = undefined };
+    try std.testing.expect(promptAsksModel(&state, &session, .rename_from_messages, null));
+}
+
 test "ACP isManualCompactParams matches only bare text /compact on native non-journaled sessions" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -12156,6 +12264,24 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
 
     state.cfg.minimal_kernel = true;
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, bare));
+}
+
+test "a turn ends cancelled on a cancelled sign-in read, and fails on a missing one" {
+    const cancelled = try turnSignInFailure(error.Cancelled, .gateway);
+    try std.testing.expectEqual(acp_types.StopReason.cancelled, cancelled.stop_reason);
+    const missing = try turnSignInFailure(error.StartupCredentialMissing, .gateway);
+    try std.testing.expect(missing == .rpc_error);
+    try std.testing.expectError(error.OutOfMemory, turnSignInFailure(error.OutOfMemory, .gateway));
+}
+
+test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the title on any other failure" {
+    try std.testing.expectEqual(RecentTitle.cancelled, try titleWithoutSignIn(error.Cancelled));
+    try std.testing.expectError(error.OutOfMemory, titleWithoutSignIn(error.OutOfMemory));
+    const missing = try titleWithoutSignIn(error.StartupCredentialMissing);
+    try std.testing.expectEqualStrings(session_title_generation.needs_sign_in_text, missing.kept.why);
+    try std.testing.expectEqualStrings("", missing.kept.detail);
+    const unreadable = try titleWithoutSignIn(error.CredentialStorageUnavailable);
+    try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
 }
 
 test "FXC-2262: grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {
