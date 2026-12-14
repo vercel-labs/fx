@@ -2846,6 +2846,46 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // The bytes after a late end marker in its delivery came with the paste,
+  // such as the rest of a paste that held an end marker of its own. In an
+  // amendment on Yes, an Enter among them would approve and run the command.
+  test(
+    "an Enter after the end marker in the late rest of a paste that stalled in an amendment approves nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late amendment rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendKeys("Tab");
+      await ctx.session.sendLiteralText("keep");
+      await waitForPaneState(ctx.session, "amendment on Yes", (value) =>
+        hasApprovalSelection(value, 1, "Yes, keep"),
+      );
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "approval amendment paste dropped bytes=5 reason=stalled");
+      // One delivery: the rest, its end marker, an Enter, and the end marker
+      // of the paste that held one.
+      await ctx.session.sendHexBytes(concatHex(textHex("part2"), PASTE_END, ["0d"], PASTE_END));
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "approval amendment paste late input dropped bytes=6 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("part2");
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(hasApprovalSelection(pane, 1, "Yes, keep")).toBe(true);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      // The person's own Enter, in a later delivery, approves.
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("late amendment rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(true);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, "keep")).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause

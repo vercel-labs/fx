@@ -37,17 +37,20 @@ fn holdsSecret(owner: Owner) bool {
 /// What is left of a paste that a stall ended. Its sender may only have
 /// paused, and the bytes it still sends must never run as keys: an Enter in
 /// them would answer a prompt, approve an action, amend an approval, or send
-/// the draft. So they are dropped and counted, up to and including the
-/// paste's late end marker. A new paste, or `paste_stall_ms` with no bytes,
-/// ends the drop too, so a key after a quiet gap is the person's. The caller
-/// still lets Esc and Ctrl+C act as keys while it drops, so a person can
-/// always get out. Its trace has the count and the reason, never the text.
+/// the draft. So they are dropped and counted, up to the end of the delivery
+/// that carries the paste's late end marker: the bytes after the marker in
+/// that delivery came with the paste, as `Finish` says of a paste that did
+/// not stall, such as the rest of a paste that held an end marker of its
+/// own, or the terminal's next block of it (vercel-labs/fx/164). A new
+/// paste, or `paste_stall_ms` with no bytes, ends the drop too, so a key
+/// after a quiet gap is the person's. The caller still lets Esc and Ctrl+C
+/// act as keys while it drops, so a person can always get out. Its trace
+/// has the count and the reason, never the text.
 ///
 /// A decision's paste is the exception: a paste can pause in transit for any
 /// length of time, so no quiet gap tells that it ended, and a digit or an
 /// Enter it sends late would decide (vercel-labs/fx/163). Its drop ends only
-/// at the end of the delivery that carried its end marker, since the bytes
-/// in that delivery came with the paste (vercel-labs/fx/164). No key ends
+/// at the end of the delivery that carried its end marker. No key ends
 /// it, and it holds every screen: while the paste is open, no byte can be
 /// told from typing, and a paste can carry an Esc or a Ctrl+C byte of its
 /// own that clears the decision (vercel-labs/fx/177, vercel-labs/fx/181).
@@ -66,7 +69,7 @@ pub const LateRest = struct {
     undecided_bytes: usize = 0,
     dropped_bytes: usize = 0,
 
-    pub const End = enum { late_end_marker, new_paste, stalled };
+    pub const End = enum { late_end_marker, new_paste, stalled, shutdown };
 
     pub fn active(self: *const LateRest) bool {
         return self.owner != .none;
@@ -84,11 +87,20 @@ pub const LateRest = struct {
         return self.active() and self.until_end_marker;
     }
 
-    /// The paste's late end marker came. Returns whether the drop ends now;
-    /// a decision's drop goes on to the end of this delivery (`endsAtDelivery`).
-    pub fn noteEndMarker(self: *LateRest) bool {
-        if (!self.until_end_marker) return true;
+    /// The paste's late end marker came. The drop goes on to the end of this
+    /// delivery (`endsAtDelivery`).
+    pub fn noteEndMarker(self: *LateRest) void {
         self.end_marker_seen = true;
+    }
+
+    /// A start marker came. Returns whether it starts a new paste, which
+    /// ends the drop. After the end marker, in its delivery, it is the
+    /// terminal's next block of the same paste instead
+    /// (`State.continueAfterEndMarker`), so the drop goes on to that
+    /// block's own end marker.
+    pub fn noteStartMarker(self: *LateRest) bool {
+        if (!self.end_marker_seen) return true;
+        self.end_marker_seen = false;
         return false;
     }
 
@@ -105,7 +117,7 @@ pub const LateRest = struct {
     }
 
     /// The decoder made the bytes since the last event into an event that
-    /// is dropped.
+    /// is dropped, or dropped them with no event.
     pub fn dropEvent(self: *LateRest) void {
         self.dropped_bytes +|= self.undecided_bytes;
         self.undecided_bytes = 0;
@@ -116,6 +128,22 @@ pub const LateRest = struct {
         self.undecided_bytes = 0;
     }
 
+    /// The decoder made every byte since the last event but the last one
+    /// into a key the person keeps: a bare Esc, whose next byte it replays
+    /// as an event of its own.
+    pub fn keepEventBeforeLastByte(self: *LateRest) void {
+        self.undecided_bytes = @min(self.undecided_bytes, 1);
+    }
+
+    /// The decoder dropped every byte since the last event but the last one
+    /// with no event, and that byte starts a new sequence: an Esc after an
+    /// unfinished one.
+    pub fn dropBeforeLastByte(self: *LateRest) void {
+        const dropped = self.undecided_bytes -| 1;
+        self.dropped_bytes +|= dropped;
+        self.undecided_bytes -= dropped;
+    }
+
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
     /// drop is never quiet: only its end marker's delivery ends it.
     pub fn quiet(self: *const LateRest, now_ms: i64) bool {
@@ -123,10 +151,11 @@ pub const LateRest = struct {
     }
 
     /// Ends the drop for `reason`, traces it, and returns how many bytes it
-    /// dropped. The bytes of a late end marker are not counted.
+    /// dropped. The bytes of a late end marker are not counted. A stall or
+    /// fx's exit drops the bytes that no event took yet.
     pub fn end(self: *LateRest, reason: End) usize {
         std.debug.assert(self.active());
-        if (reason == .stalled) self.dropEvent();
+        if (reason == .stalled or reason == .shutdown) self.dropEvent();
         const dropped = self.dropped_bytes;
         debug_trace.logf(
             "input",
@@ -1433,14 +1462,58 @@ test "a decision's late rest is never quiet, and its end marker ends it only wit
     try std.testing.expect(!late.endsAtDelivery());
     // The bytes after the end marker in its delivery came with the paste
     // (vercel-labs/fx/164).
-    try std.testing.expect(!late.noteEndMarker());
+    late.noteEndMarker();
     try std.testing.expect(late.endsAtDelivery());
     try std.testing.expectEqual(@as(usize, 1), late.end(.late_end_marker));
+}
 
-    // Any other owner's end marker ends its drop at once.
+test "every late rest ends only with its end marker's delivery, and a start marker after the marker goes on dropping the next block" {
+    var late: LateRest = .{};
+    for (std.enums.values(Owner)) |owner| {
+        if (owner == .none) continue;
+        late.begin(owner, 0);
+        // A start marker before any end marker is a new paste.
+        try std.testing.expect(late.noteStartMarker());
+        late.noteEndMarker();
+        try std.testing.expect(late.endsAtDelivery());
+        // In the end marker's delivery, it is the next block of the paste.
+        try std.testing.expect(!late.noteStartMarker());
+        try std.testing.expect(!late.endsAtDelivery());
+        late.noteEndMarker();
+        try std.testing.expect(late.endsAtDelivery());
+        _ = late.end(.late_end_marker);
+    }
+}
+
+test "a late rest counts the bytes the decoder drops with no event, and the byte a bare Esc replays" {
+    var late: LateRest = .{};
     late.begin(.composer, 0);
-    try std.testing.expect(late.noteEndMarker());
-    _ = late.end(.late_end_marker);
+    // An Esc, then a second that restarts the sequence: the first is dropped.
+    late.noteByte(1);
+    late.noteByte(2);
+    late.dropBeforeLastByte();
+    // The second begins an end marker, which is not counted.
+    for (0..5) |_| late.noteByte(3);
+    late.keepEvent();
+    try std.testing.expectEqual(@as(usize, 1), late.dropped_bytes);
+
+    // A bare Esc is a key, and the Ctrl+D after it is replayed and dropped.
+    late.noteByte(4);
+    late.noteByte(5);
+    late.keepEventBeforeLastByte();
+    late.dropEvent();
+    try std.testing.expectEqual(@as(usize, 2), late.dropped_bytes);
+
+    // A sequence the escape timeout cut short is dropped whole.
+    for (0..4) |_| late.noteByte(6);
+    late.dropEvent();
+    try std.testing.expectEqual(@as(usize, 6), late.end(.late_end_marker));
+
+    // With nothing undecided, neither drops a byte.
+    late.begin(.composer, 0);
+    late.dropBeforeLastByte();
+    late.keepEventBeforeLastByte();
+    try std.testing.expectEqual(@as(usize, 0), late.end(.stalled));
 }
 
 test "a sign-in paste that kept no bytes still traces every byte it brought when it is dropped" {
