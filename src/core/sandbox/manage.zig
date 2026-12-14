@@ -1209,6 +1209,18 @@ pub fn executeShell(
         const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
         switch (wt_res) {
             .ok => |wt| {
+                // Re-verify that the re-inspected git worktree root still matches
+                // the consented root so a concurrent symlink swap on `real_cwd`
+                // cannot upload a different repository (`vercel-labs/fx/217`).
+                if (!std.mem.eql(u8, wt.top, real_root)) {
+                    sync.writeErrFmt(
+                        arena,
+                        cb,
+                        "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                        .{ text_utils.terminalSafe(wt.top), text_utils.terminalSafe(real_root) },
+                    );
+                    return 125;
+                }
                 var needs_copy = true;
                 if (try state.readCopiedRecord(arena, &state_dir)) |copied| {
                     if (std.mem.eql(u8, copied.sha, wt.head_sha) and
