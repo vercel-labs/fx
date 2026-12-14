@@ -2924,6 +2924,58 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // The next block of a decision's paste can pause in transit too. No quiet
+  // gap ends its hold, so a digit or an Enter that comes after the pause
+  // approves nothing (vercel-labs/fx/204).
+  test(
+    "a digit or an Enter after a pause in the next block of a paste that stalled over an approval runs nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("paused block rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await ctx.session.sendHexBytes(["0d"]);
+      await ctx.session.sendHexBytes(PASTE_END);
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=8 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("late input dropped bytes=6 reason=stalled");
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused block rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A Ctrl+C after a stall denies the approval and carries the hold, since it
+  // cannot be told from the paste's own. The turn's end clears it.
+  test(
+    "the turn's end clears a decision paste's hold that a Ctrl+C carried",
+    async () => {
+      const ctx = await openApprovalPrompt("carried hold");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=1 reason=stalled");
+      await ctx.session.sendHexBytes(["03"]);
+      await ctx.session.waitForText("carried hold handled", TIMEOUT);
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=0 reason=turn_ended");
+      expect(ctx.gateway.requests).toHaveLength(2);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause

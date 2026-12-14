@@ -44,20 +44,23 @@ fn holdsSecret(owner: Owner) bool {
 /// own, or the terminal's next block of it (vercel-labs/fx/164). A new
 /// paste, or `paste_stall_ms` with no bytes, ends the drop too, so a key
 /// after a quiet gap is the person's. The caller still lets Esc and Ctrl+C
-/// act as keys while it drops, so a person can always get out, but not in
-/// the paste's next block, whose markers frame them as pasted
-/// (`inNextBlock`); a quiet gap ends that block's drop on every owner. Its
-/// trace has the count and the reason, never the text.
+/// act as keys while it drops, so a person can always get out. In the
+/// paste's next block, whose markers frame them as pasted (`inNextBlock`),
+/// only an Esc or a Ctrl+C after a quiet gap acts (`cancelActs`). Its trace
+/// has the count and the reason, never the text.
 ///
-/// A decision's paste is the exception: a paste can pause in transit for any
-/// length of time, so no quiet gap tells that it ended, and a digit or an
-/// Enter it sends late would decide (vercel-labs/fx/163). Its drop ends only
-/// at the end of the delivery that carried its end marker. No key ends
-/// it, and it holds every screen: while the paste is open, no byte can be
-/// told from typing, and a paste can carry an Esc or a Ctrl+C byte of its
-/// own that clears the decision (vercel-labs/fx/177, vercel-labs/fx/181).
-/// Esc and Ctrl+C still cancel, deny, or arm the exit. A new paste ends it,
-/// and its text goes to its owner as a paste.
+/// A decision's paste is the exception, over an approval, its amendment, or
+/// a choice: a paste can pause in transit for any length of time, so no
+/// quiet gap tells that it ended, and a digit or an Enter it sends late
+/// would approve or choose (vercel-labs/fx/163, vercel-labs/fx/204). Its hold
+/// never ends by a quiet gap, in any block. It ends at the end of the
+/// delivery that carried its end marker, with a new paste, when the decision
+/// it holds closes with no key from the hold, or when the turn ends
+/// (`noteDecisionState`). Esc and Ctrl+C still cancel, deny, or arm the exit,
+/// but a cancel key carries the hold to the turn's next decision, since one
+/// typed after a quiet gap cannot be told from the paste's own
+/// (vercel-labs/fx/177, vercel-labs/fx/181). A new paste's text goes to its
+/// owner as a paste.
 pub const LateRest = struct {
     /// The owner of the paste that stalled, or `.none` when nothing is dropped.
     owner: Owner = .none,
@@ -69,22 +72,41 @@ pub const LateRest = struct {
     /// block. Its own markers frame it, so every byte up to its end marker
     /// is pasted, Esc and Ctrl+C included, on every owner.
     in_next_block: bool = false,
+    /// A quiet stall passed before the first byte of the event the decoder
+    /// makes now: an Esc or a Ctrl+C in it is the person's.
+    event_after_gap: bool = false,
+    /// A cancel key acted while a decision's paste held the keys, so the
+    /// decision it closes passes the hold to the turn's next decision.
+    cancel_carries: bool = false,
+    /// Whether a decision showed when the caller last said
+    /// (`noteDecisionState`).
+    decision_shown: bool = false,
+    /// A turn ran while the hold went on, so its end ends the hold.
+    turn_ran: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
     undecided_bytes: usize = 0,
     dropped_bytes: usize = 0,
 
-    pub const End = enum { late_end_marker, new_paste, stalled, shutdown };
+    pub const End = enum { late_end_marker, new_paste, stalled, shutdown, decision_closed, turn_ended };
 
     pub fn active(self: *const LateRest) bool {
         return self.owner != .none;
     }
 
-    /// The paste owned by `owner` stalled at `now_ms`.
+    /// The paste owned by `owner` stalled at `now_ms`. A decision's paste
+    /// stalled over the decision it holds.
     pub fn begin(self: *LateRest, owner: Owner, now_ms: i64) void {
         std.debug.assert(owner != .none);
-        self.* = .{ .owner = owner, .last_byte_ms = now_ms, .until_end_marker = owner == .decision_prompt };
+        const decision = isDecision(owner);
+        self.* = .{ .owner = owner, .last_byte_ms = now_ms, .until_end_marker = decision, .decision_shown = decision };
+    }
+
+    /// Whether a paste owned by `owner` approves or chooses, so a late byte
+    /// of it must never answer.
+    fn isDecision(owner: Owner) bool {
+        return owner == .decision_prompt or owner == .approval_amendment;
     }
 
     /// Whether a decision's paste is open: until its end marker's delivery,
@@ -119,6 +141,36 @@ pub const LateRest = struct {
         return self.active() and self.in_next_block;
     }
 
+    /// Whether an Esc or a Ctrl+C in the event the decoder makes now acts as
+    /// a key. In the next block it acts only after a quiet gap.
+    pub fn cancelActs(self: *const LateRest) bool {
+        return !self.in_next_block or self.event_after_gap;
+    }
+
+    /// An Esc or a Ctrl+C acted as a key.
+    pub fn noteCancel(self: *LateRest) void {
+        if (self.until_end_marker) self.cancel_carries = true;
+    }
+
+    /// What the caller sees now: whether a decision shows, and whether a
+    /// turn runs. Returns why a decision's hold ends, if it does: the
+    /// decision closed with no cancel key from the hold, such as an answer
+    /// from elsewhere, or no decision shows and the turn that ran during
+    /// the hold ended. A decision that a cancel key closed passes the hold
+    /// on. A decision with no turn, such as `/fork`'s question, keeps it
+    /// after a cancel until the paste's end marker or a new paste.
+    pub fn noteDecisionState(self: *LateRest, decision_shows: bool, turn_runs: bool) ?End {
+        if (!self.holdsDecisionPaste()) return null;
+        defer self.decision_shown = decision_shows;
+        if (turn_runs) self.turn_ran = true;
+        if (self.decision_shown and !decision_shows) {
+            if (!self.cancel_carries) return .decision_closed;
+            self.cancel_carries = false;
+        }
+        if (!decision_shows and !turn_runs and self.turn_ran) return .turn_ended;
+        return null;
+    }
+
     /// Whether the drop ends where the current delivery ends.
     pub fn endsAtDelivery(self: *const LateRest) bool {
         return self.active() and self.end_marker_seen;
@@ -127,6 +179,7 @@ pub const LateRest = struct {
     /// A byte came at `now_ms`, before the decoder makes it into an event.
     pub fn noteByte(self: *LateRest, now_ms: i64) void {
         if (!self.active()) return;
+        if (self.undecided_bytes == 0) self.event_after_gap = now_ms - self.last_byte_ms >= paste_stall_ms;
         self.last_byte_ms = @max(self.last_byte_ms, now_ms);
         self.undecided_bytes +|= 1;
     }
@@ -160,12 +213,10 @@ pub const LateRest = struct {
     }
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
-    /// drop is never quiet: only its end marker's delivery ends it. Inside
-    /// the next block, where Esc and Ctrl+C are pasted too, every drop is,
-    /// so a block whose end marker never comes cannot hold the keys (R2.1).
+    /// hold is never quiet, in any block: a quiet gap never tells that its
+    /// paste ended (vercel-labs/fx/204). A cancel key keeps it live (R2.1).
     pub fn quiet(self: *const LateRest, now_ms: i64) bool {
-        if (!self.active()) return false;
-        if (self.until_end_marker and !self.in_next_block) return false;
+        if (!self.active() or self.until_end_marker) return false;
         return now_ms - self.last_byte_ms >= paste_stall_ms;
     }
 
@@ -1504,22 +1555,29 @@ test "every late rest ends only with its end marker's delivery, and a start mark
     }
 }
 
-test "a late rest's next block takes every key until its own end marker, and a quiet stall ends it on every owner" {
+test "a late rest's next block takes every key until its own end marker or a cancel after a quiet gap, and a quiet stall ends it but a decision's" {
     var late: LateRest = .{};
     for (std.enums.values(Owner)) |owner| {
         if (owner == .none) continue;
         late.begin(owner, 0);
         try std.testing.expect(!late.inNextBlock());
+        try std.testing.expect(late.cancelActs());
         late.noteEndMarker();
         try std.testing.expect(!late.noteStartMarker());
         try std.testing.expect(late.inNextBlock());
         // A start marker inside the block is pasted text.
         try std.testing.expect(!late.noteStartMarker());
         try std.testing.expect(late.inNextBlock());
-        // A lost end marker cannot hold the keys, a decision's included.
+        // A byte of the block is no key, and one after a quiet gap is.
         late.noteByte(10);
-        try std.testing.expect(!late.quiet(10 + paste_stall_ms - 1));
-        try std.testing.expect(late.quiet(10 + paste_stall_ms));
+        try std.testing.expect(!late.cancelActs());
+        late.keepEvent();
+        late.noteByte(10 + paste_stall_ms);
+        try std.testing.expect(late.cancelActs());
+        late.keepEvent();
+        // A quiet gap never ends a decision's hold (vercel-labs/fx/204).
+        const later = 10 + 2 * paste_stall_ms;
+        try std.testing.expectEqual(!LateRest.isDecision(owner), late.quiet(later));
         // Its end marker ends the block, and the drop with its delivery.
         late.noteEndMarker();
         try std.testing.expect(!late.inNextBlock());
@@ -1527,6 +1585,46 @@ test "a late rest's next block takes every key until its own end marker, and a q
         _ = late.end(.late_end_marker);
         try std.testing.expect(!late.inNextBlock());
     }
+}
+
+test "a decision's hold ends when its decision closes with no cancel from it, or the turn ends, and a cancel carries it to the next decision" {
+    var late: LateRest = .{};
+    for ([_]Owner{ .decision_prompt, .approval_amendment }) |owner| {
+        // An answer from elsewhere closes the decision.
+        late.begin(owner, 0);
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true, true));
+        try std.testing.expectEqual(@as(?LateRest.End, .decision_closed), late.noteDecisionState(false, true));
+        _ = late.end(.decision_closed);
+
+        // A cancel closes it, and the hold waits for the next decision.
+        late.begin(owner, 0);
+        late.noteCancel();
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, true));
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true, true));
+        // The next decision closing from elsewhere ends it.
+        try std.testing.expectEqual(@as(?LateRest.End, .decision_closed), late.noteDecisionState(false, true));
+        _ = late.end(.decision_closed);
+
+        // A cancel closes it, and the turn that ran ends.
+        late.begin(owner, 0);
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(true, true));
+        late.noteCancel();
+        try std.testing.expectEqual(@as(?LateRest.End, .turn_ended), late.noteDecisionState(false, false));
+        _ = late.end(.turn_ended);
+
+        // A decision with no turn keeps the hold after a cancel.
+        late.begin(owner, 0);
+        late.noteCancel();
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, false));
+        try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, false));
+        _ = late.end(.new_paste);
+    }
+    // Other owners' drops end by a quiet gap, never by a decision.
+    late.begin(.composer, 0);
+    late.noteCancel();
+    try std.testing.expectEqual(@as(?LateRest.End, null), late.noteDecisionState(false, false));
+    try std.testing.expect(!late.cancel_carries);
+    _ = late.end(.stalled);
 }
 
 test "a late rest counts the bytes the decoder drops with no event, and the byte a bare Esc replays" {
