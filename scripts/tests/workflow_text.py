@@ -24,8 +24,8 @@ JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):(?:[ \t]+(?:#.*)?)?(?:\n|\Z)", re.
 # comment after whitespace. A `#` glued to the colon is part of the key.
 JOB_HEADER_LINE = re.compile(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?")
 # A whole trigger header line in `on:`: a plain name at two spaces, maybe
-# `{}`, and maybe a comment after whitespace.
-TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+\{\})?(?:[ \t]+(?:#.*)?)?")
+# `{}` (group 2), and maybe a comment after whitespace.
+TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?")
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
@@ -302,7 +302,8 @@ class _Reader:
 
     def node(self, indent: int) -> object:
         line = self.peek()
-        assert line is not None and line[0] == indent
+        if line is None or line[0] != indent:
+            raise self.fail(f"expected a line at column {indent}")
         if line[1] == "-" or line[1].startswith("- "):
             return self.sequence(indent)
         return self.mapping(indent)

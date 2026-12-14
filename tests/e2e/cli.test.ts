@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -57,6 +57,7 @@ import {
   codexProfileBody,
   codexUsageBody,
   DAY_MS,
+  googleUsageBody,
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
@@ -65,12 +66,13 @@ import {
   usageFake,
   utcDate,
   writeChatGptLogin,
+  writeGoogleLogin as writeGoogleUsageLogin,
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
-import { ISO_UTC_MS, withoutCallDetails } from "./ask-tool-calls";
+import { ISO_UTC_MS, SECRET_CUT_MARKER, expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -119,6 +121,14 @@ const MODERN_MCP_FIXTURE = join(
 const KEYCHAIN_SERVICE = "FX_AI_GATEWAY_API_KEY";
 
 /** Resolves true once `path` exists, and fails with what is there when it does not appear within `waitForFileState`'s limit. */
+/// Turns on `experimental.child_cooperation` in the profile at `home`, which
+/// gives each command FX_SESSION_ID, FX_AGENT, FX_PARENT_SESSION_ID, and FX_BIN
+/// and offers `fx session current`.
+function enableChildCooperation(home: string): void {
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: true } }));
+}
+
 async function fileAppears(path: string): Promise<boolean> {
   await waitForFileState(path, (state) => state !== null, { describe: "the file" });
   return true;
@@ -541,7 +551,7 @@ TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw
 Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
 JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.
 JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.
-Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
+Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
 --system replaces only the built-in base prompt for this request; tool, skill, project, and runtime context still apply.
 With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.
 `;
@@ -557,24 +567,34 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
   );
 
   test(
-    "fx session help documents inspect resume and recover",
+    "fx session help documents inspect resume and recover, and current only with experimental.child_cooperation on",
     async () => {
-      for (const args of [
-        ["session", "--help"],
-        ["session", "resume", "--help"],
-      ]) {
-        const r = await runFx(args);
-        expect(r.code).toBe(0);
-        expect(r.stderr).toBe("");
-        expect(r.stdout).toContain("Inspect, resume, fork, or recover saved sessions");
-        expect(r.stdout).toContain("session <last|current|id|id/agent>|--id <id> [--tail <1-1000>]");
-        expect(r.stdout).toContain("Inspect the session of the fx agent that runs this command");
-        expect(r.stdout).toContain("session resume [last|<id>|<folder>]");
-        expect(r.stdout).toContain("session fork <last|id>|--id <id>");
-        expect(r.stdout).toContain("session recover <id>|--id <id>");
-        // Sessions convert on open; there is nothing to migrate by hand.
-        expect(r.stdout).not.toContain("migrate");
-        expect(r.stdout).not.toContain("--allow-large");
+      const home = realpathSync(createIsolatedTestHome());
+      try {
+        for (const experiment of [false, true]) {
+          if (experiment) enableChildCooperation(home);
+          for (const args of [
+            ["session", "--help"],
+            ["session", "resume", "--help"],
+          ]) {
+            const r = await runFx(args, { env: { HOME: home } });
+            expect(r.code).toBe(0);
+            expect(r.stderr).toBe("");
+            expect(r.stdout).toContain("Inspect, resume, fork, or recover saved sessions");
+            expect(r.stdout).toContain("session <last|id|id/agent>|--id <id> [--tail <1-1000>]");
+            expect(r.stdout).toContain("session resume [last|<id>|<folder>]");
+            expect(r.stdout).toContain("session fork <last|id>|--id <id>");
+            expect(r.stdout).toContain("session recover <id>|--id <id>");
+            // Sessions convert on open; there is nothing to migrate by hand.
+            expect(r.stdout).not.toContain("migrate");
+            expect(r.stdout).not.toContain("--allow-large");
+            // Only the current row names the subcommand and its variables.
+            expect({ experiment, row: /^\s+current\s+Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
+            expect({ experiment, named: r.stdout.includes("FX_SESSION_ID") }).toEqual({ experiment, named: experiment });
+          }
+        }
+      } finally {
+        cleanupIsolatedTestHome(home);
       }
     },
     TIMEOUT,
@@ -1086,14 +1106,13 @@ describe("cli: closed terminal", () => {
     "    buf = bytearray()",
     "    sent_11 = False",
     "    sent_6n = False",
+    "    # The test asked for the close, or the needle showed: the test hears when the terminal is closed.",
+    "    tell_closed = False",
     `    deadline = time.monotonic() + ${NEEDLE_BOUND_S}`,
     "    while time.monotonic() < deadline:",
     "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
     "        if close_on_stdin and 0 in r:",
-    "            # The test asked to close the terminal now; it hears when it is closed.",
-    "            os.close(master)",
-    "            sys.stdout.write('PTY_CLOSED\\n')",
-    "            sys.stdout.flush()",
+    "            tell_closed = True",
     "            break",
     "        if r:",
     "            try: chunk = os.read(watch_fd, 4096)",
@@ -1109,15 +1128,16 @@ describe("cli: closed terminal", () => {
     "                    os.write(master, b'\\x1b[1;1R')",
     "            if needle:",
     "                if needle in buf:",
-    "                    os.close(master)",
-    "                    sys.stdout.write('PTY_CLOSED\\n')",
-    "                    sys.stdout.flush()",
+    "                    tell_closed = True",
     "                    break",
     "            elif len(buf) > 0:",
-    "                os.close(master)",
     "                break",
-    "    else:",
-    "        os.close(master)",
+    "    # Every way out of the wait closes the terminal, so fx that waits on it sees the hang-up:",
+    "    # also a watched stderr that closed or failed before the needle.",
+    "    os.close(master)",
+    "    if tell_closed:",
+    "        sys.stdout.write('PTY_CLOSED\\n')",
+    "        sys.stdout.flush()",
     "closed_at = time.monotonic()",
     "killed = False",
     "try:",
@@ -1164,6 +1184,8 @@ describe("cli: closed terminal", () => {
      * terminal that closes. `stderr` then holds only what fx wrote before the close.
      */
     stdoutFile?: boolean;
+    /** Runs this program in place of fx, for a test of the helper itself. */
+    bin?: string;
   }): Promise<{ status: number; stderr: string; stdout?: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
@@ -1183,7 +1205,7 @@ describe("cli: closed terminal", () => {
           ...(opts.closeWhen ? ["close_on_stdin"] : []),
           ...(opts.stdoutFile ? ["stdout_file"] : []),
         ].join("+"),
-        FX_BIN,
+        opts.bin ?? FX_BIN,
         opts.cwd,
         stderrPath,
         opts.needle ?? "",
@@ -1223,12 +1245,45 @@ describe("cli: closed terminal", () => {
       // The helper says when it killed fx: with a controlling terminal it reports a signal as 128 plus its
       // number, and a wait can also hold time before the bound started.
       const killed = wasKilled ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
-      console.log(`cli: closed terminal: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
+      const command = [opts.bin ? basename(opts.bin) : "fx", ...opts.argv].join(" ");
+      console.log(`cli: closed terminal: ${command} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
       return observed;
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   }
+
+  // The helper's own wait: a watched stderr that closes before the needle ends
+  // the wait, and the terminal closes then too, so the program ends on the
+  // hang-up, not by the helper's kill CHILD_EXIT_BOUND_S later.
+  test.skipIf(!Bun.which("python3"))(
+    "the helper closes the terminal when the stderr it watches closes before the needle",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-planted-")));
+      try {
+        // Its stderr has a terminal of its own, so closing it ends the wait. Only the closed stdin terminal ends its read.
+        // macOS's /bin/sh, bash 3.2, takes the terminal as its controlling terminal, so the hang-up would end it
+        // with SIGHUP before its read ends. It ignores SIGHUP, so only the closed terminal ends its read.
+        const planted = join(root, "closes-stderr-then-reads");
+        writeFileSync(planted, "#!/bin/sh\ntrap '' HUP\nexec 2>&-\nwhile read -r _; do :; done\nexit 3\n", { mode: 0o700 });
+        let told = false;
+        const result = await runInPty({
+          mode: "separate_err",
+          bin: planted,
+          argv: [],
+          cwd: root,
+          env: {},
+          needle: "READY",
+          onPtyClosed: () => (told = true),
+        });
+        // PTY_CLOSED is only for a close the test asked for or a needle that showed.
+        expect({ ...result, told }).toEqual({ status: 3, stderr: "", told: false });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   function writeSampleReplayTape(path: string) {
     const magic = Buffer.from("FXTP\x01", "latin1");
@@ -3778,8 +3833,14 @@ describe("cli: closed terminal", () => {
 
   for (const { verb, argv, env } of [
     { verb: "login", argv: (_base: string) => ["mcp", "login", "fixture"], env: {} },
-    // `add` signs in to the new server only when it can open a browser.
-    { verb: "add", argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`], env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined } },
+    // `add` signs in to the new server only when it can open a browser, which
+    // fx never does over SSH (`canOpenBrowser` in src/core/mcp_host/verbs.zig),
+    // so the run must not inherit the SSH_CONNECTION of a host reached by SSH.
+    {
+      verb: "add",
+      argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`],
+      env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined, SSH_CONNECTION: undefined },
+    },
   ]) {
     test.skipIf(!Bun.which("python3"))(
       `fx mcp ${verb} whose terminal closes while a kept sign-out's revocation hangs exits 129 before it signs in`,
@@ -7749,6 +7810,108 @@ describe("cli: usage", () => {
   );
 
   test(
+    "fx usage with Google isolates accounts, rejects empty replies, and reports source google for key mode",
+    async () => {
+      let answer: object | Response = googleUsageBody();
+      const fixture = usageFixture("fx-e2e-usage-google-", {
+        google: { usage: () => answer },
+      });
+      writeGoogleUsageLogin(fixture.home, "sub-google-a", "ya29.account-a");
+      const env = { ...fixture.env, FX_PROVIDER: "google", FX_MODEL: "gemini-4-hydrogen", TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stderr).toBe("");
+        expect(text.stdout).toContain("Usage: Google AI Ultra plan, updated 15:30 UTC");
+        expect(text.stdout).toContain("5.1% used, 94.9% left this month, resets Nov 1, 2026 07:30 UTC");
+        expect(text.stdout).toContain("Share of usage by model");
+        expect(text.stdout).toContain("- gemini-4-neon  70%");
+        expect(text.stdout).toContain("- gemini-4-hydrogen  30%");
+        expect(text.stdout).not.toContain("AI Gateway");
+        expect(fixture.fake.requests).toHaveLength(1);
+        expect(fixture.fake.requests[0]).toMatchObject({
+          path: "/v1alpha:getUsagePerUserQuota",
+          authorization: "Bearer ya29.account-a",
+          team: null,
+          dpop: null,
+          apiKey: null,
+        });
+
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.stdout)).toMatchObject({
+          kind: "usage",
+          schema_version: 2,
+          source: "google",
+          status: "ready",
+          reason: null,
+          codex: null,
+          grok: null,
+          google: {
+            remaining_percent: 94.9,
+            used_percent: 5.1,
+            reset_time: "2026-11-01T07:30:00Z",
+            models: [
+              { model_id: "gemini-4-neon", used_percent: 70 },
+              { model_id: "gemini-4-hydrogen", used_percent: 30 },
+            ],
+          },
+        });
+
+        // Switch to a second Google account whose response is empty: fails closed and never leaks account A.
+        writeGoogleUsageLogin(fixture.home, "sub-google-b", "ya29.account-b");
+        answer = {};
+        const emptyText = await runFx(["usage"], { env });
+        expect(emptyText.code).toBe(1);
+        expect(emptyText.stdout).toContain("Refresh failed: unexpected Google response.");
+        expect(emptyText.stdout).not.toContain("94.9%");
+        expect(emptyText.stdout).not.toContain("% used");
+
+        const emptyJson = await runFx(["usage", "--json"], { env });
+        expect(emptyJson.code).toBe(1);
+        expect(JSON.parse(emptyJson.stdout)).toMatchObject({
+          source: "google",
+          status: "failed",
+          reason: "bad_response",
+          google: null,
+        });
+
+        // Key mode in an isolated home makes no network request and reports source "google", never "ai_gateway".
+        const keyHome = createIsolatedTestHome("fx-e2e-usage-google-key-");
+        try {
+          const requestsBeforeKey = fixture.fake.requests.length;
+          const keyEnv = {
+            ...fixture.env,
+            HOME: keyHome,
+            FX_PROVIDER: "google",
+            FX_MODEL: "gemini-4-hydrogen",
+            GEMINI_API_KEY: "test-gemini-key",
+          };
+          const keyText = await runFx(["usage"], { env: keyEnv });
+          expect(keyText.code).toBe(1);
+          expect(keyText.stdout).toContain("A Gemini API key has no Google AI Ultra plan allowance.");
+          expect(keyText.stdout).not.toContain("AI Gateway");
+
+          const keyJson = await runFx(["usage", "--json"], { env: keyEnv });
+          expect(keyJson.code).toBe(1);
+          expect(JSON.parse(keyJson.stdout)).toMatchObject({
+            source: "google",
+            status: "unavailable",
+            reason: "google_api_key",
+            google: null,
+          });
+          expect(fixture.fake.requests.length).toBe(requestsBeforeKey);
+        } finally {
+          cleanupIsolatedTestHome(keyHome);
+        }
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "1874_E2: fx usage keeps cached month on failed day-2 refresh and omits updated/fetched_at_ms when uncached month fails",
     async () => {
       const yesterday = utcDate(USAGE_NOW_MS - DAY_MS);
@@ -10557,6 +10720,54 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx credits --json reads an answer at its 1 MiB cap and refuses a larger one",
+    async () => {
+      const home = createIsolatedTestHome();
+      // fx reads at most this much of a credits answer (credits_response_max_bytes).
+      const cap = 1024 * 1024;
+      let size = cap;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => {
+          const head = '{"balance":"12.50","total_used":"4.50","pad":"';
+          const tail = '"}';
+          return new Response(head + "x".repeat(size - head.length - tail.length) + tail, {
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "credits-fake-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_GATEWAY_CREDITS_URL: `http://127.0.0.1:${server.port}/v1/credits`,
+        };
+        const atCap = await runFx(["credits", "--json"], { env });
+        expect(atCap.code, atCap.stderr).toBe(0);
+        expect(atCap.stderr).toBe("");
+        expect(JSON.parse(atCap.stdout.trim()).used).toBe("4.50");
+
+        // A 5 MiB answer, as the catalog readers refuse one past their cap.
+        size = 5 * cap;
+        const over = await runFx(["credits", "--json"], { env });
+        expect(over.code).toBe(1);
+        expect(over.stderr).toBe("");
+        const json = JSON.parse(over.stdout.trim());
+        expect(json.kind).toBe("credits");
+        expect(json.error).toContain("unexpected response from gateway");
+      } finally {
+        server.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask starts a team with Token Pass on the Token Pass default, keeps a chosen model, and saves the answer",
     async () => {
       const home = createIsolatedTestHome();
@@ -11495,6 +11706,7 @@ describe("cli: ask input validation", () => {
   test("a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
       // Prints `IDS=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
       const report = {
         action: "run",
@@ -11560,6 +11772,7 @@ describe("cli: ask input validation", () => {
     ];
     for (const { name, inherited } of cases) {
       const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
       const gateway = startFakeGateway([
         fakeGatewayToolCall("parent_ids", "shell", {
           request: { action: "run", command: "printf 'PARENT=%s' \"${FX_PARENT_SESSION_ID-unset}\"", profile: "clean" },
@@ -11598,6 +11811,7 @@ describe("cli: ask input validation", () => {
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
       const report = join(home, "fx-bin-report");
       const gateway = startFakeGateway([
         fakeGatewayToolCall("fx_bin", "shell", {
@@ -11636,6 +11850,60 @@ describe("cli: ask input validation", () => {
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
+    }
+  }, 180_000);
+
+  test("with experimental.child_cooperation off, a command learns no chat, agent, outer chat, or fx path, not even inherited ones, and fx session current reads an id", async () => {
+    for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
+      const home = realpathSync(createIsolatedTestHome());
+      const report = join(home, "dark-report");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("dark_ids", "shell", {
+          request: {
+            action: "run",
+            command: `printf 'IDS=%s/%s/%s/%s AGENT_MARK=%s' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" "\${FX_BIN-unset}" "\${AI_AGENT-unset}" > '${report}'`,
+            ...options,
+          },
+        }),
+        fakeGatewayFinalText("DARK_IDS_DONE\n"),
+      ]);
+      try {
+        const env = {
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "dark-ids-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          // An outer fx with the experiment on gave this fx its values; none passes through.
+          FX_SESSION_ID: "outer-session",
+          FX_AGENT: "outer-agent",
+          FX_PARENT_SESSION_ID: "outer-parent",
+          FX_BIN: "/outer/fx",
+        };
+        const result = await runFx(["ask", "--json", "Report the ids."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
+        // The marker that says fx's agent started the command stays.
+        expect({ options, output: readFileSync(report, "utf8") }).toEqual({ options, output: "IDS=unset/unset/unset/unset AGENT_MARK=fx" });
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+
+    // `current` is no keyword, so fx reads it as a session id that names no session.
+    const home = realpathSync(createIsolatedTestHome());
+    try {
+      const current = await runFx(["session", "current", "--json"], { cwd: home, env: { HOME: home } });
+      expect(current.code).toBe(1);
+      expect(JSON.parse(current.stdout)).toEqual({ kind: "session", error: "record not found", code: "SessionNotFound" });
+    } finally {
+      cleanupIsolatedTestHome(home);
     }
   }, 180_000);
 });
@@ -14242,6 +14510,53 @@ describe("cli: MCP profile", () => {
     }
   }, 30_000);
 
+  test.skipIf(platform() === "win32")("an MCP config of exactly 1 MiB is read and edited, and an edit that would make it larger writes nothing", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-mcp-limit-")));
+    const home = join(root, "home");
+    const project = join(root, ".mcp.json");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    const env = { HOME: home, ...NO_GATEWAY_AUTH };
+    const mib = 1024 * 1024;
+    const sized = (key: string, name: string) => {
+      const head = `{"${key}":{"${name}":{"command":"/bin/true"}},"pad":"`;
+      return head + "x".repeat(mib - head.length - 2) + `"}`;
+    };
+    try {
+      writeFileSync(join(home, ".fx", "mcp.json"), sized("mcp", "mine"), { mode: 0o600 });
+      writeFileSync(project, sized("mcpServers", "theirs"));
+      const list = await runFx(["mcp", "list"], { cwd: root, env });
+      expect({ code: list.code, stderr: list.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(list.stdout).toContain("mine ");
+      expect(list.stdout).toContain("theirs ");
+
+      const before = readFileSync(project, "utf8");
+      const add = await runFx(["mcp", "add", "--project", "extra", "--", "/bin/true"], { cwd: root, env });
+      expect({ code: add.code, stdout: add.stdout, stderr: add.stderr }).toEqual({
+        code: 1,
+        stdout: "",
+        stderr: "Couldn't add extra to .mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
+      });
+      expect(readFileSync(project, "utf8")).toBe(before);
+
+      const remove = await runFx(["mcp", "remove", "--project", "theirs"], { cwd: root, env });
+      expect({ code: remove.code, stdout: remove.stdout, stderr: remove.stderr }).toEqual({ code: 0, stdout: "Removed theirs from .mcp.json.\n", stderr: "" });
+
+      // fx writes an edited file back indented, so a remove can make a compact
+      // file larger; one that would pass the limit is refused, not written.
+      const compact = `{"mcpServers":{"a":{"command":"/bin/true"},"b":{"command":"/bin/true"}},"pad":[${Array(300_000).fill(0).join(",")}]}`;
+      writeFileSync(project, compact);
+      const grows = await runFx(["mcp", "remove", "--project", "a"], { cwd: root, env });
+      expect({ code: grows.code, stdout: grows.stdout, stderr: grows.stderr }).toEqual({
+        code: 1,
+        stdout: "",
+        stderr: "Couldn't remove a from .mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
+      });
+      expect(readFileSync(project, "utf8")).toBe(compact);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("concurrent adds of different names keep both", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-mcp-race-")));
     const home = join(root, "home");
@@ -16003,11 +16318,12 @@ describe("cli: ask stream events", () => {
         withoutCallDetails(calls);
         const [shell, write, read] = calls;
         for (const value of opaqueValues) expect(jsonRun.stdout).not.toContain(value);
-        expect(read.result.text).toContain("api_key: [redacted]");
-        expect(read.result.text).toContain('client_secret: "[redacted]"');
-        expect(read.result.text).toContain("access_token = [redacted]");
-        expect(read.result.text).toContain("name: demo");
-        expect(shell.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
+        // The file's first line names a secret, so the preview stops before it.
+        expect(read.result.text).toContain("<content>\n" + SECRET_CUT_MARKER);
+        expect(read.result.text).not.toContain("name: demo");
+        expect(read.result.truncated).toBe(true);
+        expect(shell.arguments.action).toBe("run");
+        expectShownFreeText(shell.arguments.command, "API_KEY=[redacted] printf done");
         expect(shell.result.text).toContain("done");
         expect(shell.result.truncated).toBe(false);
         expect(write.arguments.path).toBe("big.txt");
@@ -16024,7 +16340,7 @@ describe("cli: ask stream events", () => {
         expect(events.map((event) => event.type)).toEqual(["turn_start", "tool_start", "tool_end", "tool_start", "tool_end", "tool_start", "tool_end", "result"]);
         for (const value of opaqueValues) expect(streamRun.stdout).not.toContain(value);
         const [, shellStart, shellEnd, writeStart, writeEnd, , , result] = events;
-        expect(shellStart.arguments).toEqual({ action: "run", command: "API_KEY=[redacted] printf done" });
+        expectShownFreeText(shellStart.arguments.command, "API_KEY=[redacted] printf done");
         expect(writeStart.arguments.content).toBe(`${"x".repeat(4096)}…[904 more bytes]`);
         const streamCalls = result.tool_calls;
         for (const [start, end, call] of [
@@ -16051,7 +16367,7 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b"];
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b", "opaque-cut-a", "opaque-cut-b", "opaque-cmd-a", "opaque-esc-a", "opaque-esc-b", "opaque-lit-a", "opaque-lit-b", "opaque-mix-a", "opaque-mix-b"];
       writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
       // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
       writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
@@ -16075,19 +16391,32 @@ describe("cli: ask stream events", () => {
       // A secret array whose element ends in a literal backslash, then an element holding "], ", then a secret.
       const paths = (value: string) => `secrets: ['C:\\', 'x], y', ${value}]\nowner: demo\n`;
       writeFileSync(join(workspace, "paths.yaml"), paths(opaque[23]), "utf8");
+      // A multi-line single-quoted secret cut before its closing quote, its second line ending in a backslash and a doubled quote (/165).
+      const cut = (value: string) => `client_secret: 'part-one\n  part-two\\''\n  ${value}\nowner: demo\n`;
+      writeFileSync(join(workspace, "cut.yaml"), cut(opaque[25]), "utf8");
+      const secretCommand = `printf '%s\\n' "client_secret: ${opaque[27]}"`;
+      // JSON whose secret key a \u escape spells, printed by a command and passed as a string argument (/171).
+      const escapedKey = (value: string) => `{"\\u0061pi_key": "${value}"}`;
+      const escapedCommand = `printf '%s\\n' '${escapedKey(opaque[28])}'`;
+      // A literal JSON key with a % in it, which a URL decode would misread (/174).
+      const literalKey = (value: string) => `{"%4api_key": "${value}"}\n`;
+      writeFileSync(join(workspace, "literal.json"), literalKey(opaque[30]), "utf8");
+      // A key that mixes a literal %4a and a JSON \u escape (/178).
+      const mixedKey = (value: string) => `{"%4a\\u0070i_key": "${value}"}`;
+      const mixedCommand = `printf '%s\\n' '${mixedKey(opaque[32])}'`;
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        const turn = step % 12;
+        const turn = step % 17;
         if (turn === 1) {
           return fakeGatewaySse([
             {
               type: "tool-call",
               toolCallId: "call_args",
               toolName: "read_file",
-              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]) },
+              input: { path: "config.json", api_token: opaque[0], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]), cut: cut(opaque[26]), escaped: escapedKey(opaque[29]), literal: literalKey(opaque[31]), mixed: mixedKey(opaque[33]) },
             },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
@@ -16152,6 +16481,36 @@ describe("cli: ask stream events", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
+        if (turn === 12) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_cut", toolName: "read_file", input: { path: "cut.yaml" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 13) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_cmd", toolName: "shell", input: { command: secretCommand } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 14) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_esc", toolName: "shell", input: { command: escapedCommand } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 15) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_literal", toolName: "read_file", input: { path: "literal.json" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        if (turn === 16) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_mixed", toolName: "shell", input: { command: mixedCommand } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
         return fakeGatewayFinalText("DONE_SECRET_FIELDS");
       });
 
@@ -16176,24 +16535,26 @@ describe("cli: ask stream events", () => {
           const byId = (id: string) => calls.find((call: { call_id: string }) => call.call_id === id);
           expect(byId("call_args").arguments.api_token).toBe("[redacted]");
           expect(byId("call_args").arguments.env).toEqual({ AWS_SECRET_ACCESS_KEY: "[redacted]", REGION: "us-east-1" });
-          expect(byId("call_json").result.text).toContain('"name": "demo"');
-          expect(byId("call_yaml").result.text).toContain("region: us-east-1");
-          expect(byId("call_multi").result.text).toContain("owner: demo");
-          expect(byId("call_args").arguments.note).toContain('"owner": "demo"');
-          expect(byId("call_nested").result.text).toContain('"owner": "demo"');
-          expect(byId("call_args").arguments.script).toContain("owner: demo");
-          expect(byId("call_comment").result.text).toContain("owner: demo");
-          expect(byId("call_toml").result.text).toContain('owner = "demo"');
-          expect(byId("call_shell").status).toBe("success");
-          expect(byId("call_shell").result.text).toContain("owner = 'demo'");
+          // Each file and string argument is cut before its first line with a secret-named word.
+          expect(byId("call_json").result.text).toContain("<content>\n1\t{\n" + SECRET_CUT_MARKER);
+          for (const id of ["call_yaml", "call_multi", "call_nested", "call_comment", "call_toml", "call_shell", "call_python", "call_paths", "call_cut", "call_cmd", "call_esc", "call_literal", "call_mixed"]) {
+            expect(byId(id).status, id).toBe("success");
+            expect(byId(id).result.text, id).toContain(SECRET_CUT_MARKER);
+            expect(byId(id).result.truncated, id).toBe(true);
+          }
           expect(byId("call_deep").status).toBe("success");
-          expect(byId("call_python").result.text).toContain("owner = 'demo'");
-          expect(byId("call_args").arguments.source).toContain("owner = 'demo'");
-          expect(byId("call_paths").result.text).toContain("owner: demo");
-          expect(byId("call_args").arguments.paths).toContain("owner: demo");
+          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed"]) {
+            expect(byId("call_args").arguments[name].startsWith(SECRET_CUT_MARKER), name).toBe(true);
+          }
+          // A command that names a secret shows none of itself, in arguments and in command_result.
+          expectShownFreeText(byId("call_cmd").arguments.command, secretCommand);
+          expectShownFreeText(byId("call_cmd").command_result.command, secretCommand);
+          expect(byId("call_cmd").command_result.exit_code).toBe(0);
           if (mode === "--stream-events") {
             const start = lines.find((line) => line.type === "tool_start" && line.call_id === "call_args");
             expect(start.arguments.api_token).toBe("[redacted]");
+            const commandStart = lines.find((line) => line.type === "tool_start" && line.call_id === "call_cmd");
+            expectShownFreeText(commandStart.target, secretCommand);
           }
         }
       } finally {
@@ -16254,7 +16615,7 @@ describe("cli: ask stream events", () => {
           const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
           const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "call_big");
           expect(call.result.text).toContain("name_0: value");
-          expect(call.result.text).toContain("deploy_token:[redacted]");
+          expect(call.result.text).toContain(SECRET_CUT_MARKER);
           expect(call.result.bytes).toBeGreaterThan(4096);
         }
       } finally {

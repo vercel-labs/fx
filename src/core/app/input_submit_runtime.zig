@@ -1009,7 +1009,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.input_runtime.composer_history.claimImageSnapshots(images);
         }
 
-        pub fn submitInput(app: *App, max_prompt_history: usize) !void {
+        fn submitInput(app: *App, max_prompt_history: usize) !void {
             try submit(app, max_prompt_history);
         }
 
@@ -1670,7 +1670,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn resolvedSlashSubmission(app: *App, agent: *AppAgent, text: []const u8) []const u8 {
             if (completion_rt.visibleSlashCompletionCount(app, agent) == 0) return text;
-            return command_specs.resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.draft.slash_completion_index);
+            return command_specs.resolveSlashSubmission(app.slashRegistry(), text, completion_rt.slashCompletionIndex(app, agent));
         }
 
         fn enqueuePromptForSubmit(

@@ -693,7 +693,8 @@ function stdoutAfterInput(frames: TapeFrame[], inputIndex: number): string {
 }
 
 /// The first frame of `payload` opens a synchronized update, hides the
-/// cursor, ends the update, and shows the cursor again, in that order. The
+/// cursor, ends the update, and shows the cursor again, in that order, and
+/// does not hide it again after that, so the frame leaves it shown. The
 /// frame runs from the first `\x1b[?2026h` to the next one, or to the end,
 /// so a later frame cannot complete a broken one, and the rest of a frame
 /// begun before the input, which holds no `\x1b[?2026h`, does not count.
@@ -707,7 +708,14 @@ function expectCursorShownAfterSyncEnd(payload: string): void {
   const hide = frame.indexOf("\x1b[?25l");
   const end = frame.indexOf("\x1b[?2026l");
   const show = frame.indexOf("\x1b[?25h");
-  expect({ frame, hide: hide > 0, end: end > hide, show: show > end }).toEqual({ frame, hide: true, end: true, show: true });
+  const shownAtEnd = show >= 0 && frame.indexOf("\x1b[?25l", show) < 0;
+  expect({ frame, hide: hide > 0, end: end > hide, show: show > end, shownAtEnd }).toEqual({
+    frame,
+    hide: true,
+    end: true,
+    show: true,
+    shownAtEnd: true,
+  });
 }
 
 // FXC-4005: these checks read the 2026 markers in each write on its own, so a
@@ -793,6 +801,7 @@ describe("tui: render tape checks over the joined writes", () => {
       ["showInsideAndAfter", `${COMMIT}w${SHOW}${END}${SHOW}`],
       ["hideBefore", `${HIDE}${BEGIN}w${END}${SHOW}`],
       ["endBeforeHide", `${BEGIN}w${END}${HIDE}${SHOW}`],
+      ["hideAfterShow", `${COMMIT}w${END}${SHOW}${HIDE}`],
     ];
     for (const [name, paint] of broken) {
       for (const [shape, payload] of [["alone", paint], ["twice", paint + paint], ["before a valid frame", paint + valid]]) {

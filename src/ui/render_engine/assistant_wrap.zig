@@ -231,6 +231,12 @@ threadlocal var test_footnote_digit_steps: usize = 0;
 /// test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
 
+/// The widest row the wrap draws. The wrap keeps the column after a row's
+/// last cell in a u16, so a row of 65535 columns would put it past u16, as
+/// fx's grids also allow for (`src/core/terminal/contracts.zig`
+/// `max_grid_side`); a wider request draws rows 65534 wide (FXC-4289).
+const max_wrap_cols: u16 = std.math.maxInt(u16) - 1;
+
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
 /// `row_limit` rows are those of the whole wrap: a wrap changes only the row
@@ -238,7 +244,7 @@ threadlocal var test_skip_tab_runs: bool = true;
 fn wrapAssistantTextWithBaseGutter(
     alloc: Allocator,
     text: []const u8,
-    cols: u16,
+    requested_cols: u16,
     base_gutter: u16,
     too_wide: TooWide,
     literal: Literal,
@@ -248,6 +254,7 @@ fn wrapAssistantTextWithBaseGutter(
     last_line: LastLine,
     row_limit: ?usize,
 ) ![]u8 {
+    const cols = @min(requested_cols, max_wrap_cols);
     const literal_command = literal != .prose;
     // Held words are cut from the output, which a source map does not follow.
     std.debug.assert(last_line == .closed or source_map == null);
@@ -629,6 +636,7 @@ fn wrapAssistantTextWithBaseGutter(
                     base_gutter,
                     w,
                     literal,
+                    .keep,
                     source_map,
                 )) |reflowed| {
                     col = reflowed.col;
@@ -1553,6 +1561,10 @@ const RowTabs = struct {
 
     /// Notes `count` tabs from the source byte `source` on row `row`, which
     /// drew `len` spaces from `start` and left `link` due (`TabSpan.link`).
+    /// Tabs that follow the last span in the output and in the source join
+    /// it. An escape between them that writes nothing, such as a link's
+    /// close with no link open, keeps them apart, so that a span's source
+    /// bytes are only its tabs (FXC-4289).
     fn add(self: *RowTabs, alloc: Allocator, row: usize, start: usize, len: usize, source: usize, count: usize, link: ?[]const u8) !void {
         if (row != self.row) {
             self.spans.clearRetainingCapacity();
@@ -1560,7 +1572,7 @@ const RowTabs = struct {
         }
         if (self.spans.items.len > 0) {
             const last = &self.spans.items[self.spans.items.len - 1];
-            if (last.start + last.len == start and sameLink(last.link, link)) {
+            if (last.start + last.len == start and last.source_end == source and sameLink(last.link, link)) {
                 last.len += len;
                 last.count += count;
                 last.source_end = source + count;
@@ -1646,6 +1658,14 @@ fn redrawMovedText(
 /// word, and whether the word leaves a link open there.
 const Reflow = struct { col: u16, link_open: bool };
 
+/// Whether a reflow keeps the zero-width characters among the bytes before
+/// the moved text's first cell. The orphan rule's wrap that moves no word
+/// and keeps no space drops them: the row starts past the dropped space
+/// after them, and they drew on the break's spaces, which the wrap drops,
+/// as tmux joins a mark after a control byte to the space before it
+/// (FXC-4289).
+const LeadMarks = enum { keep, drop };
+
 /// Moves the text after `word_break` to a new row, with the tab runs in
 /// `tabs`, the moved text's, drawn again from their new column (FXC-4143).
 fn reflowAtWordBreak(
@@ -1658,6 +1678,7 @@ fn reflowAtWordBreak(
     base_gutter: u16,
     next_width: u16,
     literal: Literal,
+    lead_marks: LeadMarks,
     source_map: ?*RetentionSourceMap,
 ) !?Reflow {
     const suffix = out.items[word_break.end..];
@@ -1694,7 +1715,10 @@ fn reflowAtWordBreak(
         literal,
     );
     const lead_start = replacement.items.len;
-    try link_rows.appendWithoutLoneLinkCloses(alloc, &replacement, lead, &held);
+    var lead_without_marks: std.ArrayList(u8) = .empty;
+    defer lead_without_marks.deinit(alloc);
+    if (lead_marks == .drop) try appendWithoutMarks(alloc, &lead_without_marks, lead);
+    try link_rows.appendWithoutLoneLinkCloses(alloc, &replacement, if (lead_marks == .drop) lead_without_marks.items else lead, &held);
     const lead_kept = replacement.items.len - lead_start == lead_len;
     link_rows.updateLink(suffix[lead_len..], &held);
     const link_open = held != null;
@@ -1703,51 +1727,79 @@ fn reflowAtWordBreak(
     const lens = try alloc.alloc(usize, tabs.len);
     defer alloc.free(lens);
     const end_col = try redrawMovedText(alloc, &replacement, lens, out.items, replaced_end, tabs, col, cols);
-    if (source_map) |map| {
-        // A point among the moved bytes keeps its place among them: after
-        // each tab run, by its source byte, it moves by the change in that
-        // run's spaces, and a tab's own point goes to the run's new spaces. A
-        // tab that drew no space shares its place with the next byte, so the
-        // source byte tells which side of the new spaces a point goes to.
-        var added: usize = 0;
-        var removed: usize = 0;
-        for (tabs, lens) |tab, len| {
-            added += len;
-            removed += tab.len;
-        }
-        var tab_index = tabs.len;
-        var index = map.points.items.len;
-        while (index > 0) {
-            index -= 1;
-            const point = &map.points.items[index];
-            if (point.rendered <= word_break.start) break;
-            if (point.rendered >= replaced_end) {
-                while (tab_index > 0 and tabs[tab_index - 1].source_start > point.source) {
-                    tab_index -= 1;
-                    added -= lens[tab_index];
-                    removed -= tabs[tab_index].len;
-                }
-                // Each form stays above zero only in its own case: a point in
-                // a run can sit before old spaces that the run's new ones do
-                // not make up for.
-                const in_run = tab_index > 0 and point.source < tabs[tab_index - 1].source_end;
-                const moved = if (in_run) moved: {
-                    const tab = tabs[tab_index - 1];
-                    const len = lens[tab_index - 1];
-                    break :moved (tab.start -| replaced_end) + (added - len) - (removed - tab.len) + @min(point.rendered -| tab.start, len);
-                } else point.rendered - replaced_end + added - removed;
-                point.rendered = word_break.start + rest_start + moved;
-            } else if (point.rendered >= word_break.end) {
-                // A point in the word's lead moves with it, to where its kept
-                // bytes start when a close is left out.
-                point.rendered = word_break.start + lead_start + if (lead_kept) point.rendered - word_break.end else 0;
-            } else {
-                point.rendered = word_break.start;
-            }
-        }
-    }
+    if (source_map) |map| remapMovedSourceMap(map, word_break, tabs, lens, replaced_end, .{ .lead_start = lead_start, .lead_kept = lead_kept, .rest_start = rest_start });
     try out.replaceRange(alloc, word_break.start, out.items.len - word_break.start, replacement.items);
     return .{ .col = @intCast(end_col), .link_open = link_open };
+}
+
+/// Appends `bytes` without their zero-width characters: their escapes,
+/// control bytes, and cells stay.
+fn appendWithoutMarks(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const step = noCellStep(bytes, i) orelse {
+            const len = @max(display_width.displayUnitAt(bytes, i).byte_len, 1);
+            try out.appendSlice(alloc, bytes[i .. i + len]);
+            i += len;
+            continue;
+        };
+        if (!step.marks) try out.appendSlice(alloc, bytes[step.start..step.end]);
+        i = step.end;
+    }
+}
+
+/// Where a reflow's replacement for the bytes from its break's start puts
+/// the moved word's lead and the rest of the moved text, from the
+/// replacement's start, and whether the lead kept all its bytes.
+const MovedPlaces = struct { lead_start: usize, lead_kept: bool, rest_start: usize };
+
+/// Moves the points of `map` that a reflow at `word_break` replaced, from
+/// the break's start to the output's end. The bytes from `replaced_end` on
+/// are the moved text, whose tab runs `tabs` now draw `lens` spaces.
+fn remapMovedSourceMap(map: *RetentionSourceMap, word_break: WordBreak, tabs: []const TabSpan, lens: []const usize, replaced_end: usize, places: MovedPlaces) void {
+    // A point among the moved bytes keeps its place among them: after each
+    // tab run, by its source byte, it moves by the change in that run's
+    // spaces, and a tab's own point goes to the run's new spaces. A tab that
+    // drew no space shares its place with the next byte, so the source byte
+    // tells which side of the new spaces a point goes to.
+    var added: usize = 0;
+    var removed: usize = 0;
+    for (tabs, lens) |tab, len| {
+        added += len;
+        removed += tab.len;
+    }
+    var tab_index = tabs.len;
+    var index = map.points.items.len;
+    while (index > 0) {
+        index -= 1;
+        const point = &map.points.items[index];
+        if (point.rendered <= word_break.start) break;
+        if (point.rendered < word_break.end) {
+            point.rendered = word_break.start;
+            continue;
+        }
+        if (point.rendered < replaced_end) {
+            // A point in the word's lead moves with it, to where its kept
+            // bytes start when a close is left out.
+            point.rendered = word_break.start + places.lead_start + if (places.lead_kept) point.rendered - word_break.end else 0;
+            continue;
+        }
+        while (tab_index > 0 and tabs[tab_index - 1].source_start > point.source) {
+            tab_index -= 1;
+            added -= lens[tab_index];
+            removed -= tabs[tab_index].len;
+        }
+        // Each form stays above zero only in its own case: a point in a run
+        // can sit before old spaces that the run's new ones do not make up
+        // for.
+        const in_run = tab_index > 0 and point.source < tabs[tab_index - 1].source_end;
+        const moved = if (in_run) moved: {
+            const tab = tabs[tab_index - 1];
+            const len = lens[tab_index - 1];
+            break :moved (tab.start -| replaced_end) + (added - len) - (removed - tab.len) + @min(point.rendered -| tab.start, len);
+        } else point.rendered - replaced_end + added - removed;
+        point.rendered = word_break.start + places.rest_start + moved;
+    }
 }
 
 fn firstVisibleWidth(text: []const u8) ?u16 {
@@ -1836,7 +1888,7 @@ fn orphanWrapAtSpace(
     const keeps_space = moves_word or moved.end > moved.start or literal != .prose;
     const word_start = if (keeps_space) next_word_start else word_after_drop;
     if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, word_start, cols)) return null;
-    const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
+    const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, if (keeps_space) .keep else .drop, source_map) orelse return null;
     return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
 
@@ -2279,25 +2331,27 @@ fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?MarkerOpen
 
 /// The end of `close`, the close of a marker's open (`markerOpenEnd`), at
 /// `start`. The pacer's restores can come before it and, since a theme's
-/// close can be several SGRs, between them (FXC-4335). An unread restore
-/// runs on into the close (`MarkerRestores.skip`), which is then the run's
-/// last close (`pacerMarkerCloseStart`).
+/// close can be several SGRs, between them (FXC-4335). An unread restore,
+/// as after a log that passed its limit, runs on into the rest of the
+/// close (`MarkerRestores.skip`), which is then the run's last match
+/// (`pacerMarkerCloseStart`), also between two SGRs of the close
+/// (FXC-4358).
 fn markerCloseEnd(restores: *MarkerRestores, start: usize, close: []const u8) ?usize {
     const text = restores.text;
-    var i = restores.skipExact(start);
-    if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
-        i = pacerMarkerCloseStart(text, i, close);
-        return if (std.mem.startsWith(u8, text[i..], close)) i + close.len else null;
-    }
+    var i = start;
     var rest = close;
-    while (sgrEnd(rest, 0)) |escape_len| {
+    while (true) {
+        i = restores.skipExact(i);
+        if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
+            i = pacerMarkerCloseStart(text, i, rest);
+            return if (std.mem.startsWith(u8, text[i..], rest)) i + rest.len else null;
+        }
+        const escape_len = sgrEnd(rest, 0) orelse return null;
         if (!std.mem.startsWith(u8, text[i..], rest[0..escape_len])) return null;
         i += escape_len;
         rest = rest[escape_len..];
         if (rest.len == 0) return i;
-        i = restores.skipExact(i);
     }
-    return null;
 }
 
 /// Reads the pacer's restores in the markers at a line's start. A tick
@@ -4481,6 +4535,81 @@ test "a row that a reflow moves a tab to draws what its text draws when it start
     const too_wide = try wrapAssistantText(alloc, "aaaaaaaaaaa \x07\t cccc", 12);
     defer alloc.free(too_wide);
     try std.testing.expectEqualStrings("aaaaaaaaaaa \x07\ncccc", too_wide);
+}
+
+// From #5964's deep review (FXC-4289): the texts of the test above, each one
+// shape at a time, crossed: each byte that can follow a tab that drew no
+// space, with and without a control byte that keeps the tab off the break,
+// in a link and outside one, before a last word that fits after the moved
+// tab and one that does not. A mark after a control byte there kept off the
+// break too, and the orphan rule's wrap, which moved no word, took it to
+// the next row, before the word that row starts at.
+test "a row that a reflow moves a tab to draws its text in every shape of the bytes after the tab" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = link_rows.link_close;
+    const separators = [_][]const u8{ " \t", " \x07\t", " " };
+    const afters = [_][]const u8{ "", "\x1b[1m", "\x1b[41m", "\u{301}", "\x07", "\x07\u{301}", "\x1b[1m\u{301}", link, close, link ++ "\x1b[1m", close ++ "\u{301}", "\x07\x1b[1m\u{301}", "\u{301}\x07\u{301}" };
+    const words = [_][]const u8{ "cc", "cccc", "c d", " cc", "\u{301}cc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_]bool{ false, true }) |in_link| for (separators) |separator| for (afters) |after| for (words) |word| {
+        text.clearRetainingCapacity();
+        if (in_link) try text.appendSlice(alloc, link);
+        try text.appendSlice(alloc, "aaaaaaaaaaa");
+        try text.appendSlice(alloc, separator);
+        try text.appendSlice(alloc, after);
+        try text.appendSlice(alloc, word);
+        if (in_link) try text.appendSlice(alloc, close);
+        try expectRowsDrawAsTheirText(alloc, text.items, 12, 0, .prose);
+        try expectRowsDrawAsTheirText(alloc, text.items, 14, 2, .prose);
+        try expectRowsDrawAsTheirText(alloc, text.items, 16, full_detail_indent, .plain);
+        try expectRetentionMapFindsLetters(alloc, text.items, 14);
+    };
+}
+
+// From #5964's deep review (FXC-4289): tabs that follow each other in the
+// output joined one span also across an escape that writes nothing, so the
+// span's source range held the escape, and a reflow placed the escape's
+// point and the second tab's by the first tab's old spaces.
+test "row tabs join a span only when they follow it in the output and in the source" {
+    const alloc = std.testing.allocator;
+    var tabs: RowTabs = .{};
+    defer tabs.deinit(alloc);
+    // Two tabs at 4 and 5 in the source, with 3 and 8 spaces.
+    try tabs.add(alloc, 0, 10, 3, 4, 1, null);
+    try tabs.add(alloc, 0, 13, 8, 5, 1, null);
+    try std.testing.expectEqual(@as(usize, 1), tabs.spans.items.len);
+    try std.testing.expectEqual(@as(usize, 2), tabs.spans.items[0].count);
+    try std.testing.expectEqual(@as(usize, 6), tabs.spans.items[0].source_end);
+    // A link's close with no link open, 7 bytes from 6, writes nothing.
+    try tabs.add(alloc, 0, 21, 8, 13, 1, null);
+    try std.testing.expectEqual(@as(usize, 2), tabs.spans.items.len);
+    try std.testing.expectEqual(@as(usize, 6), tabs.spans.items[0].source_end);
+    try std.testing.expectEqual(@as(usize, 13), tabs.spans.items[1].source_start);
+    try std.testing.expectEqual(@as(usize, 14), tabs.spans.items[1].source_end);
+}
+
+// FXC-4289: at 65535 columns the column after a character on the row's last
+// column is 65536, past u16, and the wrap overflowed.
+test "a wrap at 65535 columns draws its rows at most 65534 wide" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 70_000);
+    defer alloc.free(text);
+    @memset(text, 'a');
+    for ([_]u16{ 65534, 65535 }) |cols| for ([_]bool{ false, true }) |transcript| {
+        const out = if (transcript)
+            try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null)
+        else
+            try wrapAssistantText(alloc, text, cols);
+        defer alloc.free(out);
+        var rows = std.mem.splitScalar(u8, out, '\n');
+        var count: usize = 0;
+        while (rows.next()) |row| : (count += 1) {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= 65534);
+        }
+        try std.testing.expectEqual(@as(usize, 2), count);
+    };
 }
 
 /// Fails unless each row of `text` wrapped at `cols` after `gutter` columns,

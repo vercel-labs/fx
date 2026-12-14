@@ -55,7 +55,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/cli/cli_ask.zig", "realStdoutIsTty", /stdio_acquisition/, "terminal_probe", "ask presentation TTY capability probe"),
   rule("src/core/cli/cli_ask.zig", "realStderrIsTty", /stdio_acquisition/, "terminal_probe", "notification fallback TTY capability probe"),
   rule("src/core/cli/cli_ask.zig", "realStdoutHungUp", /fixed_descriptor/, "terminal_probe", "fx ask hang-up probe of stdout before it writes an HTTP error line"),
-  rule("src/core/cli/cli_ask.zig", "beginDecisionPasteMode", /(?:stdio_acquisition|fixed_descriptor)/, "terminal_probe", "a decision prompt finds the terminal that gets its bracketed paste mode"),
+  rule("src/core/cli/cli_ask.zig", "beginRunPasteMode", /(?:stdio_acquisition|fixed_descriptor)/, "terminal_probe", "fx ask finds the terminal that gets bracketed paste mode for its whole run"),
   rule("src/core/mcp_host/mcp_call_client.zig", "stdoutIsTerminal", /stdio_acquisition/, "terminal_probe", "fx mcp call result summary TTY probe"),
   rule("src/core/cli/cli_replay.zig", "(?:writeStdout|writeStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "replay process output"),
   rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
@@ -86,8 +86,8 @@ export const allowlist: AllowRule[] = [
   rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
   rule("src/core/shell_command/command_effect.zig", "(?:expectDirect|expectNativePrintfEquivalent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/flight_recorder/lab.zig", ".+", /^stdio_acquisition_write$/, "noninteractive_output", "flight-recorder-lab test program output"),
-  rule("src/core/flight_recorder/lab_script.zig", ".+", /^(?:stdio_acquisition|stdio_acquisition_write|debug_print)$/, "noninteractive_output", "flight-recorder-lab test program output"),
+  rule("src/core/flight_recorder/lab.zig", ".+", /stdio_acquisition_write/, "noninteractive_output", "flight-recorder-lab test program output"),
+  rule("src/core/flight_recorder/lab_script.zig", ".+", /(?:stdio_acquisition|stdio_acquisition_write|debug_print)/, "noninteractive_output", "flight-recorder-lab test program output"),
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
@@ -152,7 +152,16 @@ function rule(
   category: Category,
   reason: string,
 ): AllowRule {
-  return { path, functionName: new RegExp(`^${functionName}$`), names: ruleNames(functionName), primitive, category, reason };
+  // A pattern names whole primitives, as it names whole functions:
+  // `stdio_write` never takes `buffered_stdio_write`.
+  return {
+    path,
+    functionName: new RegExp(`^${functionName}$`),
+    names: ruleNames(functionName),
+    primitive: new RegExp(`^(?:${primitive.source})$`),
+    category,
+    reason,
+  };
 }
 
 /**

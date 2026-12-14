@@ -3,14 +3,13 @@
 //
 //   1. the pinned TLC and the Java that runs it;
 //   2. TLC on McpCall.tla: MCMcpCall.cfg (every safety law, every fault),
-//      MCQueue.cfg (two requests waiting at once), and MCSessions.cfg
-//      (commands in two sessions), which also write their state graphs,
-//      MCDrained.cfg (the liveness law), and MCContext.cfg (context requests
-//      in two sessions, which the drivers do not walk until the core takes
-//      them, design/FINISH.md F2b);
+//      MCQueue.cfg (two requests waiting at once), MCSessions.cfg (commands
+//      in two sessions), and MCContext.cfg (context requests in two
+//      sessions), which also write their state graphs, and MCDrained.cfg
+//      (the liveness law);
 //   3. the core's own tests, `zig test src/core/tool_bridge/core.zig`;
 //   4. the harness, built from the real src/core/tool_bridge/core.zig;
-//   5. spec to code: every distinct transition of the three graphs replayed
+//   5. spec to code: every distinct transition of the four graphs replayed
 //      against the real core;
 //   6. code to spec: scripted and random traces with faults, checked by TLC;
 //   7. every planted bug in the spec caught by its property;
@@ -66,7 +65,7 @@ try {
     { name: "MCQueue.cfg", dir: "queue", args: ["-dump", "dot,actionlabels", join(out, "queue", "graph")] },
     { name: "MCSessions.cfg", dir: "sessions", args: ["-dump", "dot,actionlabels", join(out, "sessions", "graph")] },
     { name: "MCDrained.cfg", dir: "drained", args: ["-lncheck", "final"] },
-    { name: "MCContext.cfg", dir: "context", args: [] },
+    { name: "MCContext.cfg", dir: "context", args: ["-dump", "dot,actionlabels", join(out, "context", "graph")] },
   ];
   const models: Record<string, unknown> = {};
   for (const config of configs) {
@@ -77,10 +76,8 @@ try {
       `${model.verdict}${model.property ? ` (${model.property})` : ""}, ${counts.distinct} distinct of ${counts.generated} generated states, depth ${model.depth}, ${model.durationMs} ms, ${model.tlcVersion}`);
   }
   report.model = models;
-  const graphs: Graph[] = ["model", "queue", "sessions"].map((dir, index) => {
-    const name = configs[index]!.name;
-    return { name, path: join(out, dir, "graph.dot"), limits: limitsOf(readFileSync(join(SPEC_DIR, name), "utf8")) };
-  });
+  const graphs: Graph[] = configs.filter((config) => config.args[0] === "-dump").map(({ name, dir }) =>
+    ({ name, path: join(out, dir, "graph.dot"), limits: limitsOf(readFileSync(join(SPEC_DIR, name), "utf8")) }));
 
   at = performance.now();
   const tests = Bun.spawnSync(["zig", "test", CORE_SOURCE, "--cache-dir", join(REPO_ROOT, ".zig-cache")], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
@@ -118,8 +115,8 @@ try {
   stage("spec mutations", specBugs.every((bug) => bug.caught), `${specBugs.filter((bug) => bug.caught).length} of ${specBugs.length} caught, ${elapsed(at)}`);
 
   at = performance.now();
-  // The small graphs first, the queue's before the sessions': a bug one of them shows is found without a sweep of the large one.
-  const codeBugs = await codeMutations(join(out, "code-mutations"), [graphs[1]!, graphs[2]!, graphs[0]!], seed, Math.min(randomTraces, 150));
+  // The small graphs first, by size: the queue's, the sessions', then the context requests', so a bug one of them shows is found without a sweep of a larger one.
+  const codeBugs = await codeMutations(join(out, "code-mutations"), [graphs[1]!, graphs[2]!, graphs[3]!, graphs[0]!], seed, Math.min(randomTraces, 150));
   report.codeMutations = codeBugs;
   for (const bug of codeBugs) console.log(`  ${bug.caught ? "caught" : "MISSED"} ${bug.id} by ${bug.expect}: alone ${bug.detail.alone}, full ${bug.detail.full}; spec to code ${bug.detail.specToCode}`);
   stage("code mutations", codeBugs.every((bug) => bug.caught), `${codeBugs.filter((bug) => bug.caught).length} of ${codeBugs.length} caught, ${elapsed(at)}`);

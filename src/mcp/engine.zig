@@ -1048,6 +1048,26 @@ test "a server's slot gives back wiped every block that held its header, its cli
 
 const oom_test_host: Host = .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log };
 const oom_test_options: Options = .{ .client = .{ .info = .{ .name = "test", .version = "0" } } };
+
+test "a stdio server's slot gives back wiped every block that held a secret in its environment" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        // The host's map: the slot keeps a copy of its own.
+        var env: std.process.Environ.Map = .init(std.testing.allocator);
+        defer env.deinit();
+        try env.put("API_TOKEN", "SECRET_MARK-env");
+        const argv = [_][]const u8{"/bin/cat"};
+        const servers = [_]Config{.{ .name = "s", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = &env } } }};
+        var e: Engine = undefined;
+        try e.init(std.testing.io, scan.allocator(), oom_test_host, oom_test_options, &servers);
+        defer e.deinit();
+        try std.testing.expectEqualStrings("SECRET_MARK-env", e.slots.items[0].config.transport.stdio.environ_map.?.get("API_TOKEN").?);
+    }
+    try scan.expectWiped();
+}
 const oom_test_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer SECRET_MARK-header" }};
 const oom_test_web: Config = .{
     .name = "web",

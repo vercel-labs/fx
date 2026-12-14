@@ -768,7 +768,7 @@ fn closeListenerLocked(io: std.Io) void {
 fn applyLocked(out: mcp_call.Output, event: []const u8) void {
     var changed = out.len == 0;
     for (out.effects()) |effect| switch (effect) {
-        .refuse => {},
+        .refuse, .answer => {},
         .log => |log| if (log.drop != .stale) {
             changed = true;
         },
@@ -793,7 +793,10 @@ fn applyLocked(out: mcp_call.Output, event: []const u8) void {
         .authorize => |work| if (liveLocked(work.id)) |live| {
             live.recheck = true;
         },
-        .refuse => {},
+        // The task that sent a refused request or a context request writes
+        // its answer; no other task waits on it. The wire takes no context
+        // request yet (`tests/tla/mcp_call/design/FINISH.md` F3).
+        .refuse, .answer => {},
     };
     if (changed) bridge.changed.broadcast(io_mod.getIo());
 }

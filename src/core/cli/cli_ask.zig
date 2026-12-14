@@ -29,7 +29,6 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const poll_once = @import("../shared/poll_once.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -229,6 +228,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             var scope = Scope{};
             cancel_requested.store(false, .seq_cst);
             _ = ask_turn.fetchAdd(1, .seq_cst);
+            // The presentation's stop belongs to this handler too: cleared
+            // here, before the probe, so a Ctrl+C during it is kept.
+            ask_presentation.clearStopWaiting();
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
@@ -254,6 +256,10 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             if (self.old_sigint_action) |old| std.posix.sigaction(std.posix.SIG.INT, &old, null);
             if (self.old_sigterm_action) |old| std.posix.sigaction(std.posix.SIG.TERM, &old, null);
             if (self.old_sighup_action) |old| std.posix.sigaction(std.posix.SIG.HUP, &old, null);
+            // The presentation is gone by now, and only this handler sets
+            // its stop, so the stop ends with the handler and no later
+            // presentation in this process starts stopped.
+            ask_presentation.clearStopWaiting();
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
             }
@@ -2544,6 +2550,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
+    const run_paste_mode = beginRunPasteMode();
+    defer if (run_paste_mode) ask_presentation.endPasteMode();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -3448,7 +3456,7 @@ fn flaggedModel(values: session_codec.RunValues) ?[]const u8 {
     return if (model.source == .flag) model.value else null;
 }
 
-/// Whether the run's provider's catalog lists `model` by its exact id; null
+/// Whether the run's provider's catalog accepts `model`; null
 /// when the provider has no catalog of its own or it could not be read
 /// (`session_codec.RunValues.model_served`).
 fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?bool {
@@ -3457,10 +3465,7 @@ fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?boo
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry.id, model)) return true;
-    }
-    return false;
+    return model_catalog.findEntry(entries, model) != null;
 }
 
 /// Saves what a run's flags chose into its session's preferences, so a later
@@ -4208,9 +4213,11 @@ fn appendToolCallRecord(
     else
         null;
     errdefer if (error_code) |code| ctx.alloc.free(code);
+    // The command is free text: it can name a secret, as in
+    // `export API_TOKEN=...`, so it is cut as every other free text is.
     const command_result_json = if (result) |execution|
         if (execution.command_result_json) |json|
-            try ctx.alloc.dupe(u8, json)
+            try ask_tool_call_json.showCommandResult(ctx.alloc, json)
         else
             null
     else
@@ -4850,7 +4857,9 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
         try ask_tool_call_json.boundArguments(target_arena.allocator(), masked)
     else
         null;
-    const target = try formatStreamStartTarget(
+    // The target is free text, such as a shell command, so it is masked and
+    // cut as `result` and string arguments are.
+    const target = try ask_tool_call_json.maskFreeText(target_arena.allocator(), try formatStreamStartTarget(
         target_arena.allocator(),
         ctx.toolRegistry(),
         ctx.workspace_root,
@@ -4861,7 +4870,7 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
             .resolved_display_target = started.resolved_display_target,
         },
         started.resolved_display_target,
-    );
+    ));
     const line = try renderToolStartEventJson(ctx.alloc, .{
         .call_id = started.id.call_id,
         .name = started.tool_name,
@@ -5399,6 +5408,17 @@ fn readAskMcpAnswers(
     for (entries) |entry| {
         // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
+        // A choice, such as yes or no, a confirm step, or opening a URL, is
+        // made only by keys typed after it showed: what waits before it
+        // shows is dropped, and a pasted line chooses nothing. A free-text
+        // answer takes pasted text.
+        const choice = entry.options.len > 0;
+        if (choice and dropWaitingDecisionInput("before a choice").tainted) {
+            // Nothing is chosen, as when input ends.
+            debug_trace.logf("cli_ask", "choice answers nothing: input from a paste was still arriving", .{});
+            try ctx.writeStderr("\nInput from a paste was still arriving, so nothing was chosen.\n");
+            return false;
+        }
         try ctx.writeStderr("\n");
         try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
@@ -5421,33 +5441,35 @@ fn readAskMcpAnswers(
             try ctx.writeStderr("Enter a value: ");
         }
         ctx.dispatchAttentionRequired(.question);
-        // A choice, such as yes or no, a confirm step, or opening a URL, is
-        // never made by a paste alone; a free-text answer takes pasted text.
-        const choice = entry.options.len > 0;
-        const paste_mode = choice and beginDecisionPasteMode();
-        const line = readAskTerminalLine(
+        const line = (try readAskTerminalLine(
             ctx,
             alloc,
             deadline_ms,
             lifecycle_cancel_flag,
-        ) catch |err| {
-            if (paste_mode) ask_presentation.endPasteMode();
-            return err;
-        } orelse {
-            if (paste_mode) ask_presentation.endPasteMode();
+        )) orelse {
             if (askAwakeMillis() >= deadline_ms) return error.McpInputTimedOut;
             return false;
         };
-        if (paste_mode) ask_presentation.endPasteMode();
         defer alloc.free(line);
-        if (choice and cameInPaste(line)) {
+        const pasted = ask_presentation.paste_marks.fx_ask_stdin.feedAll(line);
+        // The rest of a paste, such as its end marker after the line's end,
+        // is read now, so the tracker sees it before anything else reads
+        // the terminal, and no later prompt takes it.
+        const rest_dropped = if (pasted) dropWaitingDecisionInput("rest of a paste").text_bytes else 0;
+        if (!choice and rest_dropped > 0) {
+            // A free-text answer is one line: the rest of the paste would
+            // answer the next question or decision, so it is dropped, and
+            // the person is told (R3.8). Never its bytes in the trace.
+            debug_trace.logf("cli_ask", "free-text answer took the first line of a paste: rest_bytes={d} dropped", .{rest_dropped});
+            try ctx.writeStderr("Only the first line of the paste was used.\n");
+        }
+        if (choice and pasted) {
             // The question ends with no answer, as when input ends: nothing
             // is chosen. Never its bytes: they may be a secret someone pasted.
             debug_trace.logf("cli_ask", "choice line came in a paste: bytes={d} answers nothing", .{line.len});
-            dropRestOfPaste();
             return false;
         }
-        answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
+        answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, ask_presentation.paste_marks.withoutMarkers(line));
         answered.* += 1;
     }
     return true;
@@ -6284,15 +6306,27 @@ fn promptRealPermissionApproval(
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
     if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!stdin_tty) return .unavailable;
-    if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    // With no cancel of its own, the prompt ends at fx ask's Ctrl+C, at once
+    // (R2.5): a blocking read would start again after the signal. It is also
+    // the way out of a paste whose end marker never comes.
+    const stop = cancel orelse ctrlCFlag();
+    if (stop) |flag| if (flag.load(.acquire)) return error.Cancelled;
 
+    // Only keys typed after the prompt showed approve: what waits now came
+    // before it (vercel-labs/fx/160).
+    const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
     try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
+    if (before.tainted) {
+        debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
+        try write_stderr(stderr_ctx, "\n" ++ tainted_decision_notice);
+        return .deny;
+    }
     notify_attention(attention_ctx);
 
     var read_buf: [256]u8 = undefined;
-    const read = if (cancel) |flag| readApprovalLineUntil(&read_buf, flag) else readApprovalLine(&read_buf);
+    const read = if (stop) |flag| readApprovalLineUntil(&read_buf, flag) else readApprovalLine(&read_buf);
     const line = read catch |err| switch (err) {
         error.TerminalHungUp => return err,
         error.Cancelled => {
@@ -6309,70 +6343,116 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
-    const paste_mode = beginDecisionPasteMode();
-    defer if (paste_mode) ask_presentation.endPasteMode();
     var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return err;
     };
     if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-    if (line) |answer| if (cameInPaste(answer)) {
+    if (line) |answer| if (ask_presentation.paste_marks.fx_ask_stdin.feedAll(answer)) {
         // A paste never approves by itself: the line counts as the default
         // "N". Never its bytes: they may be a secret someone pasted.
         debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
-        dropRestOfPaste();
+        _ = dropWaitingDecisionInput("rest of a paste");
         return "";
     };
     return line;
 }
 
-/// The longest wait for the rest of a paste after a pasted line.
-const rest_of_paste_limit_ms: i64 = 2000;
-/// How long the input must stay quiet for the rest of a paste to be over.
-const rest_of_paste_quiet_ms: i64 = 150;
+/// fx ask's Ctrl+C flag (`headless_interrupt`), or null where it has none.
+fn ctrlCFlag() ?*const std.atomic.Value(bool) {
+    if (comptime !supports_headless_interrupt) return null;
+    return &headless_interrupt.cancel_requested;
+}
 
-/// After a pasted line, drops the rest of that paste, which can hold a bare
-/// "y" line, so it decides no later prompt: what waits now, then what comes
-/// until the input is quiet, for at most `rest_of_paste_limit_ms`. A Ctrl+C
-/// ends the wait. Never its bytes in the trace.
-fn dropRestOfPaste() void {
-    if (comptime host_target.is_wasm) return;
+/// The most bytes one drop of a decision's waiting input reads, so input
+/// that never stops cannot hold the prompt.
+const decision_drop_max_bytes = 64 * 1024;
+
+/// Drops the input that waits when a decision prompt shows, or after a line
+/// from a paste, reading it through fx ask's paste tracker. Input that waits
+/// came before the person saw the prompt (vercel-labs/fx/160), or it is the
+/// rest of a paste, which may leave the paste open across prompts: then the
+/// tracker keeps it open, and its later lines decide nothing however long it
+/// pauses (vercel-labs/fx/166). It reads with line editing off, so a line
+/// the input left unfinished is read too, and it never waits, so no timer
+/// decides anything: input that comes later is a delivery of its own. The
+/// terminal's mode goes back on every path. Never its bytes in the trace.
+fn dropWaitingDecisionInput(reason: []const u8) DecisionDrop {
+    if (comptime host_target.is_wasm) return .{};
     const fd = std.posix.STDIN_FILENO;
-    const started = io_mod.milliTimestamp();
-    var quiet_since = started;
-    var drops: usize = 1;
-    io_mod.dropUnreadInput(fd);
+    const own = io_mod.tcgetattr(fd) catch return .{};
+    var reading = own;
+    reading.lflag.ICANON = false;
+    reading.lflag.ECHO = false;
+    reading.cc[@backingInt(std.posix.V.MIN)] = 0;
+    reading.cc[@backingInt(std.posix.V.TIME)] = 0;
+    io_mod.tcsetattr(fd, .NOW, reading) catch return .{};
+    defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
+        debug_trace.logf("cli_ask", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
+    };
+    const marks = &ask_presentation.paste_marks.fx_ask_stdin;
+    var dropped: usize = 0;
+    var result: DecisionDrop = .{};
+    var end_marker_seen = false;
     while (true) {
-        const now = io_mod.milliTimestamp();
-        if (now - quiet_since >= rest_of_paste_quiet_ms or now - started >= rest_of_paste_limit_ms) break;
-        if (ctrlCRequested()) break;
+        if (dropped >= decision_drop_max_bytes) {
+            // Input that never stops: it may be a paste whose rest is still
+            // in transit (vercel-labs/fx/175).
+            if (inputWaits(fd)) result.tainted = true;
+            break;
+        }
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const polled = poll_once.pollOnce(&fds, 25) catch break;
-        if (polled != .ready) continue;
-        // The next read reports a terminal that hung up.
-        if (fds[0].revents & std.posix.POLL.IN == 0) break;
-        io_mod.dropUnreadInput(fd);
-        drops += 1;
-        quiet_since = io_mod.milliTimestamp();
+        const ready = std.posix.poll(&fds, 0) catch break;
+        if (ready == 0 or fds[0].revents & std.posix.POLL.IN == 0) break;
+        var bytes: [4096]u8 = undefined;
+        const n = std.posix.read(fd, &bytes) catch break;
+        if (n == 0) break;
+        for (bytes[0..n]) |byte| {
+            const was_inside = marks.inside;
+            if (marks.feed(byte) != .marker) {
+                result.text_bytes += 1;
+                // Bytes after a paste's end marker, in the input that kept
+                // coming: a forged end marker's paste goes on here.
+                if (end_marker_seen) result.tainted = true;
+            }
+            if (was_inside and !marks.inside) end_marker_seen = true;
+        }
+        dropped += n;
     }
-    // A line the paste left unfinished never wakes the poll.
-    io_mod.dropUnreadInput(fd);
-    debug_trace.logf("cli_ask", "rest of a paste dropped: drops={d} ms={d}", .{ drops, io_mod.milliTimestamp() - started });
+    if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s} tainted={}", .{ dropped, reason, result.tainted });
+    if (marks.inside) debug_trace.logf("cli_ask", "a paste is still open: its lines decide nothing until its end marker", .{});
+    return result;
 }
 
-/// Whether fx ask's Ctrl+C came (`headless_interrupt`).
-fn ctrlCRequested() bool {
-    if (comptime !supports_headless_interrupt) return false;
-    return headless_interrupt.cancel_requested.load(.seq_cst);
+/// What a decision's drop of waiting input found.
+const DecisionDrop = struct {
+    /// Dropped bytes that were no paste marker.
+    text_bytes: usize = 0,
+    /// The input may still hold a paste's rest: the drop stopped at its cap
+    /// with input still waiting, or bytes came after a paste's end marker.
+    /// Then the decision takes no line from the terminal: it counts as the
+    /// default, and the next prompt drops again.
+    tainted: bool = false,
+};
+
+/// Whether input waits on `fd` now.
+fn inputWaits(fd: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
 }
 
-/// Turns bracketed paste mode on while the approval prompt or an MCP
-/// question's choice waits for its line, so a paste comes between markers
-/// and never decides by itself (`cameInPaste`); a key typed by the person is
-/// needed (vercel-labs/fx/141). The mode goes to the terminal on stderr,
-/// where the prompt is, or on stdout. Returns whether it turned the mode on.
-fn beginDecisionPasteMode() bool {
+/// The line a decision prompt writes when its drop was tainted.
+const tainted_decision_notice = "Input from a paste was still arriving, so this counts as no.\n";
+
+/// Turns bracketed paste mode on for fx ask's whole run on a terminal, so a
+/// paste comes between markers whenever it comes, and the paste tracker
+/// (`paste_marks.zig`) knows it at every prompt. The mode goes to the
+/// terminal on stderr, where the prompts are, or on stdout. The give-back
+/// turns it off at a close signal and a Ctrl+Z, and on again at the resume.
+/// Returns whether it turned the mode on.
+fn beginRunPasteMode() bool {
     if (comptime host_target.is_wasm) return false;
     if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return false;
     const terminal: std.posix.fd_t = if (std.Io.File.stderr().isTty(io_mod.getIo()) catch false)
@@ -6383,13 +6463,6 @@ fn beginDecisionPasteMode() bool {
         return false;
     ask_presentation.beginPasteMode(terminal);
     return true;
-}
-
-/// Whether a line came in a bracketed paste: it holds a paste's start or
-/// end marker. A decision reads one line, so a paste that starts while it
-/// waits shows its start marker in that line.
-fn cameInPaste(line: []const u8) bool {
-    return std.mem.find(u8, line, "\x1b[200~") != null or std.mem.find(u8, line, "\x1b[201~") != null;
 }
 
 const ApprovalReadEvent = union(enum) {
@@ -8694,6 +8767,56 @@ test "headless ask SIGINT sets process-lifetime cancellation storage" {
     _ = std.c.raise(std.posix.SIG.INT);
 
     try std.testing.expect(headless_interrupt.cancel_requested.load(.seq_cst));
+}
+
+test "installing fx ask's Ctrl+C clears an old stop, and a Ctrl+C after it stays for the presentation" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const original_action = handleSigintForTest();
+    defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
+    defer ask_presentation.clearStopWaiting();
+    // A stop left from before this run.
+    ask_presentation.stopWaitingForTerminal();
+
+    var scope = try headless_interrupt.Scope.install(true);
+    defer scope.deinit();
+    try std.testing.expect(!ask_presentation.stopWaitingRequestedForTest());
+
+    // A Ctrl+C during the startup probe, before the presentation exists.
+    _ = std.c.raise(std.posix.SIG.INT);
+    try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
+
+    // The presentation that starts after it keeps it.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-probe-ctrl-c.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(alloc, .{ .model = "openai/gpt-5" }, true, output, .{
+        .rows = 20,
+        .cols = 60,
+        .content_bottom = 20,
+        .divider_top_row = 20,
+        .input_row = 20,
+        .divider_bottom_row = 20,
+        .hint_row = 20,
+    }, .{ .row = 1, .col = 1 }, true);
+    defer presenter.deinit();
+    try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
+}
+
+test "the end of fx ask's Ctrl+C handler ends its stop, so a later presentation starts unstopped" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const original_action = handleSigintForTest();
+    defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
+    defer ask_presentation.clearStopWaiting();
+
+    var scope = try headless_interrupt.Scope.install(true);
+    defer scope.deinit();
+    _ = std.c.raise(std.posix.SIG.INT);
+    try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
+
+    scope.deinit();
+    try std.testing.expect(!ask_presentation.stopWaitingRequestedForTest());
 }
 
 test "headless ask leaves each signal that starts ignored, and its restore keeps it ignored" {
@@ -11510,7 +11633,8 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     const call = parsed.value.object.get("tool_calls").?.array.items[0].object;
     try std.testing.expectEqualStrings("call_shell_1", (call.get("call_id") orelse return error.MissingCallId).string);
     const arguments = (call.get("arguments") orelse return error.MissingArguments).object;
-    try std.testing.expectEqualStrings("API_KEY=[redacted] make test", arguments.get("command").?.string);
+    // The command and the result name API_KEY, so each is cut before that line.
+    try std.testing.expect(std.mem.startsWith(u8, arguments.get("command").?.string, ask_tool_call_json.secret_cut_marker));
     try std.testing.expectEqualStrings("[REDACTED]", arguments.get("token").?.string);
     try std.testing.expectEqual(@as(i64, 5000), arguments.get("timeout_ms").?.integer);
     const started_at = (call.get("started_at") orelse return error.MissingStartedAt).string;
@@ -11520,9 +11644,9 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     try std.testing.expect(std.mem.order(u8, started_at, ended_at) != .gt);
     try std.testing.expect((call.get("duration_ms") orelse return error.MissingDuration).integer >= 0);
     const result_object = (call.get("result") orelse return error.MissingResult).object;
-    try std.testing.expectEqualStrings("built ok, API_KEY=[redacted] set", result_object.get("text").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, result_object.get("text").?.string, ask_tool_call_json.secret_cut_marker));
     try std.testing.expectEqual(@as(i64, model_output.len), result_object.get("bytes").?.integer);
-    try std.testing.expect(!result_object.get("truncated").?.bool);
+    try std.testing.expect(result_object.get("truncated").?.bool);
 }
 
 test "fx ask json shows a tool call's final output after a hook replaced it, never the tool's own output" {
@@ -14789,7 +14913,7 @@ test "fx ask goes on with its setup while a slow Keychain read of the fx login r
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
     defer oauth_session.FakeOAuthKeychain.uninstall();

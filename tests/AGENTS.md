@@ -30,6 +30,8 @@ tests/
 │   ├── *.ts               shared helpers, such as tmux-helpers.ts and tui-render-assertions.ts
 │   ├── fixtures/          fake servers, MCP servers, and recorded captures
 │   ├── conformance/       MCP conformance package, run with npm
+│   ├── session-compat/    sessions written by this build and the last stable release open in both;
+│   │                      run.sh downloads the release, and session-compat.yml runs it
 │   └── render-lab/        rendering evidence tool
 ├── evals/                 model-backed evals, run only on request
 ├── fixtures/

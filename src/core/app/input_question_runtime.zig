@@ -17,7 +17,7 @@ pub fn QuestionRuntime(comptime App: type) type {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         const interrupt = input_interrupt_runtime.InterruptRuntime(App);
 
-        pub fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
+        fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
             return switch (try handleQuestionActionWithLimit(app, agent, action, null)) {
                 .consumed => true,
                 .ignored => false,
@@ -127,7 +127,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn rerenderQuestionBlock(app: *App) !void {
+        fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
 
@@ -313,6 +313,11 @@ test "a question's cancel in a later turn parks the notice of an earlier turn th
         }
 
         pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+
+        /// Its own agent is the one on its screen (`agents.screenAgentOf`).
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
     };
     var app: App = .{ .alloc = alloc };
     const agent = &app.main_agent;
@@ -358,6 +363,11 @@ test "a question's cancel that reached no turn keeps no notice and says Cancelle
         }
 
         pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+
+        /// Its own agent is the one on its screen (`agents.screenAgentOf`).
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
     };
     var app: App = .{ .alloc = alloc };
     const agent = &app.main_agent;

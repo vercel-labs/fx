@@ -1504,6 +1504,9 @@ pub fn Bindings(comptime App: type) type {
 
         fn agentSaveJsHostTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            // The piece is saved on the turn's own stack, so it waits behind an
+            // earlier turn's commit as a compaction does.
+            if (comptime runtime_profile.allows(App, .cooperative_agent)) try agent.worker.holdTurnPiece();
             app_session_runtime.Runtime(App).saveJsHostTurnPiece(appOf(agent), agent, progress);
         }
 

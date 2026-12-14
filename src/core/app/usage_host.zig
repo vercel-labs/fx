@@ -6,6 +6,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const usage = @import("../../usage/usage.zig");
 const client = @import("../../gateway/client.zig");
+const google_gemini = @import("../../gateway/google_gemini.zig");
 const js_host_stream_provider = @import("../../gateway/js_host_stream_provider.zig");
 const catalog_fetch_failure = @import("../../gateway/catalog_fetch_failure.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
@@ -74,6 +75,7 @@ fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u
         .member => .{ .source = .fx_login, .team = renewal.team },
         .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id },
         .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id },
+        .google => .{ .source = .google_subscription, .account_id = renewal.account_id },
         .api_key => return null,
     };
     var stored = (auth_runtime.storedReplacement(alloc, sign_in, renewal.rejected) catch return null) orelse {
@@ -118,7 +120,8 @@ pub fn unavailableFor(source: credentials.Source) usage.Unavailable {
         .fx_login, .stored_key, .ai_gateway_api_key => .no_gateway_sign_in,
         // Codex and Grok: the token expired; the next message renews it.
         .chatgpt_subscription, .grok_subscription => .refresh_needed,
-        .google_subscription => .google_plan,
+        .google_subscription => .google_refresh_needed,
+        .gemini_api_key => .google_api_key,
         else => .unsupported_provider,
     };
 }
@@ -172,6 +175,14 @@ fn fromParts(
             .account_id = account,
             .label = "grok (xAI)",
         },
+        .google_subscription => .{
+            .scope = .google,
+            .bearer = bearer,
+            .team = null,
+            .subject = account orelse bearer,
+            .account_id = account,
+            .label = "Google AI Ultra plan",
+        },
         else => null,
     };
 }
@@ -219,11 +230,12 @@ fn send(
         .vercel_api => vercelApiOrigin(),
         .chatgpt => chatgptOrigin(),
         .grok => grokOrigin(),
+        .google => google_gemini.configuredBaseUrl() catch return error.BadResponse,
     };
     const account: client.UsageAccount = if (request.account_id) |id| switch (request.service) {
         .chatgpt => .{ .chatgpt = id },
         .grok => .{ .grok = id },
-        .gateway, .vercel_api => .none,
+        .gateway, .vercel_api, .google => .none,
     } else .none;
     const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ origin, request.path });
     defer alloc.free(url);
@@ -377,4 +389,99 @@ test "a usage answer larger than the size cap reads as a bad response" {
     @memcpy(answer[0..head.len], head);
     @memset(answer[head.len..], 'x');
     try std.testing.expectError(error.BadResponse, sendUsageAnswer(answer));
+}
+
+test "Google subscription maps to scope .google and Gemini API key maps to unavailable .google_api_key" {
+    var buf: LabelBuffer = undefined;
+    const plan = fromParts(.google_subscription, "ya29.test", null, null, "google-sub-1", &buf).?;
+    try std.testing.expectEqual(usage.Scope.google, plan.scope);
+    try std.testing.expectEqualStrings("ya29.test", plan.bearer);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan.team);
+    try std.testing.expectEqualStrings("google-sub-1", plan.subject);
+    try std.testing.expectEqualStrings("google-sub-1", plan.account_id.?);
+    try std.testing.expectEqualStrings("Google AI Ultra plan", plan.label);
+
+    try std.testing.expect(fromParts(.gemini_api_key, "AIza-test", null, null, null, &buf) == null);
+    try std.testing.expectEqual(usage.Unavailable.google_api_key, unavailableFor(.gemini_api_key));
+    try std.testing.expectEqual(usage.Unavailable.google_refresh_needed, unavailableFor(.google_subscription));
+}
+
+test "a refused Google /usage sign-in renews only to a newer stored token for the same account" {
+    const dpop = @import("../auth/dpop.zig");
+    const google_oauth = @import("../auth/google_oauth.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const secret = @import("../auth/secret.zig");
+
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x21);
+    const kp = try dpop.keyPairFromSeed(seed);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+    defer secret.zeroAndFree(alloc, dpop_key);
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "google_sub_1",
+            .email = "ultra@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//refresh-token",
+            .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
+            .access_token = "ya29.rotated-token",
+            .access_token_expires_at_s = now_s + 3600,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    const renewed = renewFromStore(null, alloc, .{
+        .scope = .google,
+        .rejected = "ya29.launch-token",
+        .team = null,
+        .account_id = "google_sub_1",
+    }).?;
+    defer alloc.free(renewed);
+    try std.testing.expectEqualStrings("ya29.rotated-token", renewed);
+    try std.testing.expect(renewFromStore(null, alloc, .{
+        .scope = .google,
+        .rejected = "ya29.rotated-token",
+        .team = null,
+        .account_id = "google_sub_1",
+    }) == null);
+    try std.testing.expect(renewFromStore(null, alloc, .{
+        .scope = .google,
+        .rejected = "ya29.launch-token",
+        .team = null,
+        .account_id = "google_sub_other",
+    }) == null);
+}
+
+test "a Google usage GET uses FX_TEST_GEMINI_BASE_URL and returns the body" {
+    const alloc = std.testing.allocator;
+    const json_body = "{\"remainingPercentage\":94.9}";
+    const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n" ++ json_body;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const base = try server.url(alloc, "");
+    defer alloc.free(base);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ google_gemini.base_url_env, base }});
+    defer env.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    const response = try send(alloc, .{
+        .service = .google,
+        .path = usage.google.path,
+        .bearer = "ya29.test",
+        .team = null,
+        .account_id = "google_sub_1",
+    }, &cancel, null);
+    defer alloc.free(response.body);
+    try server.finish();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings(json_body, response.body);
 }

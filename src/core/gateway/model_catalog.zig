@@ -194,6 +194,29 @@ pub const Provider = struct {
     }
 };
 
+/// Prefer an exact id when the provider lists both spellings.
+pub fn findEntry(entries: []const ModelCatalogEntry, model: []const u8) ?*const ModelCatalogEntry {
+    var alternate: ?*const ModelCatalogEntry = null;
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.id, model)) return entry;
+        if (entry.alternate_id) |id| {
+            if (std.mem.eql(u8, id, model)) alternate = entry;
+        }
+    }
+    return alternate;
+}
+
+test "findEntry accepts an alternate id only for a listed model and prefers an exact match" {
+    const entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("canonical"), .model_type = @constCast("language"), .alternate_id = "alias" },
+        .{ .id = @constCast("alias"), .model_type = @constCast("language"), .alternate_id = "canonical" },
+    };
+    try std.testing.expectEqualStrings("canonical", findEntry(entries[0..1], "alias").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(entries[1..], "canonical").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(&entries, "alias").?.id);
+    try std.testing.expect(findEntry(&entries, "other") == null);
+}
+
 test "catalog capability lookup distinguishes unsupported and unknown without fetching" {
     const Fixture = struct {
         fetches: usize = 0,
@@ -378,6 +401,8 @@ fn traceCatalogLoadOutcome(
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
+    /// Another accepted id from the adapter's static table. Never owned.
+    alternate_id: ?[]const u8 = null,
     /// The catalog's display name, trimmed; null when the catalog has none.
     name: ?[]u8 = null,
     model_type: []u8,
@@ -459,6 +484,7 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
 
     var cloned = ModelCatalogEntry{
         .id = id,
+        .alternate_id = entry.alternate_id,
         .name = name,
         .model_type = model_type,
         .released = entry.released,

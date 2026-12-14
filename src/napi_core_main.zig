@@ -470,28 +470,14 @@ const FetchBridge = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        while (true) switch (self.phase) {
-            .request_pending, .awaiting_response => |active| {
-                if (active != handle) return -2;
-                self.wake.waitUncancelable(io, &self.mutex);
-            },
-            .streaming => |active| {
-                if (active != handle) return -2;
+        while (true) switch (fetch_state.statusStep(self.phase, handle)) {
+            .wait => self.wake.waitUncancelable(io, &self.mutex),
+            .status => {
                 status_out.* = self.status;
                 return 1;
             },
-            .terminal => |terminal| {
-                if (terminal.handle != handle) return -2;
-                return switch (terminal.kind) {
-                    .success => result: {
-                        status_out.* = self.status;
-                        break :result 1;
-                    },
-                    .failure => -1,
-                    .aborted => -2,
-                };
-            },
-            else => return -2,
+            .failed => return -1,
+            .stale => return -2,
         };
     }
 
@@ -502,11 +488,7 @@ const FetchBridge = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return switch (self.phase) {
-            .streaming => |active| if (active == handle) self.retry_after_seconds else -1,
-            .terminal => |terminal| if (terminal.handle == handle and terminal.kind == .success) self.retry_after_seconds else -1,
-            else => -1,
-        };
+        return if (fetch_state.statusStep(self.phase, handle) == .status) self.retry_after_seconds else -1;
     }
 
     fn next(raw: ?*anyopaque, handle: i32, out: []u8) i32 {
@@ -515,27 +497,27 @@ const FetchBridge = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         while (true) {
-            const terminal_kind: ?fetch_state.TerminalKind = switch (self.phase) {
-                .streaming => |active| if (active == handle) null else return -2,
-                .terminal => |terminal| if (terminal.handle == handle) terminal.kind else return -2,
-                else => return -2,
-            };
-            if (terminal_kind) |kind| switch (kind) {
-                .failure => return -1,
-                .aborted => return -2,
-                .success => {},
-            };
-            const available = self.response.items.len - self.response_offset;
-            if (available > 0) {
-                const len = @min(out.len, available);
-                @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
-                self.response_offset += len;
-                self.wake.broadcast(io);
-                return @intCast(len);
+            const unread = self.response.items.len - self.response_offset;
+            switch (fetch_state.readStep(self.phase, handle, unread)) {
+                .stale => return -2,
+                .failed => return -1,
+                .end => {
+                    self.response.clearRetainingCapacity();
+                    self.response_offset = 0;
+                    return 0;
+                },
+                .bytes => {
+                    const len = @min(out.len, unread);
+                    @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
+                    self.response_offset += len;
+                    self.wake.broadcast(io);
+                    return @intCast(len);
+                },
+                .wait => {
+                    self.response.clearRetainingCapacity();
+                    self.response_offset = 0;
+                },
             }
-            self.response.clearRetainingCapacity();
-            self.response_offset = 0;
-            if (terminal_kind != null) return 0;
             // While no bytes arrive, the reader checks its request's cancel
             // flag and deadline every pulse, so a cancel the core sets, such
             // as a libfx steer cutting a reply short, does not wait for the
@@ -1020,6 +1002,7 @@ const CreateError = error{
     TooManyRuntimes,
     InvalidApiKey,
     InvalidProvider,
+    InvalidGooglePlan,
     InvalidConfiguredProvider,
     InvalidModel,
     InvalidEffort,
@@ -1060,6 +1043,12 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     errdefer releaseRuntimeSlot();
     const alloc = std.heap.c_allocator;
     const provider = try getProvider(env, options);
+    const google_plan = getNamedBool(env, options, "googlePlan") catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        else => return error.InvalidGooglePlan,
+    };
+    const is_google = if (provider) |value| value == .google else false;
+    if (google_plan != null and !is_google) return error.InvalidGooglePlan;
     const configured_providers = getNamedString(env, options, "configuredProviders", alloc, max_configured_providers_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
@@ -1156,7 +1145,10 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     });
     runtime.codex_context = .{ .transport = runtime.stream_context.transport };
     runtime.grok_context = .{ .transport = runtime.stream_context.transport };
-    runtime.google_context = .{ .transport = runtime.stream_context.transport };
+    runtime.google_context = .{
+        .transport = runtime.stream_context.transport,
+        .route = if (google_plan orelse false) .plan else .api_key,
+    };
     if (configured_providers) |json| {
         var context = host_chat_completions.Context.init(alloc, runtime.stream_context.transport, json) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1189,6 +1181,7 @@ fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
         error.TooManyRuntimes => throw(env, "LIBFX_NATIVE_LIMIT", "too many active native runtimes"),
         error.InvalidApiKey => throw(env, "LIBFX_INVALID_ARGUMENT", "apiKey is required and must be a bounded string"),
         error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", invalid_provider_message.ptr),
+        error.InvalidGooglePlan => throw(env, "LIBFX_INVALID_ARGUMENT", "googlePlan must be a boolean and needs provider \"google\""),
         error.InvalidConfiguredProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "configuredProviders must validly define the selected provider, without credentials"),
         error.InvalidModel => throw(env, "LIBFX_INVALID_ARGUMENT", "model must be a bounded string"),
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),
@@ -1618,6 +1611,9 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     var supports_google: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google), "could not create Google capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGoogle", supports_google), "could not export Google capability")) return null;
+    var supports_google_plan: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google_plan), "could not create Google plan capability")) return null;
+    if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGooglePlan", supports_google_plan), "could not export Google plan capability")) return null;
     var supports_configured: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_configured), "could not create configured provider capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsConfiguredProvider", supports_configured), "could not export configured provider capability")) return null;
