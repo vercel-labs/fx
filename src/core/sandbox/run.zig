@@ -296,6 +296,8 @@ pub fn execute(
     }
     const git_top = if (!args.no_copy) try git_ops.resolveGitToplevel(arena, real_cwd) else null;
     const real_root = git_top orelse (explicit_root orelse sync.findWorktreeRoot(arena, real_cwd));
+    const forbid_guard = vercel.forbidRoot(real_root);
+    defer forbid_guard.deinit();
     const is_plain_candidate = !args.no_copy and git_top == null and !state.isGitWorktree(real_root);
 
     // Refuse system / home / /tmp roots outside git BEFORE asking for copy consent (M12).

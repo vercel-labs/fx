@@ -413,14 +413,19 @@ test "a shell preview loses its escapes before its cut, so the cut marker stays 
     const alloc = std.testing.allocator;
     const zeros = text_utils.repeat("0", 200);
     const link_open = "\x1b]8;;https://example.com\x1b\\";
+    const long_link_open = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", 300) ++ "\x1b\\";
     const link_close = "\x1b]8;;\x1b\\";
     const marker = "\n" ++ shell_output_cut_marker;
+    // A link shows as Markdown only when its `[`, its text and `](address)`
+    // fit in the 200 bytes; else it shows its text (FXC-4474).
     const cases = [_]struct { name: []const u8, output: []const u8, shown: []const u8 }{
         .{ .name = "byte 200 in a color", .output = zeros[0..197] ++ "\x1b[31mred" ++ zeros[0..100], .shown = zeros[0..197] ++ "red" ++ marker },
-        .{ .name = "byte 200 in a link's start", .output = zeros[0..190] ++ link_open ++ "link" ++ link_close ++ zeros[0..100], .shown = zeros[0..190] ++ "[link](https://example.com)" ++ zeros[0..6] ++ marker },
-        .{ .name = "byte 200 in a link's text", .output = zeros[0..165] ++ link_open ++ "click here" ++ link_close ++ zeros[0..100], .shown = zeros[0..165] ++ "[click here](https://example.com)" ++ zeros[0..25] ++ marker },
+        .{ .name = "byte 200 in a link's start", .output = zeros[0..190] ++ link_open ++ "link" ++ link_close ++ zeros[0..100], .shown = zeros[0..190] ++ "link" ++ zeros[0..6] ++ marker },
+        .{ .name = "byte 200 in a link's text", .output = zeros[0..165] ++ link_open ++ "click here" ++ link_close ++ zeros[0..100], .shown = zeros[0..165] ++ "[click here](https://example.com)" ++ zeros[0..2] ++ marker },
         .{ .name = "an escape at byte 199", .output = zeros[0..199] ++ "\x1b[31m" ++ zeros[0..100], .shown = zeros[0..200] ++ marker },
-        .{ .name = "the cut in a link's text", .output = zeros[0..195] ++ link_open ++ "click here" ++ link_close ++ zeros[0..50], .shown = zeros[0..195] ++ "[click](https://example.com)" ++ marker },
+        .{ .name = "the cut in a link's text", .output = zeros[0..195] ++ link_open ++ "click here" ++ link_close ++ zeros[0..50], .shown = zeros[0..195] ++ "click" ++ marker },
+        .{ .name = "a link that opens at byte 200", .output = zeros[0..200] ++ link_open ++ "link" ++ link_close ++ zeros[0..10], .shown = zeros[0..200] ++ marker },
+        .{ .name = "a link's address longer than the preview", .output = long_link_open ++ "docs" ++ link_close ++ zeros[0..200], .shown = "docs" ++ zeros[0..196] ++ marker },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
@@ -432,6 +437,7 @@ test "a shell preview loses its escapes before its cut, so the cut marker stays 
         const shown = try prompt_handler.stripAnsiAlloc(alloc, text);
         defer if (shown.ptr != text.ptr) alloc.free(shown);
         try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expect(shown.len - marker.len <= preview_bytes);
     }
 }
 

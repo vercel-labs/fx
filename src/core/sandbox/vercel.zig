@@ -620,6 +620,39 @@ pub const PreparedCommand = struct {
     environ_map: std.process.Environ.Map,
 };
 
+threadlocal var scoped_forbidden_root: ?[]const u8 = null;
+
+pub const ForbiddenRootGuard = struct {
+    prev: ?[]const u8,
+
+    pub fn deinit(self: ForbiddenRootGuard) void {
+        scoped_forbidden_root = self.prev;
+    }
+};
+
+/// Excludes `root` (and its enclosing git root, if any) from `vercel` CLI
+/// resolution for every `prepareCommand` / `runCaptured` call on this thread
+/// until `deinit()` runs (`vercel-labs/fx/83`, `vercel-labs/fx/170`).
+pub fn forbidRoot(root: ?[]const u8) ForbiddenRootGuard {
+    const prev = scoped_forbidden_root;
+    scoped_forbidden_root = root;
+    return .{ .prev = prev };
+}
+
+fn appendForbiddenRoot(arena: Allocator, forbidden: *std.ArrayList([]const u8), root: []const u8) Allocator.Error!void {
+    if (root.len == 0) return;
+    const real = io_mod.realpathAlloc(arena, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => root,
+    };
+    try forbidden.append(arena, real);
+    if (findGitRootNoSubprocess(real)) |git_root| {
+        if (!std.mem.eql(u8, git_root, real)) {
+            try forbidden.append(arena, git_root);
+        }
+    }
+}
+
 /// Prepares a hardened Vercel CLI invocation: resolves `argv[0]` to a trusted
 /// absolute binary outside the checkout, sets a safe cwd (`~/.fx/sandbox/vercel`
 /// or `/tmp`), and strips empty/relative/workspace entries from child `PATH` so
@@ -633,29 +666,16 @@ pub fn prepareCommand(
 
     var forbidden: std.ArrayList([]const u8) = .empty;
     if (io_mod.realpathAlloc(arena, ".")) |cwd_real| {
-        try forbidden.append(arena, cwd_real);
-        if (findGitRootNoSubprocess(cwd_real)) |git_root| {
-            if (!std.mem.eql(u8, git_root, cwd_real)) {
-                try forbidden.append(arena, git_root);
-            }
-        }
+        try appendForbiddenRoot(arena, &forbidden, cwd_real);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     }
+    if (scoped_forbidden_root) |scoped| {
+        try appendForbiddenRoot(arena, &forbidden, scoped);
+    }
     if (extra_forbidden_root) |extra| {
-        if (extra.len > 0) {
-            const extra_real = io_mod.realpathAlloc(arena, extra) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => extra,
-            };
-            try forbidden.append(arena, extra_real);
-            if (findGitRootNoSubprocess(extra_real)) |git_root| {
-                if (!std.mem.eql(u8, git_root, extra_real)) {
-                    try forbidden.append(arena, git_root);
-                }
-            }
-        }
+        try appendForbiddenRoot(arena, &forbidden, extra);
     }
 
     const raw_path = io_mod.getenv("PATH");
@@ -715,7 +735,16 @@ pub fn safeSpawnCwd(argv: []const []const u8) std.process.Child.Cwd {
 }
 
 pub fn runCaptured(alloc: Allocator, argv: []const []const u8, timeout_ms: i64) !std.process.RunResult {
-    return runCapturedLimited(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024);
+    return runCapturedLimitedWithForbidden(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024, null);
+}
+
+pub fn runCapturedWithForbidden(
+    alloc: Allocator,
+    argv: []const []const u8,
+    timeout_ms: i64,
+    extra_forbidden_root: ?[]const u8,
+) !std.process.RunResult {
+    return runCapturedLimitedWithForbidden(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024, extra_forbidden_root);
 }
 
 pub fn runCapturedLimited(
@@ -725,9 +754,20 @@ pub fn runCapturedLimited(
     stdout_limit: usize,
     stderr_limit: usize,
 ) !std.process.RunResult {
+    return runCapturedLimitedWithForbidden(alloc, argv, timeout_ms, stdout_limit, stderr_limit, null);
+}
+
+pub fn runCapturedLimitedWithForbidden(
+    alloc: Allocator,
+    argv: []const []const u8,
+    timeout_ms: i64,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    extra_forbidden_root: ?[]const u8,
+) !std.process.RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const prepared = try prepareCommand(arena_state.allocator(), argv, null);
+    const prepared = try prepareCommand(arena_state.allocator(), argv, extra_forbidden_root);
     return process_group.run(alloc, io_mod.getIo(), .{
         .argv = prepared.argv,
         .cwd = prepared.cwd,
@@ -833,4 +873,13 @@ test "resolveTrustedVercelBin rejects empty, relative, and checkout-local PATH e
     // Without a trusted entry, returns FileNotFound instead of falling back to repo-local binary.
     const only_hostile = try arena.print(":.:{s}:{s}", .{ repo_bin, sym_bin });
     try std.testing.expectError(error.FileNotFound, resolveTrustedVercelBin(arena, only_hostile, &.{repo_root}));
+
+    // Scoped forbidRoot excludes an explicit --root checkout in prepareCommand (fx/83).
+    {
+        const guard = forbidRoot(repo_root);
+        defer guard.deinit();
+        const prep = prepareCommand(arena, &.{"/bin/echo"}, null) catch unreachable;
+        const p = prep.environ_map.get("PATH") orelse "";
+        try std.testing.expect(std.mem.find(u8, p, repo_bin) == null);
+    }
 }

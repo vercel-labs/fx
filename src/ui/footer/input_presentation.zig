@@ -1421,7 +1421,7 @@ test "composer skill token shows only its name" {
         .raw_end = "$review".len,
         .name = "review",
         .path = "/tmp/review",
-        .display_source = .workspace_codex,
+        .display_source = .workspace_agents,
     }};
     const source = visual_layout.Source{
         .input = "$review",

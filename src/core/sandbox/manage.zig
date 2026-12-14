@@ -860,6 +860,8 @@ pub fn executeRemove(
     };
     const git_top = try git_ops.resolveGitToplevel(arena, resolved_cwd);
     const real_root = git_top orelse (if (root_opt != null) resolved_cwd else sync.findWorktreeRoot(arena, resolved_cwd));
+    const forbid_guard = vercel.forbidRoot(real_root);
+    defer forbid_guard.deinit();
     const key = state.computeStateKey(&host_id, owner, real_root);
     const box_name_arr = state.computeBoxName(&host_id, key);
     const box_name: []const u8 = &box_name_arr;
@@ -983,6 +985,8 @@ pub fn executeShell(
     }
     const git_top = try git_ops.resolveGitToplevel(arena, real_cwd);
     const real_root = git_top orelse (explicit_root orelse sync.findWorktreeRoot(arena, real_cwd));
+    const forbid_guard = vercel.forbidRoot(real_root);
+    defer forbid_guard.deinit();
     const is_plain_candidate = git_top == null and !state.isGitWorktree(real_root);
 
     if (is_plain_candidate and plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
